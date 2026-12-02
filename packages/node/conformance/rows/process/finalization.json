@@ -3,8 +3,8 @@
   "surface": "process",
   "title": "process.finalization register/unregister/registerBeforeExit",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe against v24.23.0."
+  "probe": "probes/process-finalization.mjs",
+  "notes": "Aligned src/process-finalization.ts with Node v24.23.0: removed stale ExperimentalWarning, switched to Set storage, returned non-capturing unregister disposers, and keyed FinalizationRegistry on WeakRef so unregister(primitive) is a no-op."
 }

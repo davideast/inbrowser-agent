@@ -3,8 +3,8 @@
   "surface": "process",
   "title": "exit, beforeExit, uncaughtException, and unhandledRejection ordering",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe against v24.23.0."
+  "probe": "probes/process-lifecycle-events.mjs",
+  "notes": "Verified sequenced unhandledRejection, rejectionHandled, uncaughtExceptionMonitor, uncaughtException, setUncaughtExceptionCaptureCallback, beforeExit re-entry, and exit ordering against Node v24.23.0. Note: concurrent Promise.reject vs setTimeout(0) cross-queue phase ordering follows the documented browser task-source policy in docs/reference/architecture.md."
 }

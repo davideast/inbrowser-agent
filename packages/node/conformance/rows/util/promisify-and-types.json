@@ -3,8 +3,8 @@
   "surface": "util",
   "title": "util.promisify custom symbols and util.types predicates",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe including isFloat16Array."
+  "probe": "probes/util-promisify-and-types.mjs",
+  "notes": "Verified util.promisify (including promisify.custom), util.callbackify (including ERR_FALSY_VALUE_REJECTION), and util.types predicates (including isFloat16Array, isKeyObject, isCryptoKey, isModuleNamespaceObject) against Node v24.23.0."
 }

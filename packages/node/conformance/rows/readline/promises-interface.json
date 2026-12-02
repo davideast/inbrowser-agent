@@ -3,8 +3,8 @@
   "surface": "readline",
   "title": "readline/promises line iteration and close semantics",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/readline-promises-interface.mjs",
+  "notes": "Verified readline/promises line iteration (LF/CRLF/trailing), close idempotency, question() resolution and AbortSignal rejection, Symbol.dispose, and Readline batch commit/rollback against Node v24.23.0."
 }
