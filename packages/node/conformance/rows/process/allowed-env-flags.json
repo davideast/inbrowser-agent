@@ -3,8 +3,8 @@
   "surface": "process",
   "title": "process.allowedNodeEnvironmentFlags formatting and lookups",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe against v24.23.0."
+  "probe": "probes/process-allowed-env-flags.mjs",
+  "notes": "Verified frozen NodeEnvironmentFlagsSet formatting, dash/underscore/=value lookup normalization, and no-op mutators against Node v24.23.0. Intentionally lists only the honored NODE_OPTIONS flag (--unhandled-rejections) per docs/reference/architecture.md."
 }
