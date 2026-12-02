@@ -47,12 +47,47 @@ const missingOpenErr = await errCode(() => fs.openAsBlob(path.join(base, 'missin
 
 let dirOpenErr = null;
 let dirReadErr = null;
+let dirTypeVerbatim = null;
+let dirSliceType = null;
+let dirSliceBadType = null;
+let dirSliceSizeClamped = null;
+let dirSliceEmptySize = null;
+let dirSliceReadErr = null;
 try {
-  const dirBlob = await fs.openAsBlob(subDir);
+  const dirBlob = await fs.openAsBlob(subDir, { type: 'Text/Plain' });
+  dirTypeVerbatim = dirBlob.type;
   dirReadErr = await errCode(() => dirBlob.text());
+  const sl = dirBlob.slice(0, 1, 'App/X');
+  dirSliceType = sl.type;
+  dirSliceSizeClamped = sl.size === Math.min(1, dirBlob.size);
+  dirSliceReadErr = await errCode(() => sl.text());
+  dirSliceBadType = dirBlob.slice(0, 1, 'bad\x01type').type;
+  dirSliceEmptySize = dirBlob.slice(10, 5, 'App/Y').size;
 } catch (err) {
   dirOpenErr = err && typeof err === 'object' ? err.code || err.name : String(err);
 }
+
+const syncErrShape = (fn) => {
+  try {
+    fn();
+    return null;
+  } catch (err) {
+    return { code: err.code, syscall: err.syscall, hasPath: 'path' in err };
+  }
+};
+const readFileSyncDirErr = syncErrShape(() => fs.readFileSync(subDir));
+const dirFd = fs.openSync(subDir, 'r');
+const readFileSyncDirFdErr = syncErrShape(() => fs.readFileSync(dirFd));
+fs.closeSync(dirFd);
+const readFilePromiseDirErr = await fs.promises.readFile(subDir).then(
+  () => null,
+  (err) => ({ code: err.code, syscall: err.syscall, hasPath: 'path' in err }),
+);
+const readFileCbDirErr = await new Promise((resolve) => {
+  fs.readFile(subDir, (err) =>
+    resolve(err ? { code: err.code, syscall: err.syscall, hasPath: 'path' in err } : null),
+  );
+});
 
 console.log(
   JSON.stringify({
@@ -71,5 +106,15 @@ console.log(
     missingOpenErr,
     dirOpenErr,
     dirReadErr,
+    dirTypeVerbatim,
+    dirSliceType,
+    dirSliceBadType,
+    dirSliceSizeClamped,
+    dirSliceEmptySize,
+    dirSliceReadErr,
+    readFileSyncDirErr,
+    readFileSyncDirFdErr,
+    readFilePromiseDirErr,
+    readFileCbDirErr,
   }),
 );

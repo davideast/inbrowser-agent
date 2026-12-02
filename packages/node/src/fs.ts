@@ -466,6 +466,8 @@ export function createFs(
       const stat = methods.fstatSync(fd);
       if (!record(stat) || typeof stat.size !== 'number')
         throw fault('EPROTO', 'Invalid file size');
+      if (typeof stat.isDirectory === 'function' && (stat.isDirectory as () => boolean)())
+        throw nodeError('EISDIR', 'read');
       const limit = resourceLimits().filesystem.fileReadBytes;
       if (stat.size > limit)
         throw fault('E2BIG', `File exceeds ${limit} byte read limit`, {
@@ -595,6 +597,7 @@ export function createFs(
   const misc = createMisc(methods, throughFile, cwd, worked);
   methods.mkdtempSync = misc.mkdtempSync;
   methods.mkdtemp = misc.mkdtemp;
+  methods.mkdtempDisposableSync = misc.mkdtempDisposableSync;
   methods.truncateSync = misc.truncateSync;
   methods.truncate = misc.truncate;
   methods.ftruncateSync = misc.ftruncateSync;

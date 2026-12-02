@@ -1,5 +1,7 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const root = process.env.CONFORMANCE_ROOT || '/work';
 const base = path.join(root, 'mkdtemp-vec');
@@ -23,6 +25,63 @@ const d3 = await new Promise((resolve, reject) => {
 });
 const dBuf = fs.mkdtempSync(prefix, { encoding: 'buffer' });
 const mkdtempMissingParent = errCode(() => fs.mkdtempSync(path.join(base, 'no-such', 'p-')));
+
+// 1b. Node 24 mkdtempDisposableSync and fs/promises.mkdtempDisposable.
+const dispSync = fs.mkdtempDisposableSync(path.join(base, 'disp-s-'));
+fs.mkdirSync(path.join(dispSync.path, 'nested'));
+fs.writeFileSync(path.join(dispSync.path, 'nested', 'f.txt'), 'ok');
+const dispSyncShape = {
+  protoIsNull: Object.getPrototypeOf(dispSync) === null,
+  ownNames: Object.getOwnPropertyNames(dispSync),
+  ownSyms: Object.getOwnPropertySymbols(dispSync).map(String),
+  sameFn: dispSync[Symbol.dispose] === dispSync.remove,
+  existedBefore: fs.existsSync(dispSync.path),
+  disposeRetUndef: dispSync[Symbol.dispose]() === undefined,
+  existedAfter: fs.existsSync(dispSync.path),
+  secondDisposeUndef: dispSync[Symbol.dispose]() === undefined,
+  removeAfterDisposeUndef: dispSync.remove() === undefined,
+};
+const origCwd = process.cwd();
+process.chdir(base);
+const dispRel = fs.mkdtempDisposableSync('rel-s-');
+const dispRelIsAbs = path.isAbsolute(dispRel.path);
+process.chdir(origCwd);
+const { remove: detachedSyncRemove } = dispRel;
+detachedSyncRemove();
+const dispRelRemovedAfterChdir = !fs.existsSync(path.join(base, dispRel.path));
+const dispUrl = fs.mkdtempDisposableSync(pathToFileURL(path.join(base, 'url-s-')));
+const dispUrlType = typeof dispUrl.path;
+dispUrl.remove();
+const dispBufErr = errCode(() => fs.mkdtempDisposableSync(path.join(base, 'buf-s-'), 'buffer'));
+const dispBadPrefixErr = errCode(() => fs.mkdtempDisposableSync(123));
+
+const dispAsync = await fsp.mkdtempDisposable(path.join(base, 'disp-a-'));
+fs.writeFileSync(path.join(dispAsync.path, 'a.txt'), 'ok');
+const dispAsyncShape = {
+  protoIsNull: Object.getPrototypeOf(dispAsync) === null,
+  ownNames: Object.getOwnPropertyNames(dispAsync),
+  ownSyms: Object.getOwnPropertySymbols(dispAsync).map(String),
+  sameFn: dispAsync[Symbol.asyncDispose] === dispAsync.remove,
+  sameExport: fs.promises.mkdtempDisposable === fsp.mkdtempDisposable,
+  existedBefore: fs.existsSync(dispAsync.path),
+  disposeRetUndef: (await dispAsync[Symbol.asyncDispose]()) === undefined,
+  existedAfter: fs.existsSync(dispAsync.path),
+  secondDisposeUndef: (await dispAsync[Symbol.asyncDispose]()) === undefined,
+  removeAfterDisposeUndef: (await dispAsync.remove()) === undefined,
+};
+process.chdir(base);
+const dispAsyncRel = await fsp.mkdtempDisposable('rel-a-');
+const dispAsyncRelIsAbs = path.isAbsolute(dispAsyncRel.path);
+process.chdir(origCwd);
+const { remove: detachedAsyncRemove } = dispAsyncRel;
+await detachedAsyncRemove();
+const dispAsyncRelRemovedAfterChdir = !fs.existsSync(path.join(base, dispAsyncRel.path));
+let dispAsyncBufErr = null;
+try {
+  await fsp.mkdtempDisposable(path.join(base, 'buf-a-'), 'buffer');
+} catch (err) {
+  dispAsyncBufErr = err && typeof err === 'object' ? err.code || err.name : String(err);
+}
 
 // 2. writevSync / writev (cb) sequential and positioned.
 const vecFile = path.join(base, 'vec.bin');
@@ -81,6 +140,16 @@ console.log(
     mkdtempPrefixOk: [d1, d2, d3].every((d) => d.startsWith(prefix)),
     mkdtempBufIsBuffer: Buffer.isBuffer(dBuf),
     mkdtempMissingParent,
+    dispSyncShape,
+    dispRelIsAbs,
+    dispRelRemovedAfterChdir,
+    dispUrlType,
+    dispBufErr,
+    dispBadPrefixErr,
+    dispAsyncShape,
+    dispAsyncRelIsAbs,
+    dispAsyncRelRemovedAfterChdir,
+    dispAsyncBufErr,
     wCount1,
     wCountEmpty,
     wCountPos,
