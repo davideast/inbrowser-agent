@@ -38,9 +38,6 @@ declare module 'process/browser' {
 declare module 'url/' {
   export * from 'node:url';
 }
-declare module 'querystring-es3' {
-  export * from 'node:querystring';
-}
 declare module 'string_decoder/' {
   export * from 'node:string_decoder';
 }
