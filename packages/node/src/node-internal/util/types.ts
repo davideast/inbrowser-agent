@@ -13,6 +13,22 @@ const typedArrayToStringTag = Object.getOwnPropertyDescriptor(
   Symbol.toStringTag,
 )?.get;
 
+const syncGeneratorProto = Object.getPrototypeOf(
+  Object.getPrototypeOf((function* () {})()),
+) as object;
+const asyncGeneratorProto = Object.getPrototypeOf(
+  Object.getPrototypeOf((async function* () {})()),
+) as object;
+const mapIteratorProto = Object.getPrototypeOf(new Map().entries()) as object;
+const setIteratorProto = Object.getPrototypeOf(new Set().values()) as object;
+const errorIsError = (Error as { isError?: (value: unknown) => boolean }).isError;
+
+function inheritsFrom(proto: object, value: unknown): boolean {
+  return (
+    typeof value === 'object' && value !== null && Object.prototype.isPrototypeOf.call(proto, value)
+  );
+}
+
 export const isAnyArrayBuffer = baseTypes.isAnyArrayBuffer;
 export const isArrayBufferView = baseTypes.isArrayBufferView;
 export const isArgumentsObject = baseTypes.isArgumentsObject;
@@ -48,7 +64,7 @@ export const isInt8Array = baseTypes.isInt8Array;
 export const isInt16Array = baseTypes.isInt16Array;
 export const isInt32Array = baseTypes.isInt32Array;
 export const isMap = baseTypes.isMap;
-export const isMapIterator = baseTypes.isMapIterator;
+export const isMapIterator = (value: unknown): boolean => inheritsFrom(mapIteratorProto, value);
 export const isModuleNamespaceObject = (value: unknown): boolean => {
   if (typeof value !== 'object' || value === null) return false;
   if (Object.getPrototypeOf(value) !== null || Object.isExtensible(value)) return false;
@@ -61,7 +77,8 @@ export const isModuleNamespaceObject = (value: unknown): boolean => {
     tagDesc.configurable === false
   );
 };
-export const isNativeError = baseTypes.isNativeError;
+export const isNativeError = (value: unknown): boolean =>
+  typeof errorIsError === 'function' ? errorIsError(value) : baseTypes.isNativeError(value);
 export const isNumberObject = baseTypes.isNumberObject;
 export const isPromise = (value: unknown): boolean => {
   if (typeof globalThis.Promise === 'function' && value instanceof globalThis.Promise) {
@@ -72,7 +89,7 @@ export const isPromise = (value: unknown): boolean => {
 export const isProxy = (_value: unknown): boolean => false;
 export const isRegExp = baseTypes.isRegExp;
 export const isSet = baseTypes.isSet;
-export const isSetIterator = baseTypes.isSetIterator;
+export const isSetIterator = (value: unknown): boolean => inheritsFrom(setIteratorProto, value);
 export const isSharedArrayBuffer = baseTypes.isSharedArrayBuffer;
 export const isStringObject = baseTypes.isStringObject;
 export const isSymbolObject = baseTypes.isSymbolObject;
@@ -97,11 +114,10 @@ export function isGeneratorFunction(value: unknown): boolean {
 }
 
 export function isGeneratorObject(value: unknown): boolean {
-  return baseTypes.isGeneratorObject(value);
+  return inheritsFrom(syncGeneratorProto, value) || inheritsFrom(asyncGeneratorProto, value);
 }
 
 export const utilTypes = {
-  ...baseTypes,
   isAnyArrayBuffer,
   isArrayBufferView,
   isArgumentsObject,
