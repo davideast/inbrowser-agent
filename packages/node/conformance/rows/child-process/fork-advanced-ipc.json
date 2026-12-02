@@ -3,8 +3,8 @@
   "surface": "child-process",
   "title": "child_process.fork structured-clone advanced serialization",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/child-process-fork-advanced-ipc.mjs",
+  "notes": "Verified child_process.fork advanced serialization across BigInt, Map, Set, Date, RegExp, Uint8Array, Buffer, NaN/Infinity/-Infinity/-0, preserved undefined own properties, circular references, and built-in Error instances with cause (added built-in Error codec support to src/ipc-codec.ts)."
 }

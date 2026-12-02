@@ -11,13 +11,16 @@ export class HttpChunks {
   #body = Buffer.alloc(4096);
   #length = 0;
   #trailers: Record<string, string> = Object.create(null);
+  #rawTrailers: string[] = [];
 
   constructor(
     private limit: number,
     private metadataLimit = 65536,
   ) {}
 
-  write(bytes: Uint8Array): { body: Buffer; trailers: Record<string, string> } | undefined {
+  write(
+    bytes: Uint8Array,
+  ): { body: Buffer; trailers: Record<string, string>; rawTrailers: string[] } | undefined {
     let offset = 0;
     while (offset < bytes.length) {
       if (this.#state === 'done') throw fault('EPROTO', 'Bytes after final HTTP chunk');
@@ -66,16 +69,23 @@ export class HttpChunks {
       } else {
         const match = /^([!#$%&'*+.^_`|~\w-]+):[\t ]*([^\r\n\0]*)$/.exec(line);
         if (!match) throw fault('EPROTO', 'Invalid HTTP trailer');
-        const name = match[1].toLowerCase();
+        const rawName = match[1];
+        const name = rawName.toLowerCase();
         if (name === 'content-length' || name === 'transfer-encoding')
           throw fault('EPROTO', 'Framing header in HTTP trailers');
         if (name in this.#trailers)
           throw fault('ENOSYS', 'Repeated HTTP trailers are not implemented');
-        this.#trailers[name] = match[2].trim();
+        const value = match[2].trim();
+        this.#trailers[name] = value;
+        this.#rawTrailers.push(rawName, value);
       }
     }
     return this.#state === 'done'
-      ? { body: this.#body.subarray(0, this.#length), trailers: this.#trailers }
+      ? {
+          body: this.#body.subarray(0, this.#length),
+          trailers: this.#trailers,
+          rawTrailers: this.#rawTrailers,
+        }
       : undefined;
   }
 }
