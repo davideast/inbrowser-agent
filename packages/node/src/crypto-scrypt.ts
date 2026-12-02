@@ -25,10 +25,13 @@ function byteSource(value: unknown, name: string): Uint8Array {
   return bytes;
 }
 
-function invalidScryptParameter(): Error {
-  return Object.assign(new Error('Invalid scrypt parameter'), {
-    code: 'ERR_CRYPTO_SCRYPT_INVALID_PARAMETER',
-  });
+function incompatibleOptionPair(opt1: string, opt2: string): TypeError {
+  return Object.assign(
+    new TypeError(`Option "${opt1}" cannot be used in combination with option "${opt2}"`),
+    {
+      code: 'ERR_INCOMPATIBLE_OPTION_PAIR',
+    },
+  );
 }
 
 function invalidScryptParams(detail?: string): RangeError {
@@ -74,7 +77,7 @@ function check(password: unknown, salt: unknown, keylen: unknown, options: unkno
       N = validateInteger(optN, 'N', 0, UINT32_MAX);
     }
     if (optCost !== undefined) {
-      if (hasN) throw invalidScryptParameter();
+      if (hasN) throw incompatibleOptionPair('N', 'cost');
       N = validateInteger(optCost, 'cost', 0, UINT32_MAX);
     }
     const hasR = optR !== undefined;
@@ -82,7 +85,7 @@ function check(password: unknown, salt: unknown, keylen: unknown, options: unkno
       r = validateInteger(optR, 'r', 0, UINT32_MAX);
     }
     if (optBlockSize !== undefined) {
-      if (hasR) throw invalidScryptParameter();
+      if (hasR) throw incompatibleOptionPair('r', 'blockSize');
       r = validateInteger(optBlockSize, 'blockSize', 0, UINT32_MAX);
     }
     const hasP = optP !== undefined;
@@ -90,7 +93,7 @@ function check(password: unknown, salt: unknown, keylen: unknown, options: unkno
       p = validateInteger(optP, 'p', 0, UINT32_MAX);
     }
     if (optParallelization !== undefined) {
-      if (hasP) throw invalidScryptParameter();
+      if (hasP) throw incompatibleOptionPair('p', 'parallelization');
       p = validateInteger(optParallelization, 'parallelization', 0, UINT32_MAX);
     }
     if (optMaxmem !== undefined) {

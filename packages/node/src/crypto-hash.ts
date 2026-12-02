@@ -4,6 +4,7 @@ import * as stream from 'readable-stream/lib/stream.js';
 import shaHash from 'sha.js';
 import {
   decodeText,
+  encodeText,
   invalidArgType,
   resolveDigest,
   stringBytes,
@@ -292,31 +293,71 @@ export function getHashes() {
   return [...algorithms];
 }
 
-export function hash(algorithm: unknown, data: unknown, outputEncoding: unknown = 'hex') {
-  if (typeof algorithm !== 'string' || (typeof data !== 'string' && !ArrayBuffer.isView(data)))
-    throw Object.assign(new TypeError('Hash requires an algorithm and string or binary view'), {
-      code: 'ERR_INVALID_ARG_TYPE',
-    });
-  if (typeof outputEncoding !== 'string')
-    throw Object.assign(new TypeError('Hash output encoding must be a string'), {
-      code: 'ERR_INVALID_ARG_TYPE',
-    });
-  if (outputEncoding !== 'buffer' && !Buffer.isEncoding(outputEncoding))
-    throw Object.assign(new TypeError('Unknown hash output encoding'), {
+function toBase64Url(bytes: Buffer): string {
+  return bytes.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function invalidHashOutputEncoding(value: string): TypeError {
+  const shown = !value.includes("'")
+    ? `'${value}'`
+    : !value.includes('"')
+      ? `"${value}"`
+      : `'${value.replace(/'/g, "\\'")}'`;
+  return Object.assign(
+    new TypeError(`The argument 'outputEncoding' is invalid. Received ${shown}`),
+    {
       code: 'ERR_INVALID_ARG_VALUE',
-    });
+    },
+  );
+}
+
+export function hash(algorithm: unknown, input: unknown, options?: unknown) {
+  const alg = validateString(algorithm, 'algorithm');
+  if (typeof input !== 'string' && !ArrayBuffer.isView(input)) {
+    throw invalidArgType('input', dataTypes, input);
+  }
+  let rawEncoding = 'hex';
+  let optLen: unknown;
+  if (options !== undefined) {
+    if (typeof options === 'string') {
+      rawEncoding = options;
+    } else if (typeof options === 'object' && options !== null && !Array.isArray(options)) {
+      const optEnc: unknown = Reflect.get(options, 'outputEncoding');
+      if (optEnc !== undefined && optEnc !== null) {
+        rawEncoding = validateString(optEnc, 'outputEncoding');
+      }
+      optLen = Reflect.get(options, 'outputLength');
+    } else {
+      throw invalidArgType('options', 'of type object', options);
+    }
+  }
+  const normalizedEncoding = rawEncoding === '' ? 'utf8' : textEncoding(rawEncoding);
+  if (normalizedEncoding === undefined) {
+    throw invalidHashOutputEncoding(rawEncoding);
+  }
+  const outputLength =
+    optLen !== undefined ? validateInteger(optLen, 'outputLength', 0, 0xffffffff) : undefined;
   if (fipsEnabled()) throw fipsDigestError('hash');
   let resolved: ReturnType<typeof resolveDigest>;
   try {
-    resolved = resolveDigest(algorithm);
+    resolved = resolveDigest(alg);
   } catch (err) {
     if (err instanceof Error && (err as { code?: unknown }).code === 'ERR_CRYPTO_INVALID_DIGEST') {
-      throw new Error(`Digest method ${algorithm} is not supported`);
+      throw new Error(`Digest method ${alg} is not supported`);
     }
     throw err;
   }
-  const input =
-    typeof data === 'string' ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  const digest = shaHash(resolved.name).update(input).digest();
-  return outputEncoding === 'buffer' ? digest : digest.toString(outputEncoding);
+  if (outputLength !== undefined && outputLength !== resolved.size) {
+    throw new Error(
+      `Output length ${outputLength} is invalid for ${alg}, which does not support XOF`,
+    );
+  }
+  const bytes =
+    typeof input === 'string'
+      ? input
+      : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
+  const digest = Buffer.from(shaHash(resolved.name).update(bytes).digest());
+  if (normalizedEncoding === 'buffer') return digest;
+  if (normalizedEncoding === 'base64url') return toBase64Url(digest);
+  return encodeText(digest, normalizedEncoding);
 }
