@@ -134,13 +134,61 @@ export function createFs(
     call('linkSync', [unresolvedPath(existing), unresolvedPath(created)]);
   // Both entry points resolve against the same canonical virtual filesystem.
   Object.assign(methods.realpathSync, { native: methods.realpathSync });
+  methods.existsSync = (target) => {
+    let candidate: string;
+    if (typeof target === 'string') {
+      candidate = target;
+    } else if (target instanceof URL) {
+      if (target.protocol !== 'file:') return false;
+      try {
+        candidate = fileURLToPath(target);
+      } catch {
+        return false;
+      }
+    } else if (target instanceof Uint8Array) {
+      candidate = Buffer.from(target.buffer, target.byteOffset, target.byteLength).toString('utf8');
+    } else {
+      return false;
+    }
+    if (candidate.length === 0 || candidate.includes('\0')) return false;
+    return Boolean(call('existsSync', [path.resolve(cwd(), candidate)]));
+  };
+  methods.mkdirSync = (target, options) => {
+    const given =
+      target instanceof URL
+        ? fileURLToPath(target)
+        : Buffer.isBuffer(target)
+          ? target.toString('utf8')
+          : typeof target === 'string'
+            ? target
+            : undefined;
+    const resolved = given !== undefined ? path.resolve(cwd(), given) : resolve(target);
+    const result = call('mkdirSync', options === undefined ? [resolved] : [resolved, options]);
+    if (typeof result !== 'string' || given === undefined || path.isAbsolute(given)) {
+      return result;
+    }
+    const parts = given.split('/');
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i] === '') continue;
+      const prefix = parts.slice(0, i + 1).join('/');
+      if (path.resolve(cwd(), prefix) === result) return prefix;
+    }
+    return result;
+  };
   methods.readdirSync = (directory, options) => {
+    const givenDir =
+      directory instanceof URL
+        ? fileURLToPath(directory)
+        : typeof directory === 'string'
+          ? directory
+          : undefined;
     const resolvedDir = resolve(directory);
     const entries = call('readdirSync', [resolvedDir, options]);
     if (!Array.isArray(entries)) throw fault('EPROTO', 'Invalid directory listing');
     if (!record(options) || options.withFileTypes !== true)
       return entries.map((name) => (name instanceof Uint8Array ? Buffer.from(name) : name));
-    const parentPath = typeof resolvedDir === 'string' ? resolvedDir : '';
+    const fallbackParent = typeof resolvedDir === 'string' ? resolvedDir : '';
+    const resolvedPrefix = fallbackParent === '/' ? '/' : fallbackParent + '/';
     return entries.map((entry: unknown) => {
       if (
         !record(entry) ||
@@ -149,7 +197,22 @@ export function createFs(
         (typeof entry.name !== 'string' && !(entry.name instanceof Uint8Array))
       )
         throw fault('EPROTO', 'Invalid directory entry');
-      return new Dirent(entry.name, entry.mode, parentPath);
+      let entryParent =
+        typeof entry.parentPath === 'string'
+          ? entry.parentPath
+          : typeof entry.path === 'string'
+            ? entry.path
+            : fallbackParent;
+      if (
+        givenDir !== undefined &&
+        typeof resolvedDir === 'string' &&
+        givenDir !== resolvedDir &&
+        (entryParent === resolvedDir || entryParent.startsWith(resolvedPrefix))
+      ) {
+        const rel = path.relative(resolvedDir, entryParent);
+        entryParent = rel ? path.join(givenDir, rel) : givenDir;
+      }
+      return new Dirent(entry.name, entry.mode, entryParent);
     });
   };
   // True when a proper ancestor of the path is an existing non-directory, which
