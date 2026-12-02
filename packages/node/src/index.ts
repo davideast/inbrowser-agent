@@ -71,10 +71,30 @@ import { type FilesystemChange, filesystemWatch } from './filesystem-watch';
 export type { FilesystemChange } from './filesystem-watch';
 import { capturePackageCache, packageCachePath, validatePackageCache } from './package-cache';
 import {
+  type PackageCacheBackend,
+  type PackageCacheStore,
+  isPackageCacheBackend,
   packageCacheKey,
   readPackageCache,
   removePackageCache,
+  validatePackageCacheStore,
   writePackageCache,
+} from './package-cache-store';
+export {
+  createAutoPackageCacheStore,
+  createIndexedDbPackageCacheStore,
+  createOpfsPackageCacheStore,
+  resolvePackageCacheStore,
+} from './package-cache-store';
+export type {
+  AutoPackageCacheStoreOptions,
+  OpfsDirectoryLike,
+  OpfsFileLike,
+  OpfsPackageCacheStoreOptions,
+  OpfsStorageProvider,
+  OpfsWritableLike,
+  PackageCacheBackend,
+  PackageCacheStore,
 } from './package-cache-store';
 
 export interface BootOptions {
@@ -96,6 +116,8 @@ export interface BootOptions {
   httpBlockedHosts?: readonly string[];
   /** Grouped outbound guest HTTP/HTTPS egress policy (`allowedHosts` / `blockedHosts`). */
   httpEgress?: HttpEgressPolicy | ResolvedHttpEgressPolicy;
+  /** Persistent tarball cache backend used by `install()` (`'indexeddb'` default, `'opfs'`, or `'auto'`). */
+  packageCacheBackend?: PackageCacheBackend;
   /**
    * Overrides for the resource policy - every byte cap, count and deadline the
    * runtime enforces, grouped by area. Unset groups and keys keep their
@@ -426,6 +448,7 @@ export class BrowserContainer {
     private readonly serviceWorkerMode: 'register' | 'existing',
     previewOrigin?: PreviewOriginOptions,
     private readonly contextCompilerWasmURL?: string,
+    private readonly packageCacheBackend: PackageCacheBackend = 'indexeddb',
   ) {
     this.kernel = new Worker(new URL('kernel.js', assetBaseURL), { type: 'module' });
     this.streams = new PreviewRelays(policy);
@@ -479,6 +502,7 @@ export class BrowserContainer {
   static async boot(options: BootOptions = {}): Promise<BrowserContainer> {
     if (
       !record(options) ||
+      Array.isArray(options) ||
       Object.keys(options).some(
         (key) =>
           ![
@@ -489,6 +513,7 @@ export class BrowserContainer {
             'httpAllowedHosts',
             'httpBlockedHosts',
             'httpEgress',
+            'packageCacheBackend',
             'resources',
             'httpResponseLimit',
             'unzipLimit',
@@ -504,7 +529,9 @@ export class BrowserContainer {
         options.serviceWorker !== 'existing') ||
       (options.httpAgentMode !== undefined &&
         options.httpAgentMode !== 'socket' &&
-        options.httpAgentMode !== 'fetch')
+        options.httpAgentMode !== 'fetch') ||
+      (options.packageCacheBackend !== undefined &&
+        !isPackageCacheBackend(options.packageCacheBackend))
     )
       throw fault('EINVAL', 'Invalid container boot options');
     // Like the policy below, the preview origin template and HTTP egress policy
@@ -566,6 +593,7 @@ export class BrowserContainer {
       options.serviceWorker ?? 'register',
       previewOrigin,
       contextCompilerWasmURL,
+      options.packageCacheBackend ?? 'indexeddb',
     );
     try {
       if ((await container.rpc({ op: 'ready', resources: policy })) !== VERSION)
@@ -1185,13 +1213,32 @@ export class BrowserContainer {
       this.caching = false;
     }
   }
-  async install(options: { cwd: string; omitOptional?: boolean }): Promise<void> {
+  async install(options: {
+    cwd: string;
+    omitOptional?: boolean;
+    cacheBackend?: PackageCacheBackend;
+    cacheStore?: PackageCacheStore | null;
+  }): Promise<void> {
     this.requireCacheIdle();
     if (this.closed) throw fault('EPIPE', 'Container closed');
     if (this.installing) throw fault('EBUSY', 'An installation is already running');
-    if (!record(options)) throw fault('EINVAL', 'Install options are required');
+    if (
+      !record(options) ||
+      Array.isArray(options) ||
+      Object.keys(options).some(
+        (key) =>
+          key !== 'cwd' && key !== 'omitOptional' && key !== 'cacheBackend' && key !== 'cacheStore',
+      )
+    )
+      throw fault('EINVAL', 'Install options are required');
     if (options.omitOptional !== undefined && typeof options.omitOptional !== 'boolean')
       throw fault('EINVAL', 'omitOptional must be a boolean');
+    if (options.cacheBackend !== undefined && !isPackageCacheBackend(options.cacheBackend))
+      throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
+    const validatedCacheStore =
+      options.cacheStore === undefined || options.cacheStore === null
+        ? options.cacheStore
+        : validatePackageCacheStore(options.cacheStore);
     this.installing = true;
     try {
       await installLocked(
@@ -1213,6 +1260,10 @@ export class BrowserContainer {
         options.cwd,
         this.installation.signal,
         options.omitOptional,
+        {
+          cacheBackend: options.cacheBackend ?? this.packageCacheBackend,
+          ...(validatedCacheStore !== undefined ? { cacheStore: validatedCacheStore } : {}),
+        },
       );
     } finally {
       this.installing = false;

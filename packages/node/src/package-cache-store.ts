@@ -1,6 +1,39 @@
 import type { PackageCache } from './package-cache';
-import { fault } from './protocol';
+import {
+  type AutoPackageCacheStoreOptions,
+  type OpfsDirectoryLike,
+  type OpfsFileLike,
+  type OpfsPackageCacheStoreOptions,
+  type OpfsStorageProvider,
+  type OpfsWritableLike,
+  type PackageCacheBackend,
+  clearOpfsPackageCache,
+  createAutoPackageCacheStore,
+  createOpfsPackageCacheStore,
+  isPackageCacheBackend,
+  opfsTarballFilename,
+  validatePackageCacheBackend,
+} from './package-cache-opfs';
+import { fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
+
+export {
+  clearOpfsPackageCache,
+  createAutoPackageCacheStore,
+  createOpfsPackageCacheStore,
+  isPackageCacheBackend,
+  opfsTarballFilename,
+  validatePackageCacheBackend,
+};
+export type {
+  AutoPackageCacheStoreOptions,
+  OpfsDirectoryLike,
+  OpfsFileLike,
+  OpfsPackageCacheStoreOptions,
+  OpfsStorageProvider,
+  OpfsWritableLike,
+  PackageCacheBackend,
+};
 
 const DATABASE = 'inbrowser-node:package-cache:v1';
 const DATABASE_VERSION = 2;
@@ -29,15 +62,47 @@ export interface PackageCacheStore {
   deleteMany?(keys: readonly string[], signal: AbortSignal): Promise<void>;
 }
 
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function packageCacheKey(value: unknown): string {
   if (
     typeof value !== 'string' ||
     !value ||
     value.includes('\0') ||
+    hasLoneSurrogate(value) ||
     keyEncoder.encode(value).length > 256
   )
-    throw fault('EINVAL', 'Package cache name must contain 1–256 UTF-8 bytes without NUL');
+    throw fault('EINVAL', 'Package cache name must contain 1-256 UTF-8 bytes without NUL');
   return value;
+}
+
+/** Validate a custom `PackageCacheStore` structural object, throwing `EINVAL` otherwise. */
+export function validatePackageCacheStore(value: unknown): PackageCacheStore {
+  if (
+    !record(value) ||
+    Array.isArray(value) ||
+    typeof value.get !== 'function' ||
+    typeof value.put !== 'function' ||
+    typeof value.delete !== 'function' ||
+    (value.getMany !== undefined && typeof value.getMany !== 'function') ||
+    (value.putMany !== undefined && typeof value.putMany !== 'function') ||
+    (value.deleteMany !== undefined && typeof value.deleteMany !== 'function')
+  ) {
+    throw fault('EINVAL', 'Invalid package cache store');
+  }
+  return value as unknown as PackageCacheStore;
 }
 
 function ownTightBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -276,6 +341,32 @@ export function createIndexedDbPackageCacheStore(): PackageCacheStore {
 }
 
 export const defaultPackageCacheStore: PackageCacheStore = createIndexedDbPackageCacheStore();
+
+let opfsSingleton: PackageCacheStore | undefined;
+let autoSingleton: PackageCacheStore | undefined;
+
+/**
+ * Resolve a built-in backend literal, custom `PackageCacheStore`, `null`
+ * (disable caching), or `undefined` (default `'indexeddb'`) into a store.
+ */
+export function resolvePackageCacheStore(
+  backend?: PackageCacheBackend | PackageCacheStore | null,
+): PackageCacheStore | null {
+  if (backend === null) return null;
+  if (backend === undefined || backend === 'indexeddb') return defaultPackageCacheStore;
+  if (backend === 'opfs') {
+    opfsSingleton ??= createOpfsPackageCacheStore();
+    return opfsSingleton;
+  }
+  if (backend === 'auto') {
+    autoSingleton ??= createAutoPackageCacheStore();
+    return autoSingleton;
+  }
+  if (typeof backend === 'string') {
+    throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
+  }
+  return validatePackageCacheStore(backend);
+}
 
 export async function writePackageCache(
   name: string,

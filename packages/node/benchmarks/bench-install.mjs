@@ -11,11 +11,23 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(scriptDir, '..');
 const distDir = path.join(pkgRoot, 'dist');
 
+const ALLOWED_CACHE_BACKENDS = new Set(['indexeddb', 'opfs', 'auto']);
+
+function validateCacheBackend(value) {
+  if (!ALLOWED_CACHE_BACKENDS.has(value)) {
+    throw new Error(
+      `Invalid --cache-backend value "${value}". Expected one of: indexeddb, opfs, auto.`,
+    );
+  }
+  return value;
+}
+
 function parseArgs(argv) {
   const opts = {
     port: Number(process.env.PORT) || 4690,
     latencyMs: Number(process.env.BENCH_LATENCY_MS) || 15,
     trials: Number(process.env.BENCH_TRIALS) || 3,
+    cacheBackend: validateCacheBackend(process.env.BENCH_CACHE_BACKEND || 'indexeddb'),
     jsonOut: null,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -23,7 +35,14 @@ function parseArgs(argv) {
     if (arg === '--port' && argv[i + 1]) opts.port = Number(argv[++i]);
     else if (arg === '--latency-ms' && argv[i + 1]) opts.latencyMs = Number(argv[++i]);
     else if (arg === '--trials' && argv[i + 1]) opts.trials = Number(argv[++i]);
-    else if (arg === '--json-out' && argv[i + 1]) opts.jsonOut = path.resolve(argv[++i]);
+    else if (arg === '--cache-backend') {
+      if (!argv[i + 1]) {
+        throw new Error('Missing value for --cache-backend (expected indexeddb, opfs, or auto).');
+      }
+      opts.cacheBackend = validateCacheBackend(argv[++i]);
+    } else if (arg.startsWith('--cache-backend=')) {
+      opts.cacheBackend = validateCacheBackend(arg.slice('--cache-backend='.length));
+    } else if (arg === '--json-out' && argv[i + 1]) opts.jsonOut = path.resolve(argv[++i]);
   }
   return opts;
 }
@@ -319,20 +338,36 @@ async function main() {
 
       await page.goto('/');
 
-      const runOne = async (clearIdb) => {
+      const runOne = async (clearCaches) => {
         const reqBefore = requestCount;
         const bytesBefore = bytesServed;
         const res = await page.evaluate(
-          async ({ manifestText, lockText, checks, bins, shouldClear }) => {
-            if (shouldClear && typeof indexedDB !== 'undefined') {
-              await new Promise((resolve) => {
-                const req = indexedDB.deleteDatabase('inbrowser-node:package-cache:v1');
-                req.onsuccess = req.onerror = req.onblocked = () => resolve();
-              });
+          async ({ manifestText, lockText, checks, bins, shouldClear, cacheBackend }) => {
+            if (shouldClear) {
+              if (typeof indexedDB !== 'undefined') {
+                await new Promise((resolve) => {
+                  const req = indexedDB.deleteDatabase('inbrowser-node:package-cache:v1');
+                  req.onsuccess = req.onerror = req.onblocked = () => resolve();
+                });
+              }
+              if (
+                typeof navigator !== 'undefined' &&
+                typeof navigator.storage?.getDirectory === 'function'
+              ) {
+                try {
+                  let dir = await navigator.storage.getDirectory();
+                  for (const segment of ['inbrowser-node', 'package-cache', 'v1']) {
+                    dir = await dir.getDirectoryHandle(segment, { create: false });
+                  }
+                  await dir.removeEntry('tarballs', { recursive: true });
+                } catch {
+                  // Ignore missing namespace or unavailable OPFS during cold reset.
+                }
+              }
             }
             const { BrowserContainer } = await import('/runtime.js');
             const bootStart = performance.now();
-            const container = await BrowserContainer.boot();
+            const container = await BrowserContainer.boot({ packageCacheBackend: cacheBackend });
             const bootMs = performance.now() - bootStart;
             try {
               await container.mount({
@@ -381,7 +416,8 @@ async function main() {
             lockText: fixture.lockText,
             checks: sampleChecks,
             bins: fixture.expectedBins,
-            shouldClear: clearIdb,
+            shouldClear: clearCaches,
+            cacheBackend: opts.cacheBackend,
           },
         );
         return {
@@ -440,7 +476,9 @@ async function main() {
   const distBytes = await measureDistBytes();
   const report = {
     schemaVersion: 1,
+    cache_backend: opts.cacheBackend,
     config: {
+      cache_backend: opts.cacheBackend,
       latency_ms: opts.latencyMs,
       trials: opts.trials,
       locked_entries: fixture.lockedEntries,

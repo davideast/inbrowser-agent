@@ -1,6 +1,12 @@
 import path from 'path-browserify';
 import { boundedBytes, packageFiles } from './package-archive';
-import { type PackageCacheStore, defaultPackageCacheStore } from './package-cache-store';
+import {
+  type PackageCacheBackend,
+  type PackageCacheStore,
+  resolvePackageCacheStore,
+  validatePackageCacheBackend,
+  validatePackageCacheStore,
+} from './package-cache-store';
 import { fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
 
@@ -14,6 +20,8 @@ interface InstallFilesystem {
 export interface InstallOptions {
   /** Override the persistent tarball store, or pass `null` to disable caching. */
   cacheStore?: PackageCacheStore | null;
+  /** Select a built-in persistent tarball cache backend when `cacheStore` is omitted. */
+  cacheBackend?: PackageCacheBackend;
   concurrency?: number;
 }
 
@@ -249,8 +257,16 @@ export async function installLocked(
 ): Promise<void> {
   signal.throwIfAborted();
   const concurrency = resolveConcurrency(options?.concurrency);
+  const cacheBackend =
+    options?.cacheBackend === undefined
+      ? undefined
+      : validatePackageCacheBackend(options.cacheBackend);
   const cacheStore =
-    options?.cacheStore === undefined ? defaultPackageCacheStore : options.cacheStore;
+    options?.cacheStore === undefined
+      ? resolvePackageCacheStore(cacheBackend)
+      : options.cacheStore === null
+        ? null
+        : validatePackageCacheStore(options.cacheStore);
   if (
     typeof cwd !== 'string' ||
     !cwd.startsWith('/') ||
@@ -500,6 +516,7 @@ export async function installLocked(
         ]);
       },
     );
+    await writePromise;
   } catch (error) {
     writeController.abort(error);
     await writePromise;
@@ -508,6 +525,5 @@ export async function installLocked(
   } finally {
     signal.removeEventListener('abort', onParentAbort);
   }
-  await writePromise;
   signal.throwIfAborted();
 }

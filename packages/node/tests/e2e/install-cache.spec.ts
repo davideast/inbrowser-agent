@@ -311,3 +311,575 @@ test('teardown aborts an in-flight install cleanly', async ({ page }) => {
   releaseRoute();
   expect(outcome).toBe('rejected');
 });
+
+function expectedOpfsFilename(key: string): string {
+  return `t-${createHash('sha256').update(key, 'utf8').digest('hex')}.bin`;
+}
+
+test('caches tarballs in OPFS across reload, supports auto backend, and evicts tampered or oversized OPFS files', async ({
+  page,
+}) => {
+  const fixture = makeFixture();
+  const sharedFile = expectedOpfsFilename(fixture.sharedIntegrity);
+  const parentFile = expectedOpfsFilename(fixture.parentIntegrity);
+  let requests = 0;
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const body = fixture.tarballs.get(route.request().url());
+    if (!body) {
+      await route.fulfill({ status: 404, body: 'not found' });
+      return;
+    }
+    requests++;
+    await route.fulfill({ status: 200, contentType: 'application/octet-stream', body });
+  });
+
+  await page.goto('/');
+
+  // Clear both IndexedDB and OPFS tarballs before starting.
+  await page.evaluate(async () => {
+    await new Promise<void>((resolve) => {
+      const req = indexedDB.deleteDatabase('inbrowser-node:package-cache:v1');
+      req.onsuccess = req.onerror = req.onblocked = () => resolve();
+    });
+    try {
+      let dir = await navigator.storage.getDirectory();
+      for (const segment of ['inbrowser-node', 'package-cache', 'v1']) {
+        dir = await dir.getDirectoryHandle(segment, { create: false });
+      }
+      await dir.removeEntry('tarballs', { recursive: true });
+    } catch {
+      // Ignore missing directory on initial clean run.
+    }
+  });
+
+  const runInstall = async (options: {
+    bootBackend?: 'indexeddb' | 'opfs' | 'auto';
+    installBackend?: 'indexeddb' | 'opfs' | 'auto';
+    archiveBytes?: number;
+  }) =>
+    page.evaluate(
+      async ({ manifestText, lockText, bootBackend, installBackend, archiveBytes }) => {
+        const runtimeUrl = '/runtime.js';
+        const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+        const container = await BrowserContainer.boot({
+          ...(bootBackend !== undefined ? { packageCacheBackend: bootBackend } : {}),
+          ...(archiveBytes !== undefined ? { resources: { install: { archiveBytes } } } : {}),
+        });
+        try {
+          await container.mount({
+            '/app/package.json': manifestText,
+            '/app/package-lock.json': lockText,
+          });
+          await container.install({
+            cwd: '/app',
+            ...(installBackend !== undefined ? { cacheBackend: installBackend } : {}),
+          });
+          const rootShared = await container.fs.readFile(
+            '/app/node_modules/shared-pkg/index.js',
+            'utf8',
+          );
+          const parentContent = await container.fs.readFile(
+            '/app/node_modules/parent-pkg/index.js',
+            'utf8',
+          );
+          return { rootShared, parentContent };
+        } finally {
+          await container.teardown().catch(() => {});
+        }
+      },
+      {
+        manifestText: fixture.manifestText,
+        lockText: fixture.lockText,
+        ...options,
+      },
+    );
+
+  // Cold install with cacheBackend: 'opfs' -> 2 HTTP requests, real OPFS files written.
+  const cold = await runInstall({ installBackend: 'opfs' });
+  expect(requests).toBe(2);
+  expect(cold).toEqual({
+    rootShared: 'module.exports = "shared-authentic";\n',
+    parentContent: 'module.exports = "parent-authentic";\n',
+  });
+
+  const opfsEntries = await page.evaluate(async () => {
+    let dir = await navigator.storage.getDirectory();
+    for (const segment of ['inbrowser-node', 'package-cache', 'v1', 'tarballs']) {
+      dir = await dir.getDirectoryHandle(segment, { create: false });
+    }
+    const names: string[] = [];
+    for await (const [name] of (
+      dir as unknown as { entries(): AsyncIterable<[string, unknown]> }
+    ).entries()) {
+      names.push(name);
+    }
+    const dbs = indexedDB.databases ? (await indexedDB.databases()).map((d) => d.name) : [];
+    return { names: names.sort(), dbs };
+  });
+  expect(opfsEntries.names).toEqual([parentFile, sharedFile].sort());
+  expect(opfsEntries.dbs).not.toContain('inbrowser-node:package-cache:v1');
+
+  // Full page reload -> warm OPFS install achieves 0 HTTP requests.
+  await page.reload();
+  const warmOpfs = await runInstall({ installBackend: 'opfs' });
+  expect(requests).toBe(2);
+  expect(warmOpfs.rootShared).toBe('module.exports = "shared-authentic";\n');
+
+  // BootOptions.packageCacheBackend: 'auto' also reuses OPFS with 0 HTTP requests.
+  const warmAuto = await runInstall({ bootBackend: 'auto' });
+  expect(requests).toBe(2);
+  expect(warmAuto.parentContent).toBe('module.exports = "parent-authentic";\n');
+
+  // Tamper with one OPFS file -> SHA-512 mismatch triggers eviction, refetch of only that file, and repair.
+  await page.evaluate(async (targetFile) => {
+    let dir = await navigator.storage.getDirectory();
+    for (const segment of ['inbrowser-node', 'package-cache', 'v1', 'tarballs']) {
+      dir = await dir.getDirectoryHandle(segment, { create: false });
+    }
+    const handle = await dir.getFileHandle(targetFile, { create: false });
+    const writable = await (
+      handle as unknown as {
+        createWritable(): Promise<{ write(d: Uint8Array): Promise<void>; close(): Promise<void> }>;
+      }
+    ).createWritable();
+    await writable.write(new Uint8Array([1, 2, 3, 4, 5]));
+    await writable.close();
+  }, sharedFile);
+
+  const repairedTamper = await runInstall({ installBackend: 'opfs' });
+  expect(requests).toBe(3);
+  expect(repairedTamper.rootShared).toBe('module.exports = "shared-authentic";\n');
+
+  // Next warm install hits repaired OPFS entry with 0 HTTP requests.
+  await runInstall({ installBackend: 'opfs' });
+  expect(requests).toBe(3);
+
+  // Oversized OPFS file (> archiveBytes) is evicted pre-read, refetched, and repaired.
+  const maxArchive = 8192;
+  await page.evaluate(
+    async ({ targetFile, oversizeBytes }) => {
+      let dir = await navigator.storage.getDirectory();
+      for (const segment of ['inbrowser-node', 'package-cache', 'v1', 'tarballs']) {
+        dir = await dir.getDirectoryHandle(segment, { create: false });
+      }
+      const handle = await dir.getFileHandle(targetFile, { create: false });
+      const writable = await (
+        handle as unknown as {
+          createWritable(): Promise<{
+            write(d: Uint8Array): Promise<void>;
+            close(): Promise<void>;
+          }>;
+        }
+      ).createWritable();
+      await writable.write(new Uint8Array(oversizeBytes));
+      await writable.close();
+    },
+    { targetFile: parentFile, oversizeBytes: maxArchive + 128 },
+  );
+
+  const repairedOversize = await runInstall({ installBackend: 'opfs', archiveBytes: maxArchive });
+  expect(requests).toBe(4);
+  expect(repairedOversize.parentContent).toBe('module.exports = "parent-authentic";\n');
+
+  // Next warm install hits repaired entry with 0 HTTP requests.
+  await runInstall({ installBackend: 'opfs', archiveBytes: maxArchive });
+  expect(requests).toBe(4);
+
+  // Invalid cacheBackend rejected with EINVAL on BrowserContainer.install.
+  const invalidCode = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.install({
+        cwd: '/app',
+        cacheBackend: 'invalid' as 'opfs',
+      });
+      return 'resolved';
+    } catch (err) {
+      return (err as { code?: string }).code ?? 'unknown';
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(invalidCode).toBe('EINVAL');
+});
+
+test('teardown during an in-flight OPFS write aborts cleanly without leaving corrupt cached entries', async ({
+  page,
+}) => {
+  const fixture = makeFixture();
+  let requests = 0;
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const body = fixture.tarballs.get(route.request().url());
+    if (!body) {
+      await route.fulfill({ status: 404, body: 'not found' });
+      return;
+    }
+    requests++;
+    await route.fulfill({ status: 200, contentType: 'application/octet-stream', body });
+  });
+
+  await page.goto('/');
+  await page.evaluate(async () => {
+    try {
+      let dir = await navigator.storage.getDirectory();
+      for (const segment of ['inbrowser-node', 'package-cache', 'v1']) {
+        dir = await dir.getDirectoryHandle(segment, { create: false });
+      }
+      await dir.removeEntry('tarballs', { recursive: true });
+    } catch {
+      // Ignore missing directory.
+    }
+  });
+
+  const outcome = await page.evaluate(
+    async ({ manifestText, lockText }) => {
+      const proto = FileSystemFileHandle.prototype as unknown as {
+        createWritable: () => Promise<{
+          write(data: Uint8Array): Promise<void>;
+          close(): Promise<void>;
+          abort(reason?: unknown): Promise<void>;
+        }>;
+      };
+      const originalCreateWritable = proto.createWritable;
+      let writeStartedResolve!: () => void;
+      const writeStarted = new Promise<void>((resolve) => {
+        writeStartedResolve = resolve;
+      });
+      let abortCalls = 0;
+      proto.createWritable = async function patchedCreateWritable() {
+        const real = await originalCreateWritable.call(this);
+        return {
+          async write(data: Uint8Array) {
+            await real.write(data.subarray(0, Math.min(10, data.byteLength)));
+            writeStartedResolve();
+            return await new Promise<void>(() => {});
+          },
+          close() {
+            return real.close();
+          },
+          abort(reason?: unknown) {
+            abortCalls += 1;
+            return real.abort(reason);
+          },
+        };
+      };
+
+      try {
+        const runtimeUrl = '/runtime.js';
+        const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+        const container = await BrowserContainer.boot({ packageCacheBackend: 'opfs' });
+        await container.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        const pending = container.install({ cwd: '/app' }).then(
+          () => 'resolved',
+          () => 'rejected',
+        );
+        await writeStarted;
+        const teardownStart = performance.now();
+        await container.teardown();
+        const result = await pending;
+        const abortLatencyMs = performance.now() - teardownStart;
+        // Inspect OPFS tarballs directory after teardown: zero leftover partial/0-byte entries.
+        const leftover: Array<{ name: string; size: number }> = [];
+        try {
+          let dir = await navigator.storage.getDirectory();
+          for (const segment of ['inbrowser-node', 'package-cache', 'v1', 'tarballs']) {
+            dir = await dir.getDirectoryHandle(segment, { create: false });
+          }
+          for await (const [name, handle] of (
+            dir as unknown as {
+              entries(): AsyncIterable<[string, FileSystemFileHandle]>;
+            }
+          ).entries()) {
+            const file = await handle.getFile();
+            leftover.push({ name, size: file.size });
+          }
+        } catch {
+          // Directory absent is also clean.
+        }
+        return { result, abortCalls, abortLatencyMs, leftover };
+      } finally {
+        proto.createWritable = originalCreateWritable;
+      }
+    },
+    { manifestText: fixture.manifestText, lockText: fixture.lockText },
+  );
+
+  expect(outcome.result).toBe('rejected');
+  expect(outcome.abortCalls).toBeGreaterThanOrEqual(1);
+  // Must abort promptly rather than waiting for the 7s timers.storeMs deadline.
+  expect(outcome.abortLatencyMs).toBeLessThan(2000);
+  expect(outcome.leftover).toEqual([]);
+
+  // Clean follow-up install populates authentic OPFS entries and subsequent warm install hits 0 requests.
+  const requestsAfterAbort = requests;
+  const freshInstall = await page.evaluate(
+    async ({ manifestText, lockText }) => {
+      const runtimeUrl = '/runtime.js';
+      const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+      const container = await BrowserContainer.boot({ packageCacheBackend: 'opfs' });
+      try {
+        await container.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        await container.install({ cwd: '/app' });
+        return await container.fs.readFile('/app/node_modules/shared-pkg/index.js', 'utf8');
+      } finally {
+        await container.teardown().catch(() => {});
+      }
+    },
+    { manifestText: fixture.manifestText, lockText: fixture.lockText },
+  );
+  expect(freshInstall).toBe('module.exports = "shared-authentic";\n');
+  expect(requests).toBe(requestsAfterAbort + 2);
+
+  // Mid-close teardown abort under 'auto' backend where Chromium rejects abort() on a closing
+  // stream with TypeError must stay latched to OPFS (never creating IndexedDB) and leave zero
+  // partial/corrupt entries.
+  const midCloseOutcome = await page.evaluate(
+    async ({ manifestText, lockText }) => {
+      await new Promise<void>((resolve) => {
+        const req = indexedDB.deleteDatabase('inbrowser-node:package-cache:v1');
+        req.onsuccess = req.onerror = req.onblocked = () => resolve();
+      });
+      try {
+        let dir = await navigator.storage.getDirectory();
+        for (const segment of ['inbrowser-node', 'package-cache', 'v1']) {
+          dir = await dir.getDirectoryHandle(segment, { create: false });
+        }
+        await dir.removeEntry('tarballs', { recursive: true });
+      } catch {
+        // Ignore missing directory.
+      }
+
+      const proto = FileSystemFileHandle.prototype as unknown as {
+        createWritable: () => Promise<{
+          write(data: Uint8Array): Promise<void>;
+          close(): Promise<void>;
+          abort(reason?: unknown): Promise<void>;
+        }>;
+      };
+      const originalCreateWritable = proto.createWritable;
+      let closeStartedResolve!: () => void;
+      const closeStarted = new Promise<void>((resolve) => {
+        closeStartedResolve = resolve;
+      });
+      let abortCalls = 0;
+      const realCloses: Array<Promise<void>> = [];
+      proto.createWritable = async function patchedMidCloseWritable() {
+        const real = await originalCreateWritable.call(this);
+        return {
+          write(data: Uint8Array) {
+            return real.write(data);
+          },
+          close() {
+            const p = real.close();
+            realCloses.push(p.catch(() => {}));
+            closeStartedResolve();
+            return new Promise<void>(() => {});
+          },
+          async abort(reason?: unknown) {
+            abortCalls += 1;
+            return await real.abort(reason);
+          },
+        };
+      };
+
+      try {
+        const runtimeUrl = '/runtime.js';
+        const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+        const c1 = await BrowserContainer.boot({ packageCacheBackend: 'auto' });
+        await c1.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        const pending = c1.install({ cwd: '/app' }).then(
+          () => 'resolved',
+          () => 'rejected',
+        );
+        await closeStarted;
+        await c1.teardown();
+        const result = await pending;
+        await Promise.allSettled(realCloses);
+        proto.createWritable = originalCreateWritable;
+
+        // Every surviving OPFS file after mid-close abort must be complete (never 0-byte or partial).
+        const survivingSizes: number[] = [];
+        try {
+          let dir = await navigator.storage.getDirectory();
+          for (const segment of ['inbrowser-node', 'package-cache', 'v1', 'tarballs']) {
+            dir = await dir.getDirectoryHandle(segment, { create: false });
+          }
+          for await (const [, handle] of (
+            dir as unknown as {
+              entries(): AsyncIterable<[string, FileSystemFileHandle]>;
+            }
+          ).entries()) {
+            survivingSizes.push((await handle.getFile()).size);
+          }
+        } catch {
+          // Directory absent is also clean.
+        }
+
+        // Follow-up install with 'auto' must succeed cleanly using OPFS, without creating IndexedDB.
+        const c2 = await BrowserContainer.boot({ packageCacheBackend: 'auto' });
+        try {
+          await c2.mount({
+            '/app/package.json': manifestText,
+            '/app/package-lock.json': lockText,
+          });
+          await c2.install({ cwd: '/app' });
+          const content = await c2.fs.readFile('/app/node_modules/shared-pkg/index.js', 'utf8');
+          const dbs = indexedDB.databases ? (await indexedDB.databases()).map((d) => d.name) : [];
+          return { result, abortCalls, survivingSizes, content, dbs };
+        } finally {
+          await c2.teardown().catch(() => {});
+        }
+      } finally {
+        proto.createWritable = originalCreateWritable;
+      }
+    },
+    { manifestText: fixture.manifestText, lockText: fixture.lockText },
+  );
+  const validSizes = new Set([...fixture.tarballs.values()].map((buf) => buf.byteLength));
+  expect(midCloseOutcome.result).toBe('rejected');
+  expect(midCloseOutcome.abortCalls).toBeGreaterThanOrEqual(1);
+  for (const size of midCloseOutcome.survivingSizes) {
+    expect(validSizes.has(size)).toBe(true);
+  }
+  expect(midCloseOutcome.content).toBe('module.exports = "shared-authentic";\n');
+  expect(midCloseOutcome.dbs).not.toContain('inbrowser-node:package-cache:v1');
+});
+
+test('SandboxContainer isolates OPFS package cache on the sandbox host origin and enforces cacheBackend allowlist', async ({
+  page,
+}) => {
+  const fixture = makeFixture();
+  const hostPort = Number(process.env.PORT || '4173');
+  const sandboxPort = Number(process.env.SANDBOX_PORT || String(hostPort + 2));
+  const sbOrigin = `http://sandbox.localhost:${sandboxPort}`;
+
+  let requests = 0;
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const body = fixture.tarballs.get(route.request().url());
+    if (!body) {
+      await route.fulfill({ status: 404, body: 'not found' });
+      return;
+    }
+    requests++;
+    await route.fulfill({ status: 200, contentType: 'application/octet-stream', body });
+  });
+
+  await page.goto('/');
+  // Clear parent origin OPFS so we can prove sandbox installs never write to parent OPFS.
+  await page.evaluate(async () => {
+    try {
+      let dir = await navigator.storage.getDirectory();
+      for (const segment of ['inbrowser-node', 'package-cache', 'v1']) {
+        dir = await dir.getDirectoryHandle(segment, { create: false });
+      }
+      await dir.removeEntry('tarballs', { recursive: true });
+    } catch {
+      // Ignore missing directory.
+    }
+  });
+
+  const runSandboxInstall = async (cacheBackend: 'opfs' | 'auto') =>
+    page.evaluate(
+      async ({ sbOrigin, manifestText, lockText, cacheBackend }) => {
+        const runtimeUrl = '/runtime.js';
+        const { SandboxContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+        const sandbox = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`);
+        try {
+          await sandbox.mount({
+            '/app/package.json': manifestText,
+            '/app/package-lock.json': lockText,
+          });
+          await sandbox.install({ cwd: '/app', cacheBackend });
+          return await sandbox.fs.readFile('/app/node_modules/shared-pkg/index.js', 'utf8');
+        } finally {
+          await sandbox.dispose().catch(() => {});
+        }
+      },
+      {
+        sbOrigin,
+        manifestText: fixture.manifestText,
+        lockText: fixture.lockText,
+        cacheBackend,
+      },
+    );
+
+  const first = await runSandboxInstall('opfs');
+  expect(first).toBe('module.exports = "shared-authentic";\n');
+  expect(requests).toBe(2);
+
+  // Second sandbox session reuses sandbox host origin OPFS with 0 HTTP requests.
+  const second = await runSandboxInstall('auto');
+  expect(second).toBe('module.exports = "shared-authentic";\n');
+  expect(requests).toBe(2);
+
+  // Third sandbox session selects OPFS via bootOptions.packageCacheBackend with 0 HTTP requests.
+  const third = await page.evaluate(
+    async ({ sbOrigin, manifestText, lockText }) => {
+      const runtimeUrl = '/runtime.js';
+      const { SandboxContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+      const sandbox = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`, {
+        bootOptions: { packageCacheBackend: 'opfs' },
+      });
+      try {
+        await sandbox.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        await sandbox.install({ cwd: '/app' });
+        return await sandbox.fs.readFile('/app/node_modules/shared-pkg/index.js', 'utf8');
+      } finally {
+        await sandbox.dispose().catch(() => {});
+      }
+    },
+    { sbOrigin, manifestText: fixture.manifestText, lockText: fixture.lockText },
+  );
+  expect(third).toBe('module.exports = "shared-authentic";\n');
+  expect(requests).toBe(2);
+
+  // Parent embedder origin OPFS must remain completely empty.
+  const parentEntries = await page.evaluate(async () => {
+    try {
+      let dir = await navigator.storage.getDirectory();
+      for (const segment of ['inbrowser-node', 'package-cache', 'v1', 'tarballs']) {
+        dir = await dir.getDirectoryHandle(segment, { create: false });
+      }
+      const names: string[] = [];
+      for await (const [name] of (
+        dir as unknown as { entries(): AsyncIterable<[string, unknown]> }
+      ).entries()) {
+        names.push(name);
+      }
+      return names;
+    } catch {
+      return [];
+    }
+  });
+  expect(parentEntries).toEqual([]);
+
+  // Invalid cacheBackend on SandboxContainer.install rejects with EINVAL.
+  const badCode = await page.evaluate(async (sbOrigin) => {
+    const runtimeUrl = '/runtime.js';
+    const { SandboxContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const sandbox = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`);
+    try {
+      await sandbox.install({ cwd: '/app', cacheBackend: 'bad' as 'opfs' });
+      return 'resolved';
+    } catch (err) {
+      return (err as { code?: string }).code ?? 'unknown';
+    } finally {
+      await sandbox.dispose().catch(() => {});
+    }
+  }, sbOrigin);
+  expect(badCode).toBe('EINVAL');
+});
