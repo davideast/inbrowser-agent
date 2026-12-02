@@ -432,8 +432,15 @@ export function createGlob(
           const fromSymlink = pattern.symlinks.has(index);
 
           if (current === GLOBSTAR) {
+            const isDot = entry.name[0] === '.';
+            const nextMatches = pattern.test(nextIndex, entry.name);
+            let nextNonGlobIndex = nextIndex;
+            while (pattern.at(nextNonGlobIndex) === GLOBSTAR) {
+              nextNonGlobIndex++;
+            }
+            const matchesDot = isDot && pattern.test(nextNonGlobIndex, entry.name);
             if (
-              entry.name[0] === '.' ||
+              (isDot && !matchesDot) ||
               (this.#exclude && this.#exclude(this.#withFileTypes ? entry : entry.name))
             )
               continue;
@@ -447,7 +454,6 @@ export function createGlob(
 
             // Any pattern after ** is also a potential pattern
             // so we can already test it here
-            const nextMatches = pattern.test(nextIndex, entry.name);
             if (nextMatches && nextIndex === last && !isLast) {
               // If next pattern is the last one, add to results
               this.#results.add(entryPath);
@@ -632,8 +638,15 @@ export function createGlob(
           const fromSymlink = pattern.symlinks.has(index);
 
           if (current === GLOBSTAR) {
+            const isDot = entry.name[0] === '.';
+            const nextMatches = pattern.test(nextIndex, entry.name);
+            let nextNonGlobIndex = nextIndex;
+            while (pattern.at(nextNonGlobIndex) === GLOBSTAR) {
+              nextNonGlobIndex++;
+            }
+            const matchesDot = isDot && pattern.test(nextNonGlobIndex, entry.name);
             if (
-              entry.name[0] === '.' ||
+              (isDot && !matchesDot) ||
               (this.#exclude && this.#exclude(this.#withFileTypes ? entry : entry.name))
             )
               continue;
@@ -649,7 +662,6 @@ export function createGlob(
 
             // Any pattern after ** is also a potential pattern
             // so we can already test it here
-            const nextMatches = pattern.test(nextIndex, entry.name);
             if (nextMatches && nextIndex === last && !isLast) {
               // If next pattern is the last one, add to results
               if (!this.#results.has(entryPath)) {

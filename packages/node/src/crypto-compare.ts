@@ -1,4 +1,5 @@
 import createSodium from 'libsodium-sumo';
+import { withoutWebAssemblyRetention } from './native-read-retention';
 import { fault } from './protocol';
 import { resourceLimits } from './resource-policy';
 
@@ -7,18 +8,20 @@ const getRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto
 export async function initializeCryptoComparison() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    sodium = await Promise.race([
-      createSodium({
-        // Supplying this hook prevents the package's Node entropy fallback.
-        getRandomValue: () => getRandomValues(new Uint32Array(1))[0],
-      }),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(fault('ETIMEDOUT', 'Crypto initialization timed out')),
-          resourceLimits().timers.cryptoInitMs,
-        );
-      }),
-    ]);
+    sodium = await withoutWebAssemblyRetention(() =>
+      Promise.race([
+        createSodium({
+          // Supplying this hook prevents the package's Node entropy fallback.
+          getRandomValue: () => getRandomValues(new Uint32Array(1))[0],
+        }),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(fault('ETIMEDOUT', 'Crypto initialization timed out')),
+            resourceLimits().timers.cryptoInitMs,
+          );
+        }),
+      ]),
+    );
   } finally {
     clearTimeout(timer);
   }

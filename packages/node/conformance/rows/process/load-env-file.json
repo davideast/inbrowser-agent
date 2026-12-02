@@ -3,8 +3,8 @@
   "surface": "process",
   "title": "process.loadEnvFile parses .env files matching Node 24",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe against v24.23.0."
+  "probe": "probes/process-load-env-file.mjs",
+  "notes": "Updated process.loadEnvFile to accept plain Uint8Array (UTF-8 decoded) and default to \".env\" instead of \"./.env\" matching Node v24.23.0 ENOENT paths; verified string/URL/Buffer/Uint8Array, existing env preservation, and validation errors."
 }

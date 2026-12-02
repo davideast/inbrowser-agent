@@ -445,7 +445,9 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     isObjectOrFunction(moduleObj) && Array.isArray(moduleObj.builtinModules)
       ? moduleObj.builtinModules.map(String)
       : [...fallbackBuiltinModules];
-  let builtinLibs = rawBuiltinModules.filter((name) => !name.startsWith('_'));
+  let builtinLibs = rawBuiltinModules.filter(
+    (name) => !name.startsWith('_') && !name.includes(':'),
+  );
 
   let nextReplId = 1;
 

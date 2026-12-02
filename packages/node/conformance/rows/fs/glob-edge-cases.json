@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "fs.glob/globSync brace expansion, extglobs, dotfiles, exclude arrays",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe covering Node 24 patterns."
+  "probe": "probes/fs-glob-edge-cases.mjs",
+  "notes": "Verified globSync, callback glob, and fs.promises.glob for brace expansion, extglobs, character classes, dotfiles, explicit nested dotfiles/dotdirs under **, exclude callbacks and pattern arrays, withFileTypes Dirent output, trailing-slash directories, and URL cwd."
 }

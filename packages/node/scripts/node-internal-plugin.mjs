@@ -21,7 +21,7 @@ export const PROCESS_BUNDLE_ALIAS = {
 };
 
 export function createNodeInternalPlugin(projectRoot = defaultPkgRoot) {
-  const upstreamNodeLibRoot = path.resolve(projectRoot, 'vendor/node-v22.18.0/lib');
+  const upstreamNodeLibRoot = path.resolve(projectRoot, 'vendor/node-v24.23.0/lib');
   const nodeInternalRoot = path.resolve(projectRoot, 'src/node-internal');
 
   return {
@@ -91,7 +91,7 @@ export function createNodeInternalPlugin(projectRoot = defaultPkgRoot) {
       }));
 
       pluginBuild.onLoad(
-        { filter: /vendor[\\/]node-v22\.18\.0[\\/]lib[\\/].*\.js$/ },
+        { filter: /vendor[\\/]node-v24\.23\.0[\\/]lib[\\/].*\.js$/ },
         async (args) => {
           const raw = await readFile(args.path, 'utf8');
           const contents = raw.replace(

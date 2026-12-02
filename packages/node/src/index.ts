@@ -1330,7 +1330,14 @@ export class BrowserContainer {
     stdinInherit = false,
     ipcPort?: MessagePort,
     ipcSerialization: 'json' | 'advanced' = 'json',
-    thread?: { port: MessagePort; data: unknown; processId: number },
+    thread?: {
+      port: MessagePort;
+      data: unknown;
+      processId: number;
+      evalSource?: string;
+      threadPorts?: MessagePort[];
+      transfer?: Transferable[];
+    },
     execArgv: unknown = [],
     outputPipes: OutputPipes = createOutputPipes(),
     stdio: StdioBindings = [null, null, null],
@@ -1463,6 +1470,11 @@ export class BrowserContainer {
         channel.port2.close();
         ipcPort?.close();
         thread?.port.close();
+        if (thread?.transfer) {
+          for (const item of thread.transfer) {
+            if (item instanceof MessagePort) item.close();
+          }
+        }
         await this.rpc({ op: 'remove', pid });
         bridge?.postMessage({ type: 'exit', version: VERSION, code: 130, signal: 'SIGINT' });
         bridge?.close();
@@ -1546,13 +1558,41 @@ export class BrowserContainer {
       if (message.type === 'spawn-child') {
         const port = message.port;
         if (!(port instanceof MessagePort)) return;
+        const closeSpawnThreadPorts = () => {
+          if (!record(message.thread)) return;
+          if (message.thread.port instanceof MessagePort) message.thread.port.close();
+          if (Array.isArray(message.thread.transfer)) {
+            for (const item of message.thread.transfer) {
+              if (item instanceof MessagePort) item.close();
+            }
+          }
+          if (Array.isArray(message.thread.threadPorts)) {
+            for (const item of message.thread.threadPorts) {
+              if (item instanceof MessagePort) item.close();
+            }
+          }
+        };
+        const threadValid =
+          message.thread === undefined ||
+          (record(message.thread) &&
+            message.thread.port instanceof MessagePort &&
+            typeof message.thread.processId === 'number' &&
+            Number.isSafeInteger(message.thread.processId) &&
+            message.thread.processId >= 1 &&
+            (message.thread.evalSource === undefined ||
+              (typeof message.thread.evalSource === 'string' &&
+                new TextEncoder().encode(message.thread.evalSource).byteLength <=
+                  this.policy.modules.sourceBytes)) &&
+            (message.thread.threadPorts === undefined ||
+              (Array.isArray(message.thread.threadPorts) &&
+                message.thread.threadPorts.every((item) => item instanceof MessagePort))) &&
+            (message.thread.transfer === undefined ||
+              (Array.isArray(message.thread.transfer) &&
+                message.thread.transfer.every(
+                  (item) => item instanceof MessagePort || item instanceof ArrayBuffer,
+                ))));
         if (
-          (message.thread !== undefined &&
-            (!record(message.thread) ||
-              !(message.thread.port instanceof MessagePort) ||
-              typeof message.thread.processId !== 'number' ||
-              !Number.isSafeInteger(message.thread.processId) ||
-              message.thread.processId < 1)) ||
+          !threadValid ||
           message.version !== VERSION ||
           (message.command !== 'node' && message.command !== 'sh') ||
           typeof message.stdinPipe !== 'boolean' ||
@@ -1574,8 +1614,7 @@ export class BrowserContainer {
             message: 'Invalid child request',
           });
           if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
-          if (record(message.thread) && message.thread.port instanceof MessagePort)
-            message.thread.port.close();
+          closeSpawnThreadPorts();
           port.close();
           return;
         }
@@ -1592,14 +1631,41 @@ export class BrowserContainer {
             message: 'Invalid child options',
           });
           if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
-          if (record(message.thread) && message.thread.port instanceof MessagePort)
-            message.thread.port.close();
+          closeSpawnThreadPorts();
           port.close();
           return;
         }
         const env: Record<string, string> = {};
         for (const [key, value] of Object.entries(options.env))
           if (typeof value === 'string') env[key] = value;
+        const threadPayload =
+          record(message.thread) &&
+          message.thread.port instanceof MessagePort &&
+          typeof message.thread.processId === 'number'
+            ? {
+                port: message.thread.port,
+                data: message.thread.data,
+                processId: message.thread.processId,
+                ...(typeof message.thread.evalSource === 'string'
+                  ? { evalSource: message.thread.evalSource }
+                  : {}),
+                ...(Array.isArray(message.thread.threadPorts)
+                  ? {
+                      threadPorts: message.thread.threadPorts.filter(
+                        (item): item is MessagePort => item instanceof MessagePort,
+                      ),
+                    }
+                  : {}),
+                ...(Array.isArray(message.thread.transfer)
+                  ? {
+                      transfer: message.thread.transfer.filter(
+                        (item): item is Transferable =>
+                          item instanceof MessagePort || item instanceof ArrayBuffer,
+                      ),
+                    }
+                  : {}),
+              }
+            : undefined;
         void this.spawnProcess(
           message.command,
           message.args,
@@ -1610,22 +1676,13 @@ export class BrowserContainer {
           message.stdinInherit,
           message.ipcPort,
           message.ipcSerialization,
-          record(message.thread) &&
-            message.thread.port instanceof MessagePort &&
-            typeof message.thread.processId === 'number'
-            ? {
-                port: message.thread.port,
-                data: message.thread.data,
-                processId: message.thread.processId,
-              }
-            : undefined,
+          threadPayload,
           message.execArgv,
           isOutputPipes(message.outputPipes) ? message.outputPipes : outputPipes,
           isStdioBindings(message.stdio) ? message.stdio : [null, 'inherit', 'inherit'],
         ).catch((error: unknown) => {
           if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
-          if (record(message.thread) && message.thread.port instanceof MessagePort)
-            message.thread.port.close();
+          closeSpawnThreadPorts();
           port.postMessage({ type: 'error', version: VERSION, ...errorRecord(error) });
           port.close();
         });
@@ -1784,6 +1841,15 @@ export class BrowserContainer {
       };
       bridge.postMessage({ type: 'spawned', version: VERSION, pid });
     }
+    const bootThread = thread
+      ? {
+          port: thread.port,
+          data: thread.data,
+          processId: thread.processId,
+          ...(thread.evalSource !== undefined ? { evalSource: thread.evalSource } : {}),
+          ...(thread.threadPorts !== undefined ? { threadPorts: thread.threadPorts } : {}),
+        }
+      : undefined;
     worker.postMessage(
       {
         type: 'boot',
@@ -1798,7 +1864,7 @@ export class BrowserContainer {
         pid,
         ipcPort,
         ipcSerialization,
-        thread,
+        thread: bootThread,
         argv,
         execArgv: startup.argv,
         options: { ...options, terminal: terminal?.device.dimensions },
@@ -1809,7 +1875,11 @@ export class BrowserContainer {
         moduleBase: new URL(`/__modules__/${this.id}/${pid}/`, location.origin).href,
         port: channel.port2,
       },
-      [channel.port2, ...(ipcPort ? [ipcPort] : []), ...(thread ? [thread.port] : [])],
+      [
+        channel.port2,
+        ...(ipcPort ? [ipcPort] : []),
+        ...(thread ? [thread.port, ...(thread.transfer ?? [])] : []),
+      ],
     );
     return handle;
   }

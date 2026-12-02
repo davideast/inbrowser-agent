@@ -16,6 +16,30 @@ const views: Record<string, new (buffer: ArrayBuffer) => ArrayBufferView> = {
   DataView,
 };
 
+const errorConstructors: Record<string, ErrorConstructor> = {
+  Error,
+  EvalError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  TypeError,
+  URIError,
+};
+
+function isSupportedBuiltinError(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  if (proto === AggregateError.prototype) return true;
+  for (const ctor of Object.values(errorConstructors)) {
+    if (proto === ctor.prototype) return true;
+  }
+  return false;
+}
+
+function serializedErrorCtorName(value: Error): string {
+  const name: unknown = value.name;
+  return typeof name === 'string' && Object.hasOwn(errorConstructors, name) ? name : 'Error';
+}
+
 /** Semantic graph transport for fork; this is not V8's binary wire format. */
 export function encodeAdvanced(value: unknown): string {
   const {
@@ -67,7 +91,23 @@ export function encodeAdvanced(value: unknown): string {
     else if (value instanceof Set) node.push('set', Array.from(value, next));
     else if (value instanceof Date) node.push('date', String(value.getTime()));
     else if (value instanceof RegExp) node.push('regexp', value.source, value.flags);
-    else if (Array.isArray(value)) {
+    else if (value instanceof Error && isSupportedBuiltinError(value)) {
+      // Match V8 structured clone: key Error subclass by `err.name` (unknown names and
+      // AggregateError downgrade to plain Error without an own `name`), and preserve
+      // whether `message` is an own property (e.g. `new Error()` vs `new Error('')`).
+      const ctorName = serializedErrorCtorName(value);
+      const message = Object.hasOwn(value, 'message') ? String(value.message) : null;
+      const hasCause = Object.hasOwn(value, 'cause');
+      const cause = hasCause ? next(Reflect.get(value, 'cause')) : null;
+      node.push(
+        'error',
+        ctorName,
+        message,
+        typeof value.stack === 'string' ? value.stack : null,
+        hasCause,
+        cause,
+      );
+    } else if (Array.isArray(value)) {
       arraySlots += value.length;
       if (arraySlots > MAX_ARRAY) throw fault('E2BIG', 'IPC arrays exceed aggregate length limit');
       node.push(
@@ -179,6 +219,19 @@ export function decodeAdvanced(text: string): unknown {
     )
       objects.push(new RegExp(data, extra));
     else if (
+      kind === 'error' &&
+      node.length === 6 &&
+      typeof data === 'string' &&
+      Object.hasOwn(errorConstructors, data) &&
+      (extra === null || typeof extra === 'string') &&
+      (node[3] === null || typeof node[3] === 'string') &&
+      typeof node[4] === 'boolean'
+    ) {
+      const Ctor = errorConstructors[data]!;
+      const err = extra === null ? new Ctor() : new Ctor(extra);
+      if (typeof node[3] === 'string') err.stack = node[3];
+      objects.push(err);
+    } else if (
       kind === 'bytes' &&
       node.length === 3 &&
       typeof data === 'string' &&
@@ -231,6 +284,16 @@ export function decodeAdvanced(text: string): unknown {
     } else if (node[0] === 'set') {
       if (!(target instanceof Set) || !Array.isArray(node[1])) throw invalid();
       for (const value of node[1]) target.add(atom(value));
+    } else if (node[0] === 'error') {
+      if (!(target instanceof Error) || typeof node[4] !== 'boolean') throw invalid();
+      if (node[4]) {
+        Object.defineProperty(target, 'cause', {
+          value: atom(node[5]),
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
     }
   }
   return atom(wire.root);

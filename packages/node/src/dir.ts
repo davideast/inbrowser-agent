@@ -85,7 +85,12 @@ export function createDir(readdir: (path: string, options: object) => unknown) {
     [Symbol.asyncIterator]() {
       return this.entries();
     }
+    [Symbol.dispose](): void {
+      if (this.#closed) return;
+      this.closeSync();
+    }
     async [Symbol.asyncDispose](): Promise<void> {
+      if (this.#closed) return;
       await this.close();
     }
   }

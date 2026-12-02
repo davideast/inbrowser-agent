@@ -3,8 +3,8 @@
   "surface": "wasi",
   "title": "node:wasi WASI instance execution and stdio/preopens",
   "lane": "sqlite-crypto-zlib",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/wasi-basic-execution.mjs",
+  "notes": "Verified against live v24.23.0: WASI preview1 command execution via async WebAssembly.instantiate (with event-loop retention), fd_write stdout redirection, args_sizes_get, environ_sizes_get, path_open/fd_read/fd_close on preopened directory, and proc_exit(0)/proc_exit(42) with returnOnExit: true."
 }

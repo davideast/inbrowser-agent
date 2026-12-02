@@ -50,6 +50,14 @@ import {
   resolvePrivateForSign,
   resolvePublicOrPrivateForVerify,
 } from './crypto-keys';
+import {
+  ecdsaSignSync,
+  ecdsaVerifySync,
+  ed25519SignSync,
+  ed25519VerifySync,
+  rsaSignSync,
+  rsaVerifySync,
+} from './crypto-rsa-sync';
 import { invalidArgValue } from './node-errors';
 import { fault, record } from './protocol';
 
@@ -411,7 +419,9 @@ async function executeWebCryptoSign(
 
   if (keyKind === 'ed25519') {
     if (explicitDigest !== undefined) {
-      throw new Error(ERR_INVALID_DIGEST_PROVIDER);
+      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
+        code: 'ERR_OSSL_INVALID_DIGEST',
+      });
     }
     let ck: CryptoKey;
     if (priv && priv.kind === 'ed25519') {
@@ -531,7 +541,9 @@ async function executeWebCryptoVerify(
 
   if (keyKind === 'ed25519') {
     if (explicitDigest !== undefined) {
-      throw new Error(ERR_INVALID_DIGEST_PROVIDER);
+      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
+        code: 'ERR_OSSL_INVALID_DIGEST',
+      });
     }
     let ck: CryptoKey;
     if (pub && pub.kind === 'ed25519') {
@@ -656,8 +668,118 @@ async function executeWebCryptoVerify(
   return subtle.verify(verifyAlg, ck, sigBytes, dataBytes);
 }
 
+function executeSyncSign(
+  inspected: ReturnType<typeof inspectKeyObjectSlot>,
+  explicitDigest: SignDigestInfo | undefined,
+  rawData: Uint8Array,
+  rsaPadding: number | undefined,
+  pssSaltLength: number | undefined,
+  dsaEncoding: 'der' | 'ieee-p1363',
+): Buffer {
+  if (fipsEnabled()) {
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  const priv = inspected.privateData;
+  if (!priv) {
+    if (inspected.nonExtractableType) {
+      throw fault(
+        'ENOSYS',
+        'Synchronous crypto.sign on a non-extractable WebCrypto key is unsupported; pass a callback',
+      );
+    }
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  if (priv.kind === 'x25519' || priv.kind === 'dh') {
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  if (priv.kind === 'ed25519') {
+    if (explicitDigest !== undefined) {
+      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
+        code: 'ERR_OSSL_INVALID_DIGEST',
+      });
+    }
+    return ed25519SignSync(priv.d, rawData, priv.x);
+  }
+  const msgBuf = Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+  if (priv.kind === 'ec') {
+    const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
+    const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
+    return ecdsaSignSync(priv.namedCurve, priv.d, mHash, dsaEncoding);
+  }
+  if (priv.kind !== 'rsa' && priv.kind !== 'rsa-pss') {
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  const defaultDigest =
+    priv.kind === 'rsa-pss' && priv.pss?.hashAlgorithm
+      ? resolveSignDigest(priv.pss.hashAlgorithm)
+      : SIGN_DIGESTS.sha256;
+  const digest = explicitDigest ?? defaultDigest;
+  const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
+  return rsaSignSync(priv, digest.shaName, mHash, rsaPadding, pssSaltLength);
+}
+
+function executeSyncVerify(
+  inspected: ReturnType<typeof inspectKeyObjectSlot>,
+  explicitDigest: SignDigestInfo | undefined,
+  rawData: Uint8Array,
+  rawSig: Uint8Array,
+  rsaPadding: number | undefined,
+  pssSaltLength: number | undefined,
+  dsaEncoding: 'der' | 'ieee-p1363',
+): boolean {
+  if (fipsEnabled()) {
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  const pub: ParsedPublicKey | undefined =
+    inspected.publicData ??
+    (inspected.privateData
+      ? publicFromPrivateData(inspected.privateData)
+      : inspected.pairedPublicData);
+  if (!pub) {
+    if (inspected.nonExtractableType) {
+      throw fault(
+        'ENOSYS',
+        'Synchronous crypto.verify on a non-extractable WebCrypto key is unsupported; pass a callback',
+      );
+    }
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  if (pub.kind === 'x25519' || pub.kind === 'dh') {
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  if (pub.kind === 'ed25519') {
+    if (explicitDigest !== undefined) {
+      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
+        code: 'ERR_OSSL_INVALID_DIGEST',
+      });
+    }
+    return ed25519VerifySync(pub.x, rawData, rawSig);
+  }
+  const msgBuf = Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+  if (pub.kind === 'ec') {
+    const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
+    const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
+    return ecdsaVerifySync(pub.namedCurve, pub.x, pub.y, mHash, rawSig, dsaEncoding);
+  }
+  if (pub.kind !== 'rsa' && pub.kind !== 'rsa-pss') {
+    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  }
+  const defaultDigest =
+    pub.kind === 'rsa-pss' && pub.pss?.hashAlgorithm
+      ? resolveSignDigest(pub.pss.hashAlgorithm)
+      : SIGN_DIGESTS.sha256;
+  const digest = explicitDigest ?? defaultDigest;
+  const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
+  return rsaVerifySync(pub, digest.shaName, mHash, rawSig, rsaPadding, pssSaltLength);
+}
+
 export function createSignVerify(retain: () => () => void) {
-  function signOneShot(algorithm: unknown, data: unknown, key: unknown, callback?: unknown): void {
+  function signOneShot(
+    algorithm: unknown,
+    data: unknown,
+    key: unknown,
+    callback?: unknown,
+  ): Buffer | undefined {
     let algStr: string | undefined;
     if (algorithm != null) {
       algStr = validateString(algorithm, 'algorithm');
@@ -683,16 +805,20 @@ export function createSignVerify(retain: () => () => void) {
     const dsaEncoding = getDsaEncoding(key);
     const { keyObject } = resolvePrivateForSign(key);
     const explicitDigest = algStr !== undefined ? resolveSignDigest(algStr) : undefined;
+    const inspected = inspectKeyObjectSlot(keyObject);
 
     if (callback === undefined) {
-      throw fault(
-        'ENOSYS',
-        'Synchronous crypto.sign is unsupported in the browser WebCrypto runtime; pass a callback',
+      return executeSyncSign(
+        inspected,
+        explicitDigest,
+        rawData,
+        rsaPadding,
+        pssSaltLength,
+        dsaEncoding,
       );
     }
 
     const dataCopy = toBufferSource(rawData);
-    const inspected = inspectKeyObjectSlot(keyObject);
     // Safe: callback !== undefined && typeof callback === 'function' was verified above.
     const done = captured(
       callback as (this: object, err: Error | null, signature?: Buffer) => void,
@@ -735,7 +861,7 @@ export function createSignVerify(retain: () => () => void) {
     key: unknown,
     signature: unknown,
     callback?: unknown,
-  ): void {
+  ): boolean | undefined {
     let algStr: string | undefined;
     if (algorithm != null) {
       algStr = validateString(algorithm, 'algorithm');
@@ -762,17 +888,22 @@ export function createSignVerify(retain: () => () => void) {
     const rawSig = new Uint8Array(signature.buffer, signature.byteOffset, signature.byteLength);
     const { keyObject } = resolvePublicOrPrivateForVerify(key);
     const explicitDigest = algStr !== undefined ? resolveSignDigest(algStr) : undefined;
+    const inspected = inspectKeyObjectSlot(keyObject);
 
     if (callback === undefined) {
-      throw fault(
-        'ENOSYS',
-        'Synchronous crypto.verify is unsupported in the browser WebCrypto runtime; pass a callback',
+      return executeSyncVerify(
+        inspected,
+        explicitDigest,
+        rawData,
+        rawSig,
+        rsaPadding,
+        pssSaltLength,
+        dsaEncoding,
       );
     }
 
     const dataCopy = toBufferSource(rawData);
     const sigCopy = toBufferSource(rawSig);
-    const inspected = inspectKeyObjectSlot(keyObject);
     // Safe: callback !== undefined && typeof callback === 'function' was verified above.
     const done = captured(callback as (this: object, err: Error | null, result?: boolean) => void);
     const release = retain();

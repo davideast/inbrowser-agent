@@ -447,6 +447,8 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     #headerBuf = new Uint8Array(18);
     #headerLen = 0;
     #headerChecked = false;
+    #decompressSawFrameEnd = false;
+    #decompressInFrame = false;
     #poisoned = false;
 
     constructor(mode: number, maxParam: number) {
@@ -581,6 +583,8 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
       this.#consumedBytes = 0;
       this.#headerLen = 0;
       this.#headerChecked = false;
+      this.#decompressSawFrameEnd = false;
+      this.#decompressInFrame = false;
     }
 
     #errorFromReturn(wasm: ZstdWasmExports, ret: number): CodecStepError {
@@ -729,7 +733,7 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
         dvBefore.setUint32(posPtr, 0, true); // dstPos
         dvBefore.setUint32((posPtr + 4) >>> 0, 0, true); // srcPos
 
-        let ret: number;
+        let ret = 0;
         if (this.#mode === ZSTD_COMPRESS) {
           ret = wasm.ZSTD_compressStream2_simpleArgs(
             ctx,
@@ -741,20 +745,72 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
             (posPtr + 4) >>> 0,
             flush,
           );
+          if (wasm.ZSTD_isError(ret)) {
+            return this.#errorFromReturn(wasm, ret);
+          }
         } else {
-          ret = wasm.ZSTD_decompressStream_simpleArgs(
-            ctx,
-            outPtr,
-            outLen,
-            posPtr,
-            inPtr,
-            activeLen,
-            (posPtr + 4) >>> 0,
-          );
-        }
-
-        if (wasm.ZSTD_isError(ret)) {
-          return this.#errorFromReturn(wasm, ret);
+          for (;;) {
+            const dvCur = new DataView(wasm.memory.buffer);
+            const prevDstPos = dvCur.getUint32(posPtr, true);
+            const prevSrcPos = dvCur.getUint32((posPtr + 4) >>> 0, true);
+            ret = wasm.ZSTD_decompressStream_simpleArgs(
+              ctx,
+              outPtr,
+              outLen,
+              posPtr,
+              inPtr,
+              activeLen,
+              (posPtr + 4) >>> 0,
+            );
+            if (wasm.ZSTD_isError(ret)) {
+              return this.#errorFromReturn(wasm, ret);
+            }
+            const dvNext = new DataView(wasm.memory.buffer);
+            const curDstPos = dvNext.getUint32(posPtr, true);
+            const curSrcPos = dvNext.getUint32((posPtr + 4) >>> 0, true);
+            if (ret === 0) {
+              // End of frame (regular Zstd frame or skippable frame): reset header
+              // tracking so any subsequent concatenated frame is checked against windowLogMax.
+              this.#headerLen = 0;
+              this.#headerChecked = false;
+              this.#decompressSawFrameEnd = true;
+              this.#decompressInFrame = false;
+              const remIn = activeLen - curSrcPos;
+              if (
+                remIn > 0 &&
+                curDstPos < outLen &&
+                (curSrcPos > prevSrcPos || curDstPos > prevDstPos)
+              ) {
+                if (this.#windowLogMax > 0) {
+                  const nextOff = activeOff + curSrcPos;
+                  const toCopy = Math.min(remIn, this.#headerBuf.length);
+                  this.#headerBuf.set(activeInput.subarray(nextOff, nextOff + toCopy), 0);
+                  this.#headerLen = toCopy;
+                  const winCheck = checkWindowLogMax(
+                    this.#headerBuf,
+                    this.#headerLen,
+                    this.#windowLogMax,
+                    outLen - curDstPos,
+                    true,
+                    activeInput,
+                    nextOff,
+                    remIn,
+                  );
+                  if (winCheck === 'ok') {
+                    this.#headerChecked = true;
+                  } else if (winCheck !== 'need_more') {
+                    return winCheck;
+                  }
+                }
+                continue;
+              }
+              break;
+            }
+            if (curSrcPos > prevSrcPos || (prevSrcPos === 0 && activeLen > 0)) {
+              this.#decompressInFrame = true;
+            }
+            break;
+          }
         }
 
         const dvAfter = new DataView(wasm.memory.buffer);
@@ -808,11 +864,18 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
             this.#enforcePledged = false;
             this.#consumedBytes = 0;
           }
-        } else if (ret === 0) {
-          // End of frame (regular Zstd frame or skippable frame): reset header
-          // tracking so any subsequent concatenated frame is checked against windowLogMax.
-          this.#headerLen = 0;
-          this.#headerChecked = false;
+        } else if (
+          ret > 0 &&
+          flush === ZSTD_e_end &&
+          availInAfter === 0 &&
+          availOutAfter > 0 &&
+          (this.#decompressInFrame || !this.#decompressSawFrameEnd)
+        ) {
+          return {
+            message: 'unexpected end of file',
+            code: 'Z_BUF_ERROR',
+            errno: -5,
+          };
         }
 
         return undefined;

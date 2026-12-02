@@ -3,8 +3,8 @@
   "surface": "util",
   "title": "util.parseArgs flags, positionals, tokens, and negative options",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe against v24.23.0."
+  "probe": "probes/util-parse-args.mjs",
+  "notes": "Verified util.parseArgs short/long/multiple/default flags, allowNegative, option terminator, tokens, strict:false, and error codes against Node v24.23.0."
 }

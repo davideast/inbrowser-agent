@@ -44,6 +44,16 @@ export function isError(e: unknown): e is Error {
   return isNativeError(e) || e instanceof Error;
 }
 
+export function setOwnProperty<T>(obj: object, key: PropertyKey, value: T): T {
+  Object.defineProperty(obj, key, {
+    configurable: true,
+    enumerable: true,
+    value,
+    writable: true,
+  });
+  return value;
+}
+
 export const deprecate = createDeprecate(() => activeProcess());
 export const promisify = createPromisify(() => activeProcess());
 

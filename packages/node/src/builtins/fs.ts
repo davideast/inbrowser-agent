@@ -15,6 +15,7 @@ import { createPromisesWatch, createWatchFile } from '../fs-watch-file';
 import { invalidArgType } from '../process-warning';
 import type { Syscalls } from '../protocol';
 import { createReadStreamClass } from '../read-stream';
+import { createDeprecate } from '../util-promisify';
 import { fault, record } from '../value-guards';
 import { createWatch } from '../watch';
 import { createWriteStreamClass } from '../write-stream';
@@ -47,6 +48,7 @@ export function createFsBuiltins({
   release,
   worked,
   capture,
+  process: guestProcess,
   setInterval,
   clearInterval,
 }: FsBuiltinsDeps) {
@@ -152,10 +154,6 @@ export function createFsBuiltins({
 
   const fsModule = {
     ...fs,
-    F_OK: numericConstants.F_OK ?? 0,
-    R_OK: numericConstants.R_OK ?? 4,
-    W_OK: numericConstants.W_OK ?? 2,
-    X_OK: numericConstants.X_OK ?? 1,
     promises: fsPromises,
     lchmod: undefined,
     lchmodSync: undefined,
@@ -184,31 +182,28 @@ export function createFsBuiltins({
     createWriteStream: (path: unknown, options?: unknown) => new WriteStream(path, options),
   };
 
+  const deprecate = createDeprecate(() =>
+    guestProcess && typeof Reflect.get(guestProcess, 'emitWarning') === 'function'
+      ? guestProcess
+      : { noDeprecation: true },
+  );
+  const deprecatedAccessConstant = (name: 'F_OK' | 'R_OK' | 'W_OK' | 'X_OK', fallback: number) => ({
+    enumerable: false,
+    configurable: false,
+    get: deprecate(
+      function get() {
+        return numericConstants[name] ?? fallback;
+      },
+      `fs.${name} is deprecated, use fs.constants.${name} instead`,
+      'DEP0176',
+    ),
+  });
+
   Object.defineProperties(fsModule, {
-    F_OK: {
-      value: numericConstants.F_OK ?? 0,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    },
-    R_OK: {
-      value: numericConstants.R_OK ?? 4,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    },
-    W_OK: {
-      value: numericConstants.W_OK ?? 2,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    },
-    X_OK: {
-      value: numericConstants.X_OK ?? 1,
-      writable: false,
-      enumerable: true,
-      configurable: false,
-    },
+    F_OK: deprecatedAccessConstant('F_OK', 0),
+    R_OK: deprecatedAccessConstant('R_OK', 4),
+    W_OK: deprecatedAccessConstant('W_OK', 2),
+    X_OK: deprecatedAccessConstant('X_OK', 1),
     promises: {
       get: () => fsPromises,
       enumerable: true,

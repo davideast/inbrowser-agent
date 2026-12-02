@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "createReadStream and createWriteStream events, cork, ranges, legacy ctor",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/fs-read-write-streams.mjs",
+  "notes": "Verified createReadStream/createWriteStream event ordering, pending flag, inclusive byte ranges, cork/uncork, append and positioned r+ writes, binary pipe integrity, ENOENT error emission, and legacy ReadStream/WriteStream invocation without new."
 }

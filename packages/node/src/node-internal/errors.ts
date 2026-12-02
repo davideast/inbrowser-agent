@@ -297,6 +297,7 @@ const kTypes = [
 
 E('ERR_AMBIGUOUS_ARGUMENT', 'The "%s" argument is ambiguous. %s', TypeError);
 E('ERR_ASSERTION', '%s', Error);
+E('ERR_CONSTRUCT_CALL_REQUIRED', 'Class constructor %s cannot be invoked without `new`', TypeError);
 E(
   'ERR_FALSY_VALUE_REJECTION',
   function (this: { reason?: unknown }, reason: unknown) {
@@ -306,6 +307,7 @@ E(
   Error,
   HideStackFramesError,
 );
+E('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor', TypeError);
 E(
   'ERR_INTERNAL_ASSERTION',
   (message?: unknown) => {

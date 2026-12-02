@@ -240,7 +240,7 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
       };
     }
 
-    it('exposes SHARE_ENV, isInternalThread, resourceLimits, BroadcastChannel, MessagePort, and keeps MessageChannel ENOSYS', () => {
+    it('exposes SHARE_ENV, isInternalThread, resourceLimits, BroadcastChannel, MessagePort, and MessageChannel', () => {
       const main = makeThreads(false);
       const child = makeThreads(true);
       try {
@@ -276,8 +276,14 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
         expect(bc.ref()).toBe(bc);
         bc.close();
 
-        const ThreadMC = main.wt.MessageChannel as { new (): unknown };
-        expect(() => new ThreadMC()).toThrow(/ENOSYS|not implemented/);
+        const ThreadMC = main.wt.MessageChannel as {
+          new (): { port1: { close(): void }; port2: { close(): void } };
+        };
+        const threadCh = new ThreadMC();
+        expect(threadCh.port1).toBeInstanceOf(globalThis.MessagePort);
+        expect(threadCh.port2).toBeInstanceOf(globalThis.MessagePort);
+        threadCh.port1.close();
+        threadCh.port2.close();
       } finally {
         main.channel.port1.close();
         main.channel.port2.close();
@@ -644,7 +650,7 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
   });
 
   describe('Slice 4: node:fs & node:fs/promises prototypes, descriptors, constants, fchmod, watchFile & promises.watch', () => {
-    function makeMockFsHarness() {
+    function makeMockFsHarness(guestProcess?: Parameters<typeof createFsBuiltins>[0]['process']) {
       const files = new Map<string, { mode: number; content: Uint8Array; mtimeMs: number }>([
         ['/work', { mode: 0o040755, content: new Uint8Array(0), mtimeMs: 1700000000000 }],
         [
@@ -769,6 +775,7 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
           retained--;
         },
         worked: () => {},
+        process: guestProcess,
       });
       return {
         fs: built.fs as Record<string, unknown>,
@@ -785,14 +792,42 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
       };
     }
 
-    it('exposes F_OK..X_OK, O_DSYNC, UV_FS_O_FILEMAP, accessor fs.promises, lchmod=undefined, and realpath.native', () => {
-      const h = makeMockFsHarness();
+    it('exposes non-enumerable DEP0176 F_OK..X_OK getters, O_DSYNC, UV_FS_O_FILEMAP, accessor fs.promises, lchmod=undefined, and realpath.native', () => {
+      const warnings: Array<{ message: unknown; type: unknown; code: unknown }> = [];
+      const proc = Object.assign(new EventEmitter(), {
+        emitWarning(message: unknown, type?: unknown, code?: unknown) {
+          warnings.push({ message, type, code });
+        },
+      });
+      const h = makeMockFsHarness(proc);
       try {
+        const constants = h.fs.constants as Record<string, number>;
+        expect(constants.F_OK).toBe(0);
+        expect(constants.R_OK).toBe(4);
+        expect(constants.W_OK).toBe(2);
+        expect(constants.X_OK).toBe(1);
+        expect(warnings).toHaveLength(0);
+
+        const keys = Object.keys(h.fs);
+        for (const name of ['F_OK', 'R_OK', 'W_OK', 'X_OK'] as const) {
+          expect(keys).not.toContain(name);
+          const desc = Object.getOwnPropertyDescriptor(h.fs, name);
+          expect(desc?.enumerable).toBe(false);
+          expect(desc?.configurable).toBe(false);
+          expect(typeof desc?.get).toBe('function');
+          expect(desc?.set).toBeUndefined();
+        }
         expect(h.fs.F_OK).toBe(0);
         expect(h.fs.R_OK).toBe(4);
         expect(h.fs.W_OK).toBe(2);
         expect(h.fs.X_OK).toBe(1);
-        const constants = h.fs.constants as Record<string, number>;
+        expect(warnings).toEqual([
+          {
+            message: 'fs.F_OK is deprecated, use fs.constants.F_OK instead',
+            type: 'DeprecationWarning',
+            code: 'DEP0176',
+          },
+        ]);
         expect(constants.O_DSYNC).toBe(4096);
         expect(constants.UV_FS_O_FILEMAP).toBe(0);
         expect(h.legacyConstants.O_DSYNC).toBe(4096);
@@ -821,7 +856,7 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
       }
     });
 
-    it('defines Stats.prototype, Dirent.prototype, Dir[Symbol.asyncDispose], and ReadStream.prototype.pending + options.fs', async () => {
+    it('defines Stats.prototype, Dirent.prototype, Dir[Symbol.dispose]/[Symbol.asyncDispose], and ReadStream.prototype.pending + options.fs', async () => {
       const h = makeMockFsHarness();
       try {
         const Stats = h.fs.Stats as {
@@ -868,10 +903,25 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
         expect((dirents[0]!.isFile as () => boolean)()).toBe(true);
 
         const dir = await (
-          h.fsp.opendir as (p: string) => Promise<AsyncDisposable & { readSync(): unknown }>
+          h.fsp.opendir as (
+            p: string,
+          ) => Promise<Disposable & AsyncDisposable & { readSync(): unknown; closeSync(): void }>
         )('/work');
         await dir[Symbol.asyncDispose]();
+        await expect(dir[Symbol.asyncDispose]()).resolves.toBeUndefined();
+        expect(() => dir[Symbol.dispose]()).not.toThrow();
         expect(() => dir.readSync()).toThrow(/ERR_DIR_CLOSED|closed/);
+        expect(() => dir.closeSync()).toThrow(/ERR_DIR_CLOSED|closed/);
+
+        const syncDir = (
+          h.fs.opendirSync as (
+            p: string,
+          ) => Disposable & AsyncDisposable & { readSync(): unknown; closeSync(): void }
+        )('/work');
+        expect(syncDir[Symbol.dispose]()).toBeUndefined();
+        expect(syncDir[Symbol.dispose]()).toBeUndefined();
+        expect(() => syncDir.readSync()).toThrow(/ERR_DIR_CLOSED|closed/);
+        expect(() => syncDir.closeSync()).toThrow(/ERR_DIR_CLOSED|closed/);
 
         const ReadStream = h.fs.ReadStream as {
           new (p: string, opts?: object): { bytesRead: number; path: unknown; pending: boolean };

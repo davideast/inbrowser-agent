@@ -3,7 +3,9 @@
 
 import { builtinModules } from '../../builtin-modules';
 
-const knownBuiltins = new Set<string>(builtinModules);
+const knownBuiltins = new Set<string>(
+  builtinModules.map((name) => (name.startsWith('node:') ? name.slice(5) : name)),
+);
 
 export const BuiltinModule = {
   exists(id: string): boolean {

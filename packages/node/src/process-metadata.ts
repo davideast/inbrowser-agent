@@ -2,12 +2,12 @@
 // a native Node build. Each value's source is stated where it is defined; see
 // docs/reference/architecture.md, "process metadata".
 
-/** process.md "process.release": identity of the release this runtime reports (v22.18.0). */
+/** process.md "process.release": identity of the release this runtime reports (v24.23.0). */
 export const release = {
   name: 'node',
-  lts: 'Jod',
-  sourceUrl: 'https://nodejs.org/download/release/v22.18.0/node-v22.18.0.tar.gz',
-  headersUrl: 'https://nodejs.org/download/release/v22.18.0/node-v22.18.0-headers.tar.gz',
+  lts: 'Krypton',
+  sourceUrl: 'https://nodejs.org/download/release/v24.23.0/node-v24.23.0.tar.gz',
+  headersUrl: 'https://nodejs.org/download/release/v24.23.0/node-v24.23.0-headers.tar.gz',
 };
 
 /**

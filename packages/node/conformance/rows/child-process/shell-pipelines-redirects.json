@@ -3,8 +3,8 @@
   "surface": "child-process",
   "title": "sh -c quotes, escapes, env vars, &&/||, pipelines, redirects",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/child-process-shell-pipelines-redirects.mjs",
+  "notes": "Verified scoped sh -c quoting (single/double), backslash escapes, command-local env assignments (non-leaking), &&/|| chaining, 3-stage pipelines and exit status propagation, redirects (<, >, >>, 2>, 2>>), direct node entry invocation, and exit codes 126/127 using portable #!/usr/bin/env node VFS executables. Note: per docs/reference/architecture.md, $VAR expansion, ';', '2>&1', 'node -e', and host coreutils are outside the scoped shell (explicit ENOSYS status 2)."
 }
