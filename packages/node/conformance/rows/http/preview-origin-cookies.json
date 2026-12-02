@@ -3,8 +3,19 @@
   "surface": "http",
   "title": "Per-origin preview routing and RFC 6265 cookie jar",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs E2E probe."
+  "harness": "http-preview",
+  "probe": "probes/http-preview-origin-cookies.mjs",
+  "bootOptions": {
+    "preview": {
+      "origin": "http://{container}-{port}.host.localhost:{{PREVIEW_PORT}}",
+      "embedderPolicy": "require-corp"
+    }
+  },
+  "previewOptions": {
+    "expectDistinctOrigin": true,
+    "sameSiteHost": true
+  },
+  "notes": "Verified differentially against native Node v24.23.0 + Chromium cookie jar vs per-origin preview routing + PreviewCookieJar: root-relative paths on distinct origin, HttpOnly hiding vs document.cookie mirroring, RFC 6265 path matching and longest-path-first ordering, __Secure-/__Host-/SameSite=None+Secure enforcement, page-script document.cookie round-trip, Max-Age=0 and past-Expires deletion, and gzipped responses."
 }

@@ -3,8 +3,19 @@
   "surface": "http",
   "title": "SSE streaming and backpressure window handling",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs E2E probe."
+  "harness": "http-preview",
+  "probe": "probes/http-sse-backpressure.mjs",
+  "bootOptions": {
+    "resources": {
+      "preview": {
+        "responseWindowBytes": 32768
+      }
+    }
+  },
+  "previewOptions": {
+    "maxPeakResponseInFlightBytes": 32768
+  },
+  "notes": "Verified differentially against native Node v24.23.0 + Chromium: EventSource SSE named events, multi-line payloads, and lastEventId, client disconnect close detection, slow-consumer backpressure triggering ServerResponse write()==false and drain resumption across 391 KiB of SSE frames, and strict PreviewRelays peakResponseInFlightBytes <= 32768 window enforcement."
 }

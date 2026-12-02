@@ -3,8 +3,9 @@
   "surface": "http",
   "title": "httpAgentMode fetch methods, headers, AbortSignal, egress EACCES",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs E2E probe."
+  "harness": "outbound-fetch-egress",
+  "probe": "probes/http-outbound-fetch-egress.mjs",
+  "notes": "Verified differentially against Node v24.23.0 with httpAgentMode: fetch across GET/HEAD/POST/PUT/PATCH/DELETE/OPTIONS, custom and multi-value headers, ClientRequest header mutation APIs, pre-aborted and in-flight AbortSignal handling, Agent maxSockets pooling, header validation errors, plus container httpEgress allowlist/blocklist/deny-overrides-allow EACCES enforcement with zero leaked network hits."
 }

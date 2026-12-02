@@ -185,8 +185,8 @@ export class ServerResponse extends OutgoingMessage {
       headers['content-length'] === undefined &&
       headers['transfer-encoding'] === undefined
     ) {
-      // A response ended in one call has a known length; anything written
-      // before its end is a streamed body, which HTTP/1.1 sends chunked.
+      // A response ended in one call without prior writeHead/flushHeaders has a
+      // known length; after writeHead or any write(), HTTP/1.1 sends chunked.
       if (this.#single !== undefined) headers['content-length'] = String(this.#single);
       else headers['transfer-encoding'] = 'chunked';
     }
@@ -231,7 +231,7 @@ export class ServerResponse extends OutgoingMessage {
     return (super.write as (...args: unknown[]) => boolean)(chunk, encoding, callback);
   }
   end(...args: unknown[]): this {
-    if (!this.#flushed && !this.#wrote && !this.#ending) {
+    if (!this.headersSent && !this.#flushed && !this.#wrote && !this.#ending) {
       const chunk = typeof args[0] === 'function' ? undefined : args[0];
       const encoding = typeof args[1] === 'string' ? (args[1] as BufferEncoding) : undefined;
       this.#single =

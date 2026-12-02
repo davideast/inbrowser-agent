@@ -3,8 +3,14 @@
   "surface": "http",
   "title": "HTTP upgrade WebSocket relay and busy-guest framing",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs E2E probe."
+  "harness": "http-preview",
+  "probe": "probes/http-websocket-upgrade-relay.mjs",
+  "previewOptions": {
+    "preview": {
+      "webSocket": true
+    }
+  },
+  "notes": "Verified differentially against native Node v24.23.0 + Chromium native WebSocket: HTTP 101 upgrade handshake with subprotocol negotiation, server Ping/client Pong, 3-part fragmented text reassembly, busy-guest CPU spin during burst message queuing, 4 KiB extended-length binary frame echo, and clean RFC 6455 close handshake."
 }

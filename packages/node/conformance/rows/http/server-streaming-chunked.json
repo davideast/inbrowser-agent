@@ -3,8 +3,9 @@
   "surface": "http",
   "title": "node:http server request/response streaming and chunked encoding",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs E2E/differential probe."
+  "harness": "http-preview",
+  "probe": "probes/http-server-streaming-chunked.mjs",
+  "notes": "Verified differentially against native Node v24.23.0 + Chromium: incremental chunked response streaming with flushHeaders/headersSent, implicit Content-Length via setHeader+end vs chunked Transfer-Encoding via writeHead+end, 96 KiB streaming binary POST upload and multi-chunk binary reply, HEAD/204/304 bodyless responses, and streamed gzip decompression."
 }
