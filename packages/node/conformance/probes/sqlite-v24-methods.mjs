@@ -121,7 +121,61 @@ const authValidation = {
 };
 db.setAuthorizer(null);
 
-// 6. StatementSync close / Symbol.dispose and DatabaseSync Symbol.dispose + closed tag store
+// 6. Regression checks: trigger with CASE..END, policy re-prepare on cached/prepared statements,
+//    leading semicolon in prepare(), and column-deny error message.
+db.exec('CREATE TABLE trig_log (v INT);');
+db.exec(
+  'CREATE TRIGGER tr_case AFTER INSERT ON items BEGIN SELECT CASE WHEN 1 THEN 1 END; INSERT INTO trig_log VALUES (NEW.id); END;',
+);
+db.exec("INSERT INTO items (name, secret) VALUES ('dave', 's4');");
+const trigLogRows = db.prepare('SELECT v FROM trig_log ORDER BY v').all();
+db.exec("DELETE FROM items WHERE name = 'dave'; DROP TRIGGER tr_case; DROP TABLE trig_log;");
+
+const cachedStmt = db.prepare('SELECT name, secret FROM items WHERE id = 1');
+const preAuthRow = cachedStmt.get();
+const cachedTagBefore = store.get`SELECT name FROM items WHERE id = ${1}`;
+db.setAuthorizer((action, arg1, arg2) => {
+  if (action === constants.SQLITE_READ && arg1 === 'items' && arg2 === 'secret') {
+    return constants.SQLITE_DENY;
+  }
+  return constants.SQLITE_OK;
+});
+let colDenyMsg = null;
+try {
+  cachedStmt.get();
+} catch (err) {
+  colDenyMsg = {
+    code: err?.code ?? null,
+    errcode: err?.errcode ?? null,
+    msg: err?.message ?? null,
+  };
+}
+db.setAuthorizer(() => constants.SQLITE_DENY);
+const cachedTagDenied = captureErr(() => store.get`SELECT name FROM items WHERE id = ${1}`);
+db.setAuthorizer((action, _a1, arg2) =>
+  action === constants.SQLITE_READ && arg2 === 'secret'
+    ? constants.SQLITE_IGNORE
+    : constants.SQLITE_OK,
+);
+const cachedStmtIgnored = cachedStmt.get();
+db.setAuthorizer(null);
+const cachedStmtRestored = cachedStmt.get();
+cachedStmt.close();
+
+// Pre-prepared sqlite_master statement expires when enableDefensive(true) is called
+const defExpDb = new DatabaseSync(':memory:', { defensive: false });
+defExpDb.exec('CREATE TABLE t (x INT); PRAGMA writable_schema = ON;');
+const preMasterStmt = defExpDb.prepare('DELETE FROM sqlite_schema WHERE 1=0');
+defExpDb.enableDefensive(true);
+const preMasterBlocked = captureErr(() => preMasterStmt.run());
+defExpDb.close();
+
+// Leading semicolon in prepare()
+const semiStmt = db.prepare('; SELECT 1 AS x');
+const leadingSemi = { src: semiStmt.sourceSQL, row: semiStmt.get() };
+semiStmt.close();
+
+// 7. StatementSync close / Symbol.dispose and DatabaseSync Symbol.dispose + closed tag store
 const stmt = db.prepare('SELECT 1 AS one');
 stmt[Symbol.dispose]();
 stmt[Symbol.dispose]();
@@ -191,6 +245,17 @@ console.log(
       ),
       hasDelete: seen.some((e) => e[0] === constants.SQLITE_DELETE && e[1] === 'items'),
       authValidation,
+    },
+    regressions: {
+      trigLogRows,
+      preAuthRow,
+      cachedTagBefore,
+      colDenyMsg,
+      cachedTagDenied,
+      cachedStmtIgnored,
+      cachedStmtRestored,
+      preMasterBlocked,
+      leadingSemi,
     },
     dispose: {
       afterStmtDispose,
