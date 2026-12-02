@@ -1,0 +1,10 @@
+{
+  "id": "vendor#node-v24-23-0-lib",
+  "surface": "vendor",
+  "title": "Re-vendor 31 pure-JS core lib files from Node v24.23.0",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/vendor-node-v24-23-0-lib.mjs",
+  "notes": "Re-vendored all 31 pure-JS core lib/ files and LICENSE from Node v24.23.0 with browser shims for diagnostics_channel binding, internal/crypto/keys, internal/fs/glob, internal/options, and internal/repl/history."
+}

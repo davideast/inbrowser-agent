@@ -1,8 +1,9 @@
-import { nodeError, validateInteger } from './node-errors';
+import { invalidArgValue, nodeError, validateInteger, validateObject } from './node-errors';
 import { record } from './value-guards';
 
 export const HTTP_TOKEN_REGEXP = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 export const INVALID_HEADER_CHAR_REGEXP = /[^\t\x20-\x7e\x80-\xff]/;
+const RELAXED_INVALID_HEADER_CHAR_REGEXP = /[\x00\x0a\x0d]|[^\x00-\xff]/;
 export const MAX_HEADER_SIZE = 16384;
 
 export const HTTP_METHODS: readonly string[] = Object.freeze([
@@ -49,6 +50,32 @@ function formatHeaderSubject(value: unknown): string {
 
 export function setMaxIdleHTTPParsers(max: unknown): void {
   validateInteger(max, 'max', 1);
+}
+
+export function isValidHeaderName(name: unknown): boolean {
+  return typeof name === 'string' && HTTP_TOKEN_REGEXP.test(name);
+}
+
+export function isValidHeaderValue(value: unknown, options?: unknown): boolean {
+  let lenient = false;
+  if (options !== undefined) {
+    validateObject(options, 'options');
+    const httpValidation = (options as { httpValidation?: unknown }).httpValidation;
+    if (httpValidation === 'relaxed') {
+      lenient = true;
+    } else if (httpValidation !== undefined && httpValidation !== 'strict') {
+      throw invalidArgValue(
+        'options.httpValidation',
+        httpValidation,
+        "must be one of 'strict', 'relaxed'",
+      );
+    }
+  }
+  if (value === undefined || typeof value === 'symbol') {
+    return false;
+  }
+  const str = String(value);
+  return !(lenient ? RELAXED_INVALID_HEADER_CHAR_REGEXP : INVALID_HEADER_CHAR_REGEXP).test(str);
 }
 
 export function validateHeaderName(name: unknown, label?: string): void {

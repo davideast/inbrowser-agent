@@ -1,0 +1,10 @@
+{
+  "id": "dns#wire-lookup-enosys",
+  "surface": "dns",
+  "title": "node:dns wire lookups reject explicitly with ENOSYS",
+  "lane": "fs-process-http",
+  "status": "enosys-intentional",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Browser Fetch owns DNS resolution; documented in docs/guide/limits.md."
+}

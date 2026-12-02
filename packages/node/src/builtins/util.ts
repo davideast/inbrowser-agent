@@ -1,5 +1,8 @@
 import { MIMEParams, MIMEType } from 'internal/nodelib/mime';
-import { isDeepStrictEqual as internalDeepEqual } from 'internal/nodelib/util/comparisons';
+import {
+  isDeepStrictEqual as internalDeepEqual,
+  isPartialStrictEqual as internalPartialDeepEqual,
+} from 'internal/nodelib/util/comparisons';
 import { diff } from 'internal/nodelib/util/diff';
 import {
   format,
@@ -78,8 +81,11 @@ export function createUtilBuiltins(process: UtilBuiltinDeps['process']) {
       format,
       formatWithOptions,
       inspect,
-      isDeepStrictEqual(a: unknown, b: unknown): boolean {
-        return internalDeepEqual(a, b);
+      isDeepStrictEqual(a: unknown, b: unknown, skipPrototype?: boolean): boolean {
+        return internalDeepEqual(a, b, skipPrototype);
+      },
+      isPartialDeepStrictEqual(a: unknown, b: unknown): boolean {
+        return internalPartialDeepEqual(a, b);
       },
       parseArgs,
       parseEnv: parseUtilEnv,

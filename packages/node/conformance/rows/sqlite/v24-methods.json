@@ -1,0 +1,10 @@
+{
+  "id": "sqlite#v24-methods",
+  "surface": "sqlite",
+  "title": "DatabaseSync createTagStore, enableDefensive, setAuthorizer, Symbol.dispose",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/sqlite-v24-methods.mjs",
+  "notes": "Verified against live v24.23.0: createTagStore (SQLTagStore LRU cache + validation), enableDefensive / options.defensive (writable_schema, sqlite_master, and FTS5 shadow-table guards), setAuthorizer (SQL action events, DENY/IGNORE semantics, and authorizer constants), StatementSync close/Symbol.dispose, DatabaseSync Symbol.dispose, columns, and setReturnArrays match."
+}

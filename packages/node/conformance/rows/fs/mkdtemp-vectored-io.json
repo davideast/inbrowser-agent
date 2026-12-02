@@ -1,0 +1,10 @@
+{
+  "id": "fs#mkdtemp-vectored-io",
+  "surface": "fs",
+  "title": "mkdtemp, readv, writev, and EBADF on mode mismatch",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-mkdtemp-vectored-io.mjs",
+  "notes": "Verified mkdtempSync/mkdtemp/promises.mkdtemp uniqueness and buffer encoding, readv/writev with non-zero byteOffset subarrays and explicit positions, EINVAL on empty readv, and EBADF on mode mismatch and closed fds."
+}

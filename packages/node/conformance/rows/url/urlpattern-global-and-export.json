@@ -1,0 +1,10 @@
+{
+  "id": "url#urlpattern-global-and-export",
+  "surface": "url",
+  "title": "URLPattern available globally and exported by node:url",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/url-urlpattern-global-and-export.mjs",
+  "notes": "Re-exports globalThis.URLPattern from node:url (both ESM namespace and CJS default) with matching writable/enumerable/configurable descriptor."
+}

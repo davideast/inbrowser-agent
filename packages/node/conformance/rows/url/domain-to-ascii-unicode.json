@@ -1,0 +1,10 @@
+{
+  "id": "url#domain-to-ascii-unicode",
+  "surface": "url",
+  "title": "url.domainToASCII and url.domainToUnicode IDNA handling",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/url-domain-to-ascii-unicode.mjs",
+  "notes": "Verified url.domainToASCII and url.domainToUnicode IDNA/punycode roundtrips, invalid domain handling, and missing argument behavior against Node v24.23.0."
+}

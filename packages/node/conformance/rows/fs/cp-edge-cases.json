@@ -1,0 +1,10 @@
+{
+  "id": "fs#cp-edge-cases",
+  "surface": "fs",
+  "title": "fs.cp/cpSync symlinks, dereference, force, errorOnExist, filters",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-cp-edge-cases.mjs",
+  "notes": "Verified cpSync and fs.promises.cp for symlinks, verbatimSymlinks, dereference, force, errorOnExist, sync/async filters, preserveTimestamps, URL inputs, COPYFILE_EXCL, and structural errors. Note: dereference is verified via filtered cpSync and fs.promises.cp because Node v24.23.0's filterless C++ cpSyncCopyDir fast path leaves symlinks intact even when dereference is true."
+}

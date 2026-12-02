@@ -1,0 +1,10 @@
+{
+  "id": "http#custom-socket-agent",
+  "surface": "http",
+  "title": "Custom Agent Duplex socket framing, trailers, and HEAD/204/304",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/http-custom-socket-agent.mjs",
+  "notes": "Verified custom http.Agent Duplex socket framing, chunked POST request encoding (write()+end()), chunked 200 responses with trailers and original wire-cased rawTrailers, Content-Length responses, HEAD/204/304 bodyless responses, Agent.prototype.getName, and header validation errors."
+}

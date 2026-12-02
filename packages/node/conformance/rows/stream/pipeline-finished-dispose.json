@@ -1,0 +1,10 @@
+{
+  "id": "stream#pipeline-finished-dispose",
+  "surface": "stream",
+  "title": "stream/promises pipeline, finished, consumers, Symbol.asyncDispose",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/stream-pipeline-finished-dispose.mjs",
+  "notes": "Verified against live v24.23.0: stream/promises pipeline (with Transform and AbortSignal cancellation) and finished, stream/consumers (text, buffer, json, arrayBuffer, blob), duplexPair, and Readable/Writable Symbol.asyncDispose (including ABORT_ERR on un-ended Readable, clean resolve on ended Readable/Writable, and double-dispose idempotency)."
+}

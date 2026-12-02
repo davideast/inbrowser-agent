@@ -1,0 +1,10 @@
+{
+  "id": "fs#dir-symbol-dispose",
+  "surface": "fs",
+  "title": "fs.Dir implements Symbol.dispose and Symbol.asyncDispose",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-dir-symbol-dispose.mjs",
+  "notes": "fs.Dir implements idempotent Symbol.dispose and Symbol.asyncDispose matching Node v24.23.0."
+}

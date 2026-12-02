@@ -1,0 +1,10 @@
+{
+  "id": "crypto#x509-certificate",
+  "surface": "crypto",
+  "title": "crypto.X509Certificate parsing and verification fields",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/crypto-x509-certificate.mjs",
+  "notes": "Verified against live v24.23.0: deterministic EC P-256 X.509 v3 DER/PEM parsing, subject/issuer, SAN, AIA, validity dates, SHA-1/256/512 fingerprints, keyUsage, ca, checkHost/Email/IP, checkIssued, checkPrivateKey, and verify() match."
+}

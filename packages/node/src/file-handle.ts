@@ -1,4 +1,5 @@
 import { Buffer } from 'buffer';
+import { EventEmitter } from 'events';
 import path from 'path-browserify';
 import { received, validateInteger, validatedPath } from './arg-errors';
 import { ERRNO, nodeError } from './fs-errors';
@@ -99,9 +100,10 @@ export function createOpen(
   worked: () => void = () => {},
   throughFile: (target: unknown) => boolean = () => false,
 ) {
-  class FileHandle {
+  class FileHandle extends EventEmitter {
     #fd: number;
     constructor(fd: number) {
+      super();
       this.#fd = fd;
     }
 
@@ -109,11 +111,54 @@ export function createOpen(
       return this.#fd;
     }
 
-    async read(buffer: unknown, offset?: unknown, length?: unknown, position?: unknown) {
+    async read(buffer?: unknown, offset?: unknown, length?: unknown, position?: unknown) {
       worked();
       if (this.#fd === -1) throw closedHandleError('read');
-      const bytesRead = fs.readSync(this.#fd, buffer, offset, length, position);
-      return { bytesRead, buffer };
+      let target = buffer;
+      let targetOffset = offset;
+      let targetLength = length;
+      let targetPosition = position;
+      if (target === undefined) {
+        target = Buffer.alloc(16384);
+        targetOffset = 0;
+        targetLength = 16384;
+        targetPosition = null;
+      } else if (record(target) && !ArrayBuffer.isView(target)) {
+        const opts = target;
+        target = opts.buffer !== undefined ? opts.buffer : Buffer.alloc(16384);
+        targetOffset = opts.offset ?? 0;
+        targetLength =
+          opts.length !== undefined
+            ? opts.length
+            : ArrayBuffer.isView(target) && typeof targetOffset === 'number'
+              ? target.byteLength - targetOffset
+              : undefined;
+        targetPosition = opts.position ?? null;
+      } else if (record(targetOffset)) {
+        const opts = targetOffset;
+        targetOffset = opts.offset ?? 0;
+        targetLength =
+          opts.length !== undefined
+            ? opts.length
+            : ArrayBuffer.isView(target) && typeof targetOffset === 'number'
+              ? target.byteLength - targetOffset
+              : undefined;
+        targetPosition = opts.position ?? null;
+      }
+      const bytesRead = fs.readSync(this.#fd, target, targetOffset, targetLength, targetPosition);
+      return { bytesRead, buffer: target };
+    }
+
+    async readFile(options?: unknown) {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('read');
+      return fs.readFileSync(this.#fd, options);
+    }
+
+    async stat(options?: unknown) {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('fstat');
+      return fs.fstatSync(this.#fd, options);
     }
 
     async truncate(len: unknown = 0): Promise<void> {
@@ -144,7 +189,15 @@ export function createOpen(
       const fd = this.#fd;
       // Invalidate before closing so a recycled descriptor cannot revive this handle.
       this.#fd = -1;
-      fs.closeSync(fd);
+      try {
+        fs.closeSync(fd);
+      } finally {
+        this.emit('close');
+      }
+    }
+
+    async [Symbol.asyncDispose](): Promise<void> {
+      await this.close();
     }
   }
 

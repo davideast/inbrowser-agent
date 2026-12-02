@@ -1,6 +1,6 @@
 // Browser-safe implementation of curated C++ `internalBinding(...)` namespaces
-// needed by ported Node.js v22.18.0 `lib/` modules.
-// Retained/adapted under the Node.js MIT license (vendor/node-v22.18.0/LICENSE).
+// needed by ported Node.js v24.23.0 `lib/` modules.
+// Retained/adapted under the Node.js MIT license (vendor/node-v24.23.0/LICENSE).
 
 import { offerUncaught } from '../uncaught-hook';
 import { stringDecoderBinding } from './string_decoder-binding';
@@ -138,6 +138,13 @@ const configBinding = {
   hasIntl: false,
 };
 
+const diagnosticsChannelBinding = {
+  subscribers: new Uint32Array(0),
+  notifyChannelActive(_index: number): void {},
+  notifyChannelInactive(_index: number): void {},
+  linkNativeChannel(_fn: (name: string, index: number) => unknown): void {},
+};
+
 const errorsBinding = {
   triggerUncaughtException(err: unknown, _fromPromise?: boolean): void {
     if (offerUncaught(err)) return;
@@ -157,6 +164,8 @@ export function internalBinding(name: string): unknown {
       return constantsBinding;
     case 'config':
       return configBinding;
+    case 'diagnostics_channel':
+      return diagnosticsChannelBinding;
     case 'errors':
       return errorsBinding;
     case 'string_decoder':

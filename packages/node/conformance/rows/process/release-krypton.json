@@ -1,0 +1,10 @@
+{
+  "id": "process#release-krypton",
+  "surface": "process",
+  "title": "process.release reports Krypton LTS and v24.23.0 URLs",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/process-release-krypton.mjs",
+  "notes": "Reports Krypton LTS and v24.23.0 sourceUrl/headersUrl once all core Node 24 gate rows were integrated and verified green."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "crypto#diffie-hellman",
+  "surface": "crypto",
+  "title": "DiffieHellman / ECDH key exchange parity",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/crypto-diffie-hellman.mjs",
+  "notes": "Verified against live v24.23.0: getDiffieHellman(modp14), deterministic createDiffieHellman shared secrets, verifyError, ECDH prime256v1/secp384r1 uncompressed/compressed/hybrid encodings and convertKey, and stateless diffieHellman (X25519 and P-256) match."
+}

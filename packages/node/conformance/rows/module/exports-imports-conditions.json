@@ -1,0 +1,10 @@
+{
+  "id": "module#exports-imports-conditions",
+  "surface": "module",
+  "title": "package.json exports/imports conditional resolution",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/module-exports-imports-conditions.mjs",
+  "notes": "Verified nested package.json exports and #private imports conditional resolution (node/import/require/default), subpath wildcard patterns, ERR_PACKAGE_PATH_NOT_EXPORTED, and ERR_PACKAGE_IMPORT_NOT_DEFINED against Node v24.23.0."
+}

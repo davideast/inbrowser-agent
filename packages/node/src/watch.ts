@@ -1,6 +1,7 @@
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import path from 'path-browserify';
+import { invalidArgType } from './arg-errors';
 import { fileURLToPath } from './file-url';
 import { type Syscalls, VERSION, fault, record } from './protocol';
 
@@ -39,8 +40,25 @@ export function createWatch(
       (listener !== undefined && typeof listener !== 'function')
     )
       throw fault('EINVAL', 'Invalid watcher arguments');
-    if (Object.keys(options).some((key) => !['persistent', 'recursive', 'encoding'].includes(key)))
+    if (
+      Object.keys(options).some(
+        (key) => !['persistent', 'recursive', 'encoding', 'signal'].includes(key),
+      )
+    )
       throw fault('ENOSYS', 'Unsupported watcher option');
+    const rawSignal = options.signal;
+    let signal: AbortSignal | undefined;
+    if (rawSignal !== undefined) {
+      if (
+        !record(rawSignal) ||
+        typeof rawSignal.aborted !== 'boolean' ||
+        typeof rawSignal.addEventListener !== 'function' ||
+        typeof rawSignal.removeEventListener !== 'function'
+      ) {
+        throw invalidArgType('options.signal', 'an instance of AbortSignal', rawSignal);
+      }
+      signal = rawSignal as unknown as AbortSignal;
+    }
     if (
       (options.persistent !== undefined && typeof options.persistent !== 'boolean') ||
       (options.recursive !== undefined && typeof options.recursive !== 'boolean')
@@ -52,10 +70,15 @@ export function createWatch(
     const id = ++nextId;
     let closed = false;
     let referenced = options.persistent !== false;
+    let onAbort: (() => void) | undefined;
     const watcher = Object.assign(new EventEmitter(), {
       close() {
         if (closed) return;
         closed = true;
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
         deliveries.delete(id);
         try {
           sys.call('unwatch', [id]);
@@ -105,6 +128,14 @@ export function createWatch(
     };
     deliveries.set(id, capture ? capture(deliver) : deliver);
     if (referenced) retain();
+    if (signal) {
+      if (signal.aborted) {
+        queueMicrotask(() => watcher.close());
+      } else {
+        onAbort = () => watcher.close();
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
     return watcher;
   };
 }

@@ -129,6 +129,8 @@ class SocketClientRequest extends BaseClientRequest {
   #socket?: Duplex;
   #body: Buffer[] = [];
   #size = 0;
+  #ending = false;
+  #chunkedWrite = false;
   #ready = false;
   #sent = false;
   #responseBytes: Buffer[] = [];
@@ -181,9 +183,20 @@ class SocketClientRequest extends BaseClientRequest {
       this.destroy(error);
       return done(error);
     }
+    if (!this.#ending) this.#chunkedWrite = true;
     this.#size += chunk.length;
     this.#body.push(Buffer.from(chunk));
     done();
+  }
+
+  override write(...args: unknown[]): boolean {
+    if (!this.#ending) this.#chunkedWrite = true;
+    return Reflect.apply(super.write, this, args) as boolean;
+  }
+
+  override end(...args: unknown[]): this {
+    this.#ending = true;
+    return Reflect.apply(super.end, this, args) as this;
   }
 
   override _final(done: (error?: Error | null) => void) {
@@ -222,7 +235,13 @@ class SocketClientRequest extends BaseClientRequest {
       try {
         if (this.#chunked) {
           const result = this.#chunked.decoder.write(chunk);
-          if (result) this.#complete(this.#chunked.response, result.body, result.trailers);
+          if (result)
+            this.#complete(
+              this.#chunked.response,
+              result.body,
+              result.trailers,
+              result.rawTrailers,
+            );
         } else {
           this.#responseBytes.push(Buffer.from(chunk));
           this.#receive(false);
@@ -255,21 +274,28 @@ class SocketClientRequest extends BaseClientRequest {
     if (!this.#ready || !this.#socket || this.#sent || this.destroyed) return;
     const { host, port, method, path } = this.options;
     const currentHeaders = this.getHeaders();
-    if (Object.hasOwn(currentHeaders, 'transfer-encoding'))
-      throw fault('ENOSYS', 'Chunked request encoding is not implemented');
+    const rawTe = Object.hasOwn(currentHeaders, 'transfer-encoding')
+      ? String(currentHeaders['transfer-encoding']).trim().toLowerCase()
+      : undefined;
+    if (rawTe !== undefined && rawTe !== 'chunked')
+      throw fault('ENOSYS', 'Unsupported request transfer encoding');
     const declared =
       currentHeaders['content-length'] !== undefined
         ? String(currentHeaders['content-length'])
         : undefined;
+    if (rawTe === 'chunked' && declared !== undefined)
+      throw fault('EINVAL', 'Conflicting request content length and transfer encoding');
     if (declared !== undefined && Number(declared) !== this.#size)
       throw fault('EINVAL', 'Request content length does not match body');
+    const useChunked = declared === undefined && (rawTe === 'chunked' || this.#chunkedWrite);
     const hostVal =
       currentHeaders.host !== undefined
         ? String(currentHeaders.host)
         : `${host}${port === 80 ? '' : ':' + port}`;
     setOutgoingHeaderUnchecked(this, 'host', hostVal);
     setOutgoingHeaderUnchecked(this, 'connection', 'close');
-    if (this.#size || declared !== undefined)
+    if (useChunked) setOutgoingHeaderUnchecked(this, 'transfer-encoding', 'chunked');
+    else if (this.#size || declared !== undefined)
       setOutgoingHeaderUnchecked(this, 'content-length', String(this.#size));
     const wireHeaders = this.getHeaders();
     const head =
@@ -285,7 +311,17 @@ class SocketClientRequest extends BaseClientRequest {
       throw fault('E2BIG', 'HTTP headers exceed 64 KiB');
     this.#sent = true;
     markOutgoingHeadersSent(this, true);
-    this.#socket.write(Buffer.concat([Buffer.from(head), ...this.#body]));
+    const bodyFrames = useChunked
+      ? [
+          ...this.#body.flatMap((part) =>
+            part.length > 0
+              ? [Buffer.from(`${part.length.toString(16)}\r\n`), part, Buffer.from('\r\n')]
+              : [],
+          ),
+          Buffer.from('0\r\n\r\n'),
+        ]
+      : this.#body;
+    this.#socket.write(Buffer.concat([Buffer.from(head), ...bodyFrames]));
     this.#body = [];
   }
 
@@ -335,7 +371,7 @@ class SocketClientRequest extends BaseClientRequest {
       this.#chunked = { decoder, response };
       this.#responseBytes = [];
       const result = decoder.write(body);
-      if (result) this.#complete(response, result.body, result.trailers);
+      if (result) this.#complete(response, result.body, result.trailers, result.rawTrailers);
       else if (eof) throw fault('EPROTO', 'Incomplete chunked HTTP response');
       return;
     }
@@ -358,12 +394,17 @@ class SocketClientRequest extends BaseClientRequest {
     this.#complete(new Response(Number(status[1]), status[2], headers, rawHeaders), body);
   }
 
-  #complete(response: Response, body: Buffer, trailers: Record<string, string> = {}) {
+  #complete(
+    response: Response,
+    body: Buffer,
+    trailers: Record<string, string> = {},
+    rawTrailers: string[] = Object.entries(trailers).flat(),
+  ) {
     this.#ended = true;
     this.#responseBytes = [];
     this.#chunked = undefined;
     response.trailers = trailers;
-    response.rawTrailers = Object.entries(trailers).flat();
+    response.rawTrailers = rawTrailers;
     response.socket = this.#socket ?? null;
     this.#response = response;
     response.once('end', () => this.destroy());

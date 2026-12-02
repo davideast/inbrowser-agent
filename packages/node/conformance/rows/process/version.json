@@ -1,0 +1,10 @@
+{
+  "id": "process#version",
+  "surface": "process",
+  "title": "process.version and process.versions.node report v24.23.0",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/process-version.mjs",
+  "notes": "Updated to v24.23.0 once all core Node 24 gate rows (vendor#node-v24-23-0-lib, module#builtin-modules-prefixed, fs#no-top-level-f-ok, fs#dir-symbol-dispose, url#urlpattern-global-and-export, sqlite#v24-methods) were integrated and verified green."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "util#inspect-and-format",
+  "surface": "util",
+  "title": "util.inspect and util.formatWithOptions parity",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/util-inspect-and-format.mjs",
+  "notes": "Verified util.inspect (depth, sorted, circular, Map/Set, custom symbol, numericSeparator, getters, maxArrayLength, showHidden), util.format, util.formatWithOptions, stripVTControlCharacters, and util.diff against Node v24.23.0."
+}

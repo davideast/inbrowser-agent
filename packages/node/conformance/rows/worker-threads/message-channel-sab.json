@@ -1,0 +1,10 @@
+{
+  "id": "worker-threads#message-channel-sab",
+  "surface": "worker-threads",
+  "title": "worker_threads Worker, MessageChannel, workerData, SAB transfer",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/worker-threads-message-channel-sab.mjs",
+  "notes": "Verified against Node v24.23.0: main-thread constants, paired worker_threads.MessageChannel with instanceof MessagePort, ArrayBuffer detachment, async close event, receiveMessageOnPort, hasRef/ref/unref lifecycle, addEventListener+start, DataCloneError transfer guards, nested MessagePort transfer and pre-transfer queued messages, Worker with workerData/SharedArrayBuffer/transferList (MessagePort + ArrayBuffer), online/exit events, and eval: true workers (CJS, ESM, empty source, non-zero exit code)."
+}

@@ -50,7 +50,7 @@ declare module 'internal/nodelib/util/inspect' {
 }
 
 declare module 'internal/nodelib/util/comparisons' {
-  export function isDeepStrictEqual(val1: unknown, val2: unknown): boolean;
+  export function isDeepStrictEqual(val1: unknown, val2: unknown, skipPrototype?: boolean): boolean;
   export function isPartialStrictEqual(val1: unknown, val2: unknown): boolean;
 }
 

@@ -1,0 +1,10 @@
+{
+  "id": "fs#cp-glob-basic",
+  "surface": "fs",
+  "title": "fs.cpSync recursive copy and fs.globSync pattern matching",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-cp-glob-basic.mjs",
+  "notes": "Core cp/glob differential baseline."
+}

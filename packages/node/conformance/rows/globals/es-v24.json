@@ -1,0 +1,10 @@
+{
+  "id": "globals#es-v24",
+  "surface": "globals",
+  "title": "Error.isError, RegExp.escape, Float16Array, Symbol.dispose/asyncDispose",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/globals-es-v24.mjs",
+  "notes": "V8 13.6 global surface parity."
+}

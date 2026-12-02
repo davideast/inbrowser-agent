@@ -1,0 +1,10 @@
+{
+  "id": "sqlite#udf-and-aggregate",
+  "surface": "sqlite",
+  "title": "Custom SQLite scalar function() and aggregate() UDFs",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/sqlite-udf-and-aggregate.mjs",
+  "notes": "Verified against live v24.23.0: scalar function() (deterministic, varargs, useBigIntArguments, blob/null handling, JS error propagation, arity errors) and aggregate() (primitive/factory start, step, result transform, GROUP BY, empty tables, varargs, error propagation)."
+}

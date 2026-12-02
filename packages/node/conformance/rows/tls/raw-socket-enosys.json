@@ -1,0 +1,10 @@
+{
+  "id": "tls#raw-socket-enosys",
+  "surface": "tls",
+  "title": "node:tls raw socket connections reject explicitly with ENOSYS",
+  "lane": "fs-process-http",
+  "status": "enosys-intentional",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Browser sandbox has no raw TCP/TLS socket access; documented in docs/guide/limits.md."
+}

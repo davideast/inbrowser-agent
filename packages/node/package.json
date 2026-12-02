@@ -27,7 +27,10 @@
     "prepublishOnly": "bun run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "conformance:census": "node conformance/scripts/capture-census.mjs",
+    "conformance:diff": "node conformance/scripts/run-diff.mjs",
+    "bench:install": "node benchmarks/bench-install.mjs"
   },
   "devDependencies": {
     "@oneidentity/zstd-js": "1.0.3",

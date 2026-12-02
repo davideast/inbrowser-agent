@@ -1,0 +1,10 @@
+{
+  "id": "module#require-esm",
+  "surface": "module",
+  "title": "Synchronous require() of ES module graphs",
+  "lane": "core-loader",
+  "status": "enosys-intentional",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Deliberately out of scope for Phase 1: browser Worker import() is asynchronous; fail explicitly with ERR_REQUIRE_ESM/ENOSYS."
+}

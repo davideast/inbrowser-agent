@@ -1,0 +1,10 @@
+{
+  "id": "assert#strict-deep-equal",
+  "surface": "assert",
+  "title": "node:assert/strict deepEqual error code and Myers diff",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/assert-strict-deep-equal.mjs",
+  "notes": "Core assertion parity."
+}

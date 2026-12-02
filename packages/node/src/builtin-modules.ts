@@ -1,6 +1,6 @@
-// Node 22.18 module-name inventory for dependency classification. This is not
+// Node 24.23 module-name inventory for dependency classification. This is not
 // a capability list: loading an unimplemented builtin still fails explicitly.
-export const builtinModules = [
+const unprefixedBuiltinModules = [
   '_http_agent',
   '_http_client',
   '_http_common',
@@ -69,11 +69,19 @@ export const builtinModules = [
   'wasi',
   'worker_threads',
   'zlib',
-];
+] as const;
 
-// Node excludes these names from builtinModules because their prefix is required.
-const prefixedOnly = new Set(['test', 'test/reporters', 'sea', 'sqlite']);
-const names = new Set(builtinModules);
+// Scheme-only builtins included in module.builtinModules with their required
+// `node:` prefix (exact Node v24.23.0 ordering).
+const prefixedOnlyList = ['sea', 'sqlite', 'test', 'test/reporters'] as const;
+
+export const builtinModules: readonly string[] = Object.freeze([
+  ...unprefixedBuiltinModules,
+  ...prefixedOnlyList.map((name) => `node:${name}`),
+]);
+
+const prefixedOnly = new Set<string>(prefixedOnlyList);
+const names = new Set<string>(unprefixedBuiltinModules);
 export function isBuiltin(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   if (!value.startsWith('node:')) return names.has(value);

@@ -1,0 +1,10 @@
+{
+  "id": "child-process#spawn-stdio-pipes",
+  "surface": "child-process",
+  "title": "child_process.spawn pipe/inherit/ignore binary stdio and exit codes",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/child-process-spawn-stdio-pipes.mjs",
+  "notes": "Verified piped binary stdio (1024-byte 0x00..0xff inversion), stderr/argv/env propagation, spawn/exit/close ordering, non-zero exit codes, stdio ignore/mixed/inherit, cwd, and ENOENT on missing executable. Note: child.pid is verified inside the 'spawn' listener because browser Worker startup assigns PIDs asynchronously over postMessage (undefined immediately after spawn() returns)."
+}

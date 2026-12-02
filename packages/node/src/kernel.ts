@@ -1422,14 +1422,39 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
       try {
         args[0] = resolveEntryPath(targetPath, false).filename;
       } catch (error) {
-        // A regular file used as a directory is ENOTDIR; any other failure (a missing
-        // directory) is reported by memfs for the original path.
-        if (record(error) && error.code === 'ENOTDIR')
+        // A regular file used as a directory is ENOTDIR and a symlink cycle is ELOOP;
+        // any other failure (a missing directory) is reported by memfs for the original path.
+        if (record(error) && (error.code === 'ENOTDIR' || error.code === 'ELOOP'))
           throw Object.assign(error, {
             syscall: op.slice(0, -4).toLowerCase(),
             path: originalPath,
           });
       }
+    }
+  }
+  // memfs realpathSync enters an infinite loop on symlink cycles; resolve through
+  // the depth-bounded walker first so ELOOP/ENOENT/ENOTDIR fail cleanly, then pass
+  // the canonical symlink-free path to memfs to preserve encoding options.
+  if (op === 'realpathSync' && typeof args[0] === 'string' && args[0].length > 0) {
+    const originalPath = args[0];
+    const targetPath = originalPath.startsWith('/') ? originalPath : '/' + originalPath;
+    try {
+      const resolved = resolveEntryPath(targetPath, true);
+      if (!resolved.stat) {
+        throw Object.assign(fault('ENOENT', 'Path does not exist'), {
+          syscall: 'lstat',
+          path: originalPath,
+        });
+      }
+      args[0] = resolved.filename;
+    } catch (error) {
+      if (record(error) && typeof error.code === 'string' && !error.code.startsWith('ERR_')) {
+        throw Object.assign(error, {
+          syscall: 'lstat',
+          path: originalPath,
+        });
+      }
+      throw error;
     }
   }
   if (

@@ -1,0 +1,10 @@
+{
+  "id": "fs#watch-events",
+  "surface": "fs",
+  "title": "fs.watch event delivery, ref/unref, and cleanup on exit",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-watch-events.mjs",
+  "notes": "Verified fs.watch event delivery, ref/unref chaining, close() suppression, deferred and pre-aborted AbortSignal closing, ENOENT on missing path, fs.promises.watch async iteration with AbortError, and clean exit with an unref'd watcher."
+}

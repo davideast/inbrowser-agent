@@ -1443,6 +1443,11 @@ export function createZlib(
       super(opts, INFLATERAW);
     }
   }
+  class Unzip extends Zlib {
+    constructor(opts?: unknown) {
+      super(opts, UNZIP);
+    }
+  }
 
   function zlibBuffer(engine: ZlibBase, buffer: unknown, callback: unknown) {
     if (typeof callback !== 'function')
@@ -1534,6 +1539,7 @@ export function createZlib(
     Gunzip,
     DeflateRaw,
     InflateRaw,
+    Unzip,
     BrotliCompress,
     BrotliDecompress,
     ZstdCompress,
@@ -1549,6 +1555,8 @@ export function createZlib(
     gunzipSync: sync(Gunzip),
     inflateRaw: async(InflateRaw),
     inflateRawSync: sync(InflateRaw),
+    unzip: async(Unzip),
+    unzipSync: sync(Unzip),
     brotliCompress: async(BrotliCompress),
     brotliCompressSync: sync(BrotliCompress),
     brotliDecompress: async(BrotliDecompress),
@@ -1563,6 +1571,7 @@ export function createZlib(
     createInflateRaw: factory(InflateRaw),
     createGzip: factory(Gzip),
     createGunzip: factory(Gunzip),
+    createUnzip: factory(Unzip),
     createBrotliCompress: factory(BrotliCompress),
     createBrotliDecompress: factory(BrotliDecompress),
     createZstdCompress: factory(ZstdCompress),

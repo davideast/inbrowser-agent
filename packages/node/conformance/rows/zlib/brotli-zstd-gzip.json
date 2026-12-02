@@ -1,0 +1,10 @@
+{
+  "id": "zlib#brotli-zstd-gzip",
+  "surface": "zlib",
+  "title": "gzip, brotli, zstd sync roundtrips and zlib.crc32",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/zlib-brotli-zstd-gzip.mjs",
+  "notes": "Verifies all three codecs + crc32."
+}

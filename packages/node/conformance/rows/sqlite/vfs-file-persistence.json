@@ -1,0 +1,10 @@
+{
+  "id": "sqlite#vfs-file-persistence",
+  "surface": "sqlite",
+  "title": "VFS-backed SQLite files persist across separate guest processes",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/sqlite-vfs-file-persistence.mjs",
+  "notes": "Verified against live v24.23.0: cross-process spawn writer/reader persistence on VFS file, transaction commit/rollback, updates, readOnly write rejection, location(), and subsequent parent append visible to fresh child reader."
+}

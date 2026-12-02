@@ -1,0 +1,10 @@
+{
+  "id": "module#json-import-attributes",
+  "surface": "module",
+  "title": "ESM import attributes for JSON modules (with { type: 'json' })",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/module-json-import-attributes.mjs",
+  "notes": "Supports static and dynamic ESM JSON imports with `with { type: \"json\" }`, exact Node v24.23.0 error codes (ERR_IMPORT_ATTRIBUTE_MISSING, ERR_IMPORT_ATTRIBUTE_UNSUPPORTED, ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE), cache validation, and forwarding importAttributes to registerHooks."
+}

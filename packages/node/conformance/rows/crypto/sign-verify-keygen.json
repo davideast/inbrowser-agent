@@ -1,0 +1,10 @@
+{
+  "id": "crypto#sign-verify-keygen",
+  "surface": "crypto",
+  "title": "RSA, EC, and Ed25519 keygen, sign, and verify parity",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/crypto-sign-verify-keygen.mjs",
+  "notes": "Verified against live v24.23.0: RSA PKCS1/PSS, EC prime256v1/secp384r1 (DER and ieee-p1363), and Ed25519 (incl. RFC 8032 vector 1 and ERR_OSSL_INVALID_DIGEST) keygen, PEM/DER/JWK roundtrips, null default digest, sync/async one-shot sign/verify, and streaming createSign/createVerify match."
+}

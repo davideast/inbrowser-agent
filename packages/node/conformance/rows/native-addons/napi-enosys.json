@@ -1,0 +1,10 @@
+{
+  "id": "native-addons#napi-enosys",
+  "surface": "native-addons",
+  "title": "Native C++ .node / N-API addons reject explicitly with ENOSYS",
+  "lane": "core-loader",
+  "status": "enosys-intentional",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Pure browser Worker runtime cannot load native shared libraries; documented in docs/guide/limits.md."
+}

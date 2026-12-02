@@ -1,0 +1,10 @@
+{
+  "id": "fs#lstat-readlink-symlinks",
+  "surface": "fs",
+  "title": "lstat, readlink, realpath through intermediate and dangling symlinks",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-lstat-readlink-symlinks.mjs",
+  "notes": "Verified lstat/stat, readlink (utf8 and buffer), realpath/realpath.native across chained and intermediate directory symlinks, dangling symlinks, symlink writes, and ELOOP on symlink cycles (fixed memfs infinite loop in kernel realpathSync)."
+}

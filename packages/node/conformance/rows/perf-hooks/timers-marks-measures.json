@@ -1,0 +1,10 @@
+{
+  "id": "perf-hooks#timers-marks-measures",
+  "surface": "perf-hooks",
+  "title": "perf_hooks performance marks, measures, and PerformanceObserver",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/perf-hooks-timers-marks-measures.mjs",
+  "notes": "Verified performance.mark, performance.measure, PerformanceObserver (live and buffered), getEntriesByName/Type, clearMarks/clearMeasures, timerify, and constants against Node v24.23.0."
+}

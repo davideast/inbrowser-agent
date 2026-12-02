@@ -1,0 +1,10 @@
+{
+  "id": "url#file-url-conversion",
+  "surface": "url",
+  "title": "pathToFileURL and fileURLToPath percent-encoding roundtrip",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/url-file-url-conversion.mjs",
+  "notes": "Core POSIX file URL handling."
+}

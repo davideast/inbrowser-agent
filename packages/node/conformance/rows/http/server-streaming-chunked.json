@@ -1,0 +1,10 @@
+{
+  "id": "http#server-streaming-chunked",
+  "surface": "http",
+  "title": "node:http server request/response streaming and chunked encoding",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs E2E/differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "child-process#fork-json-ipc",
+  "surface": "child-process",
+  "title": "child_process.fork JSON IPC messaging, callbacks, and disconnect",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/child-process-fork-json-ipc.mjs",
+  "notes": "Verified child_process.fork JSON IPC messaging, argv/env propagation, toJSON() and undefined property omission, send callbacks on parent and child, 20-message ordering, disconnect events and connected state, ERR_IPC_CHANNEL_CLOSED after disconnect, and clean exit."
+}
