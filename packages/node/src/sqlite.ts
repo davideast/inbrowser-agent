@@ -5953,15 +5953,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       throw sqliteTypeError('ERR_INVALID_ARG_TYPE', 'The "sourceDb" argument must be an object.');
     }
     const st = requireOpenDb(sourceDb);
-    if (typeof destination !== 'string') {
-      throw sqliteTypeError('ERR_INVALID_ARG_TYPE', 'The "destination" argument must be a string.');
-    }
-    if (destination.includes('\0')) {
-      throw sqliteTypeError(
-        'ERR_INVALID_ARG_VALUE',
-        "The argument 'destination' must be a string without null bytes.",
-      );
-    }
+    const destPath = validateDbPath(destination);
 
     let rate = 100;
     let sourceName = 'main';
@@ -5977,10 +5969,13 @@ export function createSqliteModule(deps: SqliteDeps) {
             'The "options.rate" argument must be an integer.',
           );
         }
-        if (rec.rate < INT32_MIN || rec.rate > INT32_MAX) {
-          throw Object.assign(new RangeError('The value of "options.rate" is out of range.'), {
-            code: 'ERR_OUT_OF_RANGE',
-          });
+        if (rec.rate <= 0 || rec.rate > INT32_MAX) {
+          throw Object.assign(
+            new RangeError('The "options.rate" argument must be a positive integer.'),
+            {
+              code: 'ERR_OUT_OF_RANGE',
+            },
+          );
         }
         rate = rec.rate;
       }
@@ -6034,8 +6029,8 @@ export function createSqliteModule(deps: SqliteDeps) {
       const pageRows = dbCtx.queryPragmaRows(`PRAGMA "${escapedSource}".page_count`);
       const totalPages = typeof pageRows[0]?.page_count === 'number' ? pageRows[0].page_count : 0;
 
-      if (destination !== ':memory:') {
-        const resolvedDest = path.resolve(deps.cwd(), destination);
+      if (destPath !== ':memory:') {
+        const resolvedDest = path.resolve(deps.cwd(), destPath);
         if (targetName === 'temp') {
           const creatFlags = fsConst(deps.fs, 'O_CREAT', 64) | fsConst(deps.fs, 'O_RDWR', 2);
           const fd = callFs(deps.fs, 'openSync', resolvedDest, creatFlags, 0o666);

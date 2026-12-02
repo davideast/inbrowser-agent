@@ -2012,6 +2012,21 @@ export function createWasiClass(deps: WasiHostDeps) {
       }
     }
 
+    finalizeBindings(instance: unknown, options: { memory?: unknown } = {}): void {
+      if (this[kStarted]) throw errAlreadyStarted();
+      validatePlainObject(instance, 'instance', 'argument');
+      validatePlainObject(instance.exports, 'instance.exports', 'property');
+      const { memory = instance.exports.memory } = options;
+      if (!(memory instanceof WebAssembly.Memory)) {
+        throw Object.assign(
+          new TypeError('"instance.exports.memory" property must be a WebAssembly.Memory object'),
+          { code: 'ERR_INVALID_ARG_TYPE' },
+        );
+      }
+      this.#memory = memory;
+      this[kStarted] = true;
+    }
+
     getImportObject(): Record<string, Record<string, (...args: unknown[]) => unknown>> {
       return { [this[kBindingName]]: this.wasiImport };
     }

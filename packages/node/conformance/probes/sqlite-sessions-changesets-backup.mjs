@@ -545,6 +545,28 @@ const roApplyErr = cap(() =>
   bkpDb.applyChangeset(cs, { onConflict: () => constants.SQLITE_CHANGESET_REPLACE }),
 );
 
+// backup() accepts URL (file:) and Buffer/Uint8Array destinations, rejects rate <= 0
+const bkpUrlPath = path.join(root, 'backup-url.db');
+const bkpUrlPages = await backup(src, new URL(`file://${bkpUrlPath}`));
+const bkpUrlDb = new DatabaseSync(bkpUrlPath, { readOnly: true });
+const bkpUrlCount = bkpUrlDb.prepare('SELECT count(*) AS n FROM items').get().n;
+bkpUrlDb.close();
+
+const bkpBufPath = path.join(root, 'backup-buf.db');
+const bkpBufPages = await backup(src, Buffer.from(bkpBufPath));
+const bkpBufDb = new DatabaseSync(bkpBufPath, { readOnly: true });
+const bkpBufCount = bkpBufDb.prepare('SELECT count(*) AS n FROM items').get().n;
+bkpBufDb.close();
+
+const backupValidation = {
+  urlOk: bkpUrlPages > 0 && bkpUrlCount === 1,
+  bufOk: bkpBufPages > 0 && bkpBufCount === 1,
+  badDestNum: cap(() => backup(src, 123)),
+  badDestHttps: cap(() => backup(src, new URL('https://example.com/a.db'))),
+  rateZero: cap(() => backup(src, ':memory:', { rate: 0 })),
+  rateNeg: cap(() => backup(src, ':memory:', { rate: -5 })),
+};
+
 bkpDb.close();
 dstPs.close();
 dst.close();
@@ -631,6 +653,7 @@ console.log(
     bkpSchemaNames,
     roSessionLen,
     roApplyErr,
+    backupValidation,
     progressValid: progressCalls.every(
       (p) => typeof p.totalPages === 'number' && typeof p.remainingPages === 'number',
     ),

@@ -15,7 +15,6 @@ import {
 } from './crypto-args';
 import { fipsDigestError, fipsEnabled } from './crypto-fips';
 import { encodeOutput } from './crypto-hmac';
-import { fault } from './protocol';
 
 type ShaHandle = ReturnType<typeof shaHash>;
 const algorithms: shaHash.Algorithm[] = ['sha1', 'sha224', 'sha256', 'sha384', 'sha512'];
@@ -307,11 +306,17 @@ export function hash(algorithm: unknown, data: unknown, outputEncoding: unknown 
       code: 'ERR_INVALID_ARG_VALUE',
     });
   if (fipsEnabled()) throw fipsDigestError('hash');
-  const name = algorithm.toLowerCase();
-  const supported = algorithms.find((alg) => alg === name);
-  if (!supported) throw fault('ENOSYS', 'Hash algorithm is outside the supported SHA family');
+  let resolved: ReturnType<typeof resolveDigest>;
+  try {
+    resolved = resolveDigest(algorithm);
+  } catch (err) {
+    if (err instanceof Error && (err as { code?: unknown }).code === 'ERR_CRYPTO_INVALID_DIGEST') {
+      throw new Error(`Digest method ${algorithm} is not supported`);
+    }
+    throw err;
+  }
   const input =
     typeof data === 'string' ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-  const digest = shaHash(supported).update(input).digest();
+  const digest = shaHash(resolved.name).update(input).digest();
   return outputEncoding === 'buffer' ? digest : digest.toString(outputEncoding);
 }
