@@ -35,6 +35,45 @@ const evaluateInVmScope = new NativeFunction(
 
 import type { createFs } from './fs';
 type Fs = ReturnType<typeof createFs>;
+
+const MAX_LOADER_CACHE_ENTRIES = 4096;
+const READ_ONLY_FS_OPS = new Set([
+  'fs.constants',
+  'fs.statSync',
+  'fs.lstatSync',
+  'fs.fstatSync',
+  'fs.existsSync',
+  'fs.accessSync',
+  'fs.realpathSync',
+  'fs.readlinkSync',
+  'fs.readdirSync',
+  'fs.readFileSync',
+  'fs.readSync',
+  'fs.readvSync',
+  'fs.closeSync',
+  'fs.opendirSync',
+]);
+
+/**
+ * Fail-closed check: returns true for any `fs.*` syscall that may mutate VFS
+ * metadata, directory entries, symlinks, permissions, or file contents.
+ */
+export function isMutatingFsSyscall(op: string, args?: readonly unknown[]): boolean {
+  if (!op.startsWith('fs.')) return false;
+  if (READ_ONLY_FS_OPS.has(op)) return false;
+  if (op === 'fs.openSync') {
+    const flags = args?.[1];
+    return !(
+      flags === undefined ||
+      flags === 0 ||
+      flags === 'r' ||
+      flags === 'rs' ||
+      flags === 'sr'
+    );
+  }
+  return true;
+}
+
 export function createLoader(
   fs: Fs,
   builtins: Record<string, unknown>,
@@ -58,6 +97,10 @@ export function createLoader(
     };
     base: string;
     cwd?: () => string;
+    /** Monotonic counter bumped on any local VFS mutation or sync child exit. */
+    getFsVersion?: () => number;
+    /** Schedules an unretained next-turn reset so async host/sibling writes become visible. */
+    scheduleCacheReset?: (reset: () => void) => void;
     publish: (modules: [string, string][]) => Promise<void>;
     retain: () => () => void;
   },
@@ -87,15 +130,122 @@ export function createLoader(
     hasUrlScheme(parent) ? parent : pathToFileURL(parent).href;
   const cjsConditions = () => ['node', 'require', ...startup.conditions];
   const esmConditions = () => ['node', 'import', ...startup.conditions];
-  const isFile = (name: string) => {
+
+  type StatKind = 'file' | 'other' | 'missing';
+  const statCache = new Map<string, StatKind>();
+  const manifestCache = new Map<string, unknown>();
+  const realpathCache = new Map<string, string>();
+  const getFsVersion = transport.getFsVersion;
+  const scheduleCacheReset = transport.scheduleCacheReset;
+  let cachedFsVersion = getFsVersion ? getFsVersion() : 0;
+  let cacheDirty = false;
+  let resetScheduled = false;
+  let walkDepth = 0;
+
+  function invalidateFsCache(): void {
+    if (!cacheDirty) return;
+    statCache.clear();
+    manifestCache.clear();
+    realpathCache.clear();
+    cacheDirty = false;
+  }
+
+  function syncFsCache(): void {
+    if (!getFsVersion) return;
+    const version = getFsVersion();
+    if (version !== cachedFsVersion) {
+      cachedFsVersion = version;
+      invalidateFsCache();
+    }
+  }
+
+  function markCachePopulated(): void {
+    cacheDirty = true;
+    if (getFsVersion && !resetScheduled && scheduleCacheReset) {
+      resetScheduled = true;
+      scheduleCacheReset(() => {
+        resetScheduled = false;
+        invalidateFsCache();
+      });
+    }
+  }
+
+  function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
+    if (map.size >= MAX_LOADER_CACHE_ENTRIES) map.clear();
+    map.set(key, value);
+    markCachePopulated();
+  }
+
+  function isCacheablePath(name: string): boolean {
+    return path.isAbsolute(name) && (getFsVersion !== undefined || walkDepth > 0);
+  }
+
+  function statKind(name: string): StatKind {
+    const cacheable = isCacheablePath(name);
+    if (cacheable) {
+      syncFsCache();
+      const hit = statCache.get(name);
+      if (hit !== undefined) return hit;
+    }
     try {
       const stat = fs.statSync(name);
-      return record(stat) && typeof stat.isFile === 'function' && stat.isFile();
+      const kind: StatKind =
+        record(stat) && typeof stat.isFile === 'function' && stat.isFile() ? 'file' : 'other';
+      if (cacheable) setBounded(statCache, name, kind);
+      return kind;
     } catch (error) {
-      if (record(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return false;
+      if (record(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+        if (cacheable) setBounded(statCache, name, 'missing');
+        return 'missing';
+      }
       throw error;
     }
+  }
+
+  const isFile = (name: string) => statKind(name) === 'file';
+
+  const pathExists = (name: string): boolean => {
+    try {
+      return statKind(name) !== 'missing';
+    } catch {
+      return Boolean(fs.existsSync(name));
+    }
   };
+
+  const readManifest = (manifest: string): unknown => {
+    const cacheable = isCacheablePath(manifest);
+    if (cacheable) {
+      syncFsCache();
+      if (manifestCache.has(manifest)) return manifestCache.get(manifest);
+    }
+    const pkg: unknown = JSON.parse(String(fs.readFileSync(manifest, 'utf8')));
+    if (cacheable) setBounded(manifestCache, manifest, pkg);
+    return pkg;
+  };
+
+  const cachedRealpath = (target: string): string => {
+    const cacheable = isCacheablePath(target);
+    if (cacheable) {
+      syncFsCache();
+      const hit = realpathCache.get(target);
+      if (hit !== undefined) return hit;
+    }
+    const real = String(fs.realpathSync(target));
+    if (cacheable) setBounded(realpathCache, target, real);
+    return real;
+  };
+
+  function inWalk<T>(fn: () => T): T {
+    if (getFsVersion) return fn();
+    walkDepth++;
+    try {
+      return fn();
+    } finally {
+      walkDepth--;
+      if (walkDepth === 0) invalidateFsCache();
+    }
+  }
+
   function file(candidate: string, mode: 'require' | 'import'): string | undefined {
     // ESM legacy package lookup is independent of CommonJS extension hooks.
     const suffixes = mode === 'require' ? Object.keys(extensions) : ['.js', '.json', '.node'];
@@ -104,7 +254,7 @@ export function createLoader(
   function directory(candidate: string, mode: 'require' | 'import'): string | undefined {
     const manifest = path.join(candidate, 'package.json');
     if (isFile(manifest)) {
-      const pkg: unknown = JSON.parse(String(fs.readFileSync(manifest, 'utf8')));
+      const pkg = readManifest(manifest);
       if (record(pkg) && typeof pkg.main === 'string') {
         const main = path.resolve(candidate, pkg.main);
         const found = file(main, mode) ?? file(path.join(main, 'index'), mode);
@@ -114,8 +264,9 @@ export function createLoader(
     return file(path.join(candidate, 'index'), mode);
   }
   function esmFile(candidate: string): string | undefined {
-    if (isFile(candidate)) return candidate;
-    if (fs.existsSync(candidate))
+    const kind = statKind(candidate);
+    if (kind === 'file') return candidate;
+    if (kind === 'other')
       throw fault('ERR_UNSUPPORTED_DIR_IMPORT', `Directory import is not supported: ${candidate}`);
     return undefined;
   }
@@ -125,12 +276,14 @@ export function createLoader(
     mode: 'require' | 'import' = 'require',
     mustExist = true,
   ): string {
-    const resolved = resolvePath(id, parent, mode, mustExist);
-    // CommonJS identity and relative imports follow the real file, including
-    // package bin symlinks. ESM canonicalizes its file URL separately.
-    return mode === 'require' && !resolved.startsWith('node:')
-      ? String(fs.realpathSync(resolved))
-      : resolved;
+    return inWalk(() => {
+      const resolved = resolvePath(id, parent, mode, mustExist);
+      // CommonJS identity and relative imports follow the real file, including
+      // package bin symlinks. ESM canonicalizes its file URL separately.
+      return mode === 'require' && !resolved.startsWith('node:')
+        ? cachedRealpath(resolved)
+        : resolved;
+    });
   }
   function resolvePath(
     id: string,
@@ -146,7 +299,7 @@ export function createLoader(
       while (path.basename(dir) !== 'node_modules') {
         const manifest = path.join(dir, 'package.json');
         if (isFile(manifest)) {
-          const pkg: unknown = JSON.parse(String(fs.readFileSync(manifest, 'utf8')));
+          const pkg = readManifest(manifest);
           let target: string | undefined;
           try {
             if (record(pkg))
@@ -200,14 +353,20 @@ export function createLoader(
       if (found) return found;
     } else {
       let dir = path.dirname(parent);
+      const packageName = id.startsWith('@')
+        ? id.split('/').slice(0, 2).join('/')
+        : id.split('/')[0];
       for (;;) {
-        const packageName = id.startsWith('@')
-          ? id.split('/').slice(0, 2).join('/')
-          : id.split('/')[0];
-        const packageRoot = path.join(dir, 'node_modules', packageName);
+        const nodeModulesDir = path.join(dir, 'node_modules');
+        if (statKind(nodeModulesDir) !== 'other') {
+          if (dir === '/') break;
+          dir = path.dirname(dir);
+          continue;
+        }
+        const packageRoot = path.join(nodeModulesDir, packageName);
         const manifest = path.join(packageRoot, 'package.json');
         if (isFile(manifest)) {
-          const pkg: unknown = JSON.parse(String(fs.readFileSync(manifest, 'utf8')));
+          const pkg = readManifest(manifest);
           if (record(pkg) && Object.hasOwn(pkg, 'exports')) {
             let targets: string[] | undefined;
             try {
@@ -234,7 +393,7 @@ export function createLoader(
           }
         }
         const candidate = path.join(dir, 'node_modules', id);
-        if (mode === 'import' && id !== packageName && !mustExist && fs.existsSync(packageRoot))
+        if (mode === 'import' && id !== packageName && !mustExist && pathExists(packageRoot))
           return candidate;
         const found =
           mode === 'import' && id !== packageName
@@ -251,16 +410,18 @@ export function createLoader(
     );
   }
   function packageTypeIsModule(filename: string): boolean {
-    let dir = path.dirname(filename);
-    for (;;) {
-      const manifest = path.join(dir, 'package.json');
-      if (isFile(manifest)) {
-        const pkg: unknown = JSON.parse(String(fs.readFileSync(manifest, 'utf8')));
-        return record(pkg) && pkg.type === 'module';
+    return inWalk(() => {
+      let dir = path.dirname(filename);
+      for (;;) {
+        const manifest = path.join(dir, 'package.json');
+        if (isFile(manifest)) {
+          const pkg = readManifest(manifest);
+          return record(pkg) && pkg.type === 'module';
+        }
+        if (dir === '/' || path.basename(dir) === 'node_modules') return false;
+        dir = path.dirname(dir);
       }
-      if (dir === '/' || path.basename(dir) === 'node_modules') return false;
-      dir = path.dirname(dir);
-    }
+    });
   }
   function isEsm(filename: string): boolean {
     if (filename.endsWith('.mjs') || filename.endsWith('.mts')) return true;
@@ -285,29 +446,31 @@ export function createLoader(
     return isEsm(filename) ? 'module' : 'commonjs';
   }
   function defaultResolveImport(id: string, parent: string, mustExist = true): string {
-    if (id.startsWith('node:') || (Object.hasOwn(builtins, id) && isBuiltin(id)))
-      return resolve(id, '/entry.cjs');
-    const parentURL = toParentURL(parent);
-    const direct = id.startsWith('.') || id.startsWith('/') || hasUrlScheme(id);
-    let url: URL;
-    if (direct) url = new URL(id, parentURL);
-    else {
-      const resolved = resolve(id, fileURLToPath(parentURL), 'import', mustExist);
-      if (resolved.startsWith('node:')) return resolved;
-      url = pathToFileURL(resolved);
-    }
-    if (url.protocol !== 'file:')
-      throw fault('ENOSYS', `Unsupported ESM URL scheme: ${url.protocol}`);
-    if (/%2f|%5c/i.test(url.pathname))
-      throw fault(
-        'ERR_INVALID_MODULE_SPECIFIER',
-        'Module URL must not contain encoded path separators',
-      );
-    const filename = fileURLToPath(url);
-    if (mustExist && !esmFile(filename))
-      throw fault('ERR_MODULE_NOT_FOUND', `Cannot find module '${id}'`);
-    if (isFile(filename)) url.pathname = pathToFileURL(String(fs.realpathSync(filename))).pathname;
-    return url.href;
+    return inWalk(() => {
+      if (id.startsWith('node:') || (Object.hasOwn(builtins, id) && isBuiltin(id)))
+        return resolve(id, '/entry.cjs');
+      const parentURL = toParentURL(parent);
+      const direct = id.startsWith('.') || id.startsWith('/') || hasUrlScheme(id);
+      let url: URL;
+      if (direct) url = new URL(id, parentURL);
+      else {
+        const resolved = resolve(id, fileURLToPath(parentURL), 'import', mustExist);
+        if (resolved.startsWith('node:')) return resolved;
+        url = pathToFileURL(resolved);
+      }
+      if (url.protocol !== 'file:')
+        throw fault('ENOSYS', `Unsupported ESM URL scheme: ${url.protocol}`);
+      if (/%2f|%5c/i.test(url.pathname))
+        throw fault(
+          'ERR_INVALID_MODULE_SPECIFIER',
+          'Module URL must not contain encoded path separators',
+        );
+      const filename = fileURLToPath(url);
+      if (mustExist && !esmFile(filename))
+        throw fault('ERR_MODULE_NOT_FOUND', `Cannot find module '${id}'`);
+      if (isFile(filename)) url.pathname = pathToFileURL(cachedRealpath(filename)).pathname;
+      return url.href;
+    });
   }
   function resolveImportEntry(
     id: string,
@@ -371,7 +534,7 @@ export function createLoader(
     }
     if (result.url.startsWith('file:')) {
       const filePath = fileURLToPath(result.url);
-      const real = isFile(filePath) ? String(fs.realpathSync(filePath)) : filePath;
+      const real = isFile(filePath) ? cachedRealpath(filePath) : filePath;
       return { filename: real, url: pathToFileURL(real).href, format: result.format };
     }
     return { filename: result.url, url: result.url, format: result.format };
@@ -1289,5 +1452,5 @@ export function createLoader(
     entryURL = resolveImport(pathToFileURL(entry).href, '/entry.mjs');
     await importModule('/entry.mjs', entryURL);
   }
-  return { load, import: importModule, run };
+  return { load, import: importModule, run, invalidateFsCache };
 }
