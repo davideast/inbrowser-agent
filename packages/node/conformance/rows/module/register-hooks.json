@@ -3,8 +3,8 @@
   "surface": "module",
   "title": "module.registerHooks synchronous customization hook API",
   "lane": "core-loader",
-  "status": "diverged",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
   "probe": "probes/module-register-hooks.mjs",
-  "notes": "Added in Node 24 line; verify full support or classify honest subset."
+  "notes": "Implements per-process synchronous module.registerHooks({ resolve, load }) with frozen ModuleHooks handle, idempotent deregister(), LIFO chaining, shortCircuit validation, binary source decoding, and CJS/ESM integration."
 }
