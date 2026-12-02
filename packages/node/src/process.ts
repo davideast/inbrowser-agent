@@ -363,6 +363,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         typeof boot.thread.processId !== 'number' ||
         !Number.isSafeInteger(boot.thread.processId) ||
         boot.thread.processId < 1 ||
+        (boot.thread.name !== undefined && typeof boot.thread.name !== 'string') ||
         (boot.thread.evalSource !== undefined && typeof boot.thread.evalSource !== 'string') ||
         (boot.thread.threadPorts !== undefined &&
           (!Array.isArray(boot.thread.threadPorts) ||
@@ -1477,6 +1478,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
             port: boot.thread.port,
             data: boot.thread.data,
             id: boot.pid,
+            ...(typeof boot.thread.name === 'string' ? { name: boot.thread.name } : {}),
             ...(Array.isArray(boot.thread.threadPorts)
               ? {
                   threadPorts: boot.thread.threadPorts.filter(

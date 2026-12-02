@@ -5,9 +5,11 @@ import {
   MessagePort,
   Worker,
   isMainThread,
+  locks,
   parentPort,
   receiveMessageOnPort,
   threadId,
+  threadName,
   workerData,
 } from 'node:worker_threads';
 
@@ -234,6 +236,121 @@ const esmExit = await new Promise((resolve, reject) => {
 });
 earlyCh.port1.close();
 
+// 6. Node 24 threadName, Worker options.name, Worker.prototype.threadName, locks,
+// Float16Array in workerData/postMessage, and sync receiveMessageOnPort with transferList.
+const namedW = new Worker(
+  "import { parentPort, threadName, workerData } from 'node:worker_threads'; parentPort.postMessage({ threadName, isF16: workerData.f16 instanceof Float16Array, f16Vals: [...workerData.f16], f16SabVals: [...workerData.f16Sab] });",
+  {
+    eval: true,
+    name: 'worker-alpha',
+    workerData: {
+      f16: new Float16Array([0, 1.5, -2.5, 4.0]).subarray(1, 3),
+      f16Sab: new Float16Array(new SharedArrayBuffer(4)).fill(3.5),
+    },
+  },
+);
+const namedBeforeExit = namedW.threadName;
+const namedMsg = await new Promise((resolve, reject) => {
+  namedW.on('error', reject);
+  namedW.once('message', resolve);
+});
+await new Promise((resolve) => namedW.once('exit', resolve));
+const namedAfterExit = namedW.threadName;
+
+const defNameW = new Worker(
+  "import { parentPort, threadName } from 'node:worker_threads'; parentPort.postMessage(threadName);",
+  { eval: true, name: '' },
+);
+const defWorkerName = await new Promise((resolve, reject) => {
+  defNameW.on('error', reject);
+  defNameW.once('message', resolve);
+});
+await new Promise((resolve) => defNameW.once('exit', resolve));
+
+const nullNameW = new Worker(
+  "import { parentPort, threadName } from 'node:worker_threads'; parentPort.postMessage(threadName);",
+  { eval: true, name: null },
+);
+const nullWorkerName = await new Promise((resolve, reject) => {
+  nullNameW.on('error', reject);
+  nullNameW.once('message', resolve);
+});
+await new Promise((resolve) => nullNameW.once('exit', resolve));
+
+let badNameCode = null;
+try {
+  new Worker('', { eval: true, name: 123 });
+} catch (err) {
+  badNameCode = err && typeof err === 'object' ? err.code || err.name : String(err);
+}
+
+let badBoolNameCode = null;
+try {
+  new Worker('', { eval: true, name: true });
+} catch (err) {
+  badBoolNameCode = err && typeof err === 'object' ? err.code || err.name : String(err);
+}
+
+async function readWorkerName(name) {
+  const w = new Worker(
+    "import { parentPort, threadName } from 'node:worker_threads'; parentPort.postMessage(threadName);",
+    { eval: true, name },
+  );
+  const prop = w.threadName;
+  const inside = await new Promise((resolve, reject) => {
+    w.on('error', reject);
+    w.once('message', resolve);
+  });
+  await new Promise((resolve) => w.once('exit', resolve));
+  return { prop, inside };
+}
+
+const trimmedWorkerName = await readWorkerName('  padded-worker  ');
+const blankWorkerName = await readWorkerName('   ');
+const falseWorkerName = await readWorkerName(false);
+const zeroWorkerName = await readWorkerName(0);
+
+const lockWorker = new Worker(
+  "import { locks, parentPort } from 'node:worker_threads'; parentPort.unref(); const res = await locks.request('wt-probe-lock', async (lock) => { const snap = await locks.query(); return { name: lock?.name ?? null, held: Boolean(snap.held?.some((e) => e.name === 'wt-probe-lock')) }; }); parentPort.postMessage(res);",
+  { eval: true },
+);
+const lockWorkerMsg = await new Promise((resolve, reject) => {
+  lockWorker.on('error', reject);
+  lockWorker.once('message', resolve);
+});
+const lockWorkerExit = await new Promise((resolve) => lockWorker.once('exit', resolve));
+
+const syncXferCh = new MessageChannel();
+const syncInnerCh = new MessageChannel();
+const syncAb = new Uint8Array([11, 22, 33, 44]).buffer;
+const syncView = new Uint8Array(syncAb, 1, 2);
+syncInnerCh.port1.postMessage('before-move');
+syncXferCh.port1.postMessage({ ab: syncAb, view: syncView, p: syncInnerCh.port2 }, [
+  syncAb,
+  syncInnerCh.port2,
+]);
+const syncAbDetached = syncAb.byteLength === 0;
+syncInnerCh.port1.postMessage('between-move-and-recv');
+const syncXferRec = receiveMessageOnPort(syncXferCh.port2);
+syncInnerCh.port1.postMessage('after-recv');
+const syncMovedMsgs = [
+  receiveMessageOnPort(syncXferRec.message.p),
+  receiveMessageOnPort(syncXferRec.message.p),
+  receiveMessageOnPort(syncXferRec.message.p),
+  receiveMessageOnPort(syncXferRec.message.p) ?? null,
+];
+const syncXferSummary = {
+  syncAbDetached,
+  abBytes: [...new Uint8Array(syncXferRec.message.ab)],
+  viewBytes: [...syncXferRec.message.view],
+  sameBuf: syncXferRec.message.view.buffer === syncXferRec.message.ab,
+  syncMovedMsgs,
+};
+syncXferCh.port1.close();
+syncXferCh.port2.close();
+syncInnerCh.port1.close();
+syncXferRec.message.p.close();
+
 console.log(
   JSON.stringify({
     mainInfo,
@@ -259,5 +376,24 @@ console.log(
     esmAbDetached,
     esmMsg,
     esmExit,
+    mainThreadName: threadName,
+    workerThreadNameGetter: Boolean(
+      Object.getOwnPropertyDescriptor(Worker.prototype, 'threadName')?.get,
+    ),
+    namedBeforeExit,
+    namedMsg,
+    namedAfterExit,
+    defWorkerName,
+    nullWorkerName,
+    badNameCode,
+    badBoolNameCode,
+    trimmedWorkerName,
+    blankWorkerName,
+    falseWorkerName,
+    zeroWorkerName,
+    lockWorkerMsg,
+    lockWorkerExit,
+    locksMatchesNavigator: locks === globalThis.navigator?.locks,
+    syncXferSummary,
   }),
 );
