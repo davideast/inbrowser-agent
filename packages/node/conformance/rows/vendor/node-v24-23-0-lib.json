@@ -3,8 +3,8 @@
   "surface": "vendor",
   "title": "Re-vendor 31 pure-JS core lib files from Node v24.23.0",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "24 of 32 files differ vs v22.18.0; requires 5 new internal shims (diagnostics_channel binding, internal/crypto/keys, internal/fs/glob, internal/options, internal/repl/history)."
+  "probe": "probes/vendor-node-v24-23-0-lib.mjs",
+  "notes": "Re-vendored all 31 pure-JS core lib/ files and LICENSE from Node v24.23.0 with browser shims for diagnostics_channel binding, internal/crypto/keys, internal/fs/glob, internal/options, and internal/repl/history."
 }
