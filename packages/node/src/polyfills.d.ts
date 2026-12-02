@@ -47,15 +47,6 @@ declare module 'string_decoder/' {
 declare module 'statuses' {
   export const message: Record<string, string>;
 }
-declare module 'libsodium-sumo' {
-  // The pinned raw 0.8.4 ESM factory exposes these compiled WASM exports.
-  export default function createSodium(options: { getRandomValue: () => number }): Promise<{
-    HEAPU8: Uint8Array;
-    _malloc(size: number): number;
-    _free(pointer: number): void;
-    _crypto_verify_32(left: number, right: number): number;
-  }>;
-}
 declare module 'path-browserify-win32' {
   import path from 'node:path';
   export default path;
