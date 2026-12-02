@@ -83,15 +83,12 @@ await writeFile(path.join(distDir, 'zlib-zstd.wasm'), Buffer.from(zstdDataUrlMat
 const preview = await build({
   absWorkingDir: pkgRoot,
   entryPoints: ['src/preview-socket.ts'],
-  inject: ['src/browser-globals.ts'],
   outfile: 'dist/preview-socket.js',
   bundle: true,
   format: 'iife',
   platform: 'browser',
   target: 'es2022',
   metafile: true,
-  alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
-  define: { 'process.env.NODE_DEBUG': 'false' },
 });
 
 // Per-origin preview: the files an embedder serves on every preview origin
@@ -100,20 +97,16 @@ await mkdir(path.join(distDir, 'preview-origin/__inbrowser__'), { recursive: tru
 const originSocket = await build({
   absWorkingDir: pkgRoot,
   entryPoints: ['src/preview-origin-socket.ts'],
-  inject: ['src/browser-globals.ts'],
   bundle: true,
   format: 'iife',
   platform: 'browser',
   target: 'es2022',
   metafile: true,
   write: false,
-  alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
-  define: { 'process.env.NODE_DEBUG': 'false' },
 });
 const previewWorker = await build({
   absWorkingDir: pkgRoot,
   entryPoints: ['src/preview-origin-sw.ts'],
-  inject: ['src/browser-globals.ts'],
   outfile: 'dist/preview-origin/__inbrowser_preview_sw.js',
   bundle: true,
   format: 'iife',
@@ -121,7 +114,6 @@ const previewWorker = await build({
   target: 'es2022',
   metafile: true,
   define: {
-    'process.env.NODE_DEBUG': 'false',
     __PREVIEW_SOCKET_SOURCE__: JSON.stringify(originSocket.outputFiles[0].text),
   },
 });
