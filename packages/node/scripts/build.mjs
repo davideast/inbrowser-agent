@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -13,158 +13,265 @@ import {
 } from './node-internal-plugin.mjs';
 import { writeNotices } from './notices.mjs';
 
-const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
-const distDir = path.join(pkgRoot, 'dist');
-const req = createRequire(import.meta.url);
-const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
+const WASM_HEADER = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
-await rm(distDir, { recursive: true, force: true });
-await mkdir(distDir, { recursive: true });
+/** Non-semantic WebAssembly custom sections safe to strip from lazy sidecars. */
+export const STRIPPABLE_WASM_CUSTOM_SECTIONS = new Set(['name', 'producers']);
 
-const sharedBundleOptions = {
-  absWorkingDir: pkgRoot,
-  metafile: true,
-  inject: ['src/browser-globals.ts'],
-  outdir: 'dist',
-  bundle: true,
-  format: 'esm',
-  platform: 'browser',
-  target: 'es2022',
-  sourcemap: true,
-  define: { 'process.env.NODE_DEBUG': 'false', 'process.env.NODE_ENV': '"development"' },
-};
-
-const [hostResult, processResult] = await Promise.all([
-  build({
-    ...sharedBundleOptions,
-    entryPoints: {
-      runtime: 'src/index.ts',
-      kernel: 'src/kernel.ts',
-      'context-compiler-worker': 'src/context-compiler-worker.ts',
-      sw: 'src/sw.ts',
-      'service-worker': 'src/service-worker.ts',
-    },
-    alias: HOST_BUNDLE_ALIAS,
-  }),
-  build({
-    ...sharedBundleOptions,
-    entryPoints: {
-      process: 'src/process.ts',
-    },
-    minifyWhitespace: true,
-    legalComments: 'none',
-    plugins: [nodeInternalPlugin],
-    alias: PROCESS_BUNDLE_ALIAS,
-  }),
-]);
-
-await copyFile(
-  req.resolve('esbuild-wasm/esbuild.wasm'),
-  path.join(distDir, 'context-esbuild.wasm'),
-);
-await copyFile(
-  req.resolve('wasm-brotli/wasm_brotli_browser_bg.wasm'),
-  path.join(distDir, 'zlib-brotli.wasm'),
-);
-await copyFile(
-  req.resolve('node-sqlite3-wasm/dist/node-sqlite3-wasm.wasm'),
-  path.join(distDir, 'sqlite.wasm'),
-);
-
-const zstdJsBundle = await readFile(req.resolve('@oneidentity/zstd-js/wasm/index.js'), 'utf8');
-const zstdDataUrlMatch = /data:application\/octet-stream;base64,([A-Za-z0-9+/=]+)/.exec(
-  zstdJsBundle,
-);
-if (!zstdDataUrlMatch?.[1]) {
-  throw new Error('Unable to extract Zstandard WebAssembly payload from @oneidentity/zstd-js');
+function readVarUint32(bytes, start, limit) {
+  let result = 0;
+  let shift = 0;
+  for (let i = 0; i < 5; i++) {
+    const pos = start + i;
+    if (pos >= limit) {
+      throw new Error(`Truncated WebAssembly LEB128 uint32 at byte offset ${pos}`);
+    }
+    const byte = bytes[pos];
+    if (i === 4 && (byte & 0xf0) !== 0) {
+      throw new Error(`WebAssembly LEB128 uint32 overflow at byte offset ${pos}`);
+    }
+    result = (result | ((byte & 0x7f) << shift)) >>> 0;
+    if ((byte & 0x80) === 0) {
+      return { value: result, next: pos + 1 };
+    }
+    shift += 7;
+  }
+  throw new Error(`Invalid WebAssembly LEB128 uint32 at byte offset ${start}`);
 }
-await writeFile(path.join(distDir, 'zlib-zstd.wasm'), Buffer.from(zstdDataUrlMatch[1], 'base64'));
 
-const preview = await build({
-  absWorkingDir: pkgRoot,
-  entryPoints: ['src/preview-socket.ts'],
-  inject: ['src/browser-globals.ts'],
-  outfile: 'dist/preview-socket.js',
-  bundle: true,
-  format: 'iife',
-  platform: 'browser',
-  target: 'es2022',
-  metafile: true,
-  alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
-  define: { 'process.env.NODE_DEBUG': 'false' },
-});
+/**
+ * Strips allowlisted non-semantic WebAssembly custom sections (section id 0)
+ * while preserving every semantic section and non-allowlisted custom section
+ * byte-for-byte, and validates the resulting module with `WebAssembly.validate`.
+ */
+export function stripWasmCustomSections(bytes, allowedNames = STRIPPABLE_WASM_CUSTOM_SECTIONS) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < WASM_HEADER.length) {
+    throw new Error('Invalid WebAssembly binary: shorter than 8-byte header');
+  }
+  for (let i = 0; i < WASM_HEADER.length; i++) {
+    if (bytes[i] !== WASM_HEADER[i]) {
+      throw new Error('Invalid WebAssembly binary: bad magic or version header');
+    }
+  }
 
-// Per-origin preview: the files an embedder serves on every preview origin
-// (docs/guide/README.md). The bridge script is inlined so the bridge stays one document.
-await mkdir(path.join(distDir, 'preview-origin/__inbrowser__'), { recursive: true });
-const originSocket = await build({
-  absWorkingDir: pkgRoot,
-  entryPoints: ['src/preview-origin-socket.ts'],
-  inject: ['src/browser-globals.ts'],
-  bundle: true,
-  format: 'iife',
-  platform: 'browser',
-  target: 'es2022',
-  metafile: true,
-  write: false,
-  alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
-  define: { 'process.env.NODE_DEBUG': 'false' },
-});
-const previewWorker = await build({
-  absWorkingDir: pkgRoot,
-  entryPoints: ['src/preview-origin-sw.ts'],
-  inject: ['src/browser-globals.ts'],
-  outfile: 'dist/preview-origin/__inbrowser_preview_sw.js',
-  bundle: true,
-  format: 'iife',
-  platform: 'browser',
-  target: 'es2022',
-  metafile: true,
-  define: {
-    'process.env.NODE_DEBUG': 'false',
-    __PREVIEW_SOCKET_SOURCE__: JSON.stringify(originSocket.outputFiles[0].text),
-  },
-});
-const bridge = await build({
-  absWorkingDir: pkgRoot,
-  entryPoints: ['src/preview-bridge-frame.ts'],
-  bundle: true,
-  format: 'iife',
-  platform: 'browser',
-  target: 'es2022',
-  metafile: true,
-  write: false,
-});
-await writeFile(
-  path.join(distDir, 'preview-origin/__inbrowser__/bridge.html'),
-  `<!doctype html><meta charset="utf-8"><title>Preview bridge</title><script>${bridge.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>\n`,
-);
-await copyFile(
-  path.join(pkgRoot, 'assets/preview-origin-unavailable.html'),
-  path.join(distDir, 'preview-origin/__inbrowser__/unavailable.html'),
-);
+  const kept = [bytes.subarray(0, WASM_HEADER.length)];
+  let keptBytes = WASM_HEADER.length;
+  let strippedAny = false;
+  let pos = WASM_HEADER.length;
 
-const noticeInputs = Object.fromEntries(
-  Object.entries({
-    ...hostResult.metafile.inputs,
-    ...processResult.metafile.inputs,
-    ...preview.metafile.inputs,
-    ...originSocket.metafile.inputs,
-    ...previewWorker.metafile.inputs,
-    ...bridge.metafile.inputs,
-  }).filter(([key]) => !key.startsWith('(disabled):')),
-);
-await writeNotices(noticeInputs, path.join(distDir, 'THIRD_PARTY_NOTICES.txt'));
-await copyFile(path.join(pkgRoot, 'LICENSE'), path.join(distDir, 'LICENSE'));
+  while (pos < bytes.byteLength) {
+    const sectionStart = pos;
+    const sectionId = bytes[pos++];
+    const { value: sectionSize, next: bodyStart } = readVarUint32(bytes, pos, bytes.byteLength);
+    const sectionEnd = bodyStart + sectionSize;
+    if (sectionEnd > bytes.byteLength) {
+      throw new Error(
+        `Truncated WebAssembly section (id=${sectionId}) ending at ${sectionEnd} > ${bytes.byteLength}`,
+      );
+    }
+    if (sectionId === 0) {
+      const { value: nameLen, next: nameStart } = readVarUint32(bytes, bodyStart, sectionEnd);
+      const nameEnd = nameStart + nameLen;
+      if (nameEnd > sectionEnd) {
+        throw new Error(`Truncated WebAssembly custom section name at offset ${sectionStart}`);
+      }
+      const name = utf8FatalDecoder.decode(bytes.subarray(nameStart, nameEnd));
+      if (allowedNames.has(name)) {
+        strippedAny = true;
+        pos = sectionEnd;
+        continue;
+      }
+    }
+    kept.push(bytes.subarray(sectionStart, sectionEnd));
+    keptBytes += sectionEnd - sectionStart;
+    pos = sectionEnd;
+  }
 
-await rm(path.join(distDir, 'types'), { recursive: true, force: true });
-execFileSync(
-  process.execPath,
-  [req.resolve('typescript/bin/tsc'), '-p', path.join(pkgRoot, 'tsconfig.build.json')],
-  { cwd: pkgRoot, stdio: 'inherit' },
-);
-await addJsExtensionsToDeclarations(path.join(distDir, 'types'));
-await rm(path.join(distDir, 'tsconfig.build.tsbuildinfo'), { force: true });
+  const output = strippedAny ? new Uint8Array(keptBytes) : bytes;
+  if (strippedAny) {
+    let offset = 0;
+    for (const chunk of kept) {
+      output.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  }
+  if (!WebAssembly.validate(output)) {
+    throw new Error('WebAssembly module failed validation after custom-section stripping');
+  }
+  return output;
+}
+
+async function runBuild() {
+  const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
+  const distDir = path.join(pkgRoot, 'dist');
+  const req = createRequire(import.meta.url);
+  const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
+
+  await rm(distDir, { recursive: true, force: true });
+  await mkdir(distDir, { recursive: true });
+
+  const sharedBundleOptions = {
+    absWorkingDir: pkgRoot,
+    metafile: true,
+    inject: ['src/browser-globals.ts'],
+    outdir: 'dist',
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'es2022',
+    sourcemap: true,
+    define: { 'process.env.NODE_DEBUG': 'false', 'process.env.NODE_ENV': '"development"' },
+  };
+
+  const [hostResult, processResult] = await Promise.all([
+    build({
+      ...sharedBundleOptions,
+      entryPoints: {
+        runtime: 'src/index.ts',
+        kernel: 'src/kernel.ts',
+        'context-compiler-worker': 'src/context-compiler-worker.ts',
+        sw: 'src/sw.ts',
+        'service-worker': 'src/service-worker.ts',
+      },
+      alias: HOST_BUNDLE_ALIAS,
+    }),
+    build({
+      ...sharedBundleOptions,
+      entryPoints: {
+        process: 'src/process.ts',
+      },
+      minifyWhitespace: true,
+      legalComments: 'none',
+      plugins: [nodeInternalPlugin],
+      alias: PROCESS_BUNDLE_ALIAS,
+    }),
+  ]);
+
+  const writeStrippedWasmFile = async (sourcePath, destPath) => {
+    const raw = await readFile(sourcePath);
+    await writeFile(destPath, stripWasmCustomSections(raw));
+  };
+
+  await writeStrippedWasmFile(
+    req.resolve('esbuild-wasm/esbuild.wasm'),
+    path.join(distDir, 'context-esbuild.wasm'),
+  );
+  await writeStrippedWasmFile(
+    req.resolve('wasm-brotli/wasm_brotli_browser_bg.wasm'),
+    path.join(distDir, 'zlib-brotli.wasm'),
+  );
+  await writeStrippedWasmFile(
+    req.resolve('node-sqlite3-wasm/dist/node-sqlite3-wasm.wasm'),
+    path.join(distDir, 'sqlite.wasm'),
+  );
+
+  const zstdJsBundle = await readFile(req.resolve('@oneidentity/zstd-js/wasm/index.js'), 'utf8');
+  const zstdDataUrlMatch = /data:application\/octet-stream;base64,([A-Za-z0-9+/=]+)/.exec(
+    zstdJsBundle,
+  );
+  if (!zstdDataUrlMatch?.[1]) {
+    throw new Error('Unable to extract Zstandard WebAssembly payload from @oneidentity/zstd-js');
+  }
+  await writeFile(
+    path.join(distDir, 'zlib-zstd.wasm'),
+    stripWasmCustomSections(Buffer.from(zstdDataUrlMatch[1], 'base64')),
+  );
+
+  const preview = await build({
+    absWorkingDir: pkgRoot,
+    entryPoints: ['src/preview-socket.ts'],
+    inject: ['src/browser-globals.ts'],
+    outfile: 'dist/preview-socket.js',
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2022',
+    metafile: true,
+    alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
+    define: { 'process.env.NODE_DEBUG': 'false' },
+  });
+
+  // Per-origin preview: the files an embedder serves on every preview origin
+  // (docs/guide/README.md). The bridge script is inlined so the bridge stays one document.
+  await mkdir(path.join(distDir, 'preview-origin/__inbrowser__'), { recursive: true });
+  const originSocket = await build({
+    absWorkingDir: pkgRoot,
+    entryPoints: ['src/preview-origin-socket.ts'],
+    inject: ['src/browser-globals.ts'],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2022',
+    metafile: true,
+    write: false,
+    alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
+    define: { 'process.env.NODE_DEBUG': 'false' },
+  });
+  const previewWorker = await build({
+    absWorkingDir: pkgRoot,
+    entryPoints: ['src/preview-origin-sw.ts'],
+    inject: ['src/browser-globals.ts'],
+    outfile: 'dist/preview-origin/__inbrowser_preview_sw.js',
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2022',
+    metafile: true,
+    define: {
+      'process.env.NODE_DEBUG': 'false',
+      __PREVIEW_SOCKET_SOURCE__: JSON.stringify(originSocket.outputFiles[0].text),
+    },
+  });
+  const bridge = await build({
+    absWorkingDir: pkgRoot,
+    entryPoints: ['src/preview-bridge-frame.ts'],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'es2022',
+    metafile: true,
+    write: false,
+  });
+  await writeFile(
+    path.join(distDir, 'preview-origin/__inbrowser__/bridge.html'),
+    `<!doctype html><meta charset="utf-8"><title>Preview bridge</title><script>${bridge.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>\n`,
+  );
+  await copyFile(
+    path.join(pkgRoot, 'assets/preview-origin-unavailable.html'),
+    path.join(distDir, 'preview-origin/__inbrowser__/unavailable.html'),
+  );
+
+  const noticeInputs = Object.fromEntries(
+    Object.entries({
+      ...hostResult.metafile.inputs,
+      ...processResult.metafile.inputs,
+      ...preview.metafile.inputs,
+      ...originSocket.metafile.inputs,
+      ...previewWorker.metafile.inputs,
+      ...bridge.metafile.inputs,
+    }).filter(([key]) => !key.startsWith('(disabled):')),
+  );
+  await writeNotices(noticeInputs, path.join(distDir, 'THIRD_PARTY_NOTICES.txt'));
+  await copyFile(path.join(pkgRoot, 'LICENSE'), path.join(distDir, 'LICENSE'));
+
+  await rm(path.join(distDir, 'types'), { recursive: true, force: true });
+  execFileSync(
+    process.execPath,
+    [req.resolve('typescript/bin/tsc'), '-p', path.join(pkgRoot, 'tsconfig.build.json')],
+    { cwd: pkgRoot, stdio: 'inherit' },
+  );
+  await addJsExtensionsToDeclarations(path.join(distDir, 'types'));
+  await rm(path.join(distDir, 'tsconfig.build.tsbuildinfo'), { force: true });
+}
+
+const isMainModule =
+  typeof process.argv[1] === 'string' &&
+  existsSync(process.argv[1]) &&
+  realpathSync(path.resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+if (isMainModule) {
+  await runBuild();
+}
 
 async function addJsExtensionsToDeclarations(typesRoot) {
   const entries = await readdir(typesRoot, { withFileTypes: true });
