@@ -30,7 +30,8 @@
     "test:e2e": "playwright test",
     "conformance:census": "node conformance/scripts/capture-census.mjs",
     "conformance:diff": "node conformance/scripts/run-diff.mjs",
-    "bench:install": "node benchmarks/bench-install.mjs"
+    "bench:install": "node benchmarks/bench-install.mjs",
+    "bench:size": "node benchmarks/bench-size.mjs"
   },
   "devDependencies": {
     "@oneidentity/zstd-js": "1.0.3",
