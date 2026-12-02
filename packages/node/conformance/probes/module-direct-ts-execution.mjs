@@ -86,6 +86,41 @@ try {
   extensionlessErr = err?.code ?? err?.name ?? null;
 }
 
+const nmDir = path.join(dir, 'node_modules', 'ts-dep');
+fs.mkdirSync(nmDir, { recursive: true });
+fs.writeFileSync(path.join(nmDir, 'index.ts'), 'export const n: number = 7;\n', 'utf8');
+fs.writeFileSync(
+  path.join(nmDir, 'cjs.cts'),
+  'const n: number = 8;\nmodule.exports = { n };\n',
+  'utf8',
+);
+fs.writeFileSync(
+  path.join(nmDir, 'plain.ts'),
+  'const n: number = 9;\nmodule.exports = { n };\n',
+  'utf8',
+);
+
+let nmEsmErr = null;
+try {
+  await import(pathToFileURL(path.join(nmDir, 'index.ts')).href);
+} catch (err) {
+  nmEsmErr = err?.code ?? err?.name ?? null;
+}
+
+let nmCtsErr = null;
+try {
+  req('./node_modules/ts-dep/cjs.cts');
+} catch (err) {
+  nmCtsErr = err?.code ?? err?.name ?? null;
+}
+
+let nmTsCjsErr = null;
+try {
+  req('./node_modules/ts-dep/plain.ts');
+} catch (err) {
+  nmTsCjsErr = err?.code ?? err?.name ?? null;
+}
+
 const child = spawnSync(process.execPath, [path.join(dir, 'entry.ts')], { encoding: 'utf8' });
 
 console.log(
@@ -99,6 +134,9 @@ console.log(
     cjsAutoVal: cjsAuto.val,
     enumErr,
     extensionlessErr,
+    nmEsmErr,
+    nmCtsErr,
+    nmTsCjsErr,
     childExit: child.status,
     childStdout: (child.stdout ?? '').trim(),
     warningCount: warnings.length,
