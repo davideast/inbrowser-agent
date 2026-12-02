@@ -144,16 +144,18 @@ async function runBuild() {
     setup(pluginBuild) {
       // Keep host/memfs events and path resolution isolated from process.js's
       // nodeInternalPlugin so runtime, sw, service-worker, and kernel chunks
-      // never pull in vendored Node internals (e.g. inspect.js / acorn).
+      // never pull in vendored Node internals (e.g. inspect.js / acorn), and
+      // route them to minimal zero-dependency shims (dropping events@3.3.0 and
+      // path-browserify@1.0.1).
       pluginBuild.onResolve({ filter: /^events$/ }, (args) => {
         if (isMemfsImporter(args.importer)) {
-          return { path: req.resolve('events/') };
+          return { path: path.join(kernelShimRoot, 'events.ts') };
         }
         return undefined;
       });
       pluginBuild.onResolve({ filter: /^(path|path-browserify)$/ }, (args) => {
         if (isMemfsImporter(args.importer) || hostPathImporters.has(args.importer)) {
-          return { path: req.resolve('path-browserify') };
+          return { path: path.join(kernelShimRoot, 'path.ts') };
         }
         return undefined;
       });
@@ -181,6 +183,32 @@ async function runBuild() {
           'exports.toTreeSync = function toTreeSync() { throw new Error("Volume.prototype.toTree is not bundled in kernel worker"); };',
         loader: 'js',
       }));
+      // kernel.ts calls only synchronous fs.*Sync methods and fs.watch; stub
+      // memfs's unused FsPromises, FileHandle, and Dir classes fail-closed.
+      pluginBuild.onResolve({ filter: /^\.\/(node\/FsPromises|node\/FileHandle|Dir)$/ }, (args) => {
+        if (!isMemfsImporter(args.importer)) return undefined;
+        return { path: args.path, namespace: 'memfs-dead-submodules' };
+      });
+      pluginBuild.onLoad({ filter: /.*/, namespace: 'memfs-dead-submodules' }, (args) => {
+        if (args.path === './node/FsPromises') {
+          return {
+            contents: 'exports.FsPromises = class FsPromises { constructor() {} };',
+            loader: 'js',
+          };
+        }
+        if (args.path === './node/FileHandle') {
+          return {
+            contents:
+              'exports.FileHandle = class FileHandle { constructor() { throw new Error("memfs FileHandle is not bundled in kernel worker"); } };',
+            loader: 'js',
+          };
+        }
+        return {
+          contents:
+            'exports.Dir = class Dir { constructor() { throw new Error("memfs Dir is not bundled in kernel worker"); } };',
+          loader: 'js',
+        };
+      });
     },
   };
 
@@ -202,6 +230,15 @@ async function runBuild() {
       }));
       pluginBuild.onResolve({ filter: /^safe-buffer$/ }, () => ({
         path: req.resolve('buffer/'),
+      }));
+      pluginBuild.onResolve({ filter: /^process(?:\/(?:browser(?:\.js)?)?)?$/ }, (args) => {
+        if (args.namespace === 'browser-process-cjs') return undefined;
+        return { path: 'process', namespace: 'browser-process-cjs' };
+      });
+      pluginBuild.onLoad({ filter: /^process$/, namespace: 'browser-process-cjs' }, () => ({
+        contents: "module.exports = require('./browser-globals.ts').process;",
+        loader: 'js',
+        resolveDir: path.join(pkgRoot, 'src'),
       }));
     },
   };
