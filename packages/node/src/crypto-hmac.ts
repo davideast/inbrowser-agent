@@ -249,6 +249,14 @@ export function createMacExports(TransformClass: typeof Transform) {
 
   const Mac = function Mac(this: unknown, algorithm: unknown, key: unknown, options?: unknown) {
     const algorithmName = validateString(algorithm, 'algorithm');
+    if (algorithmName.length === 0 || algorithmName.includes('\0')) {
+      throw Object.assign(
+        new TypeError(
+          `The argument 'algorithm' must be non-empty and contain no NUL bytes. Received '${algorithmName.replaceAll('\0', '\\x00')}'`,
+        ),
+        { code: 'ERR_INVALID_ARG_VALUE' },
+      );
+    }
     const normalized = algorithmName.toLowerCase();
     if (normalized !== 'hmac') {
       if (UNSUPPORTED_OPENSSL_MACS.has(normalized)) {
@@ -286,10 +294,21 @@ export function createMacExports(TransformClass: typeof Transform) {
         { code: 'ERR_INVALID_ARG_TYPE' },
       );
     }
+    if (rawDigest.length === 0 || rawDigest.includes('\0')) {
+      throw Object.assign(
+        new TypeError(
+          `The property 'options.digest' must be non-empty and contain no NUL bytes. Received '${rawDigest.replaceAll('\0', '\\x00')}'`,
+        ),
+        { code: 'ERR_INVALID_ARG_VALUE' },
+      );
+    }
     let digest: DigestInfo;
     try {
       digest = resolveDigest(rawDigest);
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && (err as { code?: unknown }).code === 'ENOSYS') {
+        throw err;
+      }
       throw Object.assign(new Error('error:0308010C:digital envelope routines::unsupported'), {
         code: 'ERR_OSSL_EVP_UNSUPPORTED',
       });
@@ -334,20 +353,47 @@ export function createMacExports(TransformClass: typeof Transform) {
       value: function final(this: object, outputEncoding?: unknown) {
         const state = stateOf(this);
         if (state.finalized) throw macFinalizedError();
+        let resolvedEncoding: BufferEncoding | 'buffer' | undefined;
+        if (outputEncoding !== undefined) {
+          if (typeof outputEncoding !== 'string') {
+            throw invalidArgType('outputEncoding', 'of type string', outputEncoding);
+          }
+          if (outputEncoding === '') {
+            resolvedEncoding = 'utf8';
+          } else {
+            const normalizedEnc = textEncoding(outputEncoding);
+            if (normalizedEnc === undefined && outputEncoding.toLowerCase() !== 'buffer') {
+              throw Object.assign(
+                new TypeError(
+                  `The argument 'outputEncoding' is invalid. Received '${outputEncoding}'`,
+                ),
+                { code: 'ERR_INVALID_ARG_VALUE' },
+              );
+            }
+            resolvedEncoding = outputEncoding.toLowerCase() === 'buffer' ? 'buffer' : normalizedEnc;
+          }
+        }
         const bytes = state.core.digest();
         state.finalized = true;
-        return encodeOutput(bytes, outputEncoding || undefined);
+        return resolvedEncoding === undefined || resolvedEncoding === 'buffer'
+          ? bytes
+          : encodeText(bytes, resolvedEncoding);
       },
     },
     _flush: {
       writable: true,
       configurable: true,
-      value: function _flush(this: { push(chunk: Buffer): void }, callback: () => void) {
+      value: function _flush(
+        this: { push(chunk: Buffer): void },
+        callback: (err?: Error | null) => void,
+      ) {
         const state = stateOf(this);
-        if (!state.finalized) {
-          state.finalized = true;
-          this.push(state.core.digest());
+        if (state.finalized) {
+          callback(macFinalizedError());
+          return;
         }
+        state.finalized = true;
+        this.push(state.core.digest());
         callback();
       },
     },
@@ -358,9 +404,14 @@ export function createMacExports(TransformClass: typeof Transform) {
         this: object,
         chunk: unknown,
         encoding: unknown,
-        callback: () => void,
+        callback: (err?: Error | null) => void,
       ) {
-        stateOf(this).core.update(
+        const state = stateOf(this);
+        if (state.finalized) {
+          callback(macFinalizedError());
+          return;
+        }
+        state.core.update(
           typeof chunk === 'string'
             ? stringBytes(chunk, encoding)
             : (viewBytes(chunk) as Uint8Array),
@@ -373,5 +424,6 @@ export function createMacExports(TransformClass: typeof Transform) {
   const createMac = function createMac(algorithm: unknown, key: unknown, options?: unknown) {
     return new Mac(algorithm, key, options);
   };
+  Object.defineProperty(createMac, 'name', { value: 'createMac', configurable: true });
   return { createMac, getMacs };
 }

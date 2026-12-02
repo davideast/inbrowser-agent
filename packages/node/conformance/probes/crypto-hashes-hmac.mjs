@@ -94,6 +94,31 @@ const mac = {
     crypto.createMac('hmac', keyBuf, { digest: 'sha256', outputLength: 16 }),
   ),
   badUpdateArg: errCode(() => crypto.createMac('hmac', keyBuf, { digest: 'sha256' }).update(123)),
+  emptyAlg: errCode(() => crypto.createMac('', keyBuf, { digest: 'sha256' })),
+  nulAlg: errCode(() => crypto.createMac('hmac\0', keyBuf, { digest: 'sha256' })),
+  emptyDigest: errCode(() => crypto.createMac('hmac', keyBuf, { digest: '' })),
+  nulDigest: errCode(() => crypto.createMac('hmac', keyBuf, { digest: 'sha256\0' })),
+  badFinalEncKeepsUsable: (() => {
+    const m = crypto.createMac('hmac', keyBuf, { digest: 'sha256' }).update('msg');
+    const badCode = errCode(() => m.final('bogus-enc'));
+    const nullCode = errCode(() => m.final(null));
+    const numCode = errCode(() => m.final(123));
+    const okHex = m.final('hex');
+    return { badCode, nullCode, numCode, okMatches: okHex === hmac };
+  })(),
+  createMacName: crypto.createMac.name,
+  writeAfterFinalErr: await new Promise((resolve) => {
+    const m = crypto.createMac('hmac', keyBuf, { digest: 'sha256' }).update('msg');
+    m.final('hex');
+    m.on('error', (err) => resolve(err?.code ?? err?.name));
+    m.write('extra');
+  }),
+  endAfterFinalErr: await new Promise((resolve) => {
+    const m = crypto.createMac('hmac', keyBuf, { digest: 'sha256' }).update('msg');
+    m.final('hex');
+    m.on('error', (err) => resolve(err?.code ?? err?.name));
+    m.end();
+  }),
 };
 
 console.log(JSON.stringify({ sha, hmac, eq, neq, uuidv7, mac }));

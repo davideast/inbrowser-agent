@@ -71,6 +71,34 @@ describe('Node v24.23.0 lane census parity (crypto, zlib, stream, v8)', () => {
     expect(() => crypto.createMac('unknown-mac', key)).toThrowError(
       expect.objectContaining({ code: 'ERR_CRYPTO_INVALID_MAC' }),
     );
+    expect(() => crypto.createMac('hmac', key, { digest: 'md5' })).toThrowError(
+      expect.objectContaining({ code: 'ENOSYS' }),
+    );
+    expect(() => crypto.createMac('', key, { digest: 'sha256' })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+    expect(() => crypto.createMac('hmac', key, { digest: '' })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+    expect(() => crypto.createMac('hmac\0', key, { digest: 'sha256' })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+    expect(() => crypto.createMac('hmac', key, { digest: 'sha256\0' })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+
+    const macEnc = crypto.createMac('hmac', key, { digest: 'sha256' }) as {
+      update(s: string): unknown;
+      final(e?: unknown): string;
+    };
+    macEnc.update('payload');
+    expect(() => macEnc.final('bogus-enc')).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+    expect(() => macEnc.final(null)).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' }),
+    );
+    expect(macEnc.final('hex')).toBe(expected);
   });
 
   it('exposes all 172 zlib constants and preserves minizlib Unzip seam with instanceof parity', () => {
