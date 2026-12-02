@@ -283,13 +283,12 @@ WebSocket drops messages that arrive after its own close(), and so does the adap
 CSS/component/error recovery pass focused tests; Gate 4 is accepted after full verification and independent review. See
 hmr-transport-investigation.md for limits, evidence and remaining work.
 
-crypto.timingSafeEqual now uses the pinned official libsodium-sumo 0.8.4 compiled
-WASM crypto_verify_32 primitive through an all-block adapter. Its async factory
-initializes after process message handlers are installed and before guest execution;
-the supplied bound Web Crypto entropy hook skips its conditional Node fallback.
-Each call compares every padded block and clears/frees 64-byte scratch storage.
-Native comparisons cover values and validation; these tests do not measure timing.
-This addition allows actual Vite token validation to remain intact for CSS HMR.
+crypto.timingSafeEqual uses a lazy 100-byte constant-time WebAssembly byte-comparison
+module (`src/crypto-compare.ts`), replacing the earlier eager `libsodium-sumo` bundle.
+Its WebAssembly instance is compiled lazily on first use with zero cold-boot overhead
+and compares all bytes across equal-length buffers without short-circuiting. Native
+comparisons cover values and validation; these tests do not measure timing. This keeps
+actual Vite token validation intact for CSS HMR without shipping libsodium.
 
 Input reads now consume a kernel-owned shared queue. Async descriptor reads request
 only their requested byte count and retain through callback completion; stream reads
