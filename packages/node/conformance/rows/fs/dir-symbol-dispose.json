@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "fs.Dir implements Symbol.dispose and Symbol.asyncDispose",
   "lane": "fs-process-http",
-  "status": "diverged",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
   "probe": "probes/fs-dir-symbol-dispose.mjs",
-  "notes": "Verified against live v24.23.0: Symbol.asyncDispose matches; Symbol.dispose is missing on fs.Dir."
+  "notes": "fs.Dir implements idempotent Symbol.dispose and Symbol.asyncDispose matching Node v24.23.0."
 }
