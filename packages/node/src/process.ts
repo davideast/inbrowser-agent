@@ -50,7 +50,6 @@ import { createWasiBuiltin } from './builtins/wasi';
 import { createWorkerThreadsBuiltin } from './builtins/worker-threads';
 import { createZlibBuiltin } from './builtins/zlib';
 import { type PrepareSyncChild, installSyncWaitHelper } from './child-process';
-import { initializeCryptoComparison } from './crypto-compare';
 import { installSubtleCryptoKeyCapture } from './crypto-keys';
 import { parseEnv } from './env-file';
 import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from './exec-argv';
@@ -1664,7 +1663,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       !wasmEntry && evalSource === undefined
         ? prepareSyncChild?.(resolvedEntry, startup.preloads, cwd)
         : undefined;
-    await initializeCryptoComparison();
     if (!wasmEntry && boot.stdinPipe && !terminal && !fileStdio.includes(0) && !stdinEnded) {
       await new Promise<void>((resolve) => hostSetTimeout(resolve, 0));
       if (stdinChunksReceived > 0 && !stdinEnded)
