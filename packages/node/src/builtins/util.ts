@@ -1,16 +1,8 @@
-import { MIMEParams, MIMEType } from 'internal/nodelib/mime';
-import {
-  isDeepStrictEqual as internalDeepEqual,
-  isPartialStrictEqual as internalPartialDeepEqual,
-} from 'internal/nodelib/util/comparisons';
-import { diff } from 'internal/nodelib/util/diff';
-import {
-  format,
-  formatWithOptions,
-  inspect,
-  stripVTControlCharacters,
-} from 'internal/nodelib/util/inspect';
-import { parseArgs } from 'internal/nodelib/util/parse_args/parse_args';
+import type * as mimeModType from 'internal/nodelib/mime';
+import type * as comparisonsModType from 'internal/nodelib/util/comparisons';
+import type * as diffModType from 'internal/nodelib/util/diff';
+import type * as inspectModType from 'internal/nodelib/util/inspect';
+import type * as parseArgsModType from 'internal/nodelib/util/parse_args/parse_args';
 import { registerErrorInspect } from '../node-internal/errors';
 import { setGuestProcess } from '../node-internal/process-ref';
 import { type UtilHelperProcess, createUtilHelpers } from '../node-internal/util-helpers';
@@ -46,6 +38,14 @@ const DEFAULT_INSPECT_OPTIONS: Readonly<Record<string, unknown>> = Object.freeze
 
 export function createUtilBuiltins(process: UtilBuiltinDeps['process']) {
   setGuestProcess(process);
+  const { MIMEParams, MIMEType } = require('internal/nodelib/mime') as typeof mimeModType;
+  const { isDeepStrictEqual: internalDeepEqual, isPartialStrictEqual: internalPartialDeepEqual } =
+    require('internal/nodelib/util/comparisons') as typeof comparisonsModType;
+  const { diff } = require('internal/nodelib/util/diff') as typeof diffModType;
+  const { format, formatWithOptions, inspect, stripVTControlCharacters } =
+    require('internal/nodelib/util/inspect') as typeof inspectModType;
+  const { parseArgs } =
+    require('internal/nodelib/util/parse_args/parse_args') as typeof parseArgsModType;
   registerErrorInspect(inspect, format);
   Object.assign(inspect.defaultOptions, DEFAULT_INSPECT_OPTIONS);
 

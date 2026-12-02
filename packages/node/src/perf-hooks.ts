@@ -622,6 +622,7 @@ export interface PerfHooksRuntimeDeps {
   setInterval?: (fn: (...args: unknown[]) => void, delay?: unknown, ...args: unknown[]) => unknown;
   clearInterval?: (timer: unknown) => void;
   getLoopExit?: () => number;
+  bootNow?: number;
 }
 
 const PerformanceNodeTiming = function PerformanceNodeTiming() {
@@ -678,7 +679,7 @@ export function createPerfHooks(
   runtimeDeps: PerfHooksRuntimeDeps = {},
 ) {
   const timeline = globalThis.performance;
-  const bootNow = timeline.now();
+  const bootNow = runtimeDeps.bootNow ?? timeline.now();
   let loopTurns = 0;
   const sampleHrNs = runtimeDeps.hrtimeNs ?? (() => BigInt(Math.round(timeline.now() * 1_000_000)));
   const startInterval =
