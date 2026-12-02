@@ -16,6 +16,24 @@ const views: Record<string, new (buffer: ArrayBuffer) => ArrayBufferView> = {
   DataView,
 };
 
+const errorConstructors: Record<string, ErrorConstructor> = {
+  Error,
+  EvalError,
+  RangeError,
+  ReferenceError,
+  SyntaxError,
+  TypeError,
+  URIError,
+};
+
+function builtinErrorName(value: object): string | undefined {
+  const proto = Object.getPrototypeOf(value);
+  for (const [name, ctor] of Object.entries(errorConstructors)) {
+    if (proto === ctor.prototype) return name;
+  }
+  return undefined;
+}
+
 /** Semantic graph transport for fork; this is not V8's binary wire format. */
 export function encodeAdvanced(value: unknown): string {
   const {
@@ -67,7 +85,21 @@ export function encodeAdvanced(value: unknown): string {
     else if (value instanceof Set) node.push('set', Array.from(value, next));
     else if (value instanceof Date) node.push('date', String(value.getTime()));
     else if (value instanceof RegExp) node.push('regexp', value.source, value.flags);
-    else if (Array.isArray(value)) {
+    else if (value instanceof Error && builtinErrorName(value) !== undefined) {
+      const ctorName = builtinErrorName(value)!;
+      const errName = Object.hasOwn(value, 'name') ? String(value.name) : ctorName;
+      const hasCause = Object.hasOwn(value, 'cause');
+      const cause = hasCause ? next(Reflect.get(value, 'cause')) : null;
+      node.push(
+        'error',
+        ctorName,
+        errName,
+        typeof value.message === 'string' ? value.message : String(value.message ?? ''),
+        typeof value.stack === 'string' ? value.stack : null,
+        hasCause,
+        cause,
+      );
+    } else if (Array.isArray(value)) {
       arraySlots += value.length;
       if (arraySlots > MAX_ARRAY) throw fault('E2BIG', 'IPC arrays exceed aggregate length limit');
       node.push(
@@ -179,6 +211,21 @@ export function decodeAdvanced(text: string): unknown {
     )
       objects.push(new RegExp(data, extra));
     else if (
+      kind === 'error' &&
+      node.length === 7 &&
+      typeof data === 'string' &&
+      Object.hasOwn(errorConstructors, data) &&
+      typeof extra === 'string' &&
+      typeof node[3] === 'string' &&
+      (node[4] === null || typeof node[4] === 'string') &&
+      typeof node[5] === 'boolean'
+    ) {
+      const Ctor = errorConstructors[data]!;
+      const err = new Ctor(node[3]);
+      if (extra !== data) err.name = extra;
+      if (typeof node[4] === 'string') err.stack = node[4];
+      objects.push(err);
+    } else if (
       kind === 'bytes' &&
       node.length === 3 &&
       typeof data === 'string' &&
@@ -231,6 +278,16 @@ export function decodeAdvanced(text: string): unknown {
     } else if (node[0] === 'set') {
       if (!(target instanceof Set) || !Array.isArray(node[1])) throw invalid();
       for (const value of node[1]) target.add(atom(value));
+    } else if (node[0] === 'error') {
+      if (!(target instanceof Error) || typeof node[5] !== 'boolean') throw invalid();
+      if (node[5]) {
+        Object.defineProperty(target, 'cause', {
+          value: atom(node[6]),
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
     }
   }
   return atom(wire.root);

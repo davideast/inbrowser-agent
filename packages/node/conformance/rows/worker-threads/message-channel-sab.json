@@ -3,8 +3,8 @@
   "surface": "worker-threads",
   "title": "worker_threads Worker, MessageChannel, workerData, SAB transfer",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "diverged",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/worker-threads-message-channel-sab.mjs",
+  "notes": "Diverged from Node v24.23.0: worker_threads.MessageChannel throws ENOSYS ('Guest thread channels are not implemented', enforced by tests/unit/r2c-workers-v8-fs.unit.test.ts:243 even though docs/guide/limits.md lists MessageChannel as supported), and Worker rejects transferList and eval: true options with ENOSYS. File-backed Worker + workerData + SharedArrayBuffer + parentPort ArrayBuffer transfer work (covered by E2E)."
 }
