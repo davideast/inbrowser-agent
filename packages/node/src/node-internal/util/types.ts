@@ -1,17 +1,40 @@
-// Browser-safe `internal/util/types` integrating `util/` predicates with guest
-// `KeyObject`, `CryptoKey`, `ContextPromise`, and lowered async/generator functions.
-// Retained/adapted under the Node.js MIT license (vendor/node-v22.18.0/LICENSE).
+// Browser-safe `internal/util/types` using native ES2022 internal-slot brand checks
+// integrated with guest `KeyObject`, `CryptoKey`, `ContextPromise`, and lowered
+// async/generator functions.
+// Retained/adapted under the Node.js MIT license (vendor/node-v24.23.0/LICENSE).
 
-import * as utilPkg from 'util/';
 import { isCryptoKey, isKeyObject } from '../../crypto-keys';
 import { functionKind } from '../../util-inspect';
 
-const baseTypes = utilPkg.types;
+const objectToString = Object.prototype.toString;
+const NativePromise = globalThis.Promise;
+const nativeErrorIsError = (Error as { isError?: (value: unknown) => boolean }).isError;
 
 const typedArrayToStringTag = Object.getOwnPropertyDescriptor(
   Object.getPrototypeOf(Uint8Array.prototype),
   Symbol.toStringTag,
 )?.get;
+const arrayBufferByteLength = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength',
+)?.get;
+const sharedArrayBufferByteLength =
+  typeof SharedArrayBuffer === 'function'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
+const dataViewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.get;
+const mapSize = Object.getOwnPropertyDescriptor(Map.prototype, 'size')?.get;
+const setSize = Object.getOwnPropertyDescriptor(Set.prototype, 'size')?.get;
+const regExpSource = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get;
+const dateGetTime = Date.prototype.getTime;
+const weakMapHas = WeakMap.prototype.has;
+const weakSetHas = WeakSet.prototype.has;
+const numberValueOf = Number.prototype.valueOf;
+const stringValueOf = String.prototype.valueOf;
+const booleanValueOf = Boolean.prototype.valueOf;
+const bigIntValueOf = BigInt.prototype.valueOf;
+const symbolValueOf = Symbol.prototype.valueOf;
+const weakSentinel = Object.freeze({});
 
 const syncGeneratorProto = Object.getPrototypeOf(
   Object.getPrototypeOf((function* () {})()),
@@ -21,52 +44,76 @@ const asyncGeneratorProto = Object.getPrototypeOf(
 ) as object;
 const mapIteratorProto = Object.getPrototypeOf(new Map().entries()) as object;
 const setIteratorProto = Object.getPrototypeOf(new Set().values()) as object;
-const errorIsError = (Error as { isError?: (value: unknown) => boolean }).isError;
 
-function inheritsFrom(proto: object, value: unknown): boolean {
-  return (
-    typeof value === 'object' && value !== null && Object.prototype.isPrototypeOf.call(proto, value)
-  );
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null;
 }
 
-export const isAnyArrayBuffer = baseTypes.isAnyArrayBuffer;
-export const isArrayBufferView = baseTypes.isArrayBufferView;
-export const isArgumentsObject = baseTypes.isArgumentsObject;
-export const isArrayBuffer = baseTypes.isArrayBuffer;
-export const isBigInt64Array = baseTypes.isBigInt64Array;
-export const isBigIntObject = (value: unknown): boolean => {
-  if (typeof value !== 'object' || value === null) return false;
+function hasSlot(
+  fn: ((this: unknown, ...args: never[]) => unknown) | undefined,
+  value: unknown,
+): boolean {
+  if (!isObject(value) || !fn) return false;
   try {
-    BigInt.prototype.valueOf.call(value);
+    Reflect.apply(fn, value, []);
     return true;
   } catch {
     return false;
   }
-};
-export const isBigUint64Array = baseTypes.isBigUint64Array;
-export const isBooleanObject = baseTypes.isBooleanObject;
-export const isBoxedPrimitive = (value: unknown): boolean =>
-  baseTypes.isBoxedPrimitive(value) || isBigIntObject(value);
-export const isDataView = baseTypes.isDataView;
-export const isDate = baseTypes.isDate;
-export const isExternal = (_value: unknown): boolean => false;
-export const isFloat16Array = (value: unknown): boolean => {
-  if (typeof value !== 'object' || value === null || !typedArrayToStringTag) return false;
+}
+
+function typedArrayTag(value: unknown): string | undefined {
+  if (!isObject(value) || !typedArrayToStringTag) return undefined;
   try {
-    return Reflect.apply(typedArrayToStringTag, value, []) === 'Float16Array';
+    const tag: unknown = Reflect.apply(typedArrayToStringTag, value, []);
+    return typeof tag === 'string' ? tag : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function inheritsFrom(proto: object, value: unknown): boolean {
+  return isObject(value) && Object.prototype.isPrototypeOf.call(proto, value);
+}
+
+export const isArrayBuffer = (value: unknown): boolean => hasSlot(arrayBufferByteLength, value);
+export const isSharedArrayBuffer = (value: unknown): boolean =>
+  hasSlot(sharedArrayBufferByteLength, value);
+export const isAnyArrayBuffer = (value: unknown): boolean =>
+  isArrayBuffer(value) || isSharedArrayBuffer(value);
+export const isArrayBufferView = (value: unknown): boolean => ArrayBuffer.isView(value);
+export const isArgumentsObject = (value: unknown): boolean => {
+  if (!isObject(value) || Symbol.toStringTag in value) return false;
+  return Reflect.apply(objectToString, value, []) === '[object Arguments]';
 };
-export const isFloat32Array = baseTypes.isFloat32Array;
-export const isFloat64Array = baseTypes.isFloat64Array;
-export const isInt8Array = baseTypes.isInt8Array;
-export const isInt16Array = baseTypes.isInt16Array;
-export const isInt32Array = baseTypes.isInt32Array;
-export const isMap = baseTypes.isMap;
+export const isBigInt64Array = (value: unknown): boolean =>
+  typedArrayTag(value) === 'BigInt64Array';
+export const isBigIntObject = (value: unknown): boolean => hasSlot(bigIntValueOf, value);
+export const isBigUint64Array = (value: unknown): boolean =>
+  typedArrayTag(value) === 'BigUint64Array';
+export const isBooleanObject = (value: unknown): boolean => hasSlot(booleanValueOf, value);
+export const isNumberObject = (value: unknown): boolean => hasSlot(numberValueOf, value);
+export const isStringObject = (value: unknown): boolean => hasSlot(stringValueOf, value);
+export const isSymbolObject = (value: unknown): boolean => hasSlot(symbolValueOf, value);
+export const isBoxedPrimitive = (value: unknown): boolean =>
+  isNumberObject(value) ||
+  isStringObject(value) ||
+  isBooleanObject(value) ||
+  isBigIntObject(value) ||
+  isSymbolObject(value);
+export const isDataView = (value: unknown): boolean => hasSlot(dataViewBuffer, value);
+export const isDate = (value: unknown): boolean => hasSlot(dateGetTime, value);
+export const isExternal = (_value: unknown): boolean => false;
+export const isFloat16Array = (value: unknown): boolean => typedArrayTag(value) === 'Float16Array';
+export const isFloat32Array = (value: unknown): boolean => typedArrayTag(value) === 'Float32Array';
+export const isFloat64Array = (value: unknown): boolean => typedArrayTag(value) === 'Float64Array';
+export const isInt8Array = (value: unknown): boolean => typedArrayTag(value) === 'Int8Array';
+export const isInt16Array = (value: unknown): boolean => typedArrayTag(value) === 'Int16Array';
+export const isInt32Array = (value: unknown): boolean => typedArrayTag(value) === 'Int32Array';
+export const isMap = (value: unknown): boolean => hasSlot(mapSize, value);
 export const isMapIterator = (value: unknown): boolean => inheritsFrom(mapIteratorProto, value);
 export const isModuleNamespaceObject = (value: unknown): boolean => {
-  if (typeof value !== 'object' || value === null) return false;
+  if (!isObject(value)) return false;
   if (Object.getPrototypeOf(value) !== null || Object.isExtensible(value)) return false;
   const tagDesc = Object.getOwnPropertyDescriptor(value, Symbol.toStringTag);
   return (
@@ -77,29 +124,47 @@ export const isModuleNamespaceObject = (value: unknown): boolean => {
     tagDesc.configurable === false
   );
 };
-export const isNativeError = (value: unknown): boolean =>
-  typeof errorIsError === 'function' ? errorIsError(value) : baseTypes.isNativeError(value);
-export const isNumberObject = baseTypes.isNumberObject;
+export const isNativeError = (value: unknown): boolean => {
+  if (typeof nativeErrorIsError === 'function') return nativeErrorIsError(value);
+  return (
+    isObject(value) &&
+    (value instanceof Error || Reflect.apply(objectToString, value, []) === '[object Error]')
+  );
+};
 export const isPromise = (value: unknown): boolean => {
-  if (typeof globalThis.Promise === 'function' && value instanceof globalThis.Promise) {
-    return true;
-  }
-  return baseTypes.isPromise(value);
+  if (!isObject(value)) return false;
+  if (value instanceof NativePromise) return true;
+  return typeof globalThis.Promise === 'function' && value instanceof globalThis.Promise;
 };
 export const isProxy = (_value: unknown): boolean => false;
-export const isRegExp = baseTypes.isRegExp;
-export const isSet = baseTypes.isSet;
+export const isRegExp = (value: unknown): boolean =>
+  value !== RegExp.prototype && hasSlot(regExpSource, value);
+export const isSet = (value: unknown): boolean => hasSlot(setSize, value);
 export const isSetIterator = (value: unknown): boolean => inheritsFrom(setIteratorProto, value);
-export const isSharedArrayBuffer = baseTypes.isSharedArrayBuffer;
-export const isStringObject = baseTypes.isStringObject;
-export const isSymbolObject = baseTypes.isSymbolObject;
-export const isTypedArray = baseTypes.isTypedArray;
-export const isUint8Array = baseTypes.isUint8Array;
-export const isUint8ClampedArray = baseTypes.isUint8ClampedArray;
-export const isUint16Array = baseTypes.isUint16Array;
-export const isUint32Array = baseTypes.isUint32Array;
-export const isWeakMap = baseTypes.isWeakMap;
-export const isWeakSet = baseTypes.isWeakSet;
+export const isTypedArray = (value: unknown): boolean => typedArrayTag(value) !== undefined;
+export const isUint8Array = (value: unknown): boolean => typedArrayTag(value) === 'Uint8Array';
+export const isUint8ClampedArray = (value: unknown): boolean =>
+  typedArrayTag(value) === 'Uint8ClampedArray';
+export const isUint16Array = (value: unknown): boolean => typedArrayTag(value) === 'Uint16Array';
+export const isUint32Array = (value: unknown): boolean => typedArrayTag(value) === 'Uint32Array';
+export const isWeakMap = (value: unknown): boolean => {
+  if (!isObject(value)) return false;
+  try {
+    Reflect.apply(weakMapHas, value, [weakSentinel]);
+    return true;
+  } catch {
+    return false;
+  }
+};
+export const isWeakSet = (value: unknown): boolean => {
+  if (!isObject(value)) return false;
+  try {
+    Reflect.apply(weakSetHas, value, [weakSentinel]);
+    return true;
+  } catch {
+    return false;
+  }
+};
 
 export { isCryptoKey, isKeyObject };
 

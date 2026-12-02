@@ -1,9 +1,12 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const defaultPkgRoot = fileURLToPath(new URL('..', import.meta.url));
+const req = createRequire(import.meta.url);
+const cjsModuleLexerJsPath = req.resolve('cjs-module-lexer');
 
 export const HOST_BUNDLE_ALIAS = {
   buffer: 'buffer/',
@@ -78,6 +81,39 @@ export function createNodeInternalPlugin(projectRoot = defaultPkgRoot) {
           return undefined;
         },
       );
+
+      pluginBuild.onResolve({ filter: /^cjs-module-lexer$/ }, () => ({
+        path: cjsModuleLexerJsPath,
+      }));
+
+      // Deduplicate process.js polyfills onto already-bundled Node v24.23.0 lib modules and src/.
+      pluginBuild.onResolve({ filter: /^qs$/ }, () => ({
+        path: path.join(nodeInternalRoot, 'qs-shim.ts'),
+      }));
+      pluginBuild.onResolve({ filter: /^punycode\/?$/ }, () => ({
+        path: path.join(nodeInternalRoot, 'punycode-shim.ts'),
+      }));
+      pluginBuild.onResolve({ filter: /^string_decoder\/?$/ }, () => ({
+        path: path.join(upstreamNodeLibRoot, 'string_decoder.js'),
+      }));
+      pluginBuild.onResolve({ filter: /^path-browserify$/ }, () => ({
+        path: path.join(upstreamNodeLibRoot, 'path.js'),
+      }));
+      pluginBuild.onResolve({ filter: /^util\/?$/ }, () => ({
+        path: path.join(nodeInternalRoot, 'util-pkg-shim.ts'),
+      }));
+      pluginBuild.onResolve({ filter: /^strip-ansi$/ }, () => ({
+        path: path.join(nodeInternalRoot, 'strip-ansi-shim.ts'),
+      }));
+      pluginBuild.onResolve({ filter: /^to-buffer$/ }, (args) => {
+        if (args.namespace === 'node-to-buffer-cjs') return undefined;
+        return { path: 'to-buffer', namespace: 'node-to-buffer-cjs' };
+      });
+      pluginBuild.onLoad({ filter: /^to-buffer$/, namespace: 'node-to-buffer-cjs' }, () => ({
+        contents: "module.exports = require('./to-buffer-shim.ts').toBuffer;",
+        loader: 'js',
+        resolveDir: nodeInternalRoot,
+      }));
 
       pluginBuild.onResolve({ filter: /^events$/ }, (args) => {
         if (args.namespace === 'node-events-cjs') return undefined;
