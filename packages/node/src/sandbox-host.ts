@@ -212,6 +212,9 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
   return {
     ...(asyncContext !== undefined ? { asyncContext } : {}),
     ...(hostBoot?.assetBaseURL !== undefined ? { assetBaseURL: hostBoot.assetBaseURL } : {}),
+    ...(hostBoot?.contextCompilerWasmURL !== undefined
+      ? { contextCompilerWasmURL: hostBoot.contextCompilerWasmURL }
+      : {}),
     ...(hostBoot?.serviceWorker !== undefined ? { serviceWorker: hostBoot.serviceWorker } : {}),
     ...(hostBoot?.httpAgentMode !== undefined ? { httpAgentMode: hostBoot.httpAgentMode } : {}),
     ...(hostBoot?.httpOmitHeaders !== undefined

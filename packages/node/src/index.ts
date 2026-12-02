@@ -44,7 +44,7 @@ export type { StartupConfiguration, CheckpointReceipt } from './workspace-checkp
 import { SEEK_CUR, SEEK_END, SEEK_SET, type StdioBindings, isStdioBindings } from './protocol';
 export { SEEK_CUR, SEEK_END, SEEK_SET };
 export { loadFixture } from './fixture';
-import { assetLocation } from './asset-location';
+import { assetLocation, contextCompilerWasmLocation } from './asset-location';
 import { validateHttpResponseLimit } from './http-response-limit';
 import { TailCapture } from './output-capture';
 import { OutputChannel } from './output-channel';
@@ -80,6 +80,12 @@ import {
 export interface BootOptions {
   /** Experimental browser compilation and async context propagation. */
   asyncContext?: 'experimental';
+  /**
+   * Optional URL to `esbuild.wasm` used by `asyncContext: 'experimental'`.
+   * Accepts an `https:` URL or a same-origin `http:` / relative URL.
+   * Defaults to `context-esbuild.wasm` adjacent to `context-compiler-worker.js`.
+   */
+  contextCompilerWasmURL?: string;
   assetBaseURL?: string;
   serviceWorker?: 'register' | 'existing';
   httpAgentMode?: 'socket' | 'fetch';
@@ -419,6 +425,7 @@ export class BrowserContainer {
     private readonly assetBaseURL: URL,
     private readonly serviceWorkerMode: 'register' | 'existing',
     previewOrigin?: PreviewOriginOptions,
+    private readonly contextCompilerWasmURL?: string,
   ) {
     this.kernel = new Worker(new URL('kernel.js', assetBaseURL), { type: 'module' });
     this.streams = new PreviewRelays(policy);
@@ -476,6 +483,7 @@ export class BrowserContainer {
         (key) =>
           ![
             'asyncContext',
+            'contextCompilerWasmURL',
             'httpAgentMode',
             'httpOmitHeaders',
             'httpAllowedHosts',
@@ -502,6 +510,10 @@ export class BrowserContainer {
     // Like the policy below, the preview origin template and HTTP egress policy
     // are validated before any Worker or service-worker registration exists.
     const previewOrigin = parsePreviewOptions(options.preview, location.origin);
+    const contextCompilerWasmURL = contextCompilerWasmLocation(
+      options.contextCompilerWasmURL,
+      location.href,
+    );
     const egressPolicy = validateHttpEgressPolicy(
       options.httpEgress,
       options.httpAllowedHosts,
@@ -553,6 +565,7 @@ export class BrowserContainer {
       assetLocation(options.assetBaseURL, new URL('./', import.meta.url).href),
       options.serviceWorker ?? 'register',
       previewOrigin,
+      contextCompilerWasmURL,
     );
     try {
       if ((await container.rpc({ op: 'ready', resources: policy })) !== VERSION)
@@ -1859,6 +1872,9 @@ export class BrowserContainer {
         httpOmitHeaders: this.httpOmitHeaders,
         resources: this.policy,
         asyncContext: this.asyncContext,
+        ...(this.contextCompilerWasmURL !== undefined
+          ? { contextCompilerWasmURL: this.contextCompilerWasmURL }
+          : {}),
         command,
         stdinPipe,
         pid,

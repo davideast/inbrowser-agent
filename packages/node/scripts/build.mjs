@@ -17,6 +17,9 @@ const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
 const distDir = path.join(pkgRoot, 'dist');
 const req = createRequire(import.meta.url);
 const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
+const includeContextWasm =
+  process.argv.includes('--include-context-wasm') ||
+  process.env.INBROWSER_NODE_CONTEXT_WASM === '1';
 
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
@@ -58,10 +61,12 @@ const [hostResult, processResult] = await Promise.all([
   }),
 ]);
 
-await copyFile(
-  req.resolve('esbuild-wasm/esbuild.wasm'),
-  path.join(distDir, 'context-esbuild.wasm'),
-);
+if (includeContextWasm) {
+  await copyFile(
+    req.resolve('esbuild-wasm/esbuild.wasm'),
+    path.join(distDir, 'context-esbuild.wasm'),
+  );
+}
 await copyFile(
   req.resolve('wasm-brotli/wasm_brotli_browser_bg.wasm'),
   path.join(distDir, 'zlib-brotli.wasm'),

@@ -38,7 +38,7 @@ export interface CompileOptions {
 export const CONTEXT_HELPER_PREFIX = '__contextEval_';
 
 /** A process owns its compiler Worker. A timed-out channel is never reused. */
-export async function createContextCompiler(modules: ModuleRuntime) {
+export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: string) {
   const worker = new Worker(new URL('context-compiler-worker.js', import.meta.url), {
     type: 'module',
   });
@@ -60,6 +60,7 @@ export async function createContextCompiler(modules: ModuleRuntime) {
       worker.terminate();
       reject(fault('EIO', 'Context compiler Worker failed'));
     };
+    worker.postMessage({ type: 'init', wasmURL });
   });
   let failed = false;
   const { contextSourceBytes: sourceLimit, contextOutputBytes: outputLimit } =

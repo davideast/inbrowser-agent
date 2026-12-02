@@ -10,14 +10,40 @@ import {
 } from './context-compiler-buffer';
 import { encoder, record } from './protocol';
 
-const ready = initialize({
-  wasmURL: new URL('context-esbuild.wasm', import.meta.url).href,
-  worker: false,
-});
+let ready: Promise<void> | undefined;
+
+function startInit(rawUrl?: string): void {
+  if (ready) return;
+  const targetUrl = rawUrl ?? new URL('context-esbuild.wasm', import.meta.url).href;
+  ready = initialize({
+    wasmURL: targetUrl,
+    worker: false,
+  }).catch((error: unknown) => {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Failed to load context-esbuild.wasm from ${targetUrl}: ${detail}. ` +
+        'Supply BootOptions.contextCompilerWasmURL (pointing to esbuild-wasm/esbuild.wasm) ' +
+        "or build with --include-context-wasm when using asyncContext: 'experimental'.",
+    );
+  });
+  void ready.then(
+    () => self.postMessage('ready'),
+    (error) => self.postMessage(error instanceof Error ? error.message : String(error)),
+  );
+}
+
 const positive = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 self.onmessage = async (event: MessageEvent<unknown>) => {
   const message = event.data;
+  if (record(message) && message.type === 'init') {
+    if (message.wasmURL !== undefined && typeof message.wasmURL !== 'string') {
+      self.postMessage('Invalid contextCompilerWasmURL');
+      return;
+    }
+    startInit(message.wasmURL);
+    return;
+  }
   if (
     !record(message) ||
     !positive(message.sourceLimit) ||
@@ -34,6 +60,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   try {
     if (encoder.encode(message.source).length > message.sourceLimit)
       throw new Error(`Context compiler source exceeds ${describeBytes(message.sourceLimit)}`);
+    if (!ready) startInit();
     await ready;
     text = (
       await transform(message.source, {
@@ -64,8 +91,3 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   Atomics.store(header, 0, status);
   Atomics.notify(header, 0);
 };
-
-void ready.then(
-  () => self.postMessage('ready'),
-  (error) => self.postMessage(String(error)),
-);
