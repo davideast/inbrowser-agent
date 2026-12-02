@@ -1,6 +1,6 @@
 # `@inbrowser/node`
 
-Browser-isolated Node.js `22.18` container runtime for the `@inbrowser` stack.
+Browser-isolated Node.js `24.23` container runtime for the `@inbrowser` stack.
 
 Guest CommonJS and ES module programs run inside dedicated browser Web Workers while a separate kernel Worker owns a shared in-memory POSIX filesystem (`memfs`) synchronized across Workers with `SharedArrayBuffer` and `Atomics`. A Service Worker serves process-scoped ES module graphs and routes browser HTTP, streaming SSR, SSE, and WebSocket requests into guest Node servers.
 
@@ -66,13 +66,13 @@ installRuntimeServiceWorker();
 | `@inbrowser/node` | `BrowserContainer`, `SandboxContainer`, `installSandboxHost`, `DEFAULT_RESOURCE_POLICY`, typed error classes (`RuntimeError`, `UnsupportedError`, `LimitError`, `ChannelError`, `LifecycleError`), and TypeScript types. |
 | `@inbrowser/node/service-worker` | `installRuntimeServiceWorker()` and `isRuntimeRequest()` for composing with an existing root Service Worker (`serviceWorker: 'existing'`). |
 | `@inbrowser/node/sandbox-host` | Cross-origin sandbox iframe host bootstrap (`installSandboxHost()`, `SandboxContainer`). |
-| `@inbrowser/node/assets/*` | Prebuilt Worker scripts (`kernel.js`, `process.js`, `sw.js`, `preview-socket.js`, `context-compiler-worker.js`) and lazy WebAssembly sidecars (`sqlite.wasm`, `zlib-brotli.wasm`, `zlib-zstd.wasm`, `context-esbuild.wasm`). |
+| `@inbrowser/node/assets/*` | Prebuilt Worker scripts (`kernel.js`, `process.js`, `sw.js`, `preview-socket.js`, `context-compiler-worker.js`), shared `chunk-*.js` ESM modules, and lazy WebAssembly sidecars (`sqlite.wasm`, `zlib-brotli.wasm`, `zlib-zstd.wasm`; `context-esbuild.wasm` is externalized via `BootOptions.contextCompilerWasmURL` or opted in via `build:context-wasm`). |
 | `@inbrowser/node/preview-origin/*` | Static assets (`__inbrowser_preview_sw.js`, `__inbrowser__/bridge.html`, `__inbrowser__/unavailable.html`) for dedicated per-origin preview domains. |
 
 ## Capabilities
 
 - **Kernel & POSIX VFS**: Shared volume across processes, synchronous syscalls over `SharedArrayBuffer` + `Atomics`, owner permission bits, `fs` / `fs/promises` (`glob`, `cp`, `watch`, `watchFile`, `openAsBlob`, streams), snapshots, IndexedDB persistence, and `container.fs` host operations.
-- **CJS & ESM loader**: Node `22.18` `exports`/`imports` resolution, Service-Worker-backed ES module graphs with live bindings and top-level `await`, and CJS named-export detection.
+- **CJS & ESM loader**: Node `24.23` `exports`/`imports` resolution, Service-Worker-backed ES module graphs with live bindings and top-level `await`, and CJS named-export detection.
 - **Processes, shell & threads**: Independently terminable process Workers (`spawn`, `fork` with structured IPC, `exec`), scoped `sh -c`, and file-backed `worker_threads`.
 - **HTTP, streaming SSR, SSE & WebSockets**: `node:http` / `node:https` servers, bidirectional streaming request/response windows, WebSocket upgrades, per-origin previews (`BootOptions.preview.origin`), `PreviewOptions.clientScript` + `onPreviewClient` `MessagePort` channels, and Fetch-backed outbound HTTP (`httpAgentMode: 'fetch'`) with request bodies and host/port egress policies.
 - **Builtins & lazy WASM codecs**: `node:stream` and full Web Streams adapters (`Readable` / `Writable` / `Duplex` `.toWeb` and `.fromWeb`), `node:zlib` (`gzip`, `deflate`, `brotli`, `zstd`), `node:sqlite` (`DatabaseSync`, `StatementSync`, UDFs, sessions, backups), `node:crypto` (WebCrypto + ciphers/signing/KDFs + constant-time `timingSafeEqual`), `node:v8` serializer, `node:test` runner, and opt-in `asyncContext: 'experimental'` (`AsyncLocalStorage`).
