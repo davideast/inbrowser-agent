@@ -79,7 +79,13 @@ export function createWorkerThreads(
   retain: () => void,
   release: () => void,
   output: (stream: 'stdout' | 'stderr', bytes: Uint8Array) => void,
-  context?: { port: MessagePort; data: unknown; id: number; threadPorts?: MessagePort[] },
+  context?: {
+    port: MessagePort;
+    data: unknown;
+    id: number;
+    name?: string;
+    threadPorts?: MessagePort[];
+  },
 ) {
   ensureChannelPrototypes();
   const environmentData = new Map<unknown, unknown>();
@@ -87,6 +93,7 @@ export function createWorkerThreads(
   const workerData = context
     ? wrapReceivedThreadPorts(context.data, context.threadPorts, retain, release)
     : null;
+  const currentThreadName = context ? context.name || 'WorkerThread' : '';
 
   function setEnvironmentData(key: unknown, value?: unknown): void {
     if (value === undefined) {
@@ -125,6 +132,7 @@ export function createWorkerThreads(
 
   class GuestWorker extends EventEmitter {
     #threadId = -1;
+    #threadName: string | null = null;
     #stdout: Readable | null;
     #stderr: Readable | null;
     #settled = false;
@@ -142,12 +150,34 @@ export function createWorkerThreads(
       if (
         Object.keys(options).some(
           (key) =>
-            !['workerData', 'stdout', 'stderr', 'env', 'execArgv', 'transferList', 'eval'].includes(
-              key,
-            ),
+            ![
+              'workerData',
+              'stdout',
+              'stderr',
+              'env',
+              'execArgv',
+              'transferList',
+              'eval',
+              'name',
+            ].includes(key),
         )
       )
         throw fault('ENOSYS', 'Unsupported Worker option');
+      const rawName = options.name;
+      if (rawName !== undefined && rawName !== null && typeof rawName !== 'string') {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_ARG_TYPE',
+          'The "options.name" property must be of type string.',
+        );
+      }
+      const workerName =
+        typeof rawName === 'string' && rawName.length > 0 ? rawName : 'WorkerThread';
+      if (
+        new TextEncoder().encode(workerName).byteLength >
+        runtimePolicyLimits().child.threadMessageBytes
+      )
+        throw fault('E2BIG', 'Worker name exceeds limit');
       const isEval = Boolean(options.eval);
       if (typeof filename !== 'string' || (!isEval && !filename))
         throw fault('EINVAL', 'Invalid Worker arguments');
@@ -185,6 +215,7 @@ export function createWorkerThreads(
       if (prepared.size > runtimePolicyLimits().child.threadMessageBytes)
         throw fault('E2BIG', 'Thread message exceeds limit');
       const { wireValue: data, nativeTransfer, threadPorts } = prepared.commit();
+      this.#threadName = workerName;
       const control = new NativeMessageChannel();
       const messages = new NativeMessageChannel();
       this.#messaging = createThreadPort(messages.port1, retain, release, true);
@@ -215,6 +246,7 @@ export function createWorkerThreads(
         control.port1.close();
         this.#messaging.stop();
         this.#threadId = -1;
+        this.#threadName = null;
         this.#stdout?.push(null);
         this.#stderr?.push(null);
         try {
@@ -283,6 +315,7 @@ export function createWorkerThreads(
               port: messages.port2,
               data,
               processId: inherited.pid,
+              name: workerName,
               ...(isEval ? { evalSource: filename } : {}),
               ...(threadPorts.length ? { threadPorts } : {}),
               ...(nativeTransfer.length ? { transfer: nativeTransfer } : {}),
@@ -302,6 +335,10 @@ export function createWorkerThreads(
 
     get threadId(): number {
       return this.#threadId;
+    }
+
+    get threadName(): string | null {
+      return this.#threadName;
     }
 
     get stdin(): null {
@@ -384,6 +421,8 @@ export function createWorkerThreads(
       resourceLimits: context ? { ...DEFAULT_WORKER_RESOURCE_LIMITS } : {},
       postMessageToThread,
       threadId: context?.id ?? 0,
+      threadName: currentThreadName,
+      locks: Reflect.get(globalThis, 'navigator')?.locks,
       SHARE_ENV,
       Worker: GuestWorker,
       parentPort: parent?.api ?? null,

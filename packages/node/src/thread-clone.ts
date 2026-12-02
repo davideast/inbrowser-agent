@@ -23,6 +23,15 @@ const views: Array<{
   BigInt64Array,
   BigUint64Array,
 ];
+const maybeFloat16 = Reflect.get(globalThis, 'Float16Array') as
+  | {
+      new (buffer: ArrayBufferLike, offset: number, length: number): ArrayBufferView;
+      BYTES_PER_ELEMENT: number;
+    }
+  | undefined;
+if (typeof maybeFloat16 === 'function') {
+  views.push(maybeFloat16);
+}
 
 /** Evaluate accessors once; retain transferable storage until native dispatch. */
 export function snapshotThreadValue(value: unknown, transfer: readonly unknown[] = []): unknown {

@@ -15,6 +15,14 @@ const views: Record<string, new (buffer: ArrayBuffer) => ArrayBufferView> = {
   BigUint64Array,
   DataView,
 };
+const maybeFloat16 = Reflect.get(globalThis, 'Float16Array') as
+  | (new (
+      buffer: ArrayBuffer,
+    ) => ArrayBufferView)
+  | undefined;
+if (typeof maybeFloat16 === 'function') {
+  views.Float16Array = maybeFloat16;
+}
 
 const errorConstructors: Record<string, ErrorConstructor> = {
   Error,

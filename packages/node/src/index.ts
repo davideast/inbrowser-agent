@@ -1347,6 +1347,7 @@ export class BrowserContainer {
       port: MessagePort;
       data: unknown;
       processId: number;
+      name?: string;
       evalSource?: string;
       threadPorts?: MessagePort[];
       transfer?: Transferable[];
@@ -1592,6 +1593,10 @@ export class BrowserContainer {
             typeof message.thread.processId === 'number' &&
             Number.isSafeInteger(message.thread.processId) &&
             message.thread.processId >= 1 &&
+            (message.thread.name === undefined ||
+              (typeof message.thread.name === 'string' &&
+                new TextEncoder().encode(message.thread.name).byteLength <=
+                  this.policy.child.threadMessageBytes)) &&
             (message.thread.evalSource === undefined ||
               (typeof message.thread.evalSource === 'string' &&
                 new TextEncoder().encode(message.thread.evalSource).byteLength <=
@@ -1659,6 +1664,7 @@ export class BrowserContainer {
                 port: message.thread.port,
                 data: message.thread.data,
                 processId: message.thread.processId,
+                ...(typeof message.thread.name === 'string' ? { name: message.thread.name } : {}),
                 ...(typeof message.thread.evalSource === 'string'
                   ? { evalSource: message.thread.evalSource }
                   : {}),
@@ -1859,6 +1865,7 @@ export class BrowserContainer {
           port: thread.port,
           data: thread.data,
           processId: thread.processId,
+          ...(thread.name !== undefined ? { name: thread.name } : {}),
           ...(thread.evalSource !== undefined ? { evalSource: thread.evalSource } : {}),
           ...(thread.threadPorts !== undefined ? { threadPorts: thread.threadPorts } : {}),
         }
