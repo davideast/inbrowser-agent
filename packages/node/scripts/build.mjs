@@ -34,6 +34,26 @@ const sharedBundleOptions = {
   define: { 'process.env.NODE_DEBUG': 'false', 'process.env.NODE_ENV': '"development"' },
 };
 
+const kernelShimRoot = path.join(pkgRoot, 'src/kernel-shims');
+const memfsShimPlugin = {
+  name: 'kernel-memfs-shims',
+  setup(pluginBuild) {
+    pluginBuild.onResolve({ filter: /^(assert|stream|url|util)$/ }, (args) => {
+      if (args.namespace === 'kernel-assert-cjs') return undefined;
+      if (!/[\\/]memfs[\\/]/.test(args.importer)) return undefined;
+      if (args.path === 'assert') {
+        return { path: 'assert', namespace: 'kernel-assert-cjs' };
+      }
+      return { path: path.join(kernelShimRoot, `${args.path}.ts`) };
+    });
+    pluginBuild.onLoad({ filter: /^assert$/, namespace: 'kernel-assert-cjs' }, () => ({
+      contents: "module.exports = require('./assert.ts').default;",
+      loader: 'js',
+      resolveDir: kernelShimRoot,
+    }));
+  },
+};
+
 const [hostResult, processResult] = await Promise.all([
   build({
     ...sharedBundleOptions,
@@ -44,6 +64,7 @@ const [hostResult, processResult] = await Promise.all([
       sw: 'src/sw.ts',
       'service-worker': 'src/service-worker.ts',
     },
+    plugins: [memfsShimPlugin],
     alias: HOST_BUNDLE_ALIAS,
   }),
   build({
