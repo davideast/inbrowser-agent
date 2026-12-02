@@ -21,3 +21,27 @@ export function assetLocation(value: unknown, defaultURL: string): URL {
     throw fault('EINVAL', 'assetBaseURL must be a same-origin directory URL');
   return url;
 }
+
+export function contextCompilerWasmLocation(value: unknown, baseURL: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.trim().length === 0)
+    throw fault('EINVAL', 'contextCompilerWasmURL must be a non-empty URL string');
+  let base: URL;
+  let url: URL;
+  try {
+    base = new URL(baseURL);
+    url = new URL(value, base);
+  } catch {
+    throw fault('EINVAL', 'Invalid contextCompilerWasmURL');
+  }
+  if (url.username || url.password)
+    throw fault('EINVAL', 'contextCompilerWasmURL must not include credentials');
+  const isAllowed =
+    url.protocol === 'https:' || (url.protocol === 'http:' && url.origin === base.origin);
+  if (!isAllowed)
+    throw fault(
+      'EINVAL',
+      'contextCompilerWasmURL must be an https: URL or a same-origin http: URL',
+    );
+  return url.href;
+}

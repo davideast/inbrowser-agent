@@ -103,6 +103,9 @@ async function runBuild() {
   const distDir = path.join(pkgRoot, 'dist');
   const req = createRequire(import.meta.url);
   const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
+  const includeContextWasm =
+    process.argv.includes('--include-context-wasm') ||
+    process.env.INBROWSER_NODE_CONTEXT_WASM === '1';
 
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
@@ -230,10 +233,12 @@ async function runBuild() {
     await writeFile(destPath, stripWasmCustomSections(raw));
   };
 
-  await writeStrippedWasmFile(
-    req.resolve('esbuild-wasm/esbuild.wasm'),
-    path.join(distDir, 'context-esbuild.wasm'),
-  );
+  if (includeContextWasm) {
+    await writeStrippedWasmFile(
+      req.resolve('esbuild-wasm/esbuild.wasm'),
+      path.join(distDir, 'context-esbuild.wasm'),
+    );
+  }
   await writeStrippedWasmFile(
     req.resolve('wasm-brotli/wasm_brotli_browser_bg.wasm'),
     path.join(distDir, 'zlib-brotli.wasm'),
