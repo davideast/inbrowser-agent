@@ -73,6 +73,7 @@ import { createStdin } from './stdin';
 import { type TerminalDimensions, terminalDimensions } from './terminal';
 import { installUncaughtOffer } from './uncaught-hook';
 import { domainToASCII, domainToUnicode } from './url-domain';
+import { formatWhatwgUrl } from './url-format';
 import { urlToHttpOptions } from './url-http-options';
 import { formatWithOptions } from './util-format';
 import { setLoweredFunctionKind } from './util-inspect';
@@ -1562,6 +1563,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       URLSearchParams,
       fileURLToPath,
       fileURLToPathBuffer,
+      format(urlObject: unknown, options?: unknown): string {
+        if (urlObject instanceof URL) return formatWhatwgUrl(urlObject, options);
+        return url.format(urlObject as Parameters<typeof url.format>[0]);
+      },
       pathToFileURL: (value: string) => pathToFileURL(value, cwd),
       urlToHttpOptions,
       domainToASCII,

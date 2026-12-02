@@ -1,5 +1,5 @@
-import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from 'node:url';
-import { convertProcessSignalToExitCode, getCallSites } from 'node:util';
+import { fileURLToPath, fileURLToPathBuffer, format, pathToFileURL } from 'node:url';
+import { convertProcessSignalToExitCode, getCallSites, types } from 'node:util';
 
 function catchCode(fn) {
   try {
@@ -63,5 +63,47 @@ console.log(
     csErrNull: catchCode(() => getCallSites(null)),
     csErrArr: catchCode(() => getCallSites([])),
     csErrBadSm: catchCode(() => getCallSites({ sourceMap: 'yes' })),
+    fmtLen: format.length,
+    fmtStripAll: format(new URL('https://u:p@example.com/a?b=1#c'), {
+      auth: false,
+      fragment: false,
+      search: false,
+    }),
+    fmtBareQ: format(new URL('https://example.com/a?'), { search: false }),
+    fmtBareH: format(new URL('https://example.com/a#'), { fragment: false }),
+    fmtBareQKeep: format(new URL('https://example.com/a?'), { search: true }),
+    fmtBareHKeep: format(new URL('https://example.com/a#'), { fragment: true }),
+    fmtUnicode: format(new URL('https://u:p@xn--bcher-kva.example:8443/a?b=1#c'), {
+      unicode: true,
+    }),
+    fmtCustomUnicode: format(new URL('custom://xn--bcher-kva.example:90/xn--bcher-kva.example'), {
+      unicode: true,
+    }),
+    fmtIpv6: format(new URL('https://u:p@[::1]:8080/a?b=1#c'), { auth: false, unicode: true }),
+    fmtMailto: format(new URL('mailto:user@example.com?subject=hi#frag'), {
+      auth: false,
+      search: false,
+      fragment: false,
+    }),
+    fmtNullOpts: format(new URL('https://a.com'), null),
+    fmtFalseOpts: format(new URL('https://a.com'), false),
+    fmtBadOptsNum: catchCode(() => format(new URL('https://a.com'), 123)),
+    fmtBadOptsArr: catchCode(() => format(new URL('https://a.com'), [])),
+    typesKeys: Object.keys(types).sort(),
+    typesNoWasmMod: 'isWebAssemblyCompiledModule' in types,
+    nativeErrReal: types.isNativeError(new Error('x')),
+    nativeErrDom: types.isNativeError(new DOMException('x')),
+    nativeErrSup: types.isNativeError(new SuppressedError(1, 2, 'x')),
+    nativeErrObjCreate: types.isNativeError(Object.create(Error.prototype)),
+    nativeErrFakeTag: types.isNativeError({ [Symbol.toStringTag]: 'Error' }),
+    nativeErrProxy: types.isNativeError(new Proxy(new Error('p'), {})),
+    genSync: types.isGeneratorObject((function* () {})()),
+    genAsync: types.isGeneratorObject((async function* () {})()),
+    genFakeSync: types.isGeneratorObject({ [Symbol.toStringTag]: 'Generator' }),
+    genFakeAsync: types.isGeneratorObject({ [Symbol.toStringTag]: 'AsyncGenerator' }),
+    mapIterReal: types.isMapIterator(new Map().entries()),
+    mapIterFake: types.isMapIterator({ [Symbol.toStringTag]: 'Map Iterator' }),
+    setIterReal: types.isSetIterator(new Set().values()),
+    setIterFake: types.isSetIterator({ [Symbol.toStringTag]: 'Set Iterator' }),
   }),
 );
