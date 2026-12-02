@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "fs.opendir read/readSync/async-iterator and close errors",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/fs-opendir-async-iter.mjs",
+  "notes": "Verified opendirSync, callback opendir, promises.opendir, Dirent metadata, async iteration auto-close on completion and break, buffer encoding, ERR_DIR_CLOSED errors, and opendir syscall errors."
 }

@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "fs.promises.open FileHandle positioned/sequential reads and close",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/fs-filehandle-read.mjs",
+  "notes": "Verified FileHandle EventEmitter inheritance, close event ordering, double-close idempotency, Symbol.asyncDispose, positional/sequential/options/zero-arg read(), readv(), readFile(), stat(), and EBADF after close."
 }
