@@ -48,7 +48,7 @@ export function createMisc(
   // mkdtemp(3): the prefix plus six random characters, created with mode 0700.
   // The asynchronous forms report the name that failed (libuv rewrites the template); the
   // synchronous form reports the template.
-  const makeTemporary = (prefix: string, encoding: string, reveal: boolean) => {
+  const createTemporaryRaw = (prefix: string, reveal: boolean): string => {
     const template = prefix + 'XXXXXX';
     for (let attempt = 0; attempt < 256; attempt++) {
       const name = prefix + randomName();
@@ -65,21 +65,73 @@ export function createMisc(
           );
         throw error;
       }
-      if (encoding === 'buffer') return Buffer.from(name);
-      return encoding === 'utf8' || encoding === 'utf-8'
-        ? name
-        : Buffer.from(name).toString(encoding as BufferEncoding);
+      return name;
     }
     throw nodeError('EEXIST', 'mkdtemp', template);
   };
+  const encodeTemporaryName = (name: string, encoding: string): string | Buffer => {
+    if (encoding === 'buffer') return Buffer.from(name);
+    return encoding === 'utf8' || encoding === 'utf-8'
+      ? name
+      : Buffer.from(name).toString(encoding as BufferEncoding);
+  };
+  const makeTemporary = (prefix: string, encoding: string, reveal: boolean) =>
+    encodeTemporaryName(createTemporaryRaw(prefix, reveal), encoding);
   const prepare = (prefix: unknown, options: unknown) => {
     const encoding = pathEncoding(options);
     return { base: String(Buffer.from(validatedPath(prefix, 'prefix'))), encoding };
+  };
+  const prepareDisposable = (prefix: unknown, options: unknown) => {
+    const prepared = prepare(prefix, options);
+    if (prepared.encoding === 'buffer') {
+      throw invalidArgType('paths[1]', 'of type string', Buffer.from(prepared.base));
+    }
+    return prepared;
   };
 
   function mkdtempSync(prefix: unknown, options?: unknown): string | Buffer {
     const { base, encoding } = prepare(prefix, options);
     return makeTemporary(base, encoding, false);
+  }
+
+  function mkdtempDisposableSync(prefix: unknown, options?: unknown) {
+    const { base, encoding } = prepareDisposable(prefix, options);
+    const rawName = createTemporaryRaw(base, false);
+    const created = encodeTemporaryName(rawName, encoding) as string;
+    const resolved = path.resolve(cwd(), rawName);
+    const cleanup = () => {
+      fs.rmSync(resolved, { recursive: true, force: true });
+    };
+    return {
+      path: created,
+      remove() {
+        cleanup();
+      },
+      [Symbol.dispose]() {
+        cleanup();
+      },
+    };
+  }
+
+  async function mkdtempDisposablePromise(prefix: unknown, options?: unknown) {
+    const { base, encoding } = prepareDisposable(prefix, options);
+    worked();
+    const rawName = createTemporaryRaw(base, true);
+    const created = encodeTemporaryName(rawName, encoding) as string;
+    const resolved = path.resolve(cwd(), rawName);
+    const cleanup = () => {
+      worked();
+      fs.rmSync(resolved, { recursive: true, force: true });
+    };
+    return Object.assign(Object.create(null) as Record<PropertyKey, unknown>, {
+      path: created,
+      async remove() {
+        cleanup();
+      },
+      async [Symbol.asyncDispose]() {
+        cleanup();
+      },
+    });
   }
 
   function mkdtemp(prefix: unknown, options?: unknown, callback?: unknown): void {
@@ -507,8 +559,23 @@ export function createMisc(
         configurable: true,
       },
       slice: {
-        value: (_start?: number, _end?: number, contentType?: string) =>
-          makeUnreadableBlob(contentType ?? '', 0),
+        value: (start?: number, end?: number, contentType?: string) => {
+          const toInt = (value: number) => {
+            const num = Number(value);
+            if (Number.isNaN(num) || num === 0) return 0;
+            if (!Number.isFinite(num)) return num;
+            return Math.trunc(num);
+          };
+          const s = start === undefined ? 0 : toInt(start);
+          const relStart = s < 0 ? Math.max(size + s, 0) : Math.min(s, size);
+          const e = end === undefined ? size : toInt(end);
+          const relEnd = e < 0 ? Math.max(size + e, 0) : Math.min(e, size);
+          const span = Math.max(relEnd - relStart, 0);
+          const normalizedType = new Blob([], {
+            type: contentType === undefined ? '' : String(contentType),
+          }).type;
+          return makeUnreadableBlob(normalizedType, span);
+        },
         configurable: true,
       },
     });
@@ -546,6 +613,7 @@ export function createMisc(
   return {
     mkdtempSync,
     mkdtemp,
+    mkdtempDisposableSync,
     truncateSync,
     truncate,
     ftruncateSync,
@@ -570,6 +638,7 @@ export function createMisc(
     promises: {
       link: linkPromise,
       mkdtemp: mkdtempPromise,
+      mkdtempDisposable: mkdtempDisposablePromise,
       truncate: truncatePromise,
       chown: chownForms.promise,
       lchown: lchownForms.promise,
