@@ -21,6 +21,11 @@ const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
 
+const sharedDefine = {
+  'process.env.NODE_DEBUG': 'false',
+  'process.env.NODE_ENV': '"production"',
+};
+
 const sharedBundleOptions = {
   absWorkingDir: pkgRoot,
   metafile: true,
@@ -31,12 +36,21 @@ const sharedBundleOptions = {
   platform: 'browser',
   target: 'es2022',
   sourcemap: true,
-  define: { 'process.env.NODE_DEBUG': 'false', 'process.env.NODE_ENV': '"development"' },
+  // Keep identifiers intact on sourcemap-bearing ESM bundles: this preserves
+  // Node-faithful function/class `.name` metadata (e.g. ModuleHooks, Session,
+  // NodeEnvironmentFlagsSet) and avoids Source Map v3 `names` + 5-tuple VLQ
+  // growth that inflates shipped `.js.map` files more than JS gzip shrinks.
+  minifyWhitespace: true,
+  minifySyntax: true,
+  legalComments: 'none',
+  define: sharedDefine,
 };
 
 const [hostResult, processResult] = await Promise.all([
   build({
     ...sharedBundleOptions,
+    splitting: true,
+    chunkNames: 'chunk-[hash]',
     entryPoints: {
       runtime: 'src/index.ts',
       kernel: 'src/kernel.ts',
@@ -51,8 +65,6 @@ const [hostResult, processResult] = await Promise.all([
     entryPoints: {
       process: 'src/process.ts',
     },
-    minifyWhitespace: true,
-    legalComments: 'none',
     plugins: [nodeInternalPlugin],
     alias: PROCESS_BUNDLE_ALIAS,
   }),
@@ -80,59 +92,50 @@ if (!zstdDataUrlMatch?.[1]) {
 }
 await writeFile(path.join(distDir, 'zlib-zstd.wasm'), Buffer.from(zstdDataUrlMatch[1], 'base64'));
 
-const preview = await build({
+const sharedPreviewOptions = {
   absWorkingDir: pkgRoot,
-  entryPoints: ['src/preview-socket.ts'],
-  inject: ['src/browser-globals.ts'],
-  outfile: 'dist/preview-socket.js',
   bundle: true,
   format: 'iife',
   platform: 'browser',
   target: 'es2022',
+  minify: true,
+  legalComments: 'none',
   metafile: true,
+};
+
+const preview = await build({
+  ...sharedPreviewOptions,
+  entryPoints: ['src/preview-socket.ts'],
+  inject: ['src/browser-globals.ts'],
+  outfile: 'dist/preview-socket.js',
   alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
-  define: { 'process.env.NODE_DEBUG': 'false' },
+  define: sharedDefine,
 });
 
 // Per-origin preview: the files an embedder serves on every preview origin
 // (docs/guide/README.md). The bridge script is inlined so the bridge stays one document.
 await mkdir(path.join(distDir, 'preview-origin/__inbrowser__'), { recursive: true });
 const originSocket = await build({
-  absWorkingDir: pkgRoot,
+  ...sharedPreviewOptions,
   entryPoints: ['src/preview-origin-socket.ts'],
   inject: ['src/browser-globals.ts'],
-  bundle: true,
-  format: 'iife',
-  platform: 'browser',
-  target: 'es2022',
-  metafile: true,
   write: false,
   alias: { buffer: 'buffer/', stream: 'readable-stream/lib/stream.js', events: 'events/' },
-  define: { 'process.env.NODE_DEBUG': 'false' },
+  define: sharedDefine,
 });
 const previewWorker = await build({
-  absWorkingDir: pkgRoot,
+  ...sharedPreviewOptions,
   entryPoints: ['src/preview-origin-sw.ts'],
   inject: ['src/browser-globals.ts'],
   outfile: 'dist/preview-origin/__inbrowser_preview_sw.js',
-  bundle: true,
-  format: 'iife',
-  platform: 'browser',
-  target: 'es2022',
-  metafile: true,
   define: {
-    'process.env.NODE_DEBUG': 'false',
+    ...sharedDefine,
     __PREVIEW_SOCKET_SOURCE__: JSON.stringify(originSocket.outputFiles[0].text),
   },
 });
 const bridge = await build({
-  absWorkingDir: pkgRoot,
+  ...sharedPreviewOptions,
   entryPoints: ['src/preview-bridge-frame.ts'],
-  bundle: true,
-  format: 'iife',
-  platform: 'browser',
-  target: 'es2022',
-  metafile: true,
   write: false,
 });
 await writeFile(
