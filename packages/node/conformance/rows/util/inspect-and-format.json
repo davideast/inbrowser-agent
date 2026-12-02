@@ -1,0 +1,10 @@
+{
+  "id": "util#inspect-and-format",
+  "surface": "util",
+  "title": "util.inspect and util.formatWithOptions parity",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

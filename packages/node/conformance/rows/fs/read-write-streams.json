@@ -1,0 +1,10 @@
+{
+  "id": "fs#read-write-streams",
+  "surface": "fs",
+  "title": "createReadStream and createWriteStream events, cork, ranges, legacy ctor",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

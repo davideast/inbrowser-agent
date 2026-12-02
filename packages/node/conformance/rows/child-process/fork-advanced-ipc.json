@@ -1,0 +1,10 @@
+{
+  "id": "child-process#fork-advanced-ipc",
+  "surface": "child-process",
+  "title": "child_process.fork structured-clone advanced serialization",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

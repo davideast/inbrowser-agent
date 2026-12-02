@@ -1,0 +1,10 @@
+{
+  "id": "child-process#fork-json-ipc",
+  "surface": "child-process",
+  "title": "child_process.fork JSON IPC messaging, callbacks, and disconnect",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

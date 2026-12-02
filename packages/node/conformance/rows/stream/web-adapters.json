@@ -1,0 +1,10 @@
+{
+  "id": "stream#web-adapters",
+  "surface": "stream",
+  "title": "Readable.toWeb/fromWeb roundtrip and global ReadableStream.from",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/stream-web-adapters.mjs",
+  "notes": "Baseline Web Streams interop."
+}

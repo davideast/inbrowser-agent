@@ -1,0 +1,10 @@
+{
+  "id": "crypto#hashes-hmac",
+  "surface": "crypto",
+  "title": "crypto.hash, createHmac, and timingSafeEqual parity",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/crypto-hashes-hmac.mjs",
+  "notes": "Baseline digest/HMAC/compare check."
+}

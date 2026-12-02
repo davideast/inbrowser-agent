@@ -1,0 +1,10 @@
+{
+  "id": "child-process#spawn-stdio-pipes",
+  "surface": "child-process",
+  "title": "child_process.spawn pipe/inherit/ignore binary stdio and exit codes",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

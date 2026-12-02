@@ -1,0 +1,10 @@
+{
+  "id": "http#websocket-upgrade-relay",
+  "surface": "http",
+  "title": "HTTP upgrade WebSocket relay and busy-guest framing",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs E2E probe."
+}

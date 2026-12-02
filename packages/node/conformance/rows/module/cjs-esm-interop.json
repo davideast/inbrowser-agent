@@ -1,0 +1,10 @@
+{
+  "id": "module#cjs-esm-interop",
+  "surface": "module",
+  "title": "createRequire and CJS/ESM module resolution interop",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/module-cjs-esm-interop.mjs",
+  "notes": "Core loader interop check."
+}

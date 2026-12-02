@@ -1,0 +1,10 @@
+{
+  "id": "http#outbound-fetch-egress",
+  "surface": "http",
+  "title": "httpAgentMode fetch methods, headers, AbortSignal, egress EACCES",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs E2E probe."
+}

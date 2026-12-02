@@ -1,0 +1,10 @@
+{
+  "id": "http#preview-origin-cookies",
+  "surface": "http",
+  "title": "Per-origin preview routing and RFC 6265 cookie jar",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs E2E probe."
+}

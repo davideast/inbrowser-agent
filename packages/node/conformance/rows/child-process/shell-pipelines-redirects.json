@@ -1,0 +1,10 @@
+{
+  "id": "child-process#shell-pipelines-redirects",
+  "surface": "child-process",
+  "title": "sh -c quotes, escapes, env vars, &&/||, pipelines, redirects",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

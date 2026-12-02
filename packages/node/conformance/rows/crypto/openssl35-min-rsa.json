@@ -1,0 +1,10 @@
+{
+  "id": "crypto#openssl35-min-rsa",
+  "surface": "crypto",
+  "title": "OpenSSL 3.5 security level defaults for weak RSA keys",
+  "lane": "sqlite-crypto-zlib",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/crypto-openssl35-min-rsa.mjs",
+  "notes": "Verified against live v24.23.0: Node allows 1024-bit RSA keygen+sign while @inbrowser/node returns ENOSYS."
+}

@@ -1,0 +1,3374 @@
+{
+  "schemaVersion": 1,
+  "nodeVersion": "v24.23.0",
+  "versions": {
+    "node": "24.23.0",
+    "v8": "13.6.233.17-node.66",
+    "openssl": "3.5.9",
+    "modules": "137",
+    "zlib": "1.3.2.1-motley-9f9f52c",
+    "brotli": "1.2.1",
+    "zstd": "1.5.7",
+    "sqlite": "3.54.1"
+  },
+  "release": {
+    "name": "node",
+    "lts": "Krypton",
+    "sourceUrl": "https://nodejs.org/download/release/v24.23.0/node-v24.23.0.tar.gz",
+    "headersUrl": "https://nodejs.org/download/release/v24.23.0/node-v24.23.0-headers.tar.gz"
+  },
+  "builtinModules": [
+    "_http_agent",
+    "_http_client",
+    "_http_common",
+    "_http_incoming",
+    "_http_outgoing",
+    "_http_server",
+    "_stream_duplex",
+    "_stream_passthrough",
+    "_stream_readable",
+    "_stream_transform",
+    "_stream_wrap",
+    "_stream_writable",
+    "_tls_common",
+    "_tls_wrap",
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "domain",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "inspector/promises",
+    "module",
+    "net",
+    "node:sea",
+    "node:sqlite",
+    "node:test",
+    "node:test/reporters",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "readline/promises",
+    "repl",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "sys",
+    "timers",
+    "timers/promises",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "util/types",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib"
+  ],
+  "processFeatures": {
+    "cached_builtins": {
+      "isGetter": true,
+      "type": "boolean",
+      "value": true
+    },
+    "debug": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": false
+    },
+    "inspector": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": true
+    },
+    "ipv6": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": true
+    },
+    "openssl_is_boringssl": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": false
+    },
+    "quic": {
+      "isGetter": true,
+      "type": "boolean",
+      "value": false
+    },
+    "require_module": {
+      "isGetter": true,
+      "type": "boolean",
+      "value": true
+    },
+    "tls": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": true
+    },
+    "tls_alpn": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": true
+    },
+    "tls_ocsp": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": true
+    },
+    "tls_sni": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": true
+    },
+    "typescript": {
+      "isGetter": true,
+      "type": "string",
+      "value": "strip"
+    },
+    "uv": {
+      "isGetter": false,
+      "type": "boolean",
+      "value": true
+    }
+  },
+  "globals": {
+    "AbortController": "function",
+    "AbortSignal": "function",
+    "AsyncDisposableStack": "function",
+    "Blob": "function",
+    "BroadcastChannel": "function",
+    "Buffer": "function",
+    "ByteLengthQueuingStrategy": "function",
+    "CloseEvent": "function",
+    "CompressionStream": "function",
+    "CountQueuingStrategy": "function",
+    "Crypto": "function",
+    "CryptoKey": "function",
+    "CustomEvent": "function",
+    "DecompressionStream": "function",
+    "DisposableStack": "function",
+    "DOMException": "function",
+    "Event": "function",
+    "EventTarget": "function",
+    "fetch": "function",
+    "File": "function",
+    "Float16Array": "function",
+    "FormData": "function",
+    "Headers": "function",
+    "MessageChannel": "function",
+    "MessageEvent": "function",
+    "MessagePort": "function",
+    "navigator": "object",
+    "performance": "object",
+    "ReadableStream": "function",
+    "Request": "function",
+    "Response": "function",
+    "SubtleCrypto": "function",
+    "TextDecoder": "function",
+    "TextDecoderStream": "function",
+    "TextEncoder": "function",
+    "TextEncoderStream": "function",
+    "TransformStream": "function",
+    "URL": "function",
+    "URLPattern": "function",
+    "URLSearchParams": "function",
+    "WebSocket": "function",
+    "WritableStream": "function"
+  },
+  "esBuiltins": {
+    "Error.isError": "function",
+    "RegExp.escape": "function",
+    "Symbol.dispose": "symbol",
+    "Symbol.asyncDispose": "symbol",
+    "ReadableStream.from": "function"
+  },
+  "modules": {
+    "node:assert": {
+      "exports": {
+        "Assert": "function",
+        "AssertionError": "function",
+        "CallTracker": "function",
+        "deepEqual": "function",
+        "deepStrictEqual": "function",
+        "doesNotMatch": "function",
+        "doesNotReject": "function",
+        "doesNotThrow": "function",
+        "equal": "function",
+        "fail": "function",
+        "ifError": "function",
+        "match": "function",
+        "notDeepEqual": "function",
+        "notDeepStrictEqual": "function",
+        "notEqual": "function",
+        "notStrictEqual": "function",
+        "ok": "function",
+        "partialDeepStrictEqual": "function",
+        "rejects": "function",
+        "strict": "function",
+        "strictEqual": "function",
+        "throws": "function"
+      },
+      "prototypes": {
+        "Assert": {
+          "methods": [
+            "deepEqual",
+            "deepStrictEqual",
+            "doesNotMatch",
+            "doesNotReject",
+            "doesNotThrow",
+            "equal",
+            "fail",
+            "ifError",
+            "match",
+            "notDeepEqual",
+            "notDeepStrictEqual",
+            "notEqual",
+            "notStrictEqual",
+            "ok",
+            "partialDeepStrictEqual",
+            "rejects",
+            "strictEqual",
+            "throws"
+          ],
+          "symbols": []
+        },
+        "AssertionError": {
+          "methods": ["toString"],
+          "symbols": ["nodejs.util.inspect.custom"]
+        },
+        "CallTracker": {
+          "methods": ["calls", "getCalls", "report", "reset", "verify"],
+          "symbols": []
+        }
+      }
+    },
+    "node:assert/strict": {
+      "exports": {
+        "Assert": "function",
+        "AssertionError": "function",
+        "CallTracker": "function",
+        "deepEqual": "function",
+        "deepStrictEqual": "function",
+        "doesNotMatch": "function",
+        "doesNotReject": "function",
+        "doesNotThrow": "function",
+        "equal": "function",
+        "fail": "function",
+        "ifError": "function",
+        "match": "function",
+        "notDeepEqual": "function",
+        "notDeepStrictEqual": "function",
+        "notEqual": "function",
+        "notStrictEqual": "function",
+        "ok": "function",
+        "partialDeepStrictEqual": "function",
+        "rejects": "function",
+        "strict": "function",
+        "strictEqual": "function",
+        "throws": "function"
+      },
+      "prototypes": {
+        "Assert": {
+          "methods": [
+            "deepEqual",
+            "deepStrictEqual",
+            "doesNotMatch",
+            "doesNotReject",
+            "doesNotThrow",
+            "equal",
+            "fail",
+            "ifError",
+            "match",
+            "notDeepEqual",
+            "notDeepStrictEqual",
+            "notEqual",
+            "notStrictEqual",
+            "ok",
+            "partialDeepStrictEqual",
+            "rejects",
+            "strictEqual",
+            "throws"
+          ],
+          "symbols": []
+        },
+        "AssertionError": {
+          "methods": ["toString"],
+          "symbols": ["nodejs.util.inspect.custom"]
+        },
+        "CallTracker": {
+          "methods": ["calls", "getCalls", "report", "reset", "verify"],
+          "symbols": []
+        }
+      }
+    },
+    "node:async_hooks": {
+      "exports": {
+        "AsyncLocalStorage": "function",
+        "AsyncResource": "function",
+        "asyncWrapProviders": "object",
+        "createHook": "function",
+        "executionAsyncId": "function",
+        "executionAsyncResource": "function",
+        "triggerAsyncId": "function"
+      },
+      "prototypes": {
+        "AsyncLocalStorage": {
+          "methods": ["disable", "enterWith", "exit", "getStore", "name", "run", "withScope"],
+          "symbols": []
+        },
+        "AsyncResource": {
+          "methods": ["asyncId", "bind", "emitDestroy", "runInAsyncScope", "triggerAsyncId"],
+          "symbols": []
+        }
+      }
+    },
+    "node:buffer": {
+      "exports": {
+        "Blob": "function",
+        "Buffer": "function",
+        "File": "function",
+        "INSPECT_MAX_BYTES": "number",
+        "SlowBuffer": "function",
+        "atob": "function",
+        "btoa": "function",
+        "constants": "object",
+        "isAscii": "function",
+        "isUtf8": "function",
+        "kMaxLength": "number",
+        "kStringMaxLength": "number",
+        "resolveObjectURL": "function",
+        "transcode": "function"
+      },
+      "prototypes": {
+        "Blob": {
+          "methods": [
+            "arrayBuffer",
+            "bytes",
+            "size",
+            "slice",
+            "stream",
+            "text",
+            "textStream",
+            "type"
+          ],
+          "symbols": [
+            "Symbol.toStringTag",
+            "messaging_clone_symbol",
+            "messaging_deserialize_symbol",
+            "nodejs.util.inspect.custom"
+          ]
+        },
+        "Buffer": {
+          "methods": [
+            "asciiSlice",
+            "asciiWrite",
+            "base64Slice",
+            "base64Write",
+            "base64urlSlice",
+            "base64urlWrite",
+            "compare",
+            "copy",
+            "equals",
+            "fill",
+            "hexSlice",
+            "hexWrite",
+            "includes",
+            "indexOf",
+            "inspect",
+            "lastIndexOf",
+            "latin1Slice",
+            "latin1Write",
+            "offset",
+            "parent",
+            "readBigInt64BE",
+            "readBigInt64LE",
+            "readBigUInt64BE",
+            "readBigUInt64LE",
+            "readBigUint64BE",
+            "readBigUint64LE",
+            "readDoubleBE",
+            "readDoubleLE",
+            "readFloatBE",
+            "readFloatLE",
+            "readInt16BE",
+            "readInt16LE",
+            "readInt32BE",
+            "readInt32LE",
+            "readInt8",
+            "readIntBE",
+            "readIntLE",
+            "readUInt16BE",
+            "readUInt16LE",
+            "readUInt32BE",
+            "readUInt32LE",
+            "readUInt8",
+            "readUIntBE",
+            "readUIntLE",
+            "readUint16BE",
+            "readUint16LE",
+            "readUint32BE",
+            "readUint32LE",
+            "readUint8",
+            "readUintBE",
+            "readUintLE",
+            "slice",
+            "subarray",
+            "swap16",
+            "swap32",
+            "swap64",
+            "toJSON",
+            "toLocaleString",
+            "toString",
+            "ucs2Slice",
+            "ucs2Write",
+            "utf8Slice",
+            "utf8Write",
+            "write",
+            "writeBigInt64BE",
+            "writeBigInt64LE",
+            "writeBigUInt64BE",
+            "writeBigUInt64LE",
+            "writeBigUint64BE",
+            "writeBigUint64LE",
+            "writeDoubleBE",
+            "writeDoubleLE",
+            "writeFloatBE",
+            "writeFloatLE",
+            "writeInt16BE",
+            "writeInt16LE",
+            "writeInt32BE",
+            "writeInt32LE",
+            "writeInt8",
+            "writeIntBE",
+            "writeIntLE",
+            "writeUInt16BE",
+            "writeUInt16LE",
+            "writeUInt32BE",
+            "writeUInt32LE",
+            "writeUInt8",
+            "writeUIntBE",
+            "writeUIntLE",
+            "writeUint16BE",
+            "writeUint16LE",
+            "writeUint32BE",
+            "writeUint32LE",
+            "writeUint8",
+            "writeUintBE",
+            "writeUintLE"
+          ],
+          "symbols": ["nodejs.util.inspect.custom"]
+        },
+        "File": {
+          "methods": ["lastModified", "name"],
+          "symbols": [
+            "Symbol.toStringTag",
+            "messaging_clone_symbol",
+            "messaging_deserialize_symbol",
+            "nodejs.util.inspect.custom"
+          ]
+        }
+      }
+    },
+    "node:child_process": {
+      "exports": {
+        "ChildProcess": "function",
+        "_forkChild": "function",
+        "exec": "function",
+        "execFile": "function",
+        "execFileSync": "function",
+        "execSync": "function",
+        "fork": "function",
+        "spawn": "function",
+        "spawnSync": "function"
+      },
+      "prototypes": {
+        "ChildProcess": {
+          "methods": ["kill", "ref", "spawn", "unref"],
+          "symbols": ["Symbol.dispose"]
+        }
+      }
+    },
+    "node:console": {
+      "exports": {
+        "Console": "function",
+        "assert": "function",
+        "clear": "function",
+        "context": "function",
+        "count": "function",
+        "countReset": "function",
+        "createTask": "function",
+        "debug": "function",
+        "dir": "function",
+        "dirxml": "function",
+        "error": "function",
+        "group": "function",
+        "groupCollapsed": "function",
+        "groupEnd": "function",
+        "info": "function",
+        "log": "function",
+        "profile": "function",
+        "profileEnd": "function",
+        "table": "function",
+        "time": "function",
+        "timeEnd": "function",
+        "timeLog": "function",
+        "timeStamp": "function",
+        "trace": "function",
+        "warn": "function"
+      },
+      "prototypes": {
+        "Console": {
+          "methods": [
+            "assert",
+            "clear",
+            "count",
+            "countReset",
+            "debug",
+            "dir",
+            "dirxml",
+            "error",
+            "group",
+            "groupCollapsed",
+            "groupEnd",
+            "info",
+            "log",
+            "table",
+            "time",
+            "timeEnd",
+            "timeLog",
+            "trace",
+            "warn"
+          ],
+          "symbols": [
+            "kBindProperties",
+            "kBindStreamsEager",
+            "kBindStreamsLazy",
+            "kFormatForStderr",
+            "kFormatForStdout",
+            "kGetInspectOptions",
+            "kWriteToConsole"
+          ]
+        }
+      }
+    },
+    "node:constants": {
+      "exports": {
+        "COPYFILE_EXCL": "number",
+        "COPYFILE_FICLONE": "number",
+        "COPYFILE_FICLONE_FORCE": "number",
+        "DH_CHECK_P_NOT_PRIME": "number",
+        "DH_CHECK_P_NOT_SAFE_PRIME": "number",
+        "DH_NOT_SUITABLE_GENERATOR": "number",
+        "DH_UNABLE_TO_CHECK_GENERATOR": "number",
+        "E2BIG": "number",
+        "EACCES": "number",
+        "EADDRINUSE": "number",
+        "EADDRNOTAVAIL": "number",
+        "EAFNOSUPPORT": "number",
+        "EAGAIN": "number",
+        "EALREADY": "number",
+        "EBADF": "number",
+        "EBADMSG": "number",
+        "EBUSY": "number",
+        "ECANCELED": "number",
+        "ECHILD": "number",
+        "ECONNABORTED": "number",
+        "ECONNREFUSED": "number",
+        "ECONNRESET": "number",
+        "EDEADLK": "number",
+        "EDESTADDRREQ": "number",
+        "EDOM": "number",
+        "EDQUOT": "number",
+        "EEXIST": "number",
+        "EFAULT": "number",
+        "EFBIG": "number",
+        "EHOSTUNREACH": "number",
+        "EIDRM": "number",
+        "EILSEQ": "number",
+        "EINPROGRESS": "number",
+        "EINTR": "number",
+        "EINVAL": "number",
+        "EIO": "number",
+        "EISCONN": "number",
+        "EISDIR": "number",
+        "ELOOP": "number",
+        "EMFILE": "number",
+        "EMLINK": "number",
+        "EMSGSIZE": "number",
+        "EMULTIHOP": "number",
+        "ENAMETOOLONG": "number",
+        "ENETDOWN": "number",
+        "ENETRESET": "number",
+        "ENETUNREACH": "number",
+        "ENFILE": "number",
+        "ENGINE_METHOD_ALL": "number",
+        "ENGINE_METHOD_CIPHERS": "number",
+        "ENGINE_METHOD_DH": "number",
+        "ENGINE_METHOD_DIGESTS": "number",
+        "ENGINE_METHOD_DSA": "number",
+        "ENGINE_METHOD_EC": "number",
+        "ENGINE_METHOD_NONE": "number",
+        "ENGINE_METHOD_PKEY_ASN1_METHS": "number",
+        "ENGINE_METHOD_PKEY_METHS": "number",
+        "ENGINE_METHOD_RAND": "number",
+        "ENGINE_METHOD_RSA": "number",
+        "ENOBUFS": "number",
+        "ENODATA": "number",
+        "ENODEV": "number",
+        "ENOENT": "number",
+        "ENOEXEC": "number",
+        "ENOLCK": "number",
+        "ENOLINK": "number",
+        "ENOMEM": "number",
+        "ENOMSG": "number",
+        "ENOPROTOOPT": "number",
+        "ENOSPC": "number",
+        "ENOSR": "number",
+        "ENOSTR": "number",
+        "ENOSYS": "number",
+        "ENOTCONN": "number",
+        "ENOTDIR": "number",
+        "ENOTEMPTY": "number",
+        "ENOTSOCK": "number",
+        "ENOTSUP": "number",
+        "ENOTTY": "number",
+        "ENXIO": "number",
+        "EOPNOTSUPP": "number",
+        "EOVERFLOW": "number",
+        "EPERM": "number",
+        "EPIPE": "number",
+        "EPROTO": "number",
+        "EPROTONOSUPPORT": "number",
+        "EPROTOTYPE": "number",
+        "ERANGE": "number",
+        "EROFS": "number",
+        "ESPIPE": "number",
+        "ESRCH": "number",
+        "ESTALE": "number",
+        "ETIME": "number",
+        "ETIMEDOUT": "number",
+        "ETXTBSY": "number",
+        "EWOULDBLOCK": "number",
+        "EXDEV": "number",
+        "F_OK": "number",
+        "OPENSSL_VERSION_NUMBER": "number",
+        "O_APPEND": "number",
+        "O_CREAT": "number",
+        "O_DIRECT": "number",
+        "O_DIRECTORY": "number",
+        "O_DSYNC": "number",
+        "O_EXCL": "number",
+        "O_NOATIME": "number",
+        "O_NOCTTY": "number",
+        "O_NOFOLLOW": "number",
+        "O_NONBLOCK": "number",
+        "O_RDONLY": "number",
+        "O_RDWR": "number",
+        "O_SYNC": "number",
+        "O_TRUNC": "number",
+        "O_WRONLY": "number",
+        "POINT_CONVERSION_COMPRESSED": "number",
+        "POINT_CONVERSION_HYBRID": "number",
+        "POINT_CONVERSION_UNCOMPRESSED": "number",
+        "PRIORITY_ABOVE_NORMAL": "number",
+        "PRIORITY_BELOW_NORMAL": "number",
+        "PRIORITY_HIGH": "number",
+        "PRIORITY_HIGHEST": "number",
+        "PRIORITY_LOW": "number",
+        "PRIORITY_NORMAL": "number",
+        "RSA_NO_PADDING": "number",
+        "RSA_PKCS1_OAEP_PADDING": "number",
+        "RSA_PKCS1_PADDING": "number",
+        "RSA_PKCS1_PSS_PADDING": "number",
+        "RSA_PSS_SALTLEN_AUTO": "number",
+        "RSA_PSS_SALTLEN_DIGEST": "number",
+        "RSA_PSS_SALTLEN_MAX_SIGN": "number",
+        "RSA_SSLV23_PADDING": "number",
+        "RSA_X931_PADDING": "number",
+        "RTLD_DEEPBIND": "number",
+        "RTLD_GLOBAL": "number",
+        "RTLD_LAZY": "number",
+        "RTLD_LOCAL": "number",
+        "RTLD_NOW": "number",
+        "R_OK": "number",
+        "SIGABRT": "number",
+        "SIGALRM": "number",
+        "SIGBUS": "number",
+        "SIGCHLD": "number",
+        "SIGCONT": "number",
+        "SIGFPE": "number",
+        "SIGHUP": "number",
+        "SIGILL": "number",
+        "SIGINT": "number",
+        "SIGIO": "number",
+        "SIGIOT": "number",
+        "SIGKILL": "number",
+        "SIGPIPE": "number",
+        "SIGPOLL": "number",
+        "SIGPROF": "number",
+        "SIGPWR": "number",
+        "SIGQUIT": "number",
+        "SIGSEGV": "number",
+        "SIGSTKFLT": "number",
+        "SIGSTOP": "number",
+        "SIGSYS": "number",
+        "SIGTERM": "number",
+        "SIGTRAP": "number",
+        "SIGTSTP": "number",
+        "SIGTTIN": "number",
+        "SIGTTOU": "number",
+        "SIGURG": "number",
+        "SIGUSR1": "number",
+        "SIGUSR2": "number",
+        "SIGVTALRM": "number",
+        "SIGWINCH": "number",
+        "SIGXCPU": "number",
+        "SIGXFSZ": "number",
+        "SSL_OP_ALL": "number",
+        "SSL_OP_ALLOW_NO_DHE_KEX": "number",
+        "SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION": "number",
+        "SSL_OP_CIPHER_SERVER_PREFERENCE": "number",
+        "SSL_OP_CISCO_ANYCONNECT": "number",
+        "SSL_OP_COOKIE_EXCHANGE": "number",
+        "SSL_OP_CRYPTOPRO_TLSEXT_BUG": "number",
+        "SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS": "number",
+        "SSL_OP_LEGACY_SERVER_CONNECT": "number",
+        "SSL_OP_NO_COMPRESSION": "number",
+        "SSL_OP_NO_ENCRYPT_THEN_MAC": "number",
+        "SSL_OP_NO_QUERY_MTU": "number",
+        "SSL_OP_NO_RENEGOTIATION": "number",
+        "SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION": "number",
+        "SSL_OP_NO_SSLv2": "number",
+        "SSL_OP_NO_SSLv3": "number",
+        "SSL_OP_NO_TICKET": "number",
+        "SSL_OP_NO_TLSv1": "number",
+        "SSL_OP_NO_TLSv1_1": "number",
+        "SSL_OP_NO_TLSv1_2": "number",
+        "SSL_OP_NO_TLSv1_3": "number",
+        "SSL_OP_PRIORITIZE_CHACHA": "number",
+        "SSL_OP_TLS_ROLLBACK_BUG": "number",
+        "S_IFBLK": "number",
+        "S_IFCHR": "number",
+        "S_IFDIR": "number",
+        "S_IFIFO": "number",
+        "S_IFLNK": "number",
+        "S_IFMT": "number",
+        "S_IFREG": "number",
+        "S_IFSOCK": "number",
+        "S_IRGRP": "number",
+        "S_IROTH": "number",
+        "S_IRUSR": "number",
+        "S_IRWXG": "number",
+        "S_IRWXO": "number",
+        "S_IRWXU": "number",
+        "S_IWGRP": "number",
+        "S_IWOTH": "number",
+        "S_IWUSR": "number",
+        "S_IXGRP": "number",
+        "S_IXOTH": "number",
+        "S_IXUSR": "number",
+        "TLS1_1_VERSION": "number",
+        "TLS1_2_VERSION": "number",
+        "TLS1_3_VERSION": "number",
+        "TLS1_VERSION": "number",
+        "UV_DIRENT_BLOCK": "number",
+        "UV_DIRENT_CHAR": "number",
+        "UV_DIRENT_DIR": "number",
+        "UV_DIRENT_FIFO": "number",
+        "UV_DIRENT_FILE": "number",
+        "UV_DIRENT_LINK": "number",
+        "UV_DIRENT_SOCKET": "number",
+        "UV_DIRENT_UNKNOWN": "number",
+        "UV_FS_COPYFILE_EXCL": "number",
+        "UV_FS_COPYFILE_FICLONE": "number",
+        "UV_FS_COPYFILE_FICLONE_FORCE": "number",
+        "UV_FS_O_FILEMAP": "number",
+        "UV_FS_O_RANDOM": "number",
+        "UV_FS_O_SEQUENTIAL": "number",
+        "UV_FS_O_SHORT_LIVED": "number",
+        "UV_FS_O_TEMPORARY": "number",
+        "UV_FS_SYMLINK_DIR": "number",
+        "UV_FS_SYMLINK_JUNCTION": "number",
+        "W_OK": "number",
+        "X_OK": "number",
+        "defaultCoreCipherList": "string"
+      },
+      "prototypes": {}
+    },
+    "node:crypto": {
+      "exports": {
+        "Certificate": "function",
+        "Cipheriv": "function",
+        "Decipheriv": "function",
+        "DiffieHellman": "function",
+        "DiffieHellmanGroup": "function",
+        "ECDH": "function",
+        "Hash": "function",
+        "Hmac": "function",
+        "KeyObject": "function",
+        "Sign": "function",
+        "Verify": "function",
+        "X509Certificate": "function",
+        "argon2": "function",
+        "argon2Sync": "function",
+        "checkPrime": "function",
+        "checkPrimeSync": "function",
+        "constants": "object",
+        "createCipheriv": "function",
+        "createDecipheriv": "function",
+        "createDiffieHellman": "function",
+        "createDiffieHellmanGroup": "function",
+        "createECDH": "function",
+        "createHash": "function",
+        "createHmac": "function",
+        "createMac": "function",
+        "createPrivateKey": "function",
+        "createPublicKey": "function",
+        "createSecretKey": "function",
+        "createSign": "function",
+        "createVerify": "function",
+        "decapsulate": "function",
+        "diffieHellman": "function",
+        "encapsulate": "function",
+        "generateKey": "function",
+        "generateKeyPair": "function",
+        "generateKeyPairSync": "function",
+        "generateKeySync": "function",
+        "generatePrime": "function",
+        "generatePrimeSync": "function",
+        "getCipherInfo": "function",
+        "getCiphers": "function",
+        "getCurves": "function",
+        "getDiffieHellman": "function",
+        "getFips": "function",
+        "getHashes": "function",
+        "getMacs": "function",
+        "getRandomValues": "function",
+        "hash": "function",
+        "hkdf": "function",
+        "hkdfSync": "function",
+        "parsePKCS12": "function",
+        "pbkdf2": "function",
+        "pbkdf2Sync": "function",
+        "privateDecrypt": "function",
+        "privateEncrypt": "function",
+        "publicDecrypt": "function",
+        "publicEncrypt": "function",
+        "randomBytes": "function",
+        "randomFill": "function",
+        "randomFillSync": "function",
+        "randomInt": "function",
+        "randomUUID": "function",
+        "randomUUIDv7": "function",
+        "scrypt": "function",
+        "scryptSync": "function",
+        "secureHeapUsed": "function",
+        "setEngine": "function",
+        "setFips": "function",
+        "sign": "function",
+        "subtle": "object",
+        "timingSafeEqual": "function",
+        "verify": "function",
+        "webcrypto": "object"
+      },
+      "prototypes": {
+        "Certificate": {
+          "methods": ["exportChallenge", "exportPublicKey", "verifySpkac"],
+          "symbols": []
+        },
+        "Cipheriv": {
+          "methods": [
+            "_flush",
+            "_transform",
+            "final",
+            "getAuthTag",
+            "setAAD",
+            "setAutoPadding",
+            "update"
+          ],
+          "symbols": []
+        },
+        "Decipheriv": {
+          "methods": [
+            "_flush",
+            "_transform",
+            "final",
+            "setAAD",
+            "setAuthTag",
+            "setAutoPadding",
+            "update"
+          ],
+          "symbols": []
+        },
+        "DiffieHellman": {
+          "methods": [
+            "computeSecret",
+            "generateKeys",
+            "getGenerator",
+            "getPrime",
+            "getPrivateKey",
+            "getPublicKey",
+            "setPrivateKey",
+            "setPublicKey"
+          ],
+          "symbols": []
+        },
+        "DiffieHellmanGroup": {
+          "methods": [
+            "computeSecret",
+            "generateKeys",
+            "getGenerator",
+            "getPrime",
+            "getPrivateKey",
+            "getPublicKey"
+          ],
+          "symbols": []
+        },
+        "ECDH": {
+          "methods": [
+            "computeSecret",
+            "generateKeys",
+            "getPrivateKey",
+            "getPublicKey",
+            "setPrivateKey",
+            "setPublicKey"
+          ],
+          "symbols": []
+        },
+        "Hash": {
+          "methods": ["_flush", "_transform", "copy", "digest", "update"],
+          "symbols": []
+        },
+        "Hmac": {
+          "methods": ["_flush", "_transform", "digest", "update"],
+          "symbols": []
+        },
+        "KeyObject": {
+          "methods": ["equals", "toCryptoKey", "type"],
+          "symbols": ["Symbol.toStringTag"]
+        },
+        "Sign": {
+          "methods": ["_write", "sign", "update"],
+          "symbols": []
+        },
+        "Verify": {
+          "methods": ["_write", "update", "verify"],
+          "symbols": []
+        },
+        "X509Certificate": {
+          "methods": [
+            "ca",
+            "checkEmail",
+            "checkHost",
+            "checkIP",
+            "checkIssued",
+            "checkPrivateKey",
+            "fingerprint",
+            "fingerprint256",
+            "fingerprint512",
+            "infoAccess",
+            "issuer",
+            "issuerCertificate",
+            "keyUsage",
+            "publicKey",
+            "raw",
+            "serialNumber",
+            "signatureAlgorithm",
+            "signatureAlgorithmOid",
+            "subject",
+            "subjectAltName",
+            "toJSON",
+            "toLegacyObject",
+            "toString",
+            "validFrom",
+            "validFromDate",
+            "validTo",
+            "validToDate",
+            "verify"
+          ],
+          "symbols": ["nodejs.util.inspect.custom"]
+        }
+      }
+    },
+    "node:diagnostics_channel": {
+      "exports": {
+        "Channel": "function",
+        "channel": "function",
+        "hasSubscribers": "function",
+        "subscribe": "function",
+        "tracingChannel": "function",
+        "unsubscribe": "function"
+      },
+      "prototypes": {
+        "Channel": {
+          "methods": [
+            "bindStore",
+            "hasSubscribers",
+            "publish",
+            "runStores",
+            "subscribe",
+            "unbindStore",
+            "unsubscribe"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:dns": {
+      "exports": {
+        "ADDRCONFIG": "number",
+        "ADDRGETNETWORKPARAMS": "string",
+        "ALL": "number",
+        "BADFAMILY": "string",
+        "BADFLAGS": "string",
+        "BADHINTS": "string",
+        "BADNAME": "string",
+        "BADQUERY": "string",
+        "BADRESP": "string",
+        "BADSTR": "string",
+        "CANCELLED": "string",
+        "CONNREFUSED": "string",
+        "DESTRUCTION": "string",
+        "EOF": "string",
+        "FILE": "string",
+        "FORMERR": "string",
+        "LOADIPHLPAPI": "string",
+        "NODATA": "string",
+        "NOMEM": "string",
+        "NONAME": "string",
+        "NOTFOUND": "string",
+        "NOTIMP": "string",
+        "NOTINITIALIZED": "string",
+        "REFUSED": "string",
+        "Resolver": "function",
+        "SERVFAIL": "string",
+        "TIMEOUT": "string",
+        "V4MAPPED": "number",
+        "getDefaultResultOrder": "function",
+        "getServers": "function",
+        "lookup": "function",
+        "lookupService": "function",
+        "promises": "object",
+        "resolve": "function",
+        "resolve4": "function",
+        "resolve6": "function",
+        "resolveAny": "function",
+        "resolveCaa": "function",
+        "resolveCname": "function",
+        "resolveMx": "function",
+        "resolveNaptr": "function",
+        "resolveNs": "function",
+        "resolvePtr": "function",
+        "resolveSoa": "function",
+        "resolveSrv": "function",
+        "resolveTlsa": "function",
+        "resolveTxt": "function",
+        "reverse": "function",
+        "setDefaultResultOrder": "function",
+        "setServers": "function"
+      },
+      "prototypes": {
+        "Resolver": {
+          "methods": [
+            "resolve",
+            "resolve4",
+            "resolve6",
+            "resolveAny",
+            "resolveCaa",
+            "resolveCname",
+            "resolveMx",
+            "resolveNaptr",
+            "resolveNs",
+            "resolvePtr",
+            "resolveSoa",
+            "resolveSrv",
+            "resolveTlsa",
+            "resolveTxt",
+            "reverse"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:dns/promises": {
+      "exports": {
+        "ADDRGETNETWORKPARAMS": "string",
+        "BADFAMILY": "string",
+        "BADFLAGS": "string",
+        "BADHINTS": "string",
+        "BADNAME": "string",
+        "BADQUERY": "string",
+        "BADRESP": "string",
+        "BADSTR": "string",
+        "CANCELLED": "string",
+        "CONNREFUSED": "string",
+        "DESTRUCTION": "string",
+        "EOF": "string",
+        "FILE": "string",
+        "FORMERR": "string",
+        "LOADIPHLPAPI": "string",
+        "NODATA": "string",
+        "NOMEM": "string",
+        "NONAME": "string",
+        "NOTFOUND": "string",
+        "NOTIMP": "string",
+        "NOTINITIALIZED": "string",
+        "REFUSED": "string",
+        "Resolver": "function",
+        "SERVFAIL": "string",
+        "TIMEOUT": "string",
+        "getDefaultResultOrder": "function",
+        "getServers": "function",
+        "lookup": "function",
+        "lookupService": "function",
+        "resolve": "function",
+        "resolve4": "function",
+        "resolve6": "function",
+        "resolveAny": "function",
+        "resolveCaa": "function",
+        "resolveCname": "function",
+        "resolveMx": "function",
+        "resolveNaptr": "function",
+        "resolveNs": "function",
+        "resolvePtr": "function",
+        "resolveSoa": "function",
+        "resolveSrv": "function",
+        "resolveTlsa": "function",
+        "resolveTxt": "function",
+        "reverse": "function",
+        "setDefaultResultOrder": "function",
+        "setServers": "function"
+      },
+      "prototypes": {
+        "Resolver": {
+          "methods": [
+            "resolve",
+            "resolve4",
+            "resolve6",
+            "resolveAny",
+            "resolveCaa",
+            "resolveCname",
+            "resolveMx",
+            "resolveNaptr",
+            "resolveNs",
+            "resolvePtr",
+            "resolveSoa",
+            "resolveSrv",
+            "resolveTlsa",
+            "resolveTxt",
+            "reverse"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:events": {
+      "exports": {
+        "EventEmitter": "function",
+        "EventEmitterAsyncResource": "function",
+        "addAbortListener": "function",
+        "captureRejectionSymbol": "symbol",
+        "captureRejections": "boolean",
+        "defaultMaxListeners": "number",
+        "errorMonitor": "symbol",
+        "getEventListeners": "function",
+        "getMaxListeners": "function",
+        "init": "function",
+        "listenerCount": "function",
+        "on": "function",
+        "once": "function",
+        "setMaxListeners": "function",
+        "usingDomains": "boolean"
+      },
+      "prototypes": {
+        "EventEmitter": {
+          "methods": [
+            "_events",
+            "_eventsCount",
+            "_maxListeners",
+            "addListener",
+            "emit",
+            "eventNames",
+            "getMaxListeners",
+            "listenerCount",
+            "listeners",
+            "off",
+            "on",
+            "once",
+            "prependListener",
+            "prependOnceListener",
+            "rawListeners",
+            "removeAllListeners",
+            "removeListener",
+            "setMaxListeners"
+          ],
+          "symbols": ["kCapture"]
+        },
+        "EventEmitterAsyncResource": {
+          "methods": ["asyncId", "asyncResource", "emit", "emitDestroy", "triggerAsyncId"],
+          "symbols": []
+        }
+      }
+    },
+    "node:fs": {
+      "exports": {
+        "Dir": "function",
+        "Dirent": "function",
+        "FileReadStream": "function",
+        "FileWriteStream": "function",
+        "ReadStream": "function",
+        "Stats": "function",
+        "Utf8Stream": "function",
+        "WriteStream": "function",
+        "_toUnixTimestamp": "function",
+        "access": "function",
+        "accessSync": "function",
+        "appendFile": "function",
+        "appendFileSync": "function",
+        "chmod": "function",
+        "chmodSync": "function",
+        "chown": "function",
+        "chownSync": "function",
+        "close": "function",
+        "closeSync": "function",
+        "constants": "object",
+        "copyFile": "function",
+        "copyFileSync": "function",
+        "cp": "function",
+        "cpSync": "function",
+        "createReadStream": "function",
+        "createWriteStream": "function",
+        "exists": "function",
+        "existsSync": "function",
+        "fchmod": "function",
+        "fchmodSync": "function",
+        "fchown": "function",
+        "fchownSync": "function",
+        "fdatasync": "function",
+        "fdatasyncSync": "function",
+        "fstat": "function",
+        "fstatSync": "function",
+        "fsync": "function",
+        "fsyncSync": "function",
+        "ftruncate": "function",
+        "ftruncateSync": "function",
+        "futimes": "function",
+        "futimesSync": "function",
+        "glob": "function",
+        "globSync": "function",
+        "lchmod": "undefined",
+        "lchmodSync": "undefined",
+        "lchown": "function",
+        "lchownSync": "function",
+        "link": "function",
+        "linkSync": "function",
+        "lstat": "function",
+        "lstatSync": "function",
+        "lutimes": "function",
+        "lutimesSync": "function",
+        "mkdir": "function",
+        "mkdirSync": "function",
+        "mkdtemp": "function",
+        "mkdtempDisposableSync": "function",
+        "mkdtempSync": "function",
+        "open": "function",
+        "openAsBlob": "function",
+        "openSync": "function",
+        "opendir": "function",
+        "opendirSync": "function",
+        "promises": "object",
+        "read": "function",
+        "readFile": "function",
+        "readFileSync": "function",
+        "readSync": "function",
+        "readdir": "function",
+        "readdirSync": "function",
+        "readlink": "function",
+        "readlinkSync": "function",
+        "readv": "function",
+        "readvSync": "function",
+        "realpath": "function",
+        "realpathSync": "function",
+        "rename": "function",
+        "renameSync": "function",
+        "rm": "function",
+        "rmSync": "function",
+        "rmdir": "function",
+        "rmdirSync": "function",
+        "stat": "function",
+        "statSync": "function",
+        "statfs": "function",
+        "statfsSync": "function",
+        "symlink": "function",
+        "symlinkSync": "function",
+        "truncate": "function",
+        "truncateSync": "function",
+        "unlink": "function",
+        "unlinkSync": "function",
+        "unwatchFile": "function",
+        "utimes": "function",
+        "utimesSync": "function",
+        "watch": "function",
+        "watchFile": "function",
+        "write": "function",
+        "writeFile": "function",
+        "writeFileSync": "function",
+        "writeSync": "function",
+        "writev": "function",
+        "writevSync": "function"
+      },
+      "prototypes": {
+        "Dir": {
+          "methods": [
+            "close",
+            "closeSync",
+            "entries",
+            "path",
+            "processReadResult",
+            "read",
+            "readSync",
+            "readSyncRecursive"
+          ],
+          "symbols": ["Symbol.asyncDispose", "Symbol.asyncIterator", "Symbol.dispose"]
+        },
+        "Dirent": {
+          "methods": [
+            "isBlockDevice",
+            "isCharacterDevice",
+            "isDirectory",
+            "isFIFO",
+            "isFile",
+            "isSocket",
+            "isSymbolicLink"
+          ],
+          "symbols": []
+        },
+        "FileReadStream": {
+          "methods": ["_construct", "_destroy", "_read", "autoClose", "close", "open", "pending"],
+          "symbols": []
+        },
+        "FileWriteStream": {
+          "methods": [
+            "_construct",
+            "_destroy",
+            "_write",
+            "_writev",
+            "autoClose",
+            "close",
+            "destroySoon",
+            "open",
+            "pending"
+          ],
+          "symbols": []
+        },
+        "ReadStream": {
+          "methods": ["_construct", "_destroy", "_read", "autoClose", "close", "open", "pending"],
+          "symbols": []
+        },
+        "Stats": {
+          "methods": ["_checkModeProperty", "atime", "birthtime", "ctime", "mtime"],
+          "symbols": []
+        },
+        "Utf8Stream": {
+          "methods": [
+            "append",
+            "contentMode",
+            "destroy",
+            "end",
+            "fd",
+            "file",
+            "flush",
+            "flushSync",
+            "fsync",
+            "maxLength",
+            "minLength",
+            "mkdir",
+            "mode",
+            "periodicFlush",
+            "reopen",
+            "sync",
+            "write",
+            "writing"
+          ],
+          "symbols": ["Symbol.dispose"]
+        },
+        "WriteStream": {
+          "methods": [
+            "_construct",
+            "_destroy",
+            "_write",
+            "_writev",
+            "autoClose",
+            "close",
+            "destroySoon",
+            "open",
+            "pending"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:fs/promises": {
+      "exports": {
+        "access": "function",
+        "appendFile": "function",
+        "chmod": "function",
+        "chown": "function",
+        "constants": "object",
+        "copyFile": "function",
+        "cp": "function",
+        "glob": "function",
+        "lchmod": "function",
+        "lchown": "function",
+        "link": "function",
+        "lstat": "function",
+        "lutimes": "function",
+        "mkdir": "function",
+        "mkdtemp": "function",
+        "mkdtempDisposable": "function",
+        "open": "function",
+        "opendir": "function",
+        "readFile": "function",
+        "readdir": "function",
+        "readlink": "function",
+        "realpath": "function",
+        "rename": "function",
+        "rm": "function",
+        "rmdir": "function",
+        "stat": "function",
+        "statfs": "function",
+        "symlink": "function",
+        "truncate": "function",
+        "unlink": "function",
+        "utimes": "function",
+        "watch": "function",
+        "writeFile": "function"
+      },
+      "prototypes": {}
+    },
+    "node:http": {
+      "exports": {
+        "Agent": "function",
+        "ClientRequest": "function",
+        "CloseEvent": "function",
+        "IncomingMessage": "function",
+        "METHODS": "object",
+        "MessageEvent": "function",
+        "OutgoingMessage": "function",
+        "STATUS_CODES": "object",
+        "Server": "function",
+        "ServerResponse": "function",
+        "WebSocket": "function",
+        "_connectionListener": "function",
+        "createServer": "function",
+        "get": "function",
+        "globalAgent": "object",
+        "isValidHeaderName": "function",
+        "isValidHeaderValue": "function",
+        "maxHeaderSize": "number",
+        "request": "function",
+        "setGlobalProxyFromEnv": "function",
+        "setMaxIdleHTTPParsers": "function",
+        "validateHeaderName": "function",
+        "validateHeaderValue": "function"
+      },
+      "prototypes": {
+        "Agent": {
+          "methods": [
+            "addRequest",
+            "createConnection",
+            "createSocket",
+            "destroy",
+            "getName",
+            "keepSocketAlive",
+            "removeSocket",
+            "reuseSocket"
+          ],
+          "symbols": []
+        },
+        "ClientRequest": {
+          "methods": [
+            "_deferToConnect",
+            "_finish",
+            "_implicitHeader",
+            "abort",
+            "clearTimeout",
+            "destroy",
+            "onSocket",
+            "path",
+            "setNoDelay",
+            "setSocketKeepAlive",
+            "setTimeout"
+          ],
+          "symbols": []
+        },
+        "CloseEvent": {
+          "methods": ["code", "reason", "wasClean"],
+          "symbols": ["Symbol.toStringTag"]
+        },
+        "IncomingMessage": {
+          "methods": [
+            "_addHeaderLine",
+            "_addHeaderLineDistinct",
+            "_addHeaderLines",
+            "_destroy",
+            "_dump",
+            "_dumpAndCloseReadable",
+            "_read",
+            "connection",
+            "headers",
+            "headersDistinct",
+            "setTimeout",
+            "signal",
+            "trailers",
+            "trailersDistinct"
+          ],
+          "symbols": ["kAttachAbortSignal", "kDetachAbortSignal"]
+        },
+        "MessageEvent": {
+          "methods": ["data", "initMessageEvent", "lastEventId", "origin", "ports", "source"],
+          "symbols": ["Symbol.toStringTag"]
+        },
+        "OutgoingMessage": {
+          "methods": [
+            "_finish",
+            "_flush",
+            "_flushOutput",
+            "_implicitHeader",
+            "_isLenientHeaderValidation",
+            "_renderHeaders",
+            "_send",
+            "_storeHeader",
+            "_writeRaw",
+            "addTrailers",
+            "appendHeader",
+            "closed",
+            "connection",
+            "cork",
+            "destroy",
+            "end",
+            "errored",
+            "flushHeaders",
+            "getHeader",
+            "getHeaderNames",
+            "getHeaders",
+            "getRawHeaderNames",
+            "hasHeader",
+            "headersSent",
+            "pipe",
+            "removeHeader",
+            "setHeader",
+            "setHeaders",
+            "setTimeout",
+            "socket",
+            "uncork",
+            "writableCorked",
+            "writableEnded",
+            "writableFinished",
+            "writableHighWaterMark",
+            "writableLength",
+            "writableNeedDrain",
+            "writableObjectMode",
+            "write"
+          ],
+          "symbols": ["nodejs.rejection"]
+        },
+        "Server": {
+          "methods": ["close", "closeAllConnections", "closeIdleConnections", "setTimeout"],
+          "symbols": ["Symbol.asyncDispose", "nodejs.rejection"]
+        },
+        "ServerResponse": {
+          "methods": [
+            "_finish",
+            "_implicitHeader",
+            "assignSocket",
+            "detachSocket",
+            "statusCode",
+            "statusMessage",
+            "writeContinue",
+            "writeEarlyHints",
+            "writeHead",
+            "writeHeader",
+            "writeInformation",
+            "writeProcessing"
+          ],
+          "symbols": []
+        },
+        "WebSocket": {
+          "methods": [
+            "CLOSED",
+            "CLOSING",
+            "CONNECTING",
+            "OPEN",
+            "binaryType",
+            "bufferedAmount",
+            "close",
+            "extensions",
+            "onclose",
+            "onerror",
+            "onmessage",
+            "onopen",
+            "protocol",
+            "readyState",
+            "send",
+            "url"
+          ],
+          "symbols": ["Symbol.toStringTag"]
+        }
+      }
+    },
+    "node:http2": {
+      "exports": {
+        "Http2ServerRequest": "function",
+        "Http2ServerResponse": "function",
+        "connect": "function",
+        "constants": "object",
+        "createSecureServer": "function",
+        "createServer": "function",
+        "getDefaultSettings": "function",
+        "getPackedSettings": "function",
+        "getUnpackedSettings": "function",
+        "performServerHandshake": "function",
+        "sensitiveHeaders": "symbol"
+      },
+      "prototypes": {
+        "Http2ServerRequest": {
+          "methods": [
+            "_read",
+            "aborted",
+            "authority",
+            "complete",
+            "connection",
+            "headers",
+            "httpVersion",
+            "httpVersionMajor",
+            "httpVersionMinor",
+            "method",
+            "rawHeaders",
+            "rawTrailers",
+            "scheme",
+            "setTimeout",
+            "socket",
+            "stream",
+            "trailers",
+            "url"
+          ],
+          "symbols": []
+        },
+        "Http2ServerResponse": {
+          "methods": [
+            "_header",
+            "addTrailers",
+            "appendHeader",
+            "connection",
+            "cork",
+            "createPushResponse",
+            "destroy",
+            "end",
+            "finished",
+            "flushHeaders",
+            "getHeader",
+            "getHeaderNames",
+            "getHeaders",
+            "hasHeader",
+            "headersSent",
+            "removeHeader",
+            "sendDate",
+            "setHeader",
+            "setTimeout",
+            "setTrailer",
+            "socket",
+            "statusCode",
+            "statusMessage",
+            "stream",
+            "uncork",
+            "writableCorked",
+            "writableEnded",
+            "writableFinished",
+            "writableHighWaterMark",
+            "writableLength",
+            "writableNeedDrain",
+            "writableObjectMode",
+            "write",
+            "writeContinue",
+            "writeEarlyHints",
+            "writeHead",
+            "writeInformation"
+          ],
+          "symbols": ["appendHeader", "begin-send", "setHeader"]
+        }
+      }
+    },
+    "node:https": {
+      "exports": {
+        "Agent": "function",
+        "Server": "function",
+        "createServer": "function",
+        "get": "function",
+        "globalAgent": "object",
+        "request": "function"
+      },
+      "prototypes": {
+        "Agent": {
+          "methods": [
+            "_cacheSession",
+            "_evictSession",
+            "_getSession",
+            "createConnection",
+            "getName",
+            "keepSocketAlive"
+          ],
+          "symbols": []
+        },
+        "Server": {
+          "methods": ["close", "closeAllConnections", "closeIdleConnections", "setTimeout"],
+          "symbols": ["Symbol.asyncDispose"]
+        }
+      }
+    },
+    "node:module": {
+      "exports": {
+        "Module": "function",
+        "SourceMap": "function",
+        "_cache": "object",
+        "_debug": "function",
+        "_extensions": "object",
+        "_findPath": "function",
+        "_initPaths": "function",
+        "_load": "function",
+        "_nodeModulePaths": "function",
+        "_pathCache": "object",
+        "_preloadModules": "function",
+        "_resolveFilename": "function",
+        "_resolveLookupPaths": "function",
+        "builtinModules": "object",
+        "constants": "object",
+        "createRequire": "function",
+        "enableCompileCache": "function",
+        "findPackageJSON": "function",
+        "findSourceMap": "function",
+        "flushCompileCache": "function",
+        "getCompileCacheDir": "function",
+        "getSourceMapsSupport": "function",
+        "globalPaths": "object",
+        "isBuiltin": "function",
+        "register": "function",
+        "registerHooks": "function",
+        "runMain": "function",
+        "setSourceMapsSupport": "function",
+        "stripTypeScriptTypes": "function",
+        "syncBuiltinESMExports": "function"
+      },
+      "prototypes": {
+        "Module": {
+          "methods": ["_compile", "isPreloading", "load", "parent", "require"],
+          "symbols": []
+        },
+        "SourceMap": {
+          "methods": ["findEntry", "findOrigin", "lineLengths", "payload"],
+          "symbols": ["kMappings"]
+        }
+      }
+    },
+    "node:net": {
+      "exports": {
+        "BlockList": "function",
+        "BoundSocket": "function",
+        "Server": "function",
+        "Socket": "function",
+        "SocketAddress": "function",
+        "Stream": "function",
+        "_TransferredBoundSocket": "function",
+        "_createServerHandle": "function",
+        "_normalizeArgs": "function",
+        "connect": "function",
+        "createConnection": "function",
+        "createServer": "function",
+        "getDefaultAutoSelectFamily": "function",
+        "getDefaultAutoSelectFamilyAttemptTimeout": "function",
+        "isIP": "function",
+        "isIPv4": "function",
+        "isIPv6": "function",
+        "setDefaultAutoSelectFamily": "function",
+        "setDefaultAutoSelectFamilyAttemptTimeout": "function"
+      },
+      "prototypes": {
+        "BlockList": {
+          "methods": [
+            "addAddress",
+            "addAddresses",
+            "addCIDR",
+            "addCIDRs",
+            "addRange",
+            "addSubnet",
+            "check",
+            "clear",
+            "fromJSON",
+            "removeAddress",
+            "removeCIDR",
+            "removeRange",
+            "removeSubnet",
+            "rules",
+            "size",
+            "toJSON"
+          ],
+          "symbols": [
+            "messaging_clone_symbol",
+            "messaging_deserialize_symbol",
+            "nodejs.util.inspect.custom"
+          ]
+        },
+        "BoundSocket": {
+          "methods": ["address", "close", "fd", "isPipe"],
+          "symbols": [
+            "Symbol.dispose",
+            "kBoundSocketConsume",
+            "kBoundSocketPath",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol"
+          ]
+        },
+        "Server": {
+          "methods": [
+            "_emitCloseIfDrained",
+            "_listen2",
+            "_setupWorker",
+            "address",
+            "close",
+            "getConnections",
+            "listen",
+            "listening",
+            "ref",
+            "unref"
+          ],
+          "symbols": [
+            "Symbol.asyncDispose",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol",
+            "nodejs.rejection"
+          ]
+        },
+        "Socket": {
+          "methods": [
+            "_bytesDispatched",
+            "_connecting",
+            "_destroy",
+            "_final",
+            "_getpeername",
+            "_getsockname",
+            "_handle",
+            "_onTimeout",
+            "_read",
+            "_reset",
+            "_unrefTimer",
+            "_write",
+            "_writeGeneric",
+            "_writev",
+            "address",
+            "bufferSize",
+            "bytesRead",
+            "bytesWritten",
+            "connect",
+            "destroySoon",
+            "end",
+            "getTypeOfService",
+            "localAddress",
+            "localFamily",
+            "localPort",
+            "pause",
+            "pending",
+            "read",
+            "readyState",
+            "ref",
+            "remoteAddress",
+            "remoteFamily",
+            "remotePort",
+            "resetAndDestroy",
+            "resume",
+            "setKeepAlive",
+            "setNoDelay",
+            "setTimeout",
+            "setTypeOfService",
+            "unref"
+          ],
+          "symbols": [
+            "kAfterAsyncWrite",
+            "kReinitializeHandle",
+            "kUpdateTimer",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol"
+          ]
+        },
+        "SocketAddress": {
+          "methods": ["address", "family", "flowlabel", "port", "toJSON"],
+          "symbols": [
+            "messaging_clone_symbol",
+            "messaging_deserialize_symbol",
+            "nodejs.util.inspect.custom"
+          ]
+        },
+        "Stream": {
+          "methods": [
+            "_bytesDispatched",
+            "_connecting",
+            "_destroy",
+            "_final",
+            "_getpeername",
+            "_getsockname",
+            "_handle",
+            "_onTimeout",
+            "_read",
+            "_reset",
+            "_unrefTimer",
+            "_write",
+            "_writeGeneric",
+            "_writev",
+            "address",
+            "bufferSize",
+            "bytesRead",
+            "bytesWritten",
+            "connect",
+            "destroySoon",
+            "end",
+            "getTypeOfService",
+            "localAddress",
+            "localFamily",
+            "localPort",
+            "pause",
+            "pending",
+            "read",
+            "readyState",
+            "ref",
+            "remoteAddress",
+            "remoteFamily",
+            "remotePort",
+            "resetAndDestroy",
+            "resume",
+            "setKeepAlive",
+            "setNoDelay",
+            "setTimeout",
+            "setTypeOfService",
+            "unref"
+          ],
+          "symbols": [
+            "kAfterAsyncWrite",
+            "kReinitializeHandle",
+            "kUpdateTimer",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol"
+          ]
+        },
+        "_TransferredBoundSocket": {
+          "methods": ["address", "close", "fd", "isPipe"],
+          "symbols": [
+            "Symbol.dispose",
+            "kBoundSocketConsume",
+            "kBoundSocketPath",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol"
+          ]
+        }
+      }
+    },
+    "node:os": {
+      "exports": {
+        "EOL": "string",
+        "arch": "function",
+        "availableParallelism": "function",
+        "constants": "object",
+        "cpus": "function",
+        "devNull": "string",
+        "endianness": "function",
+        "freemem": "function",
+        "getPriority": "function",
+        "homedir": "function",
+        "hostname": "function",
+        "loadavg": "function",
+        "machine": "function",
+        "networkInterfaces": "function",
+        "platform": "function",
+        "release": "function",
+        "setPriority": "function",
+        "tmpdir": "function",
+        "totalmem": "function",
+        "type": "function",
+        "uptime": "function",
+        "userInfo": "function",
+        "version": "function"
+      },
+      "prototypes": {}
+    },
+    "node:path": {
+      "exports": {
+        "_makeLong": "function",
+        "basename": "function",
+        "delimiter": "string",
+        "dirname": "function",
+        "extname": "function",
+        "format": "function",
+        "isAbsolute": "function",
+        "join": "function",
+        "matchesGlob": "function",
+        "normalize": "function",
+        "parse": "function",
+        "posix": "object",
+        "relative": "function",
+        "resolve": "function",
+        "sep": "string",
+        "toNamespacedPath": "function",
+        "win32": "object"
+      },
+      "prototypes": {}
+    },
+    "node:path/posix": {
+      "exports": {
+        "_makeLong": "function",
+        "basename": "function",
+        "delimiter": "string",
+        "dirname": "function",
+        "extname": "function",
+        "format": "function",
+        "isAbsolute": "function",
+        "join": "function",
+        "matchesGlob": "function",
+        "normalize": "function",
+        "parse": "function",
+        "posix": "object",
+        "relative": "function",
+        "resolve": "function",
+        "sep": "string",
+        "toNamespacedPath": "function",
+        "win32": "object"
+      },
+      "prototypes": {}
+    },
+    "node:path/win32": {
+      "exports": {
+        "_makeLong": "function",
+        "basename": "function",
+        "delimiter": "string",
+        "dirname": "function",
+        "extname": "function",
+        "format": "function",
+        "isAbsolute": "function",
+        "join": "function",
+        "matchesGlob": "function",
+        "normalize": "function",
+        "parse": "function",
+        "posix": "object",
+        "relative": "function",
+        "resolve": "function",
+        "sep": "string",
+        "toNamespacedPath": "function",
+        "win32": "object"
+      },
+      "prototypes": {}
+    },
+    "node:perf_hooks": {
+      "exports": {
+        "Performance": "function",
+        "PerformanceEntry": "function",
+        "PerformanceMark": "function",
+        "PerformanceMeasure": "function",
+        "PerformanceObserver": "function",
+        "PerformanceObserverEntryList": "function",
+        "PerformanceResourceTiming": "function",
+        "constants": "object",
+        "createHistogram": "function",
+        "createSlidingWindowHistogram": "function",
+        "eventLoopUtilization": "function",
+        "importHistogram": "function",
+        "monitorEventLoopDelay": "function",
+        "performance": "object",
+        "timerify": "function"
+      },
+      "prototypes": {
+        "Performance": {
+          "methods": [
+            "clearMarks",
+            "clearMeasures",
+            "clearResourceTimings",
+            "eventLoopUtilization",
+            "getEntries",
+            "getEntriesByName",
+            "getEntriesByType",
+            "mark",
+            "markResourceTiming",
+            "measure",
+            "nodeTiming",
+            "now",
+            "onresourcetimingbufferfull",
+            "setResourceTimingBufferSize",
+            "timeOrigin",
+            "timerify",
+            "toJSON"
+          ],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "PerformanceEntry": {
+          "methods": ["duration", "entryType", "name", "startTime", "toJSON"],
+          "symbols": ["nodejs.util.inspect.custom"]
+        },
+        "PerformanceMark": {
+          "methods": ["detail", "toJSON"],
+          "symbols": ["Symbol.toStringTag"]
+        },
+        "PerformanceMeasure": {
+          "methods": ["detail", "toJSON"],
+          "symbols": ["Symbol.toStringTag"]
+        },
+        "PerformanceObserver": {
+          "methods": ["disconnect", "observe", "takeRecords"],
+          "symbols": [
+            "Symbol.toStringTag",
+            "kDispatch",
+            "kMaybeBuffer",
+            "nodejs.util.inspect.custom"
+          ]
+        },
+        "PerformanceObserverEntryList": {
+          "methods": ["getEntries", "getEntriesByName", "getEntriesByType"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "PerformanceResourceTiming": {
+          "methods": [
+            "connectEnd",
+            "connectStart",
+            "contentEncoding",
+            "contentType",
+            "decodedBodySize",
+            "deliveryType",
+            "domainLookupEnd",
+            "domainLookupStart",
+            "duration",
+            "encodedBodySize",
+            "fetchStart",
+            "finalResponseHeadersStart",
+            "firstInterimResponseStart",
+            "initiatorType",
+            "name",
+            "nextHopProtocol",
+            "redirectEnd",
+            "redirectStart",
+            "renderBlockingStatus",
+            "requestStart",
+            "responseEnd",
+            "responseStart",
+            "responseStatus",
+            "secureConnectionStart",
+            "startTime",
+            "toJSON",
+            "transferSize",
+            "workerStart"
+          ],
+          "symbols": ["Symbol.toStringTag"]
+        }
+      }
+    },
+    "node:process": {
+      "exports": {
+        "_debugEnd": "function",
+        "_debugProcess": "function",
+        "_events": "object",
+        "_eventsCount": "number",
+        "_exiting": "boolean",
+        "_fatalException": "function",
+        "_getActiveHandles": "function",
+        "_getActiveRequests": "function",
+        "_kill": "function",
+        "_linkedBinding": "function",
+        "_maxListeners": "undefined",
+        "_preload_modules": "object",
+        "_rawDebug": "function",
+        "_startProfilerIdleNotifier": "function",
+        "_stopProfilerIdleNotifier": "function",
+        "_tickCallback": "function",
+        "abort": "function",
+        "allowedNodeEnvironmentFlags": "object",
+        "arch": "string",
+        "argv": "object",
+        "argv0": "string",
+        "availableMemory": "function",
+        "binding": "function",
+        "chdir": "function",
+        "config": "object",
+        "constrainedMemory": "function",
+        "cpuUsage": "function",
+        "cwd": "function",
+        "debugPort": "number",
+        "dlopen": "function",
+        "domain": "object",
+        "emitWarning": "function",
+        "env": "object",
+        "execArgv": "object",
+        "execPath": "string",
+        "execve": "function",
+        "exit": "function",
+        "exitCode": "undefined",
+        "features": "object",
+        "finalization": "object",
+        "getActiveResourcesInfo": "function",
+        "getBuiltinModule": "function",
+        "getegid": "function",
+        "geteuid": "function",
+        "getgid": "function",
+        "getgroups": "function",
+        "getuid": "function",
+        "hasUncaughtExceptionCaptureCallback": "function",
+        "hrtime": "function",
+        "initgroups": "function",
+        "kill": "function",
+        "loadEnvFile": "function",
+        "memoryUsage": "function",
+        "moduleLoadList": "object",
+        "nextTick": "function",
+        "openStdin": "function",
+        "pid": "number",
+        "platform": "string",
+        "ppid": "number",
+        "reallyExit": "function",
+        "ref": "function",
+        "release": "object",
+        "report": "object",
+        "resourceUsage": "function",
+        "setSourceMapsEnabled": "function",
+        "setUncaughtExceptionCaptureCallback": "function",
+        "setegid": "function",
+        "seteuid": "function",
+        "setgid": "function",
+        "setgroups": "function",
+        "setuid": "function",
+        "sourceMapsEnabled": "boolean",
+        "stderr": "object",
+        "stdin": "object",
+        "stdout": "object",
+        "threadCpuUsage": "function",
+        "title": "string",
+        "umask": "function",
+        "unref": "function",
+        "uptime": "function",
+        "version": "string",
+        "versions": "object"
+      },
+      "prototypes": {}
+    },
+    "node:querystring": {
+      "exports": {
+        "decode": "function",
+        "encode": "function",
+        "escape": "function",
+        "parse": "function",
+        "stringify": "function",
+        "unescape": "function",
+        "unescapeBuffer": "function"
+      },
+      "prototypes": {}
+    },
+    "node:readline": {
+      "exports": {
+        "Interface": "function",
+        "clearLine": "function",
+        "clearScreenDown": "function",
+        "createInterface": "function",
+        "cursorTo": "function",
+        "emitKeypressEvents": "function",
+        "moveCursor": "function",
+        "promises": "object"
+      },
+      "prototypes": {
+        "Interface": {
+          "methods": [
+            "_addHistory",
+            "_decoder",
+            "_deleteLeft",
+            "_deleteLineLeft",
+            "_deleteLineRight",
+            "_deleteRight",
+            "_deleteWordLeft",
+            "_deleteWordRight",
+            "_getCursorPos",
+            "_getDisplayPos",
+            "_historyNext",
+            "_historyPrev",
+            "_insertString",
+            "_line",
+            "_line_buffer",
+            "_moveCursor",
+            "_normalWrite",
+            "_oldPrompt",
+            "_onLine",
+            "_previousKey",
+            "_prompt",
+            "_questionCallback",
+            "_refreshLine",
+            "_sawKeyPress",
+            "_sawReturnAt",
+            "_setRawMode",
+            "_tabComplete",
+            "_ttyWrite",
+            "_wordLeft",
+            "_wordRight",
+            "_writeToOutput",
+            "question"
+          ],
+          "symbols": [
+            "_addHistory",
+            "_deleteLeft",
+            "_deleteLineLeft",
+            "_deleteLineRight",
+            "_deleteRight",
+            "_deleteWordLeft",
+            "_deleteWordRight",
+            "_getDisplayPos",
+            "_historyNext",
+            "_historyPrev",
+            "_insertString",
+            "_line",
+            "_moveCursor",
+            "_normalWrite",
+            "_onLine",
+            "_refreshLine",
+            "_setRawMode",
+            "_tabComplete",
+            "_ttyWrite",
+            "_wordLeft",
+            "_wordRight",
+            "_writeToOutput"
+          ]
+        }
+      }
+    },
+    "node:readline/promises": {
+      "exports": {
+        "Interface": "function",
+        "Readline": "function",
+        "createInterface": "function"
+      },
+      "prototypes": {
+        "Interface": {
+          "methods": ["question"],
+          "symbols": []
+        },
+        "Readline": {
+          "methods": [
+            "clearLine",
+            "clearScreenDown",
+            "commit",
+            "cursorTo",
+            "moveCursor",
+            "rollback"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:repl": {
+      "exports": {
+        "REPLServer": "function",
+        "REPL_MODE_SLOPPY": "symbol",
+        "REPL_MODE_STRICT": "symbol",
+        "Recoverable": "function",
+        "isValidSyntax": "function",
+        "start": "function",
+        "writer": "function"
+      },
+      "prototypes": {
+        "REPLServer": {
+          "methods": [
+            "clearBufferedCommand",
+            "close",
+            "complete",
+            "completeOnEditorMode",
+            "createContext",
+            "defineCommand",
+            "displayPrompt",
+            "resetContext",
+            "setPrompt",
+            "setupHistory"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:sqlite": {
+      "exports": {
+        "DatabaseSync": "function",
+        "Session": "function",
+        "StatementSync": "function",
+        "backup": "function",
+        "constants": "object"
+      },
+      "prototypes": {
+        "DatabaseSync": {
+          "methods": [
+            "aggregate",
+            "applyChangeset",
+            "close",
+            "createSession",
+            "createTagStore",
+            "deserialize",
+            "enableDefensive",
+            "enableLoadExtension",
+            "exec",
+            "function",
+            "loadExtension",
+            "location",
+            "open",
+            "prepare",
+            "serialize",
+            "setAuthorizer"
+          ],
+          "symbols": ["Symbol.dispose"]
+        },
+        "Session": {
+          "methods": ["changeset", "close", "patchset"],
+          "symbols": ["Symbol.dispose"]
+        },
+        "StatementSync": {
+          "methods": [
+            "all",
+            "close",
+            "columns",
+            "get",
+            "iterate",
+            "run",
+            "setAllowBareNamedParameters",
+            "setAllowUnknownNamedParameters",
+            "setReadBigInts",
+            "setReturnArrays"
+          ],
+          "symbols": ["Symbol.dispose"]
+        }
+      }
+    },
+    "node:stream": {
+      "exports": {
+        "Duplex": "function",
+        "PassThrough": "function",
+        "Readable": "function",
+        "Stream": "function",
+        "Transform": "function",
+        "Writable": "function",
+        "_isArrayBufferView": "function",
+        "_isUint8Array": "function",
+        "_uint8ArrayToBuffer": "function",
+        "addAbortSignal": "function",
+        "compose": "function",
+        "destroy": "function",
+        "duplexPair": "function",
+        "finished": "function",
+        "getDefaultHighWaterMark": "function",
+        "isDestroyed": "function",
+        "isDisturbed": "function",
+        "isErrored": "function",
+        "isReadable": "function",
+        "isWritable": "function",
+        "pipeline": "function",
+        "promises": "object",
+        "setDefaultHighWaterMark": "function"
+      },
+      "prototypes": {
+        "Duplex": {
+          "methods": [
+            "_write",
+            "_writev",
+            "cork",
+            "destroy",
+            "destroyed",
+            "end",
+            "setDefaultEncoding",
+            "uncork",
+            "writable",
+            "writableBuffer",
+            "writableCorked",
+            "writableEnded",
+            "writableFinished",
+            "writableHighWaterMark",
+            "writableLength",
+            "writableNeedDrain",
+            "writableObjectMode",
+            "write"
+          ],
+          "symbols": []
+        },
+        "PassThrough": {
+          "methods": ["_transform"],
+          "symbols": []
+        },
+        "Readable": {
+          "methods": [
+            "_destroy",
+            "_read",
+            "_undestroy",
+            "addListener",
+            "closed",
+            "compose",
+            "destroy",
+            "destroyed",
+            "drop",
+            "errored",
+            "every",
+            "filter",
+            "find",
+            "flatMap",
+            "forEach",
+            "isPaused",
+            "iterator",
+            "map",
+            "off",
+            "on",
+            "pause",
+            "pipe",
+            "push",
+            "read",
+            "readable",
+            "readableAborted",
+            "readableBuffer",
+            "readableDidRead",
+            "readableEncoding",
+            "readableEnded",
+            "readableFlowing",
+            "readableHighWaterMark",
+            "readableLength",
+            "readableObjectMode",
+            "reduce",
+            "removeAllListeners",
+            "removeListener",
+            "resume",
+            "setEncoding",
+            "some",
+            "take",
+            "toArray",
+            "unpipe",
+            "unshift",
+            "wrap"
+          ],
+          "symbols": [
+            "Stream.toAsyncStreamable",
+            "Symbol.asyncDispose",
+            "Symbol.asyncIterator",
+            "nodejs.rejection"
+          ]
+        },
+        "Stream": {
+          "methods": ["eventNames", "pipe"],
+          "symbols": []
+        },
+        "Transform": {
+          "methods": ["_final", "_read", "_transform", "_write"],
+          "symbols": []
+        },
+        "Writable": {
+          "methods": [
+            "_destroy",
+            "_undestroy",
+            "_write",
+            "_writev",
+            "closed",
+            "cork",
+            "destroy",
+            "destroyed",
+            "end",
+            "errored",
+            "pipe",
+            "setDefaultEncoding",
+            "uncork",
+            "writable",
+            "writableAborted",
+            "writableBuffer",
+            "writableCorked",
+            "writableEnded",
+            "writableFinished",
+            "writableHighWaterMark",
+            "writableLength",
+            "writableNeedDrain",
+            "writableObjectMode",
+            "write"
+          ],
+          "symbols": ["Symbol.asyncDispose", "nodejs.rejection"]
+        }
+      }
+    },
+    "node:stream/consumers": {
+      "exports": {
+        "arrayBuffer": "function",
+        "blob": "function",
+        "buffer": "function",
+        "bytes": "function",
+        "json": "function",
+        "text": "function"
+      },
+      "prototypes": {}
+    },
+    "node:stream/promises": {
+      "exports": {
+        "finished": "function",
+        "pipeline": "function"
+      },
+      "prototypes": {}
+    },
+    "node:stream/web": {
+      "exports": {
+        "ByteLengthQueuingStrategy": "function",
+        "CompressionStream": "function",
+        "CountQueuingStrategy": "function",
+        "DecompressionStream": "function",
+        "ReadableByteStreamController": "function",
+        "ReadableStream": "function",
+        "ReadableStreamBYOBReader": "function",
+        "ReadableStreamBYOBRequest": "function",
+        "ReadableStreamDefaultController": "function",
+        "ReadableStreamDefaultReader": "function",
+        "ReadableStreamTee": "function",
+        "TextDecoderStream": "function",
+        "TextEncoderStream": "function",
+        "TransformStream": "function",
+        "TransformStreamDefaultController": "function",
+        "WritableStream": "function",
+        "WritableStreamDefaultController": "function",
+        "WritableStreamDefaultWriter": "function"
+      },
+      "prototypes": {
+        "ByteLengthQueuingStrategy": {
+          "methods": ["highWaterMark", "size"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "CompressionStream": {
+          "methods": ["readable", "writable"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "CountQueuingStrategy": {
+          "methods": ["highWaterMark", "size"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "DecompressionStream": {
+          "methods": ["readable", "writable"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "ReadableByteStreamController": {
+          "methods": ["byobRequest", "close", "desiredSize", "enqueue", "error"],
+          "symbols": [
+            "Symbol.toStringTag",
+            "kCancel",
+            "kPull",
+            "kRelease",
+            "nodejs.util.inspect.custom"
+          ]
+        },
+        "ReadableStream": {
+          "methods": ["cancel", "getReader", "locked", "pipeThrough", "pipeTo", "tee", "values"],
+          "symbols": [
+            "Symbol.asyncIterator",
+            "Symbol.toStringTag",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol",
+            "nodejs.stream.disturbed",
+            "nodejs.stream.errored",
+            "nodejs.stream.readable",
+            "nodejs.util.inspect.custom",
+            "nodejs.webstream.controllerErrorFunction",
+            "nodejs.webstream.isClosedPromise"
+          ]
+        },
+        "ReadableStreamBYOBReader": {
+          "methods": ["cancel", "closed", "read", "releaseLock"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "ReadableStreamBYOBRequest": {
+          "methods": ["respond", "respondWithNewView", "view"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "ReadableStreamDefaultController": {
+          "methods": ["close", "desiredSize", "enqueue", "error"],
+          "symbols": [
+            "Symbol.toStringTag",
+            "kCancel",
+            "kPull",
+            "kRelease",
+            "nodejs.util.inspect.custom"
+          ]
+        },
+        "ReadableStreamDefaultReader": {
+          "methods": ["cancel", "closed", "read", "releaseLock"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "TextDecoderStream": {
+          "methods": ["encoding", "fatal", "ignoreBOM", "readable", "writable"],
+          "symbols": ["nodejs.util.inspect.custom"]
+        },
+        "TextEncoderStream": {
+          "methods": ["encoding", "readable", "writable"],
+          "symbols": ["nodejs.util.inspect.custom"]
+        },
+        "TransformStream": {
+          "methods": ["readable", "writable"],
+          "symbols": [
+            "Symbol.toStringTag",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol",
+            "nodejs.util.inspect.custom"
+          ]
+        },
+        "TransformStreamDefaultController": {
+          "methods": ["desiredSize", "enqueue", "error", "terminate"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "WritableStream": {
+          "methods": ["abort", "close", "getWriter", "locked"],
+          "symbols": [
+            "Symbol.toStringTag",
+            "messaging_deserialize_symbol",
+            "messaging_transfer_list_symbol",
+            "messaging_transfer_symbol",
+            "nodejs.stream.errored",
+            "nodejs.stream.writable",
+            "nodejs.util.inspect.custom",
+            "nodejs.webstream.controllerErrorFunction",
+            "nodejs.webstream.isClosedPromise"
+          ]
+        },
+        "WritableStreamDefaultController": {
+          "methods": ["error", "signal"],
+          "symbols": ["Symbol.toStringTag", "kAbort", "kError", "nodejs.util.inspect.custom"]
+        },
+        "WritableStreamDefaultWriter": {
+          "methods": ["abort", "close", "closed", "desiredSize", "ready", "releaseLock", "write"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        }
+      }
+    },
+    "node:string_decoder": {
+      "exports": {
+        "StringDecoder": "function"
+      },
+      "prototypes": {
+        "StringDecoder": {
+          "methods": ["end", "lastChar", "lastNeed", "lastTotal", "text", "write"],
+          "symbols": []
+        }
+      }
+    },
+    "node:test": {
+      "exports": {
+        "after": "function",
+        "afterEach": "function",
+        "assert": "object",
+        "before": "function",
+        "beforeEach": "function",
+        "describe": "function",
+        "expectFailure": "function",
+        "getTestContext": "function",
+        "it": "function",
+        "mock": "object",
+        "only": "function",
+        "run": "function",
+        "skip": "function",
+        "snapshot": "object",
+        "suite": "function",
+        "test": "function",
+        "todo": "function"
+      },
+      "prototypes": {}
+    },
+    "node:test/reporters": {
+      "exports": {
+        "dot": "function",
+        "junit": "function",
+        "lcov": "function",
+        "spec": "function",
+        "tap": "function"
+      },
+      "prototypes": {}
+    },
+    "node:timers": {
+      "exports": {
+        "clearImmediate": "function",
+        "clearInterval": "function",
+        "clearTimeout": "function",
+        "promises": "object",
+        "setImmediate": "function",
+        "setInterval": "function",
+        "setTimeout": "function"
+      },
+      "prototypes": {}
+    },
+    "node:timers/promises": {
+      "exports": {
+        "scheduler": "object",
+        "setImmediate": "function",
+        "setInterval": "function",
+        "setTimeout": "function"
+      },
+      "prototypes": {}
+    },
+    "node:tls": {
+      "exports": {
+        "CLIENT_RENEG_LIMIT": "number",
+        "CLIENT_RENEG_WINDOW": "number",
+        "DEFAULT_CIPHERS": "string",
+        "DEFAULT_ECDH_CURVE": "string",
+        "DEFAULT_MAX_VERSION": "string",
+        "DEFAULT_MIN_VERSION": "string",
+        "SecureContext": "function",
+        "Server": "function",
+        "TLSSocket": "function",
+        "checkServerIdentity": "function",
+        "connect": "function",
+        "convertALPNProtocols": "function",
+        "createSecureContext": "function",
+        "createServer": "function",
+        "getCACertificates": "function",
+        "getCertificateCompressionAlgorithms": "function",
+        "getCiphers": "function",
+        "rootCertificates": "object",
+        "setDefaultCACertificates": "function"
+      },
+      "prototypes": {
+        "Server": {
+          "methods": [
+            "_getServerData",
+            "_setServerData",
+            "addContext",
+            "getTicketKeys",
+            "setSecureContext",
+            "setTicketKeys"
+          ],
+          "symbols": ["nodejs.rejection"]
+        },
+        "TLSSocket": {
+          "methods": [
+            "_destroySSL",
+            "_emitTLSError",
+            "_finishInit",
+            "_handleTimeout",
+            "_init",
+            "_releaseControl",
+            "_start",
+            "_tlsError",
+            "_wrapHandle",
+            "disableRenegotiation",
+            "enableTrace",
+            "exportKeyingMaterial",
+            "getCertificate",
+            "getCipher",
+            "getEphemeralKeyInfo",
+            "getFinished",
+            "getPeerCertificate",
+            "getPeerFinished",
+            "getPeerX509Certificate",
+            "getProtocol",
+            "getSession",
+            "getSharedSigalgs",
+            "getTLSTicket",
+            "getX509Certificate",
+            "isSessionReused",
+            "renegotiate",
+            "setKeyCert",
+            "setMaxSendFragment",
+            "setServername",
+            "setSession"
+          ],
+          "symbols": ["kReinitializeHandle"]
+        }
+      }
+    },
+    "node:tty": {
+      "exports": {
+        "ReadStream": "function",
+        "WriteStream": "function",
+        "isatty": "function"
+      },
+      "prototypes": {
+        "ReadStream": {
+          "methods": ["setRawMode"],
+          "symbols": []
+        },
+        "WriteStream": {
+          "methods": [
+            "_refreshSize",
+            "clearLine",
+            "clearScreenDown",
+            "cursorTo",
+            "getColorDepth",
+            "getWindowSize",
+            "hasColors",
+            "isTTY",
+            "moveCursor"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:url": {
+      "exports": {
+        "URL": "function",
+        "URLPattern": "function",
+        "URLSearchParams": "function",
+        "Url": "function",
+        "domainToASCII": "function",
+        "domainToUnicode": "function",
+        "fileURLToPath": "function",
+        "fileURLToPathBuffer": "function",
+        "format": "function",
+        "parse": "function",
+        "pathToFileURL": "function",
+        "resolve": "function",
+        "resolveObject": "function",
+        "urlToHttpOptions": "function"
+      },
+      "prototypes": {
+        "URL": {
+          "methods": [
+            "hash",
+            "host",
+            "hostname",
+            "href",
+            "origin",
+            "password",
+            "pathname",
+            "port",
+            "protocol",
+            "search",
+            "searchParams",
+            "toJSON",
+            "toString",
+            "username"
+          ],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "URLPattern": {
+          "methods": [
+            "exec",
+            "hasRegExpGroups",
+            "hash",
+            "hostname",
+            "password",
+            "pathname",
+            "port",
+            "protocol",
+            "search",
+            "test",
+            "username"
+          ],
+          "symbols": ["Symbol.toStringTag"]
+        },
+        "URLSearchParams": {
+          "methods": [
+            "append",
+            "delete",
+            "entries",
+            "forEach",
+            "get",
+            "getAll",
+            "has",
+            "keys",
+            "set",
+            "size",
+            "sort",
+            "toString",
+            "values"
+          ],
+          "symbols": ["Symbol.iterator", "Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "Url": {
+          "methods": ["format", "parse", "parseHost", "resolve", "resolveObject"],
+          "symbols": []
+        }
+      }
+    },
+    "node:util": {
+      "exports": {
+        "MIMEParams": "function",
+        "MIMEType": "function",
+        "TextDecoder": "function",
+        "TextEncoder": "function",
+        "_errnoException": "function",
+        "_exceptionWithHostPort": "function",
+        "_extend": "function",
+        "aborted": "function",
+        "callbackify": "function",
+        "convertProcessSignalToExitCode": "function",
+        "debounce": "function",
+        "debug": "function",
+        "debuglog": "function",
+        "deprecate": "function",
+        "diff": "function",
+        "format": "function",
+        "formatWithOptions": "function",
+        "getCallSites": "function",
+        "getSystemErrorMap": "function",
+        "getSystemErrorMessage": "function",
+        "getSystemErrorName": "function",
+        "inherits": "function",
+        "inspect": "function",
+        "isArray": "function",
+        "isDeepStrictEqual": "function",
+        "isPartialDeepStrictEqual": "function",
+        "markPromiseAsHandled": "function",
+        "parseArgs": "function",
+        "parseEnv": "function",
+        "promisify": "function",
+        "setTraceSigInt": "function",
+        "stripVTControlCharacters": "function",
+        "styleText": "function",
+        "throttle": "function",
+        "toUSVString": "function",
+        "transferableAbortController": "function",
+        "transferableAbortSignal": "function",
+        "types": "object"
+      },
+      "prototypes": {
+        "MIMEParams": {
+          "methods": [
+            "delete",
+            "entries",
+            "get",
+            "has",
+            "keys",
+            "set",
+            "toJSON",
+            "toString",
+            "values"
+          ],
+          "symbols": ["Symbol.iterator"]
+        },
+        "MIMEType": {
+          "methods": ["essence", "params", "subtype", "toJSON", "toString", "type"],
+          "symbols": []
+        },
+        "TextDecoder": {
+          "methods": ["decode", "encoding", "fatal", "ignoreBOM"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "TextEncoder": {
+          "methods": ["encode", "encodeInto", "encoding"],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        }
+      }
+    },
+    "node:util/types": {
+      "exports": {
+        "isAnyArrayBuffer": "function",
+        "isArgumentsObject": "function",
+        "isArrayBuffer": "function",
+        "isArrayBufferView": "function",
+        "isAsyncFunction": "function",
+        "isBigInt64Array": "function",
+        "isBigIntObject": "function",
+        "isBigUint64Array": "function",
+        "isBooleanObject": "function",
+        "isBoxedPrimitive": "function",
+        "isCryptoKey": "function",
+        "isDataView": "function",
+        "isDate": "function",
+        "isExternal": "function",
+        "isFloat16Array": "function",
+        "isFloat32Array": "function",
+        "isFloat64Array": "function",
+        "isGeneratorFunction": "function",
+        "isGeneratorObject": "function",
+        "isInt16Array": "function",
+        "isInt32Array": "function",
+        "isInt8Array": "function",
+        "isKeyObject": "function",
+        "isMap": "function",
+        "isMapIterator": "function",
+        "isModuleNamespaceObject": "function",
+        "isNativeError": "function",
+        "isNumberObject": "function",
+        "isPromise": "function",
+        "isProxy": "function",
+        "isRegExp": "function",
+        "isSet": "function",
+        "isSetIterator": "function",
+        "isSharedArrayBuffer": "function",
+        "isStringObject": "function",
+        "isSymbolObject": "function",
+        "isTypedArray": "function",
+        "isUint16Array": "function",
+        "isUint32Array": "function",
+        "isUint8Array": "function",
+        "isUint8ClampedArray": "function",
+        "isWeakMap": "function",
+        "isWeakSet": "function"
+      },
+      "prototypes": {}
+    },
+    "node:v8": {
+      "exports": {
+        "DefaultDeserializer": "function",
+        "DefaultSerializer": "function",
+        "Deserializer": "function",
+        "GCProfiler": "function",
+        "Serializer": "function",
+        "cachedDataVersionTag": "function",
+        "deserialize": "function",
+        "getCppHeapStatistics": "function",
+        "getHeapCodeStatistics": "function",
+        "getHeapSnapshot": "function",
+        "getHeapSpaceStatistics": "function",
+        "getHeapStatistics": "function",
+        "isStringOneByteRepresentation": "function",
+        "promiseHooks": "object",
+        "queryObjects": "function",
+        "serialize": "function",
+        "setFlagsFromString": "function",
+        "setHeapSnapshotNearHeapLimit": "function",
+        "startCpuProfile": "function",
+        "startupSnapshot": "object",
+        "stopCoverage": "function",
+        "takeCoverage": "function",
+        "writeHeapSnapshot": "function"
+      },
+      "prototypes": {
+        "DefaultDeserializer": {
+          "methods": ["_readHostObject"],
+          "symbols": []
+        },
+        "DefaultSerializer": {
+          "methods": ["_writeHostObject"],
+          "symbols": []
+        },
+        "Deserializer": {
+          "methods": [
+            "_readRawBytes",
+            "getWireFormatVersion",
+            "readDouble",
+            "readHeader",
+            "readRawBytes",
+            "readUint32",
+            "readUint64",
+            "readValue",
+            "transferArrayBuffer"
+          ],
+          "symbols": []
+        },
+        "GCProfiler": {
+          "methods": ["start", "stop"],
+          "symbols": ["Symbol.dispose"]
+        },
+        "Serializer": {
+          "methods": [
+            "_getDataCloneError",
+            "_setTreatArrayBufferViewsAsHostObjects",
+            "releaseBuffer",
+            "transferArrayBuffer",
+            "writeDouble",
+            "writeHeader",
+            "writeRawBytes",
+            "writeUint32",
+            "writeUint64",
+            "writeValue"
+          ],
+          "symbols": []
+        }
+      }
+    },
+    "node:vm": {
+      "exports": {
+        "Script": "function",
+        "compileFunction": "function",
+        "constants": "object",
+        "createContext": "function",
+        "createScript": "function",
+        "isContext": "function",
+        "measureMemory": "function",
+        "runInContext": "function",
+        "runInNewContext": "function",
+        "runInThisContext": "function"
+      },
+      "prototypes": {
+        "Script": {
+          "methods": ["runInContext", "runInNewContext", "runInThisContext"],
+          "symbols": []
+        }
+      }
+    },
+    "node:wasi": {
+      "exports": {
+        "WASI": "function"
+      },
+      "prototypes": {
+        "WASI": {
+          "methods": ["finalizeBindings", "getImportObject", "initialize", "start"],
+          "symbols": []
+        }
+      }
+    },
+    "node:worker_threads": {
+      "exports": {
+        "BroadcastChannel": "function",
+        "MessageChannel": "function",
+        "MessagePort": "function",
+        "SHARE_ENV": "symbol",
+        "Worker": "function",
+        "getEnvironmentData": "function",
+        "isInternalThread": "boolean",
+        "isMainThread": "boolean",
+        "isMarkedAsUntransferable": "function",
+        "locks": "object",
+        "markAsUncloneable": "function",
+        "markAsUntransferable": "function",
+        "moveMessagePortToContext": "function",
+        "parentPort": "object",
+        "postMessageToThread": "function",
+        "receiveMessageOnPort": "function",
+        "resourceLimits": "object",
+        "setEnvironmentData": "function",
+        "threadId": "number",
+        "threadName": "string",
+        "workerData": "object"
+      },
+      "prototypes": {
+        "BroadcastChannel": {
+          "methods": [
+            "close",
+            "name",
+            "onmessage",
+            "onmessageerror",
+            "postMessage",
+            "ref",
+            "unref"
+          ],
+          "symbols": ["Symbol.toStringTag", "nodejs.util.inspect.custom"]
+        },
+        "MessageChannel": {
+          "methods": [],
+          "symbols": ["Symbol.toStringTag"]
+        },
+        "MessagePort": {
+          "methods": [
+            "close",
+            "hasRef",
+            "onmessage",
+            "onmessageerror",
+            "postMessage",
+            "ref",
+            "start",
+            "unref"
+          ],
+          "symbols": [
+            "Symbol.toStringTag",
+            "handle_onclose",
+            "kCreateEvent",
+            "nodejs.util.inspect.custom",
+            "oninit"
+          ]
+        },
+        "Worker": {
+          "methods": [
+            "cpuUsage",
+            "getHeapSnapshot",
+            "getHeapStatistics",
+            "postMessage",
+            "ref",
+            "resourceLimits",
+            "startCpuProfile",
+            "startHeapProfile",
+            "stderr",
+            "stdin",
+            "stdout",
+            "terminate",
+            "threadId",
+            "threadName",
+            "unref"
+          ],
+          "symbols": [
+            "Symbol.asyncDispose",
+            "kDispose",
+            "kOnCouldNotSerializeErr",
+            "kOnErrorMessage",
+            "kOnExit",
+            "kOnMessage"
+          ]
+        }
+      }
+    },
+    "node:zlib": {
+      "exports": {
+        "BrotliCompress": "function",
+        "BrotliDecompress": "function",
+        "Deflate": "function",
+        "DeflateRaw": "function",
+        "Gunzip": "function",
+        "Gzip": "function",
+        "Inflate": "function",
+        "InflateRaw": "function",
+        "Unzip": "function",
+        "ZstdCompress": "function",
+        "ZstdDecompress": "function",
+        "brotliCompress": "function",
+        "brotliCompressSync": "function",
+        "brotliDecompress": "function",
+        "brotliDecompressSync": "function",
+        "codes": "object",
+        "constants": "object",
+        "crc32": "function",
+        "createBrotliCompress": "function",
+        "createBrotliDecompress": "function",
+        "createDeflate": "function",
+        "createDeflateRaw": "function",
+        "createGunzip": "function",
+        "createGzip": "function",
+        "createInflate": "function",
+        "createInflateRaw": "function",
+        "createUnzip": "function",
+        "createZstdCompress": "function",
+        "createZstdDecompress": "function",
+        "deflate": "function",
+        "deflateRaw": "function",
+        "deflateRawSync": "function",
+        "deflateSync": "function",
+        "gunzip": "function",
+        "gunzipSync": "function",
+        "gzip": "function",
+        "gzipSync": "function",
+        "inflate": "function",
+        "inflateRaw": "function",
+        "inflateRawSync": "function",
+        "inflateSync": "function",
+        "unzip": "function",
+        "unzipSync": "function",
+        "zstdCompress": "function",
+        "zstdCompressSync": "function",
+        "zstdDecompress": "function",
+        "zstdDecompressSync": "function"
+      },
+      "prototypes": {}
+    }
+  }
+}

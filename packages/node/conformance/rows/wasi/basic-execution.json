@@ -1,0 +1,10 @@
+{
+  "id": "wasi#basic-execution",
+  "surface": "wasi",
+  "title": "node:wasi WASI instance execution and stdio/preopens",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

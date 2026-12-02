@@ -1,0 +1,10 @@
+{
+  "id": "fs#no-top-level-f-ok",
+  "surface": "fs",
+  "title": "Removed top-level fs.F_OK/R_OK/W_OK/X_OK constants",
+  "lane": "fs-process-http",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-no-top-level-f-ok.mjs",
+  "notes": "Removed in Node 24; callers must use fs.constants.*."
+}

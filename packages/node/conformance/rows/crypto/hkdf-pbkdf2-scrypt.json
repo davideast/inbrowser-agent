@@ -1,0 +1,10 @@
+{
+  "id": "crypto#hkdf-pbkdf2-scrypt",
+  "surface": "crypto",
+  "title": "crypto.hkdf, pbkdf2, and scrypt sync/async parity",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

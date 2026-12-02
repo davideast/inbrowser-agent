@@ -1,0 +1,10 @@
+{
+  "id": "crypto#sign-verify-keygen",
+  "surface": "crypto",
+  "title": "RSA, EC, and Ed25519 keygen, sign, and verify parity",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

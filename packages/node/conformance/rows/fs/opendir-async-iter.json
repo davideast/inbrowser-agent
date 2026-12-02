@@ -1,0 +1,10 @@
+{
+  "id": "fs#opendir-async-iter",
+  "surface": "fs",
+  "title": "fs.opendir read/readSync/async-iterator and close errors",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

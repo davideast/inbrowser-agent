@@ -1,0 +1,10 @@
+{
+  "id": "stream#pipeline-finished-dispose",
+  "surface": "stream",
+  "title": "stream/promises pipeline, finished, consumers, Symbol.asyncDispose",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "process#version",
+  "surface": "process",
+  "title": "process.version and process.versions.node report v24.23.0",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/process-version.mjs",
+  "notes": "Flip only after core Node 24 conformance rows pass so packages do not prematurely branch onto unverified Node 24 code paths."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "sqlite#udf-and-aggregate",
+  "surface": "sqlite",
+  "title": "Custom SQLite scalar function() and aggregate() UDFs",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

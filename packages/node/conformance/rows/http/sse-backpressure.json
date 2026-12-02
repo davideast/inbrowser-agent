@@ -1,0 +1,10 @@
+{
+  "id": "http#sse-backpressure",
+  "surface": "http",
+  "title": "SSE streaming and backpressure window handling",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs E2E probe."
+}

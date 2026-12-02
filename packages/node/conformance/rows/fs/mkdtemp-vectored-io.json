@@ -1,0 +1,10 @@
+{
+  "id": "fs#mkdtemp-vectored-io",
+  "surface": "fs",
+  "title": "mkdtemp, readv, writev, and EBADF on mode mismatch",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

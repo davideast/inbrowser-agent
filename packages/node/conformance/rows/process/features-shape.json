@@ -1,0 +1,10 @@
+{
+  "id": "process#features-shape",
+  "surface": "process",
+  "title": "process.features exposes quic and getter descriptors",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/process-features-shape.mjs",
+  "notes": "Node 24 adds quic and uses getter descriptors for cached_builtins, require_module, and typescript."
+}

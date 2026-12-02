@@ -1,0 +1,10 @@
+{
+  "id": "url#domain-to-ascii-unicode",
+  "surface": "url",
+  "title": "url.domainToASCII and url.domainToUnicode IDNA handling",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

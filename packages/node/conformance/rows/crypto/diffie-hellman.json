@@ -1,0 +1,10 @@
+{
+  "id": "crypto#diffie-hellman",
+  "surface": "crypto",
+  "title": "DiffieHellman / ECDH key exchange parity",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "util#promisify-and-types",
+  "surface": "util",
+  "title": "util.promisify custom symbols and util.types predicates",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe including isFloat16Array."
+}

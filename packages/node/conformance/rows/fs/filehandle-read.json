@@ -1,0 +1,10 @@
+{
+  "id": "fs#filehandle-read",
+  "surface": "fs",
+  "title": "fs.promises.open FileHandle positioned/sequential reads and close",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

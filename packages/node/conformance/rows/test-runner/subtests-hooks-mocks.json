@@ -1,0 +1,10 @@
+{
+  "id": "test-runner#subtests-hooks-mocks",
+  "surface": "test-runner",
+  "title": "node:test subtests, lifecycle hooks, and mock timers/functions",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe against v24.23.0."
+}

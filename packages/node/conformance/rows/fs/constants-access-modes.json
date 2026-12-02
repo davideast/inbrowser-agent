@@ -1,0 +1,10 @@
+{
+  "id": "fs#constants-access-modes",
+  "surface": "fs",
+  "title": "fs.constants access flags and owner-bit chmod EACCES",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/fs-constants-access-modes.mjs",
+  "notes": "Verifies single-user owner-bit permission model."
+}

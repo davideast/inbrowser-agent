@@ -1,0 +1,10 @@
+{
+  "id": "module#register-hooks",
+  "surface": "module",
+  "title": "module.registerHooks synchronous customization hook API",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/module-register-hooks.mjs",
+  "notes": "Added in Node 24 line; verify full support or classify honest subset."
+}

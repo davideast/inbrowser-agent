@@ -1,0 +1,10 @@
+{
+  "id": "crypto#ciphers-aes-chacha",
+  "surface": "crypto",
+  "title": "AES-GCM/CBC/CTR and ChaCha20-Poly1305 cipher parity",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "events#abort-listener-and-statics",
+  "surface": "events",
+  "title": "events.addAbortListener, once, on, and EventTarget interop",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "module#strip-types-no-warning",
+  "surface": "module",
+  "title": "module.stripTypeScriptTypes strips annotations with v24.23.0 warning parity",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/module-strip-types-no-warning.mjs",
+  "notes": "Verified against live v24.23.0: programmatic stripTypeScriptTypes still emits ExperimentalWarning in both Node v24.23.0 and @inbrowser/node."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "process#finalization",
+  "surface": "process",
+  "title": "process.finalization register/unregister/registerBeforeExit",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe against v24.23.0."
+}

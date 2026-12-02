@@ -1,0 +1,10 @@
+{
+  "id": "util#parse-args",
+  "surface": "util",
+  "title": "util.parseArgs flags, positionals, tokens, and negative options",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe against v24.23.0."
+}

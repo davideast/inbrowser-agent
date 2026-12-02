@@ -1,0 +1,10 @@
+{
+  "id": "async-context#als-async-await-timers",
+  "surface": "async-context",
+  "title": "Experimental AsyncLocalStorage across async/await and timers",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe with asyncContext: experimental."
+}

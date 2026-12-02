@@ -1,0 +1,10 @@
+{
+  "id": "fs#open-as-blob",
+  "surface": "fs",
+  "title": "fs.openAsBlob content reads and missing/directory errors",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

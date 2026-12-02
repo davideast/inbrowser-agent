@@ -1,0 +1,10 @@
+{
+  "id": "process#lifecycle-events",
+  "surface": "process",
+  "title": "exit, beforeExit, uncaughtException, and unhandledRejection ordering",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe against v24.23.0."
+}

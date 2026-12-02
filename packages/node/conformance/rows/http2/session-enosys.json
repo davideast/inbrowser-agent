@@ -1,0 +1,10 @@
+{
+  "id": "http2#session-enosys",
+  "surface": "http2",
+  "title": "node:http2 server/client sessions reject explicitly with ENOSYS",
+  "lane": "fs-process-http",
+  "status": "enosys-intentional",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Only npm-required header/status constants are exposed; documented in docs/guide/limits.md."
+}

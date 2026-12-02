@@ -1,0 +1,10 @@
+{
+  "id": "util#style-text",
+  "surface": "util",
+  "title": "util.styleText ANSI color formatting and options",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

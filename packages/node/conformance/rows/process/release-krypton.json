@@ -1,0 +1,10 @@
+{
+  "id": "process#release-krypton",
+  "surface": "process",
+  "title": "process.release reports Krypton LTS and v24.23.0 URLs",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/process-release-krypton.mjs",
+  "notes": "Currently reports Jod and v22.18.0 tarball URLs."
+}

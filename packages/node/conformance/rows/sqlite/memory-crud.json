@@ -1,0 +1,10 @@
+{
+  "id": "sqlite#memory-crud",
+  "surface": "sqlite",
+  "title": "node:sqlite DatabaseSync :memory: prepare/run/all/close",
+  "lane": "sqlite-crypto-zlib",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/sqlite-memory-crud.mjs",
+  "notes": "Baseline SQLite CRUD parity."
+}

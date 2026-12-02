@@ -1,0 +1,10 @@
+{
+  "id": "v8#serialize-deserialize",
+  "surface": "v8",
+  "title": "v8.serialize/deserialize and Serializer/Deserializer subclasses",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "process#allowed-env-flags",
+  "surface": "process",
+  "title": "process.allowedNodeEnvironmentFlags formatting and lookups",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe against v24.23.0."
+}

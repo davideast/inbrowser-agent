@@ -1,0 +1,10 @@
+{
+  "id": "sqlite#v24-methods",
+  "surface": "sqlite",
+  "title": "DatabaseSync createTagStore, enableDefensive, setAuthorizer, Symbol.dispose",
+  "lane": "sqlite-crypto-zlib",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/sqlite-v24-methods.mjs",
+  "notes": "Verified against live v24.23.0: Symbol.dispose, columns, and setReturnArrays match; createTagStore, enableDefensive, and setAuthorizer are missing."
+}

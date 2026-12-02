@@ -1,0 +1,10 @@
+{
+  "id": "worker-threads#message-channel-sab",
+  "surface": "worker-threads",
+  "title": "worker_threads Worker, MessageChannel, workerData, SAB transfer",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "module#direct-ts-execution",
+  "surface": "module",
+  "title": "Direct execution of .ts entry and imported files via type stripping",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Verify behavior aligned with Node 24.12+ stable type stripping."
+}

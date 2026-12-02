@@ -1,0 +1,10 @@
+{
+  "id": "module#builtin-modules-prefixed",
+  "surface": "module",
+  "title": "module.builtinModules includes node:-prefixed modules",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/module-builtin-modules-prefixed.mjs",
+  "notes": "Node 24 includes node:sea, node:sqlite, node:test, and node:test/reporters."
+}

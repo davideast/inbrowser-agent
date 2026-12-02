@@ -1,0 +1,10 @@
+{
+  "id": "http#custom-socket-agent",
+  "surface": "http",
+  "title": "Custom Agent Duplex socket framing, trailers, and HEAD/204/304",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

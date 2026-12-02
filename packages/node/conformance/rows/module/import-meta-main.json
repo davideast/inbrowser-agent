@@ -1,0 +1,10 @@
+{
+  "id": "module#import-meta-main",
+  "surface": "module",
+  "title": "ESM import.meta.main reports true on entry module",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/module-import-meta-main.mjs",
+  "notes": "Added in Node 24.2.0."
+}

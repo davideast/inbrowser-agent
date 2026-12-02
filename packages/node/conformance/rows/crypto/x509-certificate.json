@@ -1,0 +1,10 @@
+{
+  "id": "crypto#x509-certificate",
+  "surface": "crypto",
+  "title": "crypto.X509Certificate parsing and verification fields",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

@@ -1,0 +1,10 @@
+{
+  "id": "module#json-import-attributes",
+  "surface": "module",
+  "title": "ESM import attributes for JSON modules (with { type: 'json' })",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Currently throws explicit unsupported error; implement in Service Worker graph loader."
+}

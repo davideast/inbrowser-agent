@@ -1,0 +1,10 @@
+{
+  "id": "perf-hooks#timers-marks-measures",
+  "surface": "perf-hooks",
+  "title": "perf_hooks performance marks, measures, and PerformanceObserver",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

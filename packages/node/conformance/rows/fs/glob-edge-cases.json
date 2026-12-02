@@ -1,0 +1,10 @@
+{
+  "id": "fs#glob-edge-cases",
+  "surface": "fs",
+  "title": "fs.glob/globSync brace expansion, extglobs, dotfiles, exclude arrays",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe covering Node 24 patterns."
+}

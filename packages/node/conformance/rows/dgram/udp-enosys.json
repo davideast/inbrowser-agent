@@ -1,0 +1,10 @@
+{
+  "id": "dgram#udp-enosys",
+  "surface": "dgram",
+  "title": "node:dgram UDP sockets reject explicitly with ENOSYS",
+  "lane": "fs-process-http",
+  "status": "enosys-intentional",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Browsers do not expose raw UDP sockets; documented in docs/guide/limits.md."
+}

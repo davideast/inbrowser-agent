@@ -1,0 +1,10 @@
+{
+  "id": "zlib#streaming-and-errors",
+  "surface": "zlib",
+  "title": "zlib stream flush modes, windowLog bounds, and truncated trailer errors",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

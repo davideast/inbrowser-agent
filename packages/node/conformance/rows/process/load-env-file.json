@@ -1,0 +1,10 @@
+{
+  "id": "process#load-env-file",
+  "surface": "process",
+  "title": "process.loadEnvFile parses .env files matching Node 24",
+  "lane": "core-loader",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe against v24.23.0."
+}

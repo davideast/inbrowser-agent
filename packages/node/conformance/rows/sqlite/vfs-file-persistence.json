@@ -1,0 +1,10 @@
+{
+  "id": "sqlite#vfs-file-persistence",
+  "surface": "sqlite",
+  "title": "VFS-backed SQLite files persist across separate guest processes",
+  "lane": "sqlite-crypto-zlib",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe."
+}

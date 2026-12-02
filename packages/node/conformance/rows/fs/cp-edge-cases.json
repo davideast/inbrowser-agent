@@ -1,0 +1,10 @@
+{
+  "id": "fs#cp-edge-cases",
+  "surface": "fs",
+  "title": "fs.cp/cpSync symlinks, dereference, force, errorOnExist, filters",
+  "lane": "fs-process-http",
+  "status": "unverified",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Needs differential probe covering Node 24 edge cases."
+}
