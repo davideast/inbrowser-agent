@@ -60,8 +60,11 @@ export function createStyleText(
     text: unknown,
     options: { validateStream?: unknown; stream?: unknown } = {},
   ) {
-    const { validateStream = true, stream = defaultStream() } = options;
     if (typeof text !== 'string') throw invalid('text');
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      throw invalid('options');
+    }
+    const { validateStream = true, stream = defaultStream() } = options;
     if (typeof validateStream !== 'boolean') throw invalid('options.validateStream');
     let colorize = true;
     if (validateStream) {

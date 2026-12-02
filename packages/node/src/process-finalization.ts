@@ -52,7 +52,11 @@ export function createFinalization(process: FinalizationProcess) {
   }
 
   function validate(obj: unknown): asserts obj is object {
-    if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function'))
+    if (
+      obj === null ||
+      Array.isArray(obj) ||
+      (typeof obj !== 'object' && typeof obj !== 'function')
+    )
       throw invalidArgType('obj', 'of type object', obj);
   }
 

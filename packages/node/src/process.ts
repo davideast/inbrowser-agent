@@ -649,8 +649,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         return 'strip';
       },
     },
-    version: 'v22.18.0',
-    versions: { node: '22.18.0' },
+    version: 'v24.23.0',
+    versions: { node: '24.23.0' },
     // process.md "process.memoryUsage()" (2807-2862) requires five integers and
     // defines no unavailable value. No browser API reports a process resident set
     // size, so these are ADVISORY page-wide figures built only from the host

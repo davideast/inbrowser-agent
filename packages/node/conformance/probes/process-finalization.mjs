@@ -22,7 +22,10 @@ const removedByFn = { tag: 'removed-by-fn' };
 
 const invalidNull = catchCode(() => process.finalization.register(null, () => {}));
 const invalidNum = catchCode(() => process.finalization.registerBeforeExit(42, () => {}));
+const invalidArray = catchCode(() => process.finalization.register([], () => {}));
+const invalidArrayBefore = catchCode(() => process.finalization.registerBeforeExit([], () => {}));
 const unregBeforeInit = catchCode(() => process.finalization.unregister(42));
+const unregArray = catchCode(() => process.finalization.unregister([]));
 
 const dispExit = process.finalization.register(keepExit, (obj, evt) => {
   events.push(`${evt}:${obj.tag}`);
@@ -55,7 +58,10 @@ process.on('exit', () => {
       cancelFnType: typeof cancelFn,
       invalidNull,
       invalidNum,
+      invalidArray,
+      invalidArrayBefore,
       unregBeforeInit,
+      unregArray,
       unregPrimitiveActive,
       events,
     })}\n`,
