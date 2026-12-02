@@ -79,6 +79,53 @@ export function createNodeInternalPlugin(projectRoot = defaultPkgRoot) {
         },
       );
 
+      pluginBuild.onResolve({ filter: /^inherits$/ }, (args) => {
+        if (args.namespace === 'node-inherits-cjs') return undefined;
+        return { path: 'inherits', namespace: 'node-inherits-cjs' };
+      });
+
+      pluginBuild.onLoad({ filter: /^inherits$/, namespace: 'node-inherits-cjs' }, () => ({
+        contents:
+          'module.exports = function inherits(ctor, superCtor) {' +
+          ' if (superCtor) {' +
+          ' ctor.super_ = superCtor;' +
+          ' ctor.prototype = Object.create(superCtor.prototype, {' +
+          ' constructor: { value: ctor, enumerable: false, writable: true, configurable: true }' +
+          ' });' +
+          ' }' +
+          '};',
+        loader: 'js',
+      }));
+
+      // Deduplicate readable-stream internal copies onto already-bundled Node v24.23.0 lib modules.
+      pluginBuild.onResolve({ filter: /^\./ }, (args) => {
+        if (!/[\\/]readable-stream[\\/]lib[\\/]/.test(args.importer)) return undefined;
+        const resolved = path.resolve(args.resolveDir, args.path).replaceAll('\\', '/');
+        if (/\/readable-stream\/lib\/internal\/validators(?:\.js)?$/.test(resolved)) {
+          return { path: path.join(upstreamNodeLibRoot, 'internal', 'validators.js') };
+        }
+        if (/\/readable-stream\/lib\/internal\/streams\/utils(?:\.js)?$/.test(resolved)) {
+          return { path: path.join(upstreamNodeLibRoot, 'internal', 'streams', 'utils.js') };
+        }
+        if (/\/readable-stream\/lib\/ours\/util\/inspect(?:\.js)?$/.test(resolved)) {
+          return { path: 'readable-stream-inspect', namespace: 'node-rs-inspect-cjs' };
+        }
+        return undefined;
+      });
+
+      pluginBuild.onLoad(
+        { filter: /^readable-stream-inspect$/, namespace: 'node-rs-inspect-cjs' },
+        () => ({
+          contents:
+            'module.exports = {' +
+            " format: (...args) => require('internal/nodelib/util/inspect').format(...args)," +
+            " inspect: (value, opts) => require('internal/nodelib/util/inspect').inspect(value, opts)" +
+            '};',
+          loader: 'js',
+          resolveDir: nodeInternalRoot,
+        }),
+      );
+
       pluginBuild.onResolve({ filter: /^events$/ }, (args) => {
         if (args.namespace === 'node-events-cjs') return undefined;
         return { path: 'events', namespace: 'node-events-cjs' };

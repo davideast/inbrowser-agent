@@ -4748,6 +4748,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     }
     sessionHandles.set(this, handle);
   }
+  Object.defineProperty(Session, 'name', { value: 'Session', configurable: true });
 
   function disposeSession(this: unknown): void {
     getSessionHandle(this).dispose();
