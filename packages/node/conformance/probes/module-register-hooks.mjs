@@ -127,6 +127,41 @@ h2.deregister();
 
 const afterDeregErr = catchCode(() => req('virtual:after-dereg'));
 
+// Builtin load hook override (CJS + ESM) and mid-chain deregister error code
+const hBuiltin = registerHooks({
+  load(url, ctx, next) {
+    if (url === 'node:punycode') {
+      return {
+        format: 'commonjs',
+        source: 'module.exports = { mocked: "cjs" };',
+        shortCircuit: true,
+      };
+    }
+    if (url === 'node:string_decoder') {
+      return { format: 'module', source: 'export const mocked = "esm";', shortCircuit: true };
+    }
+    return next(url, ctx);
+  },
+});
+const mockedBuiltinCjs = req('node:punycode');
+const mockedBuiltinEsm = await import('node:string_decoder');
+hBuiltin.deregister();
+
+const hMid = registerHooks({
+  resolve(spec, ctx, next) {
+    if (spec === 'virtual:mid-dereg') {
+      hMid.deregister();
+      return { url: 'virtual:mid-dereg', shortCircuit: true };
+    }
+    return next(spec, ctx);
+  },
+  load(url, ctx, next) {
+    return next(url, ctx);
+  },
+});
+const midDeregErr = catchCode(() => req('virtual:mid-dereg'));
+hMid.deregister();
+
 console.log(
   JSON.stringify({
     registerHooks: typeof registerHooks,
@@ -151,5 +186,8 @@ console.log(
     esmDefaultSourceIsBuffer,
     builtinLoadCount,
     afterDeregErr,
+    mockedBuiltinCjs,
+    mockedBuiltinEsm: mockedBuiltinEsm.mocked,
+    midDeregErr,
   }),
 );

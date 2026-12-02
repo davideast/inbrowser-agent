@@ -3,8 +3,8 @@
   "surface": "module",
   "title": "Direct execution of .ts entry and imported files via type stripping",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Verify behavior aligned with Node 24.12+ stable type stripping."
+  "probe": "probes/module-direct-ts-execution.mjs",
+  "notes": "Wires src/strip-types.ts into src/loader.ts for direct .ts/.mts/.cts execution (entry scripts, static/dynamic ESM imports, CJS require, auto module syntax detection for .ts, zero warning, ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX on enums) and sets process.features.typescript to \"strip\"."
 }

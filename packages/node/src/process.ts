@@ -10,7 +10,7 @@ import { createContextCompiler } from './context-compiler';
 import { installCapture } from './context-hook';
 import { markGuestRealm } from './errors';
 import { attachIpc } from './ipc';
-import { CAPACITY, SYSCALL_FRAMING_SLACK, Syscalls, VERSION } from './protocol';
+import { CAPACITY, SYSCALL_FRAMING_SLACK, Syscalls, VERSION, decoder } from './protocol';
 import { installResourcePolicy, policyOrDefault, resourceLimits } from './resource-policy';
 import { fault, record, unwrap } from './value-guards';
 // This module is the process Worker entry: every error it builds may reach guest
@@ -622,9 +622,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // process.md "process.features.*": each member reports whether the runtime
     // supports a build/loader capability. Keep honest false values for features
     // absent in the browser Worker (no inspector, libuv, TLS/IPv6/QUIC sockets,
-    // synchronous require(esm), builtin code cache, debug build, or direct .ts
-    // loader execution yet), while matching Node 24's getter descriptor shape
-    // for cached_builtins, require_module, quic, and typescript.
+    // synchronous require(esm), builtin code cache, or debug build), report
+    // 'strip' for direct TypeScript execution via type stripping, and match
+    // Node 24's getter descriptor shape for cached_builtins, require_module,
+    // quic, and typescript.
     features: {
       inspector: false,
       debug: false,
@@ -645,7 +646,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         return false;
       },
       get typescript() {
-        return false;
+        return 'strip';
       },
     },
     version: 'v22.18.0',
@@ -901,10 +902,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return terminate(134, 'SIGABRT');
     },
     loadEnvFile: (path: unknown = undefined) => {
-      let target = './.env';
+      let target = '.env';
       if (path != null) {
         if (path instanceof URL) target = fileURLToPath(path);
-        else if (typeof path === 'string' || Buffer.isBuffer(path)) target = String(path);
+        else if (typeof path === 'string') target = path;
+        else if (Buffer.isBuffer(path)) target = String(path);
+        else if (path instanceof Uint8Array) target = decoder.decode(path);
         else throw invalidArgType('path', 'of type string or an instance of Buffer or URL', path);
         if (target.includes('\0'))
           throw Object.assign(

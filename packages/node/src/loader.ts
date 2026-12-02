@@ -7,9 +7,15 @@ import { builtinModules, isBuiltin } from './builtin-modules';
 import { createModuleExtras } from './builtins/module-extras';
 import type { parseExecArgv } from './exec-argv';
 import { fileURLToPath, pathToFileURL } from './file-url';
-import { createModuleHookRegistry } from './module-hooks';
+import {
+  parseDynamicImportOptions,
+  parseStaticImportAttributes,
+  validateImportAttributes,
+} from './import-attributes';
+import { type ImportAttributes, createModuleHookRegistry } from './module-hooks';
 import { invalidArgType, invalidArgValue } from './node-errors';
 import { decoder, encoder, fault, record } from './protocol';
+import { stripTypeScriptTypes } from './strip-types';
 import { type ScopeHolder, createVm } from './vm-context';
 
 // Capture before guest globals can replace eval. Calling this alias evaluates in
@@ -60,7 +66,11 @@ export function createLoader(
   const cache: Record<string, Module> = Object.create(null);
   const hooks = createModuleHookRegistry(decoder);
   const preloadedCjs = new Map<string, string>();
+  const moduleFormats = new Map<string, string>();
   const hasUrlScheme = (value: string) => /^[a-zA-Z][\w+.-]*:/.test(value);
+  const isTypeScriptFile = (filename: string) =>
+    filename.endsWith('.ts') || filename.endsWith('.mts') || filename.endsWith('.cts');
+  const stripTsSource = (raw: string) => stripTypeScriptTypes(raw, { mode: 'strip' });
   const toParentURL = (parent: string) =>
     hasUrlScheme(parent) ? parent : pathToFileURL(parent).href;
   const cjsConditions = () => ['node', 'require', ...startup.conditions];
@@ -228,9 +238,7 @@ export function createLoader(
       `Cannot find module '${id}'`,
     );
   }
-  function isEsm(filename: string): boolean {
-    if (filename.endsWith('.mjs')) return true;
-    if (!filename.endsWith('.js')) return false;
+  function packageTypeIsModule(filename: string): boolean {
     let dir = path.dirname(filename);
     for (;;) {
       const manifest = path.join(dir, 'package.json');
@@ -242,10 +250,26 @@ export function createLoader(
       dir = path.dirname(dir);
     }
   }
+  function isEsm(filename: string): boolean {
+    if (filename.endsWith('.mjs') || filename.endsWith('.mts')) return true;
+    if (filename.endsWith('.cjs') || filename.endsWith('.cts')) return false;
+    if (filename.endsWith('.js')) return packageTypeIsModule(filename);
+    if (filename.endsWith('.ts')) {
+      if (packageTypeIsModule(filename)) return true;
+      if (!isFile(filename)) return false;
+      const stripped = stripTsSource(String(fs.readFileSync(filename, 'utf8')));
+      const [, , , hasModuleSyntax] = parse(stripped.replace(/^#![^\n]*/, ''), filename);
+      return hasModuleSyntax;
+    }
+    return false;
+  }
   function inferFileFormat(filename: string): string {
     if (filename.startsWith('node:')) return 'builtin';
     if (filename.endsWith('.json')) return 'json';
     if (filename.endsWith('.node')) return 'addon';
+    if (isTypeScriptFile(filename)) {
+      return isEsm(filename) ? 'module-typescript' : 'commonjs-typescript';
+    }
     return isEsm(filename) ? 'module' : 'commonjs';
   }
   function defaultResolveImport(id: string, parent: string, mustExist = true): string {
@@ -277,19 +301,31 @@ export function createLoader(
     id: string,
     parent: string,
     mustExist = true,
-  ): { url: string; format?: string } {
+    importAttributes: ImportAttributes = {},
+  ): { url: string; format?: string; importAttributes: ImportAttributes } {
     if (!hooks.hasResolveHooks()) {
-      return { url: defaultResolveImport(id, parent, mustExist) };
+      return { url: defaultResolveImport(id, parent, mustExist), importAttributes };
     }
     const parentURL = parent ? toParentURL(parent) : undefined;
-    const result = hooks.resolveWithHooks(id, parentURL, {}, esmConditions(), (spec, ctx) => {
-      const url = defaultResolveImport(spec, ctx.parentURL ?? parent, mustExist);
-      return {
-        url,
-        format: url.startsWith('node:') ? 'builtin' : inferFileFormat(fileURLToPath(url)),
-      };
-    });
-    return { url: result.url, format: result.format };
+    const result = hooks.resolveWithHooks(
+      id,
+      parentURL,
+      { ...importAttributes },
+      esmConditions(),
+      (spec, ctx) => {
+        const url = defaultResolveImport(spec, ctx.parentURL ?? parent, mustExist);
+        return {
+          url,
+          format: url.startsWith('node:') ? 'builtin' : inferFileFormat(fileURLToPath(url)),
+          importAttributes: ctx.importAttributes,
+        };
+      },
+    );
+    return {
+      url: result.url,
+      format: result.format,
+      importAttributes: result.importAttributes ?? importAttributes,
+    };
   }
   function resolveImport(id: string, parent: string, mustExist = true): string {
     return resolveImportEntry(id, parent, mustExist).url;
@@ -361,9 +397,16 @@ export function createLoader(
   }
   function load(id: string, parent = '/entry.cjs', owner?: Module): unknown {
     const { filename, url: resolvedUrl, format: resolvedFormat } = resolveCjs(id, parent);
+    const parentModule = owner ?? cache[parent];
     if (filename.startsWith('node:')) {
+      if (cache[filename]) {
+        const cached = cache[filename];
+        if (parentModule && !parentModule.children.includes(cached))
+          parentModule.children.push(cached);
+        return cached.exports;
+      }
       if (hooks.hasLoadHooks()) {
-        hooks.loadWithHooks(
+        const loaded = hooks.loadWithHooks(
           resolvedUrl,
           'builtin',
           {},
@@ -371,10 +414,36 @@ export function createLoader(
           () => ({ format: 'builtin', source: null }),
           'sloppy',
         );
+        if (loaded.format !== 'builtin' && typeof loaded.source === 'string') {
+          if (loaded.format === 'module' || loaded.format === 'module-typescript') {
+            throw fault('ENOSYS', 'Native addons and synchronous require of ESM are not supported');
+          }
+          const mod = new Module(filename, parentModule);
+          mod.filename = filename;
+          mod.paths = [];
+          cache[filename] = mod;
+          try {
+            if (loaded.format === 'json') {
+              mod.exports = JSON.parse(loaded.source);
+            } else {
+              const compiled =
+                loaded.format === 'commonjs-typescript' || loaded.format === 'typescript'
+                  ? stripTsSource(loaded.source)
+                  : loaded.source;
+              mod._compile(compiled, filename);
+            }
+            mod.loaded = true;
+            return mod.exports;
+          } catch (error) {
+            delete cache[filename];
+            const index = parentModule?.children.indexOf(mod) ?? -1;
+            if (index >= 0) parentModule.children.splice(index, 1);
+            throw error;
+          }
+        }
       }
       return builtins[filename.slice(5)];
     }
-    const parentModule = owner ?? cache[parent];
     if (cache[filename]) {
       const cached = cache[filename];
       if (parentModule && !parentModule.children.includes(cached))
@@ -394,24 +463,30 @@ export function createLoader(
         (targetUrl, ctx) => {
           if (targetUrl.startsWith('node:')) return { format: 'builtin', source: null };
           if (!targetUrl.startsWith('file:')) {
-            throw fault('MODULE_NOT_FOUND', `Cannot find module '${id}'`);
+            throw fault('ENOENT', `ENOENT: no such file or directory, open '${targetUrl}'`);
           }
           const fp = fileURLToPath(targetUrl);
           const fmt = ctx.format ?? inferFileFormat(fp);
-          if (fmt === 'addon' || fmt === 'module') return { format: fmt, source: null };
+          if (fmt === 'addon' || fmt === 'module' || fmt === 'module-typescript') {
+            return { format: fmt, source: null };
+          }
           return { format: fmt, source: String(fs.readFileSync(fp, 'utf8')) };
         },
         'sloppy',
       );
       const effectiveFormat = loaded.format ?? initialFormat ?? 'commonjs';
-      if (effectiveFormat === 'addon' || effectiveFormat === 'module') {
+      if (
+        effectiveFormat === 'addon' ||
+        effectiveFormat === 'module' ||
+        effectiveFormat === 'module-typescript'
+      ) {
         throw fault('ENOSYS', 'Native addons and synchronous require of ESM are not supported');
       }
       if (effectiveFormat === 'builtin' && resolvedUrl.startsWith('node:')) {
         return builtins[resolvedUrl.slice(5)];
       }
       if (loaded.source == null && !resolvedUrl.startsWith('file:')) {
-        throw fault('MODULE_NOT_FOUND', `Cannot find module '${id}'`);
+        throw fault('ENOENT', `ENOENT: no such file or directory, open '${resolvedUrl}'`);
       }
       const module = new Module(filename, parentModule);
       module.filename = filename;
@@ -423,7 +498,13 @@ export function createLoader(
         if (effectiveFormat === 'json') {
           module.exports = JSON.parse(String(loaded.source));
         } else if (typeof loaded.source === 'string') {
-          module._compile(loaded.source, filename);
+          const compiled =
+            effectiveFormat === 'commonjs-typescript' || effectiveFormat === 'typescript'
+              ? stripTsSource(loaded.source)
+              : loaded.source;
+          module._compile(compiled, filename);
+        } else if (isTypeScriptFile(filename)) {
+          module._compile(stripTsSource(String(fs.readFileSync(filename, 'utf8'))), filename);
         } else {
           extensions[pickExtension(filename)](module, filename);
         }
@@ -443,7 +524,11 @@ export function createLoader(
     module.paths = Module._nodeModulePaths(path.dirname(filename));
     cache[filename] = module;
     try {
-      extensions[pickExtension(filename)](module, filename);
+      if (isTypeScriptFile(filename)) {
+        module._compile(stripTsSource(String(fs.readFileSync(filename, 'utf8'))), filename);
+      } else {
+        extensions[pickExtension(filename)](module, filename);
+      }
       module.loaded = true;
       return module.exports;
     } catch (error) {
@@ -783,19 +868,35 @@ export function createLoader(
     if (seen.has(filename)) return [];
     seen.add(filename);
     if (filename.startsWith('node:')) return Object.keys(Object(builtins[filename.slice(5)]));
-    const parsed = parseCjs(String(fs.readFileSync(filename, 'utf8')), filename);
+    const raw = String(fs.readFileSync(filename, 'utf8'));
+    const text = isTypeScriptFile(filename) ? stripTsSource(raw) : raw;
+    const parsed = parseCjs(text, filename);
     return [
       ...parsed.exports,
       ...parsed.reexports.flatMap((id) => cjsNames(resolve(id, filename), seen)),
     ];
   }
-  async function prepare(identity: string, initialFormat?: string): Promise<string> {
+  async function prepare(
+    identity: string,
+    initialFormat?: string,
+    initialAttrs: ImportAttributes = {},
+  ): Promise<string> {
     await initCjs();
     const pending = new Map<string, string>();
     const added: string[] = [];
-    async function visit(identity: string, hintFormat?: string): Promise<string> {
+    async function visit(
+      identity: string,
+      hintFormat?: string,
+      importAttributes: ImportAttributes = {},
+    ): Promise<string> {
       const existing = modules.get(identity);
-      if (existing) return existing;
+      if (existing) {
+        const cachedFormat = moduleFormats.get(identity);
+        if (cachedFormat !== undefined) {
+          validateImportAttributes(identity, cachedFormat, importAttributes);
+        }
+        return existing;
+      }
       const isBuiltinId = identity.startsWith('node:');
       const isFileUrl = identity.startsWith('file:');
       const filename = isBuiltinId ? identity : isFileUrl ? fileURLToPath(identity) : identity;
@@ -803,68 +904,113 @@ export function createLoader(
       modules.set(identity, url);
       added.push(identity);
 
+      const emitCjsFacade = (cjsSource: string, label: string, canResolveReexports: boolean) => {
+        const parsed = parseCjs(cjsSource, label);
+        const names = [
+          ...parsed.exports,
+          ...(canResolveReexports
+            ? parsed.reexports.flatMap((id) => cjsNames(resolve(id, label)))
+            : []),
+        ];
+        const exportedNames = [...new Set(names)].filter((name) => name !== 'default');
+        preloadedCjs.set(identity, cjsSource);
+        let facade = `const value = ${bridge}.loadHooked(${JSON.stringify(identity)}); export default value;\n`;
+        for (const [index, name] of exportedNames.entries()) {
+          facade += `const e${index} = value?.[${JSON.stringify(name)}]; export { e${index} as ${JSON.stringify(name)} };\n`;
+        }
+        pending.set(url, facade);
+        return url;
+      };
+
       let source: string;
       if (isBuiltinId) {
+        let builtinOverride: { format?: string; source?: string } | undefined;
         if (hooks.hasLoadHooks()) {
-          hooks.loadWithHooks(
+          const loaded = hooks.loadWithHooks(
             identity,
             'builtin',
-            {},
+            { ...importAttributes },
             esmConditions(),
             () => ({ format: 'builtin', source: null }),
             'strict',
           );
+          if (loaded.format !== 'builtin' && typeof loaded.source === 'string') {
+            builtinOverride = { format: loaded.format, source: loaded.source };
+          }
         }
-        const names = cjsNames(filename);
-        const exportedNames = [...new Set(names)].filter((name) => name !== 'default');
-        let facade = `const value = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); export default value;\n`;
-        for (const [index, name] of exportedNames.entries()) {
-          facade += `let e${index} = value?.[${JSON.stringify(name)}]; export { e${index} as ${JSON.stringify(name)} };\n`;
+        if (builtinOverride) {
+          const overrideFormat = builtinOverride.format ?? 'module';
+          validateImportAttributes(identity, overrideFormat, importAttributes);
+          moduleFormats.set(identity, overrideFormat);
+          if (overrideFormat === 'json') {
+            pending.set(
+              url,
+              `export default ${JSON.stringify(JSON.parse(builtinOverride.source ?? ''))};\n`,
+            );
+            return url;
+          }
+          if (overrideFormat === 'commonjs' || overrideFormat === 'commonjs-typescript') {
+            const cjsText =
+              overrideFormat === 'commonjs-typescript'
+                ? stripTsSource(builtinOverride.source ?? '')
+                : (builtinOverride.source ?? '');
+            return emitCjsFacade(cjsText, filename, false);
+          }
+          const rawOverride = builtinOverride.source ?? '';
+          source = (
+            overrideFormat === 'module-typescript' || overrideFormat === 'typescript'
+              ? stripTsSource(rawOverride)
+              : rawOverride
+          ).replace(/^#![^\n]*/, '');
+        } else {
+          validateImportAttributes(identity, 'builtin', importAttributes);
+          moduleFormats.set(identity, 'builtin');
+          const names = cjsNames(filename);
+          const exportedNames = [...new Set(names)].filter((name) => name !== 'default');
+          let facade = `const value = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); export default value;\n`;
+          for (const [index, name] of exportedNames.entries()) {
+            facade += `let e${index} = value?.[${JSON.stringify(name)}]; export { e${index} as ${JSON.stringify(name)} };\n`;
+          }
+          if (exportedNames.length > 0) {
+            const updates = exportedNames
+              .map((name, index) => `e${index} = current?.[${JSON.stringify(name)}];`)
+              .join(' ');
+            facade += `${bridge}.registerBuiltinSync(() => { const current = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); ${updates} });\n`;
+          }
+          pending.set(url, facade);
+          return url;
         }
-        if (exportedNames.length > 0) {
-          const updates = exportedNames
-            .map((name, index) => `e${index} = current?.[${JSON.stringify(name)}];`)
-            .join(' ');
-          facade += `${bridge}.registerBuiltinSync(() => { const current = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); ${updates} });\n`;
-        }
-        pending.set(url, facade);
-        return url;
-      }
-
-      if (hooks.hasLoadHooks() || !isFileUrl || hintFormat !== undefined) {
+      } else if (hooks.hasLoadHooks() || !isFileUrl || hintFormat !== undefined) {
         const inferred = isFileUrl ? inferFileFormat(filename) : undefined;
         const loaded = hooks.loadWithHooks(
           identity,
           hintFormat ?? inferred,
-          {},
+          { ...importAttributes },
           esmConditions(),
           (targetUrl, ctx) => {
             if (targetUrl.startsWith('node:')) return { format: 'builtin', source: null };
             if (!targetUrl.startsWith('file:')) {
-              throw fault('ENOSYS', `Unsupported ESM URL scheme: ${targetUrl}`);
+              throw fault('ENOENT', `ENOENT: no such file or directory, open '${targetUrl}'`);
             }
             const fp = fileURLToPath(targetUrl);
-            if (fp.endsWith('.node') || fp.endsWith('.json')) {
-              throw fault(
-                'ENOSYS',
-                `ESM import of native addons or JSON is not yet supported: ${fp}`,
-              );
+            if (fp.endsWith('.node')) {
+              throw fault('ENOSYS', `ESM import of native addons is not supported: ${fp}`);
             }
             const fmt = ctx.format ?? inferFileFormat(fp);
             const text = String(fs.readFileSync(fp, 'utf8'));
             return {
               format: fmt,
-              source: fmt === 'module' ? Buffer.from(text, 'utf8') : text,
+              source:
+                fmt === 'module' || fmt === 'module-typescript' ? Buffer.from(text, 'utf8') : text,
             };
           },
           'strict',
         );
         const effectiveFormat = loaded.format ?? hintFormat ?? inferred ?? 'module';
+        validateImportAttributes(identity, effectiveFormat, importAttributes);
+        moduleFormats.set(identity, effectiveFormat);
         if (effectiveFormat === 'addon') {
-          throw fault(
-            'ENOSYS',
-            `ESM import of native addons or JSON is not yet supported: ${filename}`,
-          );
+          throw fault('ENOSYS', `ESM import of native addons is not supported: ${filename}`);
         }
         if (effectiveFormat === 'json') {
           pending.set(
@@ -873,29 +1019,30 @@ export function createLoader(
           );
           return url;
         }
-        if (effectiveFormat === 'commonjs') {
-          const cjsSource = String(loaded.source);
-          const parsed = parseCjs(cjsSource, filename);
-          const names = [
-            ...parsed.exports,
-            ...(isFileUrl ? parsed.reexports.flatMap((id) => cjsNames(resolve(id, filename))) : []),
-          ];
-          const exportedNames = [...new Set(names)].filter((name) => name !== 'default');
-          preloadedCjs.set(identity, cjsSource);
-          let facade = `const value = ${bridge}.loadHooked(${JSON.stringify(identity)}); export default value;\n`;
-          for (const [index, name] of exportedNames.entries()) {
-            facade += `const e${index} = value?.[${JSON.stringify(name)}]; export { e${index} as ${JSON.stringify(name)} };\n`;
-          }
-          pending.set(url, facade);
-          return url;
+        if (effectiveFormat === 'commonjs' || effectiveFormat === 'commonjs-typescript') {
+          const rawCjs = String(loaded.source);
+          const cjsSource =
+            effectiveFormat === 'commonjs-typescript' ? stripTsSource(rawCjs) : rawCjs;
+          return emitCjsFacade(cjsSource, filename, isFileUrl);
         }
-        source = String(loaded.source).replace(/^#![^\n]*/, '');
+        const rawEsm = String(loaded.source);
+        source = (
+          effectiveFormat === 'module-typescript' || effectiveFormat === 'typescript'
+            ? stripTsSource(rawEsm)
+            : rawEsm
+        ).replace(/^#![^\n]*/, '');
+      } else if (filename.endsWith('.json')) {
+        validateImportAttributes(identity, 'json', importAttributes);
+        moduleFormats.set(identity, 'json');
+        const parsedJson: unknown = JSON.parse(String(fs.readFileSync(filename, 'utf8')));
+        pending.set(url, `export default ${JSON.stringify(parsedJson)};\n`);
+        return url;
       } else if (!isEsm(filename)) {
-        if (filename.endsWith('.node') || filename.endsWith('.json'))
-          throw fault(
-            'ENOSYS',
-            `ESM import of native addons or JSON is not yet supported: ${filename}`,
-          );
+        if (filename.endsWith('.node'))
+          throw fault('ENOSYS', `ESM import of native addons is not supported: ${filename}`);
+        const fmt = isTypeScriptFile(filename) ? 'commonjs-typescript' : 'commonjs';
+        validateImportAttributes(identity, fmt, importAttributes);
+        moduleFormats.set(identity, fmt);
         const names = cjsNames(filename);
         const exportedNames = [...new Set(names)].filter((name) => name !== 'default');
         let facade = `const value = ${bridge}.load(${JSON.stringify(filename)}); export default value;\n`;
@@ -905,7 +1052,11 @@ export function createLoader(
         pending.set(url, facade);
         return url;
       } else {
-        source = String(fs.readFileSync(filename, 'utf8')).replace(/^#![^\n]*/, '');
+        const fmt = isTypeScriptFile(filename) ? 'module-typescript' : 'module';
+        validateImportAttributes(identity, fmt, importAttributes);
+        moduleFormats.set(identity, fmt);
+        const raw = String(fs.readFileSync(filename, 'utf8'));
+        source = (isTypeScriptFile(filename) ? stripTsSource(raw) : raw).replace(/^#![^\n]*/, '');
       }
 
       const moduleId = nextModuleId++;
@@ -920,12 +1071,30 @@ export function createLoader(
       const edits: { start: number; end: number; text: string }[] = [];
       for (const item of imports) {
         if (item.t === 1 && typeof item.n === 'string') {
-          if (item.a >= 0) throw fault('ENOSYS', 'Import attributes are not yet supported');
-          const dependency = resolveImportEntry(item.n, identity);
-          const target = await visit(dependency.url, dependency.format);
+          let depAttrs: ImportAttributes = {};
+          if (item.a >= 0) {
+            const between = source
+              .slice(item.e + 1, item.a)
+              .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n\r]*/g, '')
+              .trim();
+            if (between !== 'with') {
+              throw new SyntaxError(`Unexpected import attribute keyword "${between}"`);
+            }
+            depAttrs = parseStaticImportAttributes(source.slice(item.a, item.se));
+          }
+          const dependency = resolveImportEntry(item.n, identity, true, depAttrs);
+          const target = await visit(
+            dependency.url,
+            dependency.format,
+            dependency.importAttributes,
+          );
           const dependencyId = moduleIds.get(dependency.url);
           if (dependencyId !== undefined) linked.push(dependencyId);
-          edits.push({ start: item.s - 1, end: item.e + 1, text: JSON.stringify(target) });
+          edits.push({
+            start: item.s - 1,
+            end: item.a >= 0 ? item.se : item.e + 1,
+            text: JSON.stringify(target),
+          });
         } else if (item.t === 2) {
           edits.push({
             start: item.ss,
@@ -950,7 +1119,7 @@ export function createLoader(
       return url;
     }
     try {
-      const url = await visit(identity, initialFormat);
+      const url = await visit(identity, initialFormat, initialAttrs);
       if (pending.size)
         await transport.publish(
           [...pending].map(([url, source]) => [new URL(url).pathname, source]),
@@ -960,6 +1129,7 @@ export function createLoader(
       for (const identity of added) {
         modules.delete(identity);
         preloadedCjs.delete(identity);
+        moduleFormats.delete(identity);
       }
       throw error;
     }
@@ -974,7 +1144,7 @@ export function createLoader(
     registerBuiltinSync,
   };
   async function importModule(parent: string, id: unknown, options?: unknown): Promise<unknown> {
-    if (options !== undefined) throw fault('ENOSYS', 'Import attributes are not yet supported');
+    const importAttributes = parseDynamicImportOptions(options);
     if (!Object.hasOwn(globalThis, bridgeKey)) {
       Object.defineProperty(globalThis, bridgeKey, {
         value: bridgeApi,
@@ -983,23 +1153,36 @@ export function createLoader(
         enumerable: false,
       });
     }
-    const resolved = resolveImportEntry(String(id), parent);
+    const resolved = resolveImportEntry(String(id), parent, true, importAttributes);
     const identity = resolved.url;
+    const cachedFormat = moduleFormats.get(identity);
+    if (cachedFormat !== undefined) {
+      validateImportAttributes(identity, cachedFormat, resolved.importAttributes);
+    }
     const existing = evaluations.get(identity);
     if (existing) return existing;
     const evaluation = nextEvaluation++;
     // Synchronous with the guest's import() call, so this is the importer's frame.
     transport.moduleContext?.open(evaluation);
     loading.set(evaluation, transport.retain());
-    const task = preparation.then(() => prepare(identity, resolved.format));
+    const task = preparation.then(() =>
+      prepare(identity, resolved.format, resolved.importAttributes),
+    );
     // Serialize preparation, not evaluation: a graph may itself await a dynamic import.
     preparation = task.then(
       () => undefined,
       () => undefined,
     );
+    const entry: { promise?: Promise<unknown> } = {};
     const result = (async () => {
       try {
-        const url = await task;
+        let url: string;
+        try {
+          url = await task;
+        } catch (error) {
+          if (evaluations.get(identity) === entry.promise) evaluations.delete(identity);
+          throw error;
+        }
         const start = new URL(`@start/${evaluation}`, transport.base);
         const wrapper = new URL(`@load/${evaluation}`, transport.base);
         // The first dependency runs only after the browser has linked the whole
@@ -1020,6 +1203,7 @@ export function createLoader(
         release(evaluation);
       }
     })();
+    entry.promise = result;
     evaluations.set(identity, result);
     return result;
   }
