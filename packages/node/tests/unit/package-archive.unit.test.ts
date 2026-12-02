@@ -403,7 +403,7 @@ describe('packageFiles', () => {
     ).toBe('EINVAL');
   });
 
-  it('rejects PAX global path reset cleanly and rejects archives over 10000 files quickly', async () => {
+  it('handles PAX global path reset cleanly and rejects archives over 10000 files quickly', async () => {
     const signal = new AbortController().signal;
     const resetTgz = tarGz([
       { name: 'pax_global_header', type: 103, data: paxRecord('path', 'package/from-global.js') },
@@ -490,5 +490,30 @@ describe('packageFiles', () => {
       { name: 'package/a.js', data: 'x' },
     ]);
     expect(await failureCode(packageFiles(wrapSize, signal))).toBe('EINVAL');
+
+    // PAX record length near MAX_SAFE_INTEGER fails without float64 addition overflow.
+    const hugeRecLen = tarGz([
+      { name: 'PaxHeaders.0/reclen', type: 120, data: '9007199254740991 path=package/a.js\n' },
+      { name: 'package/a.js', data: 'x' },
+    ]);
+    expect(await failureCode(packageFiles(hugeRecLen, signal))).toBe('EINVAL');
+
+    // Combined PAX (120) + GNU long-name (76) precedence:
+    // - PAX metadata without path preserves GNU long-name path.
+    // - PAX path takes precedence over GNU long-name path.
+    const gnuOnlyPath = `gnu/${'m'.repeat(110)}/kept.js`;
+    const paxWinsPath = `pax/${'p'.repeat(110)}/winner.js`;
+    const combinedTgz = tarGz([
+      { name: 'PaxHeaders.0/mtime', type: 120, data: paxRecord('mtime', '1700000001') },
+      { name: '././@LongLink', type: 76, data: `package/${gnuOnlyPath}\0` },
+      { name: 'package/placeholder-1', data: 'from-gnu' },
+      { name: '././@LongLink', type: 76, data: 'package/gnu-loser.js\0' },
+      { name: 'PaxHeaders.0/path', type: 120, data: paxRecord('path', `package/${paxWinsPath}`) },
+      { name: 'package/placeholder-2', data: 'from-pax' },
+    ]);
+    const combinedFiles = await packageFiles(combinedTgz, signal);
+    expect(dec.decode(combinedFiles[gnuOnlyPath])).toBe('from-gnu');
+    expect(dec.decode(combinedFiles[paxWinsPath])).toBe('from-pax');
+    expect(combinedFiles['gnu-loser.js']).toBeUndefined();
   });
 });

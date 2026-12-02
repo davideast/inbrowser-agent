@@ -102,11 +102,15 @@ function parsePaxRecords(
       space++;
     }
     const headerPrefixLen = space - pos;
-    if (headerPrefixLen === 0 || space >= end || recordLen < headerPrefixLen + 4)
+    if (
+      headerPrefixLen === 0 ||
+      space >= end ||
+      recordLen < headerPrefixLen + 4 ||
+      recordLen > end - pos
+    )
       throw fault('EINVAL', 'Invalid PAX extended header record');
     const recordEnd = pos + recordLen;
-    if (recordEnd > end || bytes[recordEnd - 1] !== 0x0a)
-      throw fault('EINVAL', 'Invalid PAX extended header record');
+    if (bytes[recordEnd - 1] !== 0x0a) throw fault('EINVAL', 'Invalid PAX extended header record');
 
     let eq = space + 1;
     const contentEnd = recordEnd - 1;
