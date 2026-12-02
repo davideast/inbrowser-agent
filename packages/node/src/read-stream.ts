@@ -47,7 +47,7 @@ export function createReadStreamClass(
   retain: () => void,
   release: () => void,
 ) {
-  return class ReadStream extends Readable {
+  class ReadStream extends Readable {
     fd: number | null = null;
     bytesRead = 0;
     #opening = true;
@@ -215,5 +215,18 @@ export function createReadStreamClass(
         done(error);
       }
     }
-  };
+  }
+
+  // Node allows calling `fs.ReadStream(path, options)` both with and without `new`.
+  const CallableReadStream = new Proxy(ReadStream, {
+    apply(target, _thisArg, argArray) {
+      return Reflect.construct(target, argArray);
+    },
+  });
+  Object.defineProperty(ReadStream.prototype, 'constructor', {
+    value: CallableReadStream,
+    writable: true,
+    configurable: true,
+  });
+  return CallableReadStream;
 }

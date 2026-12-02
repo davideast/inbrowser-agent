@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "link, truncate, ftruncate, utimes, futimes, lutimes semantics",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/fs-hard-links-truncate-utimes.mjs",
+  "notes": "Verified link/linkSync inode sharing and nlink updates, truncate/ftruncate shrink and NUL-padded extend plus EINVAL on read-only fd, and utimes/futimes/lutimes symlink-following vs link-local timestamps."
 }

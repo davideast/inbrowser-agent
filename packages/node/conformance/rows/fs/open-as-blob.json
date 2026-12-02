@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "fs.openAsBlob content reads and missing/directory errors",
   "lane": "fs-process-http",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/fs-open-as-blob.mjs",
+  "notes": "Verified fs.openAsBlob text/binary/empty reads, slice(), stream(), URL inputs, custom type preservation, ENOENT stat propagation on missing paths, and NotReadableError on directory blobs."
 }

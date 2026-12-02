@@ -486,21 +486,55 @@ export function createMisc(
   // ---- openAsBlob ------------------------------------------------------------------
 
   // Node's blob is backed by the file and fails with NotReadableError if the file changes
-  // later. This runtime reads the file once, when the blob is made.
+  // later or names a directory. This runtime stats eagerly (propagating ENOENT/ENOTDIR
+  // synchronously as Node 24's createBlobFromFilePath does) and snapshots regular files.
+  function makeUnreadableBlob(type: string, size: number): Blob {
+    const notReadable = () => new DOMException('The blob could not be read', 'NotReadableError');
+    const blob = new Blob([], { type });
+    Object.defineProperties(blob, {
+      type: { value: type, configurable: true },
+      size: { value: size, configurable: true },
+      text: { value: () => Promise.reject(notReadable()), configurable: true },
+      arrayBuffer: { value: () => Promise.reject(notReadable()), configurable: true },
+      bytes: { value: () => Promise.reject(notReadable()), configurable: true },
+      stream: {
+        value: () =>
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.error(notReadable());
+            },
+          }),
+        configurable: true,
+      },
+      slice: {
+        value: (_start?: number, _end?: number, contentType?: string) =>
+          makeUnreadableBlob(contentType ?? '', 0),
+        configurable: true,
+      },
+    });
+    return blob;
+  }
+
   function openAsBlob(target: unknown, options: unknown = {}): Promise<Blob> {
     validateObject(options, 'options');
     const type = (options as { type?: unknown }).type || '';
     if (typeof type !== 'string') throw invalidArgType('options.type', 'of type string', type);
     const given = String(Buffer.from(validatedPath(target, 'path')));
+    const stat = ownerOfPath('stat', true, given);
+    if (
+      record(stat) &&
+      typeof stat.isDirectory === 'function' &&
+      (stat.isDirectory as () => boolean)()
+    ) {
+      const size = typeof stat.size === 'number' ? stat.size : 0;
+      return Promise.resolve(makeUnreadableBlob(type, size));
+    }
     let bytes: Uint8Array;
     try {
       bytes = fs.readFileSync(given) as Uint8Array;
     } catch (error) {
       const code = record(error) ? error.code : undefined;
-      if (typeof code === 'string' && code in ERRNO)
-        throw Object.assign(new TypeError('Unable to open file as blob'), {
-          code: 'ERR_INVALID_ARG_VALUE',
-        });
+      if (typeof code === 'string' && code in ERRNO) throw nodeError(code, 'read', given);
       throw error;
     }
     const blob = new Blob([new Uint8Array(bytes)], { type });
