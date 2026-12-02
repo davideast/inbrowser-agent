@@ -384,6 +384,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   )
     return;
   if (boot.asyncContext !== undefined && boot.asyncContext !== 'experimental') return;
+  if (boot.contextCompilerWasmURL !== undefined && typeof boot.contextCompilerWasmURL !== 'string')
+    return;
   // The host's resolved policy arrives with the boot message, before the guest
   // realm exists, so every bound in this Worker reads from it.
   installResourcePolicy(policyOrDefault(boot.resources));
@@ -1875,7 +1877,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }
     await syncHelperReady;
     const compileContext = asyncContext
-      ? await createContextCompiler(asyncContext.modules)
+      ? await createContextCompiler(asyncContext.modules, boot.contextCompilerWasmURL)
       : undefined;
     asyncContext?.install();
     let sqliteBuiltin: ReturnType<typeof createSqliteBuiltin> | undefined;

@@ -113,6 +113,9 @@ async function runBuild() {
 
   const enableSourcemaps =
     process.argv.includes('--sourcemap') || process.env.INBROWSER_NODE_SOURCEMAPS === '1';
+  const includeContextWasm =
+    process.argv.includes('--include-context-wasm') ||
+    process.env.INBROWSER_NODE_CONTEXT_WASM === '1';
 
   const sharedDefine = {
     'process.env.NODE_DEBUG': 'false',
@@ -192,10 +195,12 @@ async function runBuild() {
     await writeFile(destPath, stripWasmCustomSections(raw));
   };
 
-  await writeStrippedWasmFile(
-    req.resolve('esbuild-wasm/esbuild.wasm'),
-    path.join(distDir, 'context-esbuild.wasm'),
-  );
+  if (includeContextWasm) {
+    await writeStrippedWasmFile(
+      req.resolve('esbuild-wasm/esbuild.wasm'),
+      path.join(distDir, 'context-esbuild.wasm'),
+    );
+  }
   await writeStrippedWasmFile(
     req.resolve('wasm-brotli/wasm_brotli_browser_bg.wasm'),
     path.join(distDir, 'zlib-brotli.wasm'),
