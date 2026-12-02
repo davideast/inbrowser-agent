@@ -264,6 +264,8 @@ export function createModuleHookRegistry(decoder: TextDecoder) {
     }
     return new ModuleHooks(resolve, load);
   }
+  Object.defineProperty(ModuleHooks, 'name', { value: 'ModuleHooks', configurable: true });
+  Object.defineProperty(registerHooks, 'name', { value: 'registerHooks', configurable: true });
 
   function resolveWithHooks(
     specifier: string,

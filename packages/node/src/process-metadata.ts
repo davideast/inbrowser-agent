@@ -62,6 +62,10 @@ export function allowedFlags(flags: readonly string[]): Set<string> {
   const values = NodeEnvironmentFlagsSet.prototype.values;
   Object.defineProperty(NodeEnvironmentFlagsSet.prototype, Symbol.iterator, { value: values });
   Object.defineProperty(NodeEnvironmentFlagsSet.prototype, 'keys', { value: values });
+  Object.defineProperty(NodeEnvironmentFlagsSet, 'name', {
+    value: 'NodeEnvironmentFlagsSet',
+    configurable: true,
+  });
   Object.freeze(NodeEnvironmentFlagsSet);
   Object.freeze(NodeEnvironmentFlagsSet.prototype);
   return Object.freeze(new NodeEnvironmentFlagsSet());
