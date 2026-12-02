@@ -21,6 +21,9 @@ const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
 await rm(distDir, { recursive: true, force: true });
 await mkdir(distDir, { recursive: true });
 
+const enableSourcemaps =
+  process.argv.includes('--sourcemap') || process.env.INBROWSER_NODE_SOURCEMAPS === '1';
+
 const sharedBundleOptions = {
   absWorkingDir: pkgRoot,
   metafile: true,
@@ -30,7 +33,7 @@ const sharedBundleOptions = {
   format: 'esm',
   platform: 'browser',
   target: 'es2022',
-  sourcemap: true,
+  sourcemap: enableSourcemaps,
   define: { 'process.env.NODE_DEBUG': 'false', 'process.env.NODE_ENV': '"development"' },
 };
 

@@ -21,9 +21,10 @@
     "./assets/*": "./dist/*",
     "./preview-origin/*": "./dist/preview-origin/*"
   },
-  "files": ["dist", "README.md", "AGENTS.md", "LICENSE", "docs"],
+  "files": ["dist", "!dist/**/*.js.map", "README.md", "AGENTS.md", "LICENSE", "docs"],
   "scripts": {
     "build": "node scripts/build.mjs && node scripts/check-boundaries.mjs",
+    "build:debug": "node scripts/build.mjs --sourcemap && node scripts/check-boundaries.mjs",
     "prepublishOnly": "bun run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
