@@ -1,14 +1,45 @@
-import { expect, test } from '@playwright/test';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { type BrowserContext, expect, test } from '@playwright/test';
 import type * as RuntimeModule from '../../src/index';
 
+const require = createRequire(import.meta.url);
+const distContextWasmPath = fileURLToPath(
+  new URL('../../dist/context-esbuild.wasm', import.meta.url),
+);
+const externalContextWasmPath = '/__test__/context-esbuild.wasm';
+
+async function resolveContextCompilerWasmURL(context: BrowserContext): Promise<string | undefined> {
+  if (existsSync(distContextWasmPath)) {
+    return undefined;
+  }
+  const wasmBytes = await readFile(require.resolve('esbuild-wasm/esbuild.wasm'));
+  await context.route(`**${externalContextWasmPath}`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/wasm',
+      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
+      body: wasmBytes,
+    });
+  });
+  return externalContextWasmPath;
+}
+
 test('propagates AsyncLocalStorage and AsyncResource across async/await, timers, and concurrent HTTP requests', async ({
+  context,
   page,
 }) => {
+  const contextCompilerWasmURL = await resolveContextCompilerWasmURL(context);
   await page.goto('/');
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async (wasmURL) => {
     const runtimeUrl = '/runtime.js';
     const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
-    const container = await BrowserContainer.boot({ asyncContext: 'experimental' });
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
+    });
     try {
       await container.mount({
         '/store.cjs': `
@@ -62,7 +93,7 @@ test('propagates AsyncLocalStorage and AsyncResource across async/await, timers,
     } finally {
       await container.teardown();
     }
-  });
+  }, contextCompilerWasmURL);
 
   expect(result.stderr).toBe('');
   expect(result.replies).toEqual([
@@ -74,13 +105,18 @@ test('propagates AsyncLocalStorage and AsyncResource across async/await, timers,
 });
 
 test('keeps Function and intrinsic function constructors constructible with new under experimental asyncContext', async ({
+  context,
   page,
 }) => {
+  const contextCompilerWasmURL = await resolveContextCompilerWasmURL(context);
   await page.goto('/');
-  const result = await page.evaluate(async () => {
+  const result = await page.evaluate(async (wasmURL) => {
     const runtimeUrl = '/runtime.js';
     const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
-    const container = await BrowserContainer.boot({ asyncContext: 'experimental' });
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
+    });
     try {
       await container.mount({
         '/check.cjs': `
@@ -118,7 +154,7 @@ test('keeps Function and intrinsic function constructors constructible with new 
     } finally {
       await container.teardown();
     }
-  });
+  }, contextCompilerWasmURL);
 
   expect(result.stderr).toBe('');
   expect(result.exitCode).toBe(0);
@@ -128,4 +164,29 @@ test('keeps Function and intrinsic function constructors constructible with new 
     fromFunction: 'ctx-ok',
     fromAsyncFunction: 'async-ctor-ok',
   });
+});
+
+test('surfaces an actionable error when context-esbuild.wasm cannot be loaded', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      contextCompilerWasmURL: '/__test__/missing-context-esbuild.wasm',
+    });
+    try {
+      const proc = await container.spawn('node', ['-e', 'console.log("ok")']);
+      const exitCode = await proc.exit;
+      return { exitCode, stderr: proc.stderrText };
+    } finally {
+      await container.teardown();
+    }
+  });
+
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr).toContain('contextCompilerWasmURL');
+  expect(result.stderr).toContain('--include-context-wasm');
 });
