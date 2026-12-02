@@ -3,8 +3,8 @@
   "surface": "module",
   "title": "module.builtinModules includes node:-prefixed modules",
   "lane": "core-loader",
-  "status": "diverged",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
   "probe": "probes/module-builtin-modules-prefixed.mjs",
-  "notes": "Node 24 includes node:sea, node:sqlite, node:test, and node:test/reporters."
+  "notes": "Includes node:sea, node:sqlite, node:test, and node:test/reporters in frozen 72-entry Node v24.23.0 order while rejecting double-prefixed node:node:* in isBuiltin."
 }

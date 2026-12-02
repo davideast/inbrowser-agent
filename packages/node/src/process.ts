@@ -619,13 +619,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // binary and Node's documented architecture list (process.md, process.arch)
     // has no value for it. No host CPU architecture is probed or invented.
     arch: 'browser',
-    // process.md "process.features.*" (1945-2084): each member says whether the
-    // Node.js build has a capability. This runtime has none of them: no inspector
-    // (inspector.url() is undefined), no libuv, no TLS or IPv6 sockets, no
-    // require() of ES modules, no builtin code cache, no debug build. The two
-    // deprecated members documented as "always true" (uv, ipv6) describe real
-    // builds. typescript is the documented false of --no-experimental-strip-types
-    // (2060-2072): this runtime never strips or transforms TypeScript.
+    // process.md "process.features.*": each member reports whether the runtime
+    // supports a build/loader capability. Keep honest false values for features
+    // absent in the browser Worker (no inspector, libuv, TLS/IPv6/QUIC sockets,
+    // synchronous require(esm), builtin code cache, debug build, or direct .ts
+    // loader execution yet), while matching Node 24's getter descriptor shape
+    // for cached_builtins, require_module, quic, and typescript.
     features: {
       inspector: false,
       debug: false,
@@ -636,9 +635,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       tls_ocsp: false,
       tls: false,
       openssl_is_boringssl: false,
-      cached_builtins: false,
-      require_module: false,
-      typescript: false,
+      get cached_builtins() {
+        return false;
+      },
+      get require_module() {
+        return false;
+      },
+      get quic() {
+        return false;
+      },
+      get typescript() {
+        return false;
+      },
     },
     version: 'v22.18.0',
     versions: { node: '22.18.0' },
@@ -1531,6 +1539,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     url: {
       ...url,
       URL,
+      URLPattern: Reflect.get(globalThis, 'URLPattern'),
       URLSearchParams,
       fileURLToPath,
       pathToFileURL: (value: string) => pathToFileURL(value, cwd),
