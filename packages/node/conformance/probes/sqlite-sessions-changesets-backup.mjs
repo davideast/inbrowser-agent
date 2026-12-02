@@ -565,6 +565,9 @@ const backupValidation = {
   badDestHttps: cap(() => backup(src, new URL('https://example.com/a.db'))),
   rateZero: cap(() => backup(src, ':memory:', { rate: 0 })),
   rateNeg: cap(() => backup(src, ':memory:', { rate: -5 })),
+  rateMinInt32: cap(() => backup(src, ':memory:', { rate: -2147483648 })),
+  rateOverInt32: cap(() => backup(src, ':memory:', { rate: 2147483648 })),
+  rateUnderInt32: cap(() => backup(src, ':memory:', { rate: -2147483649 })),
 };
 
 bkpDb.close();

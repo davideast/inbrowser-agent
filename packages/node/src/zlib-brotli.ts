@@ -492,6 +492,7 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
   } as unknown as BrotliStreamConstructor;
   Object.setPrototypeOf(BrotliCompress.prototype, Brotli.prototype);
   Object.setPrototypeOf(BrotliCompress, Brotli);
+  Object.defineProperty(BrotliCompress, 'name', { value: 'BrotliCompress', configurable: true });
 
   // Safe: Reflect.construct creates a genuine Brotli/Transform instance whether called with or without `new`.
   const BrotliDecompress = function BrotliDecompress(this: unknown, opts?: unknown): ZlibBase {
@@ -499,6 +500,10 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
   } as unknown as BrotliStreamConstructor;
   Object.setPrototypeOf(BrotliDecompress.prototype, Brotli.prototype);
   Object.setPrototypeOf(BrotliDecompress, Brotli);
+  Object.defineProperty(BrotliDecompress, 'name', {
+    value: 'BrotliDecompress',
+    configurable: true,
+  });
 
   return { BrotliCompress, BrotliDecompress };
 }

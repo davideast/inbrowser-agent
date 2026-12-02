@@ -865,6 +865,17 @@ export class KeyObject {
     }
     return false;
   }
+
+  toCryptoKey(algorithm: unknown, extractable: unknown, keyUsages: unknown): CryptoKey {
+    const normAlg = normalizeImportAlgorithm(algorithm);
+    const ext = Boolean(extractable);
+    const usages = convertKeyUsagesSequence(keyUsages);
+    const slot = requireKeySlot(this, 'KeyObject');
+    if (slot.kind === 'secret') {
+      return secretKeyToCryptoKey(this, slot, normAlg, ext, usages);
+    }
+    return asymmetricKeyToCryptoKey(this, slot, normAlg, ext, usages);
+  }
 }
 
 Object.defineProperty(KeyObject.prototype, Symbol.toStringTag, {
@@ -907,93 +918,93 @@ export class SecretKeyObject extends KeyObject {
     }
     return Buffer.from(slot.bytes);
   }
-
-  toCryptoKey(algorithm: unknown, extractable: unknown, keyUsages: unknown): CryptoKey {
-    const slot = requireKeySlot(this, 'SecretKeyObject');
-    if (slot.kind !== 'secret') throw invalidThisError('SecretKeyObject');
-    const normAlg = normalizeImportAlgorithm(algorithm);
-    const ext = Boolean(extractable);
-    const usages = convertKeyUsagesSequence(keyUsages);
-
-    let algMeta: Record<string, unknown>;
-    let importAlg: AlgorithmIdentifier | HmacImportParams | AesKeyAlgorithm;
-
-    switch (normAlg.name) {
-      case 'HMAC': {
-        if (normAlg.kind !== 'hmac') {
-          throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
-        }
-        if (hasAnyUsageOutside(usages, ['sign', 'verify'])) {
-          throw new DOMException('Unsupported key usage for an HMAC key', 'SyntaxError');
-        }
-        const bitLen = slot.byteLength * 8;
-        if (bitLen === 0) {
-          throw new DOMException('Zero-length key is not supported', 'DataError');
-        }
-        if (normAlg.length !== undefined && normAlg.length !== bitLen) {
-          throw new DOMException('Invalid key length', 'DataError');
-        }
-        algMeta = { name: 'HMAC', hash: normAlg.hash, length: bitLen };
-        importAlg = { name: 'HMAC', hash: normAlg.hash, length: bitLen };
-        break;
-      }
-      case 'AES-CTR':
-      case 'AES-CBC':
-      case 'AES-GCM':
-      case 'AES-KW': {
-        const allowed: KeyUsage[] =
-          normAlg.name === 'AES-KW'
-            ? ['wrapKey', 'unwrapKey']
-            : ['wrapKey', 'unwrapKey', 'encrypt', 'decrypt'];
-        if (hasAnyUsageOutside(usages, allowed)) {
-          throw new DOMException('Unsupported key usage for an AES key', 'SyntaxError');
-        }
-        const bitLen = slot.byteLength * 8;
-        if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
-          throw new DOMException('Invalid key length', 'DataError');
-        }
-        algMeta = { name: normAlg.name, length: bitLen };
-        importAlg = { name: normAlg.name };
-        break;
-      }
-      case 'HKDF':
-      case 'PBKDF2': {
-        if (ext) {
-          throw new DOMException(`${normAlg.name} keys are not extractable`, 'SyntaxError');
-        }
-        if (hasAnyUsageOutside(usages, ['deriveKey', 'deriveBits'])) {
-          throw new DOMException(`Unsupported key usage for a ${normAlg.name} key`, 'SyntaxError');
-        }
-        algMeta = { name: normAlg.name };
-        importAlg = { name: normAlg.name };
-        break;
-      }
-      default:
-        throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
-    }
-
-    if (usages.length === 0) {
-      throw new DOMException('Usages cannot be empty when importing a secret key.', 'SyntaxError');
-    }
-    if (!slot.bytes) {
-      throw fault(
-        'ENOSYS',
-        'Converting a non-extractable WebCrypto secret KeyObject via toCryptoKey is unsupported',
-      );
-    }
-
-    return makeSyntheticCryptoKey(this, {
-      type: 'secret',
-      extractable: ext,
-      algorithm: algMeta,
-      usages,
-      importFormat: 'raw',
-      importData: toBufferSource(slot.bytes),
-      importAlgorithm: importAlg,
-    });
-  }
 }
 Object.defineProperty(SecretKeyObject, 'name', { value: 'SecretKeyObject', configurable: true });
+
+function secretKeyToCryptoKey(
+  self: KeyObject,
+  slot: SecretKeyHandle,
+  normAlg: NormalizedImportAlgorithm,
+  ext: boolean,
+  usages: KeyUsage[],
+): CryptoKey {
+  let algMeta: Record<string, unknown>;
+  let importAlg: AlgorithmIdentifier | HmacImportParams | AesKeyAlgorithm;
+
+  switch (normAlg.name) {
+    case 'HMAC': {
+      if (normAlg.kind !== 'hmac') {
+        throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+      }
+      if (hasAnyUsageOutside(usages, ['sign', 'verify'])) {
+        throw new DOMException('Unsupported key usage for an HMAC key', 'SyntaxError');
+      }
+      const bitLen = slot.byteLength * 8;
+      if (bitLen === 0) {
+        throw new DOMException('Zero-length key is not supported', 'DataError');
+      }
+      if (normAlg.length !== undefined && normAlg.length !== bitLen) {
+        throw new DOMException('Invalid key length', 'DataError');
+      }
+      algMeta = { name: 'HMAC', hash: normAlg.hash, length: bitLen };
+      importAlg = { name: 'HMAC', hash: normAlg.hash, length: bitLen };
+      break;
+    }
+    case 'AES-CTR':
+    case 'AES-CBC':
+    case 'AES-GCM':
+    case 'AES-KW': {
+      const allowed: KeyUsage[] =
+        normAlg.name === 'AES-KW'
+          ? ['wrapKey', 'unwrapKey']
+          : ['wrapKey', 'unwrapKey', 'encrypt', 'decrypt'];
+      if (hasAnyUsageOutside(usages, allowed)) {
+        throw new DOMException('Unsupported key usage for an AES key', 'SyntaxError');
+      }
+      const bitLen = slot.byteLength * 8;
+      if (bitLen !== 128 && bitLen !== 192 && bitLen !== 256) {
+        throw new DOMException('Invalid key length', 'DataError');
+      }
+      algMeta = { name: normAlg.name, length: bitLen };
+      importAlg = { name: normAlg.name };
+      break;
+    }
+    case 'HKDF':
+    case 'PBKDF2': {
+      if (ext) {
+        throw new DOMException(`${normAlg.name} keys are not extractable`, 'SyntaxError');
+      }
+      if (hasAnyUsageOutside(usages, ['deriveKey', 'deriveBits'])) {
+        throw new DOMException(`Unsupported key usage for a ${normAlg.name} key`, 'SyntaxError');
+      }
+      algMeta = { name: normAlg.name };
+      importAlg = { name: normAlg.name };
+      break;
+    }
+    default:
+      throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+  }
+
+  if (usages.length === 0) {
+    throw new DOMException('Usages cannot be empty when importing a secret key.', 'SyntaxError');
+  }
+  if (!slot.bytes) {
+    throw fault(
+      'ENOSYS',
+      'Converting a non-extractable WebCrypto secret KeyObject via toCryptoKey is unsupported',
+    );
+  }
+
+  return makeSyntheticCryptoKey(self, {
+    type: 'secret',
+    extractable: ext,
+    algorithm: algMeta,
+    usages,
+    importFormat: 'raw',
+    importData: toBufferSource(slot.bytes),
+    importAlgorithm: importAlg,
+  });
+}
 
 class AsymmetricKeyObject extends KeyObject {
   get asymmetricKeyType(): AsymmetricKeyTypeName {
@@ -1019,72 +1030,120 @@ class AsymmetricKeyObject extends KeyObject {
     }
     return cached;
   }
+}
 
-  toCryptoKey(algorithm: unknown, extractable: unknown, keyUsages: unknown): CryptoKey {
-    const slot = requireKeySlot(this, 'AsymmetricKeyObject');
-    if (slot.kind === 'secret') throw invalidThisError('AsymmetricKeyObject');
-    const isPublic = slot.kind === 'public';
-    const normAlg = normalizeImportAlgorithm(algorithm);
-    const ext = Boolean(extractable);
-    const usages = convertKeyUsagesSequence(keyUsages);
-    const keyType = slot.data ? slot.data.kind : slot.nonExtractableMeta!.keyType;
+function asymmetricKeyToCryptoKey(
+  self: KeyObject,
+  slot: PublicKeyHandle | PrivateKeyHandle,
+  normAlg: NormalizedImportAlgorithm,
+  ext: boolean,
+  usages: KeyUsage[],
+): CryptoKey {
+  const isPublic = slot.kind === 'public';
+  const keyType = slot.data ? slot.data.kind : slot.nonExtractableMeta!.keyType;
 
-    let algMeta: Record<string, unknown>;
-    let importFormat: 'spki' | 'pkcs8' = isPublic ? 'spki' : 'pkcs8';
-    let importData: Uint8Array<ArrayBuffer>;
-    let importAlg: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams;
+  let algMeta: Record<string, unknown>;
+  let importFormat: 'spki' | 'pkcs8' = isPublic ? 'spki' : 'pkcs8';
+  let importData: Uint8Array<ArrayBuffer>;
+  let importAlg: AlgorithmIdentifier | RsaHashedImportParams | EcKeyImportParams;
 
-    switch (normAlg.kind) {
-      case 'rsa-hashed': {
-        const canonicalName = normAlg.name;
-        const hash = normAlg.hash;
-        const allowed: KeyUsage[] =
-          canonicalName === 'RSA-OAEP'
-            ? isPublic
-              ? ['encrypt', 'wrapKey']
-              : ['decrypt', 'unwrapKey']
-            : isPublic
-              ? ['verify']
-              : ['sign'];
-        if (hasAnyUsageOutside(usages, allowed)) {
-          throw new DOMException(
-            `Unsupported key usage for an ${canonicalName} key`,
-            'SyntaxError',
-          );
-        }
-        if (keyType !== 'rsa') {
-          throw new DOMException('Invalid key type', 'DataError');
-        }
-        if (slot.kind === 'private' && usages.length === 0) {
-          throw new DOMException(
-            'Usages cannot be empty when importing a private key.',
-            'SyntaxError',
-          );
-        }
-        if (!slot.data || slot.data.kind !== 'rsa') {
-          throw fault(
-            'ENOSYS',
-            'Converting a non-extractable WebCrypto asymmetric KeyObject via toCryptoKey is unsupported',
-          );
-        }
-        algMeta = {
-          name: canonicalName,
-          modulusLength: bitLengthBigInt(slot.data.n),
-          publicExponent: new Uint8Array(bigIntToUnsignedBytes(slot.data.e)),
-          hash,
-        };
-        importAlg = { name: canonicalName, hash };
-        importData =
-          slot.kind === 'public'
-            ? toBufferSource(encodePublicKeyDer(slot.data, 'spki'))
-            : toBufferSource(encodePrivateKeyDer(slot.data, 'pkcs8'));
-        break;
+  switch (normAlg.kind) {
+    case 'rsa-hashed': {
+      const canonicalName = normAlg.name;
+      const hash = normAlg.hash;
+      const allowed: KeyUsage[] =
+        canonicalName === 'RSA-OAEP'
+          ? isPublic
+            ? ['encrypt', 'wrapKey']
+            : ['decrypt', 'unwrapKey']
+          : isPublic
+            ? ['verify']
+            : ['sign'];
+      if (hasAnyUsageOutside(usages, allowed)) {
+        throw new DOMException(`Unsupported key usage for an ${canonicalName} key`, 'SyntaxError');
       }
-      case 'ec': {
-        const canonicalName = normAlg.name;
-        const namedCurve = normAlg.namedCurve;
+      if (keyType !== 'rsa') {
+        throw new DOMException('Invalid key type', 'DataError');
+      }
+      if (slot.kind === 'private' && usages.length === 0) {
+        throw new DOMException(
+          'Usages cannot be empty when importing a private key.',
+          'SyntaxError',
+        );
+      }
+      if (!slot.data || slot.data.kind !== 'rsa') {
+        throw fault(
+          'ENOSYS',
+          'Converting a non-extractable WebCrypto asymmetric KeyObject via toCryptoKey is unsupported',
+        );
+      }
+      algMeta = {
+        name: canonicalName,
+        modulusLength: bitLengthBigInt(slot.data.n),
+        publicExponent: new Uint8Array(bigIntToUnsignedBytes(slot.data.e)),
+        hash,
+      };
+      importAlg = { name: canonicalName, hash };
+      importData =
+        slot.kind === 'public'
+          ? toBufferSource(encodePublicKeyDer(slot.data, 'spki'))
+          : toBufferSource(encodePrivateKeyDer(slot.data, 'pkcs8'));
+      break;
+    }
+    case 'ec': {
+      const canonicalName = normAlg.name;
+      const namedCurve = normAlg.namedCurve;
+      const allowed: KeyUsage[] =
+        canonicalName === 'ECDH'
+          ? isPublic
+            ? []
+            : ['deriveKey', 'deriveBits']
+          : isPublic
+            ? ['verify']
+            : ['sign'];
+      if (hasAnyUsageOutside(usages, allowed)) {
+        throw new DOMException(`Unsupported key usage for a ${canonicalName} key`, 'SyntaxError');
+      }
+      if (keyType !== 'ec') {
+        throw new DOMException('Invalid key type', 'DataError');
+      }
+      const actualCrv =
+        slot.data && slot.data.kind === 'ec'
+          ? EC_CURVE_INFO[slot.data.namedCurve].jwkCrv
+          : slot.nonExtractableMeta?.details.namedCurve &&
+              typeof slot.nonExtractableMeta.details.namedCurve === 'string' &&
+              slot.nonExtractableMeta.details.namedCurve in EC_CURVE_INFO
+            ? // Safe: `in EC_CURVE_INFO` guarantees namedCurve is an EcCurveName key.
+              EC_CURVE_INFO[slot.nonExtractableMeta.details.namedCurve as EcCurveName].jwkCrv
+            : undefined;
+      if (actualCrv !== namedCurve) {
+        throw new DOMException('Named curve mismatch', 'DataError');
+      }
+      if (slot.kind === 'private' && usages.length === 0) {
+        throw new DOMException(
+          'Usages cannot be empty when importing a private key.',
+          'SyntaxError',
+        );
+      }
+      if (!slot.data || slot.data.kind !== 'ec') {
+        throw fault(
+          'ENOSYS',
+          'Converting a non-extractable WebCrypto asymmetric KeyObject via toCryptoKey is unsupported',
+        );
+      }
+      algMeta = { name: canonicalName, namedCurve };
+      importAlg = { name: canonicalName, namedCurve };
+      importData =
+        slot.kind === 'public'
+          ? toBufferSource(encodePublicKeyDer(slot.data, 'spki'))
+          : toBufferSource(encodePrivateKeyDer(slot.data, 'pkcs8'));
+      break;
+    }
+    case 'simple': {
+      const canonicalName = normAlg.name;
+      if (canonicalName === 'Ed25519' || canonicalName === 'X25519') {
         const allowed: KeyUsage[] =
-          canonicalName === 'ECDH'
+          canonicalName === 'X25519'
             ? isPublic
               ? []
               : ['deriveKey', 'deriveBits']
@@ -1094,20 +1153,9 @@ class AsymmetricKeyObject extends KeyObject {
         if (hasAnyUsageOutside(usages, allowed)) {
           throw new DOMException(`Unsupported key usage for a ${canonicalName} key`, 'SyntaxError');
         }
-        if (keyType !== 'ec') {
+        const expectedKind = canonicalName === 'Ed25519' ? 'ed25519' : 'x25519';
+        if (keyType !== expectedKind) {
           throw new DOMException('Invalid key type', 'DataError');
-        }
-        const actualCrv =
-          slot.data && slot.data.kind === 'ec'
-            ? EC_CURVE_INFO[slot.data.namedCurve].jwkCrv
-            : slot.nonExtractableMeta?.details.namedCurve &&
-                typeof slot.nonExtractableMeta.details.namedCurve === 'string' &&
-                slot.nonExtractableMeta.details.namedCurve in EC_CURVE_INFO
-              ? // Safe: `in EC_CURVE_INFO` guarantees namedCurve is an EcCurveName key.
-                EC_CURVE_INFO[slot.nonExtractableMeta.details.namedCurve as EcCurveName].jwkCrv
-              : undefined;
-        if (actualCrv !== namedCurve) {
-          throw new DOMException('Named curve mismatch', 'DataError');
         }
         if (slot.kind === 'private' && usages.length === 0) {
           throw new DOMException(
@@ -1115,81 +1163,39 @@ class AsymmetricKeyObject extends KeyObject {
             'SyntaxError',
           );
         }
-        if (!slot.data || slot.data.kind !== 'ec') {
+        if (!slot.data || slot.data.kind !== expectedKind) {
           throw fault(
             'ENOSYS',
             'Converting a non-extractable WebCrypto asymmetric KeyObject via toCryptoKey is unsupported',
           );
         }
-        algMeta = { name: canonicalName, namedCurve };
-        importAlg = { name: canonicalName, namedCurve };
+        algMeta = { name: canonicalName };
+        importAlg = { name: canonicalName };
+        importFormat = slot.kind === 'public' ? 'spki' : 'pkcs8';
         importData =
           slot.kind === 'public'
             ? toBufferSource(encodePublicKeyDer(slot.data, 'spki'))
             : toBufferSource(encodePrivateKeyDer(slot.data, 'pkcs8'));
         break;
       }
-      case 'simple': {
-        const canonicalName = normAlg.name;
-        if (canonicalName === 'Ed25519' || canonicalName === 'X25519') {
-          const allowed: KeyUsage[] =
-            canonicalName === 'X25519'
-              ? isPublic
-                ? []
-                : ['deriveKey', 'deriveBits']
-              : isPublic
-                ? ['verify']
-                : ['sign'];
-          if (hasAnyUsageOutside(usages, allowed)) {
-            throw new DOMException(
-              `Unsupported key usage for a ${canonicalName} key`,
-              'SyntaxError',
-            );
-          }
-          const expectedKind = canonicalName === 'Ed25519' ? 'ed25519' : 'x25519';
-          if (keyType !== expectedKind) {
-            throw new DOMException('Invalid key type', 'DataError');
-          }
-          if (slot.kind === 'private' && usages.length === 0) {
-            throw new DOMException(
-              'Usages cannot be empty when importing a private key.',
-              'SyntaxError',
-            );
-          }
-          if (!slot.data || slot.data.kind !== expectedKind) {
-            throw fault(
-              'ENOSYS',
-              'Converting a non-extractable WebCrypto asymmetric KeyObject via toCryptoKey is unsupported',
-            );
-          }
-          algMeta = { name: canonicalName };
-          importAlg = { name: canonicalName };
-          importFormat = slot.kind === 'public' ? 'spki' : 'pkcs8';
-          importData =
-            slot.kind === 'public'
-              ? toBufferSource(encodePublicKeyDer(slot.data, 'spki'))
-              : toBufferSource(encodePrivateKeyDer(slot.data, 'pkcs8'));
-          break;
-        }
-        if (canonicalName === 'Ed448' || canonicalName === 'X448') {
-          throw fault('ENOSYS', `${canonicalName} keys are not supported in WebCrypto`);
-        }
-        throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+      if (canonicalName === 'Ed448' || canonicalName === 'X448') {
+        throw fault('ENOSYS', `${canonicalName} keys are not supported in WebCrypto`);
       }
-      case 'hmac':
-        throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+      throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
     }
-
-    return makeSyntheticCryptoKey(this, {
-      type: slot.kind,
-      extractable: ext,
-      algorithm: algMeta,
-      usages,
-      importFormat,
-      importData,
-      importAlgorithm: importAlg,
-    });
+    case 'hmac':
+      throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
   }
+
+  return makeSyntheticCryptoKey(self, {
+    type: slot.kind,
+    extractable: ext,
+    algorithm: algMeta,
+    usages,
+    importFormat,
+    importData,
+    importAlgorithm: importAlg,
+  });
 }
 
 export class PublicKeyObject extends AsymmetricKeyObject {
@@ -2338,6 +2344,32 @@ function uint32BigEndianBytes(value: number): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+function validateSymmetricKeyGen(
+  type: unknown,
+  options: unknown,
+): { keyType: 'hmac' | 'aes'; bitLength: number; byteLength: number } {
+  const keyType = validateString(type, 'type');
+  validateObject(options, 'options');
+  const lengthVal = options.length;
+  let bitLength: number;
+  if (keyType === 'hmac') {
+    bitLength = validateInteger(lengthVal, 'options.length', 8, INT32_MAX);
+  } else if (keyType === 'aes') {
+    bitLength = validateOneOf(lengthVal, 'options.length', [128, 192, 256] as const);
+  } else {
+    throw invalidArgValue('type', keyType, 'must be a supported key type');
+  }
+  return { keyType, bitLength, byteLength: Math.floor(bitLength / 8) };
+}
+
+function fillRandomBytes(byteLength: number): Uint8Array {
+  const buf = new Uint8Array(byteLength);
+  for (let off = 0; off < byteLength; off += 65536) {
+    globalThis.crypto.getRandomValues(buf.subarray(off, Math.min(off + 65536, byteLength)));
+  }
+  return buf;
+}
+
 export function createKeyGen(retain: () => () => void, schedule: (callback: () => void) => void) {
   function generateKey(type: unknown, options: unknown, callback?: unknown): void {
     let actualOptions = options;
@@ -2349,19 +2381,7 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
     if (typeof actualCallback !== 'function') {
       throw invalidArgType('callback', 'of type function', actualCallback);
     }
-    const keyType = validateString(type, 'type');
-    validateObject(actualOptions, 'options');
-    const lengthVal = actualOptions.length;
-    let bitLength: number;
-    if (keyType === 'hmac') {
-      bitLength = validateInteger(lengthVal, 'options.length', 8, INT32_MAX);
-    } else if (keyType === 'aes') {
-      bitLength = validateOneOf(lengthVal, 'options.length', [128, 192, 256] as const);
-    } else {
-      throw invalidArgValue('type', keyType, 'must be a supported key type');
-    }
-
-    const byteLength = Math.floor(bitLength / 8);
+    const { keyType, bitLength, byteLength } = validateSymmetricKeyGen(type, actualOptions);
     // Safe: typeof actualCallback === 'function' was verified above.
     const done = captured(
       actualCallback as (this: object, err: Error | null, key?: SecretKeyObject) => void,
@@ -2411,10 +2431,7 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
 
     schedule(() => {
       try {
-        const buf = new Uint8Array(byteLength);
-        for (let off = 0; off < byteLength; off += 65536) {
-          globalThis.crypto.getRandomValues(buf.subarray(off, Math.min(off + 65536, byteLength)));
-        }
+        const buf = fillRandomBytes(byteLength);
         Reflect.apply(done, job, [null, new SecretKeyObject(makeSecretHandle(buf))]);
       } finally {
         release();
@@ -2662,12 +2679,14 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
     enumerable: false,
   });
 
-  function generateKeySync(): never {
-    throw fault(
-      'ENOSYS',
-      'Synchronous key generation is unsupported in the browser WebCrypto runtime; use crypto.generateKey',
-    );
+  function generateKeySync(type: unknown, options: unknown): SecretKeyObject {
+    const { byteLength } = validateSymmetricKeyGen(type, options);
+    return new SecretKeyObject(makeSecretHandle(fillRandomBytes(byteLength)));
   }
+  Object.defineProperty(generateKeySync, 'name', {
+    value: 'generateKeySync',
+    configurable: true,
+  });
 
   function generateKeyPairSync(): never {
     throw fault(

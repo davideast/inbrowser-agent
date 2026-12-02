@@ -158,6 +158,22 @@ function constructBareView(
   byteOffset: number,
   byteLength: number,
 ): ArrayBufferView {
+  const elemBytes =
+    subtag === ABV_INT8 ||
+    subtag === ABV_UINT8 ||
+    subtag === ABV_UINT8_CLAMPED ||
+    subtag === ABV_DATAVIEW
+      ? 1
+      : subtag === ABV_INT16 || subtag === ABV_UINT16 || subtag === ABV_FLOAT16
+        ? 2
+        : subtag === ABV_INT32 || subtag === ABV_UINT32 || subtag === ABV_FLOAT32
+          ? 4
+          : subtag === ABV_FLOAT64 || subtag === ABV_BIGINT64 || subtag === ABV_BIGUINT64
+            ? 8
+            : 0;
+  if (elemBytes === 0 || byteLength % elemBytes !== 0 || byteOffset % elemBytes !== 0) {
+    throw new Error('Unable to deserialize cloned data.');
+  }
   switch (subtag) {
     case ABV_INT8:
       return new Int8Array(ab, byteOffset, byteLength);
@@ -261,9 +277,10 @@ function constructHostView(
           : typeIndex === 8 || typeIndex === 11 || typeIndex === 12
             ? 8
             : 0;
-  if (elemBytes === 0 || byteLength % elemBytes !== 0) {
+  if (elemBytes === 0) {
     throw new Error('Unable to deserialize cloned data.');
   }
+  const elemCount = Math.floor(byteLength / elemBytes);
   let targetBuf: ArrayBufferLike = backing;
   let targetOffset = byteOffset;
   if (targetOffset % elemBytes !== 0) {
@@ -280,23 +297,23 @@ function constructHostView(
     case 2:
       return new Uint8ClampedArray(targetBuf, targetOffset, byteLength);
     case 3:
-      return new Int16Array(targetBuf, targetOffset, byteLength / 2);
+      return new Int16Array(targetBuf, targetOffset, elemCount);
     case 4:
-      return new Uint16Array(targetBuf, targetOffset, byteLength / 2);
+      return new Uint16Array(targetBuf, targetOffset, elemCount);
     case 5:
-      return new Int32Array(targetBuf, targetOffset, byteLength / 4);
+      return new Int32Array(targetBuf, targetOffset, elemCount);
     case 6:
-      return new Uint32Array(targetBuf, targetOffset, byteLength / 4);
+      return new Uint32Array(targetBuf, targetOffset, elemCount);
     case 7:
-      return new Float32Array(targetBuf, targetOffset, byteLength / 4);
+      return new Float32Array(targetBuf, targetOffset, elemCount);
     case 8:
-      return new Float64Array(targetBuf, targetOffset, byteLength / 8);
+      return new Float64Array(targetBuf, targetOffset, elemCount);
     case 9:
       return new DataView(targetBuf, targetOffset, byteLength);
     case 11:
-      return new BigInt64Array(targetBuf, targetOffset, byteLength / 8);
+      return new BigInt64Array(targetBuf, targetOffset, elemCount);
     case 12:
-      return new BigUint64Array(targetBuf, targetOffset, byteLength / 8);
+      return new BigUint64Array(targetBuf, targetOffset, elemCount);
     case 13: {
       const Ctor = (
         globalThis as {
@@ -310,7 +327,7 @@ function constructHostView(
       if (typeof Ctor !== 'function') {
         throw new Error('Unable to deserialize cloned data.');
       }
-      return new Ctor(targetBuf, targetOffset, byteLength / 2);
+      return new Ctor(targetBuf, targetOffset, elemCount);
     }
     default:
       throw new Error('Unable to deserialize cloned data.');

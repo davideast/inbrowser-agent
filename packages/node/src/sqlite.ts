@@ -5963,13 +5963,18 @@ export function createSqliteModule(deps: SqliteDeps) {
     if (options !== undefined) {
       const rec = toOptionRecord(options);
       if (rec.rate !== undefined) {
-        if (typeof rec.rate !== 'number' || !Number.isInteger(rec.rate)) {
+        if (
+          typeof rec.rate !== 'number' ||
+          !Number.isInteger(rec.rate) ||
+          rec.rate < INT32_MIN ||
+          rec.rate > INT32_MAX
+        ) {
           throw sqliteTypeError(
             'ERR_INVALID_ARG_TYPE',
             'The "options.rate" argument must be an integer.',
           );
         }
-        if (rec.rate <= 0 || rec.rate > INT32_MAX) {
+        if (rec.rate <= 0) {
           throw Object.assign(
             new RangeError('The "options.rate" argument must be a positive integer.'),
             {
