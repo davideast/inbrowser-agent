@@ -64,6 +64,7 @@ const ABV_INT16 = 0x77; // 'w'
 const ABV_UINT16 = 0x57; // 'W'
 const ABV_INT32 = 0x64; // 'd'
 const ABV_UINT32 = 0x44; // 'D'
+const ABV_FLOAT16 = 0x68; // 'h'
 const ABV_FLOAT32 = 0x66; // 'f'
 const ABV_FLOAT64 = 0x46; // 'F'
 const ABV_BIGINT64 = 0x71; // 'q'
@@ -134,6 +135,8 @@ function viewTagOf(view: ArrayBufferView): number {
       return ABV_INT32;
     case '[object Uint32Array]':
       return ABV_UINT32;
+    case '[object Float16Array]':
+      return ABV_FLOAT16;
     case '[object Float32Array]':
       return ABV_FLOAT32;
     case '[object Float64Array]':
@@ -170,6 +173,21 @@ function constructBareView(
       return new Int32Array(ab, byteOffset, byteLength / 4);
     case ABV_UINT32:
       return new Uint32Array(ab, byteOffset, byteLength / 4);
+    case ABV_FLOAT16: {
+      const Ctor = (
+        globalThis as {
+          Float16Array?: new (
+            buf: ArrayBufferLike,
+            offset: number,
+            length: number,
+          ) => ArrayBufferView;
+        }
+      ).Float16Array;
+      if (typeof Ctor !== 'function') {
+        throw new Error('Unable to deserialize cloned data.');
+      }
+      return new Ctor(ab, byteOffset, byteLength / 2);
+    }
     case ABV_FLOAT32:
       return new Float32Array(ab, byteOffset, byteLength / 4);
     case ABV_FLOAT64:
@@ -213,6 +231,8 @@ function defaultHostTypeIndex(view: ArrayBufferView): number {
       return 11;
     case '[object BigUint64Array]':
       return 12;
+    case '[object Float16Array]':
+      return 13;
     default:
       return -1;
   }
@@ -234,7 +254,7 @@ function constructHostView(
   const elemBytes =
     typeIndex === 0 || typeIndex === 1 || typeIndex === 2 || typeIndex === 9
       ? 1
-      : typeIndex === 3 || typeIndex === 4
+      : typeIndex === 3 || typeIndex === 4 || typeIndex === 13
         ? 2
         : typeIndex === 5 || typeIndex === 6 || typeIndex === 7
           ? 4
@@ -277,6 +297,21 @@ function constructHostView(
       return new BigInt64Array(targetBuf, targetOffset, byteLength / 8);
     case 12:
       return new BigUint64Array(targetBuf, targetOffset, byteLength / 8);
+    case 13: {
+      const Ctor = (
+        globalThis as {
+          Float16Array?: new (
+            buf: ArrayBufferLike,
+            offset: number,
+            length: number,
+          ) => ArrayBufferView;
+        }
+      ).Float16Array;
+      if (typeof Ctor !== 'function') {
+        throw new Error('Unable to deserialize cloned data.');
+      }
+      return new Ctor(targetBuf, targetOffset, byteLength / 2);
+    }
     default:
       throw new Error('Unable to deserialize cloned data.');
   }
