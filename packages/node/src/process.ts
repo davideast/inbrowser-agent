@@ -57,7 +57,7 @@ import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from './file-url';
 import { createFs } from './fs';
 import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
-import { createLoader } from './loader';
+import { createLoader, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
 import { checkOutputPipe, isOutputPipes } from './output-pipe';
 import { requestPageHeap } from './page-memory';
@@ -398,6 +398,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       limits.filesystem.fileReadBytes,
     ) + SYSCALL_FRAMING_SLACK;
   const sys = new Syscalls(boot.port, boot.shared, limits.syscall.callTimeoutMs, maxSyscallBytes);
+  let fsVersion = 0;
+  const rawSysCall = sys.call.bind(sys);
+  sys.call = (op: string, args: unknown[] = []) => {
+    try {
+      return rawSysCall(op, args);
+    } finally {
+      if (isMutatingFsSyscall(op, args)) fsVersion++;
+    }
+  };
   let cwd = typeof boot.options.cwd === 'string' ? boot.options.cwd : '/';
   const outputPipes = boot.outputPipes;
   const fileStdio = boot.fileStdio;
@@ -1311,6 +1320,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   let wasmStdinReceive: ((id: number, bytes: Uint8Array | null) => void) | null = null;
   let activeWasmCleanup: (() => void) | null = null;
   self.onmessage = (event: MessageEvent<unknown>) => {
+    fsVersion++;
     const message = event.data;
     if (record(message) && message.type === 'terminal-resize' && message.version === VERSION) {
       if (!terminal) return;
@@ -1539,18 +1549,38 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     'inspector/promises': inspector.promises,
     ...readlineBuiltins,
     os: osBuiltin,
-    child_process: createChildProcessBuiltin({
-      defaults: () => ({ cwd, env: process.env, execArgv: process.execArgv }),
-      retain: retainHandle,
-      release: releaseHandle,
-      emitOutput,
-      outputPipes,
-      sys,
-      fs,
-      onPrepareSync: (prepare) => {
-        prepareSyncChild = prepare;
-      },
-    }),
+    child_process: (() => {
+      const cp = createChildProcessBuiltin({
+        defaults: () => ({ cwd, env: process.env, execArgv: process.execArgv }),
+        retain: retainHandle,
+        release: releaseHandle,
+        emitOutput,
+        outputPipes,
+        sys,
+        fs,
+        onPrepareSync: (prepare) => {
+          prepareSyncChild = prepare;
+        },
+      });
+      const wrapSync = <T extends (...args: never[]) => unknown>(fn: T): T => {
+        const wrapped = function (this: unknown, ...args: Parameters<T>) {
+          try {
+            return Reflect.apply(fn, this, args);
+          } finally {
+            fsVersion++;
+          }
+        };
+        Object.defineProperty(wrapped, 'name', { value: fn.name, configurable: true });
+        Object.defineProperty(wrapped, 'length', { value: fn.length, configurable: true });
+        return wrapped as unknown as T;
+      };
+      return {
+        ...cp,
+        spawnSync: wrapSync(cp.spawnSync),
+        execSync: wrapSync(cp.execSync),
+        execFileSync: wrapSync(cp.execFileSync),
+      };
+    })(),
     worker_threads: threads.module,
     console: consoleBuiltin,
     http: http.module,
@@ -1930,6 +1960,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         moduleContext: asyncContext?.modules,
         base: boot.moduleBase,
         cwd: () => cwd,
+        getFsVersion: () => fsVersion,
+        scheduleCacheReset: (reset) => {
+          hostSetTimeout(reset, 0);
+        },
         retain: holdHandle,
         // Publication has no deadline: the host answers every request, published or
         // failed, when its event loop turns, and a host page busy in synchronous code
