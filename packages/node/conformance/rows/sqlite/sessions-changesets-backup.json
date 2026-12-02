@@ -3,8 +3,8 @@
   "surface": "sqlite",
   "title": "SQLite sessions, changesets, and backup() API parity",
   "lane": "sqlite-crypto-zlib",
-  "status": "diverged",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
   "probe": "probes/sqlite-sessions-changesets-backup.mjs",
-  "notes": "Verified against live v24.23.0: backup() is implemented via VACUUM INTO, while Session export is missing and createSession()/applyChangeset() currently throw ENOSYS because node-sqlite3-wasm omits SQLite session extension exports (note: docs/guide/limits.md currently overstates session/changeset support; tracked for follow-up pure-JS SQLite binary changeset implementation)."
+  "notes": "Verified live against Node v24.23.0: Session constructor/prototype/Symbol.dispose, createSession() with db/table filters, exact binary changeset ('T') and patchset ('P') encoding/coalescing (incl. INSERT OR REPLACE, UPSERT, INSERT OR IGNORE, all 5 SQLite storage classes, composite PKs, WITHOUT ROWID, generated columns, ROLLBACK/SAVEPOINT, late tables, pre-prepared statements), applyChangeset() with filter, all 5 conflict kinds (DATA, NOTFOUND, CONFLICT, CONSTRAINT, FOREIGN_KEY), in-transaction SAVEPOINT rollback, validation/corruption errors, and backup() with progress callback."
 }

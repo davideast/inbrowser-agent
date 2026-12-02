@@ -31,6 +31,12 @@
 import { version as nodeSqlite3WasmVersion } from 'node-sqlite3-wasm/package.json';
 import path from 'path-browserify';
 import { fileURLToPath } from './file-url';
+import {
+  SQL_VAL_NULL,
+  type SessionHandle,
+  type SqlEncodedValue,
+  SqliteSessionManager,
+} from './sqlite-session';
 import { fault, record } from './value-guards';
 import { fetchWasmBytesSync, loadWasmModuleSync, readWasmCString } from './wasm-loader';
 
@@ -3628,6 +3634,7 @@ class SqliteWasmRuntime {
 const NO_PENDING_ERROR = Symbol('no-pending-error');
 const kInternalStatementConstruct = Symbol('kInternalStatementConstruct');
 const kInternalTagStoreConstruct = Symbol('kInternalTagStoreConstruct');
+const kInternalSessionConstruct = Symbol('kInternalSessionConstruct');
 
 const IteratorPrototype: object = Object.getPrototypeOf(
   Object.getPrototypeOf([][Symbol.iterator]()),
@@ -3871,6 +3878,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     unregisterStatement(stmt: InternalStatementHandle): void;
     clearAggregates(): void;
     queryPragmaRows(sql: string): Array<Record<string, unknown>>;
+    beforeSessionStatement(): void;
   }
 
   interface StatementState {
@@ -4216,6 +4224,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     ensureStatementPolicyCurrent(st);
     const dbCtx = st.dbCtx!;
     if (!st.ignoredNoop) {
+      dbCtx.beforeSessionStatement();
       bindParameters(st, params, allowNamedObject);
       try {
         stepChecked(st);
@@ -4244,6 +4253,7 @@ export function createSqliteModule(deps: SqliteDeps) {
   ): unknown {
     ensureStatementPolicyCurrent(st);
     if (st.ignoredNoop) return undefined;
+    st.dbCtx!.beforeSessionStatement();
     const { rt } = st.dbCtx!;
     bindParameters(st, params, allowNamedObject);
     try {
@@ -4267,6 +4277,7 @@ export function createSqliteModule(deps: SqliteDeps) {
   ): unknown[] {
     ensureStatementPolicyCurrent(st);
     if (st.ignoredNoop) return [];
+    st.dbCtx!.beforeSessionStatement();
     const { rt } = st.dbCtx!;
     bindParameters(st, params, allowNamedObject);
     const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
@@ -4300,6 +4311,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       });
       return iter;
     }
+    st.dbCtx!.beforeSessionStatement();
     const { rt } = st.dbCtx!;
     bindParameters(st, params, allowNamedObject);
     const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
@@ -4715,6 +4727,68 @@ export function createSqliteModule(deps: SqliteDeps) {
     },
   });
 
+  const sessionHandles = new WeakMap<object, SessionHandle>();
+
+  function getSessionHandle(self: unknown): SessionHandle {
+    if (typeof self !== 'object' || self === null) {
+      throw new TypeError('Illegal invocation');
+    }
+    const handle = sessionHandles.get(self);
+    if (!handle) {
+      throw new TypeError('Illegal invocation');
+    }
+    return handle;
+  }
+
+  function Session(this: object, ...args: unknown[]): void {
+    const token = args[0];
+    const handle = args[1] as SessionHandle | undefined;
+    if (token !== kInternalSessionConstruct || !handle) {
+      throw sqliteIllegalConstructor();
+    }
+    sessionHandles.set(this, handle);
+  }
+
+  function disposeSession(this: unknown): void {
+    getSessionHandle(this).dispose();
+  }
+
+  Object.defineProperties(Session.prototype, {
+    changeset: {
+      value: function changeset(this: unknown): Uint8Array {
+        return getSessionHandle(this).changeset();
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    patchset: {
+      value: function patchset(this: unknown): Uint8Array {
+        return getSessionHandle(this).patchset();
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    close: {
+      value: function close(this: unknown): void {
+        getSessionHandle(this).close();
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+  });
+
+  if (typeof Symbol.dispose === 'symbol') {
+    Object.defineProperty(Session.prototype, Symbol.dispose, {
+      value: disposeSession,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
   interface RegisteredUdfEntry {
     slots: number[];
     accumulators?: Map<number, unknown>;
@@ -4731,6 +4805,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     statements: Set<InternalStatementHandle>;
     functionsByKey: Map<string, RegisteredUdfEntry>;
     aggregateMaps: Set<Map<number, unknown>>;
+    sessionMgr: SqliteSessionManager | null;
     ctx: InternalDbContext | null;
   }
 
@@ -5086,7 +5161,208 @@ export function createSqliteModule(deps: SqliteDeps) {
           rt.wasm.free(sqlPtr);
         }
       },
+      beforeSessionStatement: (): void => {
+        st.sessionMgr?.beforeStatement();
+      },
     };
+  }
+
+  function getOrCreateSessionManager(st: DatabaseState): SqliteSessionManager {
+    if (st.sessionMgr) return st.sessionMgr;
+    const dbCtx = st.ctx!;
+    const { rt, dbPtr } = dbCtx;
+    const readValPtr = (valPtr: number): SqlEncodedValue => {
+      const t = rt.wasm.sqlite3_value_type(valPtr);
+      switch (t) {
+        case SQLITE_INTEGER:
+          return { tag: 1, int64: rt.wasm.sqlite3_value_int64(valPtr) };
+        case SQLITE_FLOAT:
+          return { tag: 2, float64: rt.wasm.sqlite3_value_double(valPtr) };
+        case SQLITE_TEXT: {
+          const p = rt.wasm.sqlite3_value_text(valPtr);
+          const len = rt.wasm.sqlite3_value_bytes(valPtr);
+          return {
+            tag: 3,
+            bytes: p && len > 0 ? rt.u8().slice(p >>> 0, (p >>> 0) + len) : new Uint8Array(0),
+          };
+        }
+        case SQLITE_BLOB: {
+          const p = rt.wasm.sqlite3_value_blob(valPtr);
+          const len = rt.wasm.sqlite3_value_bytes(valPtr);
+          return {
+            tag: 4,
+            bytes: p && len > 0 ? rt.u8().slice(p >>> 0, (p >>> 0) + len) : new Uint8Array(0),
+          };
+        }
+        default:
+          return SQL_VAL_NULL;
+      }
+    };
+    const mgr = new SqliteSessionManager({
+      isDbOpen: () => st.dbPtr !== 0,
+      isReadOnly: () => st.config.readOnly,
+      isInTransaction: () => st.dbPtr !== 0 && rt.wasm.sqlite3_get_autocommit(dbPtr) === 0,
+      execRaw: (sql: string): number => {
+        const { ptr } = rt.allocCString(sql);
+        try {
+          return rt.wasm.sqlite3_exec(dbPtr, ptr, 0, 0, 0);
+        } finally {
+          rt.wasm.free(ptr);
+        }
+      },
+      errmsg: (): string => rt.readCString(rt.wasm.sqlite3_errmsg(dbPtr)),
+      queryPragmaRows: (sql: string) => dbCtx.queryPragmaRows(sql),
+      prepareRaw: (sql: string): { stmtPtr: number; rc: number } => {
+        const { ptr: sqlPtr, byteLength } = rt.allocCString(sql);
+        const stmtOut = rt.wasm.malloc(4);
+        if (!stmtOut) {
+          rt.wasm.free(sqlPtr);
+          return { stmtPtr: 0, rc: SQLITE_ERROR };
+        }
+        try {
+          const rc = rt.wasm.sqlite3_prepare_v2(dbPtr, sqlPtr, byteLength, stmtOut, 0);
+          const stmtPtr = rt.u32()[stmtOut >>> 2]!;
+          return { stmtPtr, rc };
+        } finally {
+          rt.wasm.free(stmtOut);
+          rt.wasm.free(sqlPtr);
+        }
+      },
+      stepRaw: (stmtPtr: number): number => rt.wasm.sqlite3_step(stmtPtr),
+      finalizeRaw: (stmtPtr: number): void => {
+        rt.wasm.sqlite3_finalize(stmtPtr);
+      },
+      bindSqlVal: (stmtPtr: number, idx: number, val: SqlEncodedValue): number => {
+        switch (val.tag) {
+          case 0:
+          case 5:
+            return rt.wasm.sqlite3_bind_null(stmtPtr, idx);
+          case 1:
+            return rt.wasm.sqlite3_bind_int64(stmtPtr, idx, val.int64);
+          case 2:
+            return rt.wasm.sqlite3_bind_double(stmtPtr, idx, val.float64);
+          case 3: {
+            const ptr = val.bytes.byteLength === 0 ? rt.wasm.malloc(1) : rt.allocBytes(val.bytes);
+            try {
+              return rt.wasm.sqlite3_bind_text(
+                stmtPtr,
+                idx,
+                ptr,
+                val.bytes.byteLength,
+                SQLITE_TRANSIENT,
+              );
+            } finally {
+              rt.wasm.free(ptr);
+            }
+          }
+          case 4: {
+            const ptr = val.bytes.byteLength === 0 ? rt.wasm.malloc(1) : rt.allocBytes(val.bytes);
+            try {
+              return val.bytes.byteLength <= INT32_MAX
+                ? rt.wasm.sqlite3_bind_blob(
+                    stmtPtr,
+                    idx,
+                    ptr,
+                    val.bytes.byteLength,
+                    SQLITE_TRANSIENT,
+                  )
+                : rt.wasm.sqlite3_bind_blob64(
+                    stmtPtr,
+                    idx,
+                    ptr,
+                    BigInt(val.bytes.byteLength),
+                    SQLITE_TRANSIENT,
+                  );
+            } finally {
+              rt.wasm.free(ptr);
+            }
+          }
+        }
+      },
+      readColumnSqlVal: (stmtPtr: number, col: number): SqlEncodedValue => {
+        const t = rt.wasm.sqlite3_column_type(stmtPtr, col);
+        switch (t) {
+          case SQLITE_INTEGER:
+            return { tag: 1, int64: rt.wasm.sqlite3_column_int64(stmtPtr, col) };
+          case SQLITE_FLOAT:
+            return { tag: 2, float64: rt.wasm.sqlite3_column_double(stmtPtr, col) };
+          case SQLITE_TEXT: {
+            const p = rt.wasm.sqlite3_column_text(stmtPtr, col);
+            const len = rt.wasm.sqlite3_column_bytes(stmtPtr, col);
+            return {
+              tag: 3,
+              bytes: p && len > 0 ? rt.u8().slice(p >>> 0, (p >>> 0) + len) : new Uint8Array(0),
+            };
+          }
+          case SQLITE_BLOB: {
+            const p = rt.wasm.sqlite3_column_blob(stmtPtr, col);
+            const len = rt.wasm.sqlite3_column_bytes(stmtPtr, col);
+            return {
+              tag: 4,
+              bytes: p && len > 0 ? rt.u8().slice(p >>> 0, (p >>> 0) + len) : new Uint8Array(0),
+            };
+          }
+          default:
+            return SQL_VAL_NULL;
+        }
+      },
+      readColumnInt64: (stmtPtr: number, col: number): bigint =>
+        rt.wasm.sqlite3_column_int64(stmtPtr, col),
+      readColumnText: (stmtPtr: number, col: number): string => {
+        const p = rt.wasm.sqlite3_column_text(stmtPtr, col);
+        const len = rt.wasm.sqlite3_column_bytes(stmtPtr, col);
+        return p && len > 0 ? utf8Decoder.decode(rt.u8().subarray(p >>> 0, (p >>> 0) + len)) : '';
+      },
+      readColumnBlob: (stmtPtr: number, col: number): Uint8Array => {
+        const p = rt.wasm.sqlite3_column_blob(stmtPtr, col);
+        const len = rt.wasm.sqlite3_column_bytes(stmtPtr, col);
+        return p && len > 0 ? rt.u8().slice(p >>> 0, (p >>> 0) + len) : new Uint8Array(0);
+      },
+      registerInternalScalarFn: (name, nArg, handler): number => {
+        const slot = rt.addFunction(handler, 'viii');
+        const { ptr: fnNamePtr } = rt.allocCString(name);
+        try {
+          const rc = rt.wasm.sqlite3_create_function_v2(
+            dbPtr,
+            fnNamePtr,
+            nArg,
+            SQLITE_UTF8,
+            0,
+            slot,
+            0,
+            0,
+            0,
+          );
+          if (rc !== SQLITE_OK) {
+            rt.removeFunction(slot);
+            dbCtx.throwDbError(rc);
+          }
+        } finally {
+          rt.wasm.free(fnNamePtr);
+        }
+        return slot;
+      },
+      removeInternalFnSlot: (slot: number): void => {
+        rt.removeFunction(slot);
+      },
+      readArgSqlVal: (argv: number, index: number): SqlEncodedValue => {
+        const valPtr = rt.u32()[(argv >>> 2) + index]!;
+        return readValPtr(valPtr);
+      },
+      returnBlob: (cx: number, bytes: Uint8Array): void => {
+        const ptr = bytes.byteLength === 0 ? rt.wasm.malloc(1) : rt.allocBytes(bytes);
+        try {
+          rt.wasm.sqlite3_result_blob(cx, ptr, bytes.byteLength, SQLITE_TRANSIENT);
+        } finally {
+          rt.wasm.free(ptr);
+        }
+      },
+      returnInt64: (cx: number, value: bigint): void => {
+        rt.wasm.sqlite3_result_int64(cx, value);
+      },
+    });
+    st.sessionMgr = mgr;
+    return mgr;
   }
 
   function decodeUdfArguments(
@@ -5206,6 +5482,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       statements: new Set(),
       functionsByKey: new Map(),
       aggregateMaps: new Set(),
+      sessionMgr: null,
       ctx: null,
     };
     dbStates.set(this, state);
@@ -5263,6 +5540,10 @@ export function createSqliteModule(deps: SqliteDeps) {
           stmt.finalizeFromDbClose();
         }
         st.statements.clear();
+        if (st.sessionMgr) {
+          st.sessionMgr.onDbClose();
+          st.sessionMgr = null;
+        }
         dbCtx.clearAggregates();
         st.aggregateMaps.clear();
         for (const entry of st.functionsByKey.values()) {
@@ -5291,7 +5572,13 @@ export function createSqliteModule(deps: SqliteDeps) {
         }
         const dbCtx = st.ctx!;
         const { rt } = dbCtx;
-        if (!dbCtx.dqsEnabled && !dbCtx.isDefensive() && dbCtx.getAuthorizer() === null) {
+        const hasSessions = st.sessionMgr?.hasActiveSessions() ?? false;
+        if (
+          !dbCtx.dqsEnabled &&
+          !dbCtx.isDefensive() &&
+          dbCtx.getAuthorizer() === null &&
+          !hasSessions
+        ) {
           const { ptr } = rt.allocCString(sql);
           try {
             const rc = rt.wasm.sqlite3_exec(st.dbPtr, ptr, 0, 0, 0);
@@ -5312,6 +5599,7 @@ export function createSqliteModule(deps: SqliteDeps) {
 
         for (const stmtSql of splitSqlStatements(sql)) {
           if (stmtSql.trim().length === 0) continue;
+          dbCtx.beforeSessionStatement();
           const { stmtPtr, ignoredNoop } = prepareSingleStatementWithDqs(dbCtx, stmtSql);
           if (ignoredNoop || stmtPtr === 0) continue;
           try {
@@ -5343,6 +5631,7 @@ export function createSqliteModule(deps: SqliteDeps) {
           throw sqliteTypeError('ERR_INVALID_ARG_TYPE', 'The "sql" argument must be a string.');
         }
         const dbCtx = st.ctx!;
+        dbCtx.beforeSessionStatement();
         const { stmtPtr, sourceSQL, ignoredNoop } = prepareSingleStatementWithDqs(dbCtx, sql);
         // Invariant: `StatementSync` is invoked as a constructor with the internal token.
         return Reflect.construct(StatementSync, [
@@ -5622,18 +5911,19 @@ export function createSqliteModule(deps: SqliteDeps) {
       configurable: true,
     },
     createSession: {
-      value: function createSession(this: unknown): never {
-        requireOpenDb(this);
-        throw fault('ENOSYS', 'SQLite session extension is not supported in browser Workers');
+      value: function createSession(this: unknown, ...args: unknown[]) {
+        const st = requireOpenDb(this);
+        const handle = getOrCreateSessionManager(st).createSession(args[0]);
+        return Reflect.construct(Session, [kInternalSessionConstruct, handle]);
       },
       writable: true,
       enumerable: true,
       configurable: true,
     },
     applyChangeset: {
-      value: function applyChangeset(this: unknown): never {
-        requireOpenDb(this);
-        throw fault('ENOSYS', 'SQLite session extension is not supported in browser Workers');
+      value: function applyChangeset(this: unknown, ...args: unknown[]): boolean {
+        const st = requireOpenDb(this);
+        return getOrCreateSessionManager(st).applyChangeset(args[0], args[1]);
       },
       writable: true,
       enumerable: true,
@@ -5838,11 +6128,18 @@ export function createSqliteModule(deps: SqliteDeps) {
         };
         enableDefensive(active: boolean): void;
         setAuthorizer(callback: SqliteAuthorizerFn | null): void;
+        createSession(options?: Record<string, unknown>): {
+          changeset(): Uint8Array;
+          patchset(): Uint8Array;
+          close(): void;
+        };
+        applyChangeset(changeset: Uint8Array, options?: Record<string, unknown>): boolean;
         location(dbName?: string): string | null;
         function(name: string, optionsOrFn: unknown, maybeFn?: unknown): void;
         aggregate(name: string, options: Record<string, unknown>): void;
       };
     },
+    Session,
     StatementSync,
     constants: SQLITE_CONSTANTS,
     backup,
