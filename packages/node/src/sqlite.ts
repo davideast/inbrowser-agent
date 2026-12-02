@@ -637,7 +637,9 @@ function splitSqlStatements(sql: string): string[] {
   let pos = 0;
   let parenDepth = 0;
   let triggerBlockDepth = 0;
+  let caseDepth = 0;
   let seenCreateTrigger = false;
+  let prevTopWord = '';
 
   while (pos < len) {
     const skipped = skipSqlQuotedOrComment(sql, pos);
@@ -661,18 +663,30 @@ function splitSqlStatements(sql: string): string[] {
       pos += 1;
       while (pos < len && isIdentChar(sql.charCodeAt(pos))) pos += 1;
       const word = sql.slice(wStart, pos).toUpperCase();
-      if (word === 'TRIGGER') seenCreateTrigger = true;
-      else if (word === 'BEGIN' && seenCreateTrigger) triggerBlockDepth += 1;
-      else if (word === 'END' && triggerBlockDepth > 0) {
+      if (
+        word === 'TRIGGER' &&
+        (prevTopWord === 'CREATE' || prevTopWord === 'TEMP' || prevTopWord === 'TEMPORARY')
+      ) {
+        seenCreateTrigger = true;
+      } else if (word === 'BEGIN' && seenCreateTrigger) {
+        triggerBlockDepth += 1;
+      } else if (word === 'CASE' && triggerBlockDepth > 0) {
+        caseDepth += 1;
+      } else if (word === 'END' && caseDepth > 0) {
+        caseDepth -= 1;
+      } else if (word === 'END' && triggerBlockDepth > 0) {
         triggerBlockDepth -= 1;
         if (triggerBlockDepth === 0) seenCreateTrigger = false;
       }
+      prevTopWord = word;
       continue;
     }
     if (ch === 0x3b && parenDepth === 0 && triggerBlockDepth === 0) {
       statements.push(sql.slice(start, pos + 1));
       pos += 1;
       start = pos;
+      seenCreateTrigger = false;
+      prevTopWord = '';
       continue;
     }
     pos += 1;
@@ -1735,6 +1749,12 @@ function invokeSqliteAuthorizer(
     throw new RangeError('Authorizer callback returned a invalid authorization code');
   }
   if (res === SQLITE_DENY) {
+    if (actionCode === SQLITE_CONSTANTS.SQLITE_READ && arg1 !== null && arg2 !== null) {
+      throw sqliteErrorFromCode(SQLITE_AUTH, `access to ${arg1}.${arg2} is prohibited`);
+    }
+    if (actionCode === SQLITE_CONSTANTS.SQLITE_FUNCTION && arg2 !== null) {
+      throw sqliteErrorFromCode(SQLITE_ERROR, `not authorized to use function: ${arg2}`);
+    }
     throw sqliteErrorFromCode(SQLITE_AUTH, 'not authorized');
   }
   return res;
@@ -3844,6 +3864,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     readonly stmtDefaults: StatementDefaults;
     isDefensive(): boolean;
     getAuthorizer(): SqliteAuthorizerFn | null;
+    getPolicyEpoch(): number;
     consumePendingError(): unknown;
     throwDbError(rc: number): never;
     registerStatement(stmt: InternalStatementHandle): void;
@@ -3856,6 +3877,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     dbCtx: InternalDbContext | null;
     stmtPtr: number;
     ignoredNoop: boolean;
+    preparedEpoch: number;
     handle: InternalStatementHandle | null;
     sourceSQL: string;
     parsedParams: ParsedSqlParameters;
@@ -4117,6 +4139,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       dbCtx: activeCtx,
       stmtPtr: stmtPtr ?? 0,
       ignoredNoop: isNoop,
+      preparedEpoch: activeCtx ? activeCtx.getPolicyEpoch() : 0,
       handle: null,
       sourceSQL: sqlText,
       parsedParams,
@@ -4166,11 +4189,31 @@ export function createSqliteModule(deps: SqliteDeps) {
     });
   }
 
+  function ensureStatementPolicyCurrent(st: StatementState): void {
+    const dbCtx = st.dbCtx!;
+    const currentEpoch = dbCtx.getPolicyEpoch();
+    if (st.preparedEpoch === currentEpoch) return;
+    // Re-prepare before mutating `st` so a denied re-authorization leaves the
+    // handle usable if policy is later relaxed (matching SQLite's expire/reprepare).
+    const next = prepareSingleStatementWithDqs(dbCtx, st.sourceSQL);
+    if (st.stmtPtr !== 0) {
+      if (st.stepping) {
+        st.stepping = false;
+        dbCtx.clearAggregates();
+      }
+      dbCtx.rt.wasm.sqlite3_finalize(st.stmtPtr);
+    }
+    st.stmtPtr = next.stmtPtr;
+    st.ignoredNoop = next.ignoredNoop;
+    st.preparedEpoch = currentEpoch;
+  }
+
   function executeStmtRun(
     st: StatementState,
     params: unknown[],
     allowNamedObject: boolean,
   ): { lastInsertRowid: number | bigint; changes: number | bigint } {
+    ensureStatementPolicyCurrent(st);
     const dbCtx = st.dbCtx!;
     if (!st.ignoredNoop) {
       bindParameters(st, params, allowNamedObject);
@@ -4199,6 +4242,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     params: unknown[],
     allowNamedObject: boolean,
   ): unknown {
+    ensureStatementPolicyCurrent(st);
     if (st.ignoredNoop) return undefined;
     const { rt } = st.dbCtx!;
     bindParameters(st, params, allowNamedObject);
@@ -4221,6 +4265,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     params: unknown[],
     allowNamedObject: boolean,
   ): unknown[] {
+    ensureStatementPolicyCurrent(st);
     if (st.ignoredNoop) return [];
     const { rt } = st.dbCtx!;
     bindParameters(st, params, allowNamedObject);
@@ -4245,6 +4290,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     params: unknown[],
     allowNamedObject: boolean,
   ): object {
+    ensureStatementPolicyCurrent(st);
     const iter: object = Object.create(statementIteratorProto);
     if (st.ignoredNoop) {
       iteratorStates.set(iter, {
@@ -4339,6 +4385,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     columns: {
       value: function columns(this: unknown) {
         const st = getStmtState(this);
+        ensureStatementPolicyCurrent(st);
         if (st.ignoredNoop) return [];
         const dbCtx = st.dbCtx!;
         const { rt } = dbCtx;
@@ -4678,6 +4725,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     config: DatabaseConfigOptions;
     defensive: boolean;
     authorizer: SqliteAuthorizerFn | null;
+    policyEpoch: number;
     dbPtr: number;
     pendingError: unknown;
     statements: Set<InternalStatementHandle>;
@@ -4719,29 +4767,48 @@ export function createSqliteModule(deps: SqliteDeps) {
     let originalSourceOverride: string | null = null;
     if (authorizer !== null || defensive) {
       const parts = splitSqlStatements(rawSql);
-      const firstPart = parts[0] ?? '';
-      const toks = tokenizeSql(firstPart);
-      const hasStmtTokens =
-        toks.length > 0 &&
-        !(toks.length === 1 && toks[0]!.kind === 'punct' && toks[0]!.text === ';');
-      if (!hasStmtTokens) {
+      let prefix = '';
+      let firstPart = '';
+      let toks: SqlToken[] = [];
+      for (const part of parts) {
+        const candidateToks = tokenizeSql(part);
+        const isStmt =
+          candidateToks.length > 0 &&
+          !(
+            candidateToks.length === 1 &&
+            candidateToks[0]!.kind === 'punct' &&
+            candidateToks[0]!.text === ';'
+          );
+        if (isStmt) {
+          firstPart = part;
+          toks = candidateToks;
+          break;
+        }
+        prefix += part;
+      }
+      if (firstPart.length === 0) {
         return { stmtPtr: 0, sourceSQL: '', ignoredNoop: false };
       }
+      const fullSource = `${prefix}${firstPart}`;
       if (authorizer !== null) {
         const authRes = authorizeSqlStatement(dbCtx, firstPart, toks, authorizer);
         if (authRes.noop) {
-          return { stmtPtr: 0, sourceSQL: firstPart, ignoredNoop: true };
+          return { stmtPtr: 0, sourceSQL: fullSource, ignoredNoop: true };
         }
         if (authRes.sql !== firstPart) {
           effectiveSql = authRes.sql;
-          originalSourceOverride = firstPart;
+          originalSourceOverride = fullSource;
         }
       }
       if (defensive) {
         const defRes = checkDefensiveStatement(dbCtx, toks);
         if (defRes.noop) {
-          return { stmtPtr: 0, sourceSQL: firstPart, ignoredNoop: true };
+          return { stmtPtr: 0, sourceSQL: fullSource, ignoredNoop: true };
         }
+      }
+      if (prefix.length > 0 && originalSourceOverride === null) {
+        effectiveSql = firstPart;
+        originalSourceOverride = fullSource;
       }
     }
 
@@ -4925,6 +4992,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     st.dbPtr = dbPtr;
     st.defensive = st.config.defensive;
     st.authorizer = null;
+    st.policyEpoch += 1;
     st.pendingError = NO_PENDING_ERROR;
 
     const execInternal = (pragmaSql: string): void => {
@@ -4953,6 +5021,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       },
       isDefensive: () => st.defensive,
       getAuthorizer: () => st.authorizer,
+      getPolicyEpoch: () => st.policyEpoch,
       consumePendingError: () => {
         const err = st.pendingError;
         st.pendingError = NO_PENDING_ERROR;
@@ -5131,6 +5200,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       config,
       defensive: config.defensive,
       authorizer: null,
+      policyEpoch: 0,
       dbPtr: 0,
       pendingError: NO_PENDING_ERROR,
       statements: new Set(),
@@ -5511,6 +5581,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       value: function enableDefensive(this: unknown, active: unknown): void {
         const st = requireOpenDb(this);
         st.defensive = validateBoolArg(active, 'active');
+        st.policyEpoch += 1;
       },
       writable: true,
       enumerable: true,
@@ -5526,6 +5597,7 @@ export function createSqliteModule(deps: SqliteDeps) {
           );
         }
         st.authorizer = callback as SqliteAuthorizerFn | null;
+        st.policyEpoch += 1;
       },
       writable: true,
       enumerable: true,
