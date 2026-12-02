@@ -10,31 +10,31 @@ const req = createRequire(import.meta.url);
 const bufferEntry = req.resolve('buffer/');
 
 describe('writeNotices', () => {
-  it('includes node@22.18.0 license once when vendor/node-v22.18.0 inputs are bundled', async () => {
+  it('includes node@24.23.0 license once when vendor/node-v24.23.0 inputs are bundled', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'notices-unit-'));
     try {
       const outPath = path.join(dir, 'THIRD_PARTY_NOTICES.txt');
       await writeNotices(
         {
           'src/builtins/assert.ts': {},
-          'vendor/node-v22.18.0/lib/assert.js': {},
-          'vendor/node-v22.18.0/lib/internal/assert/assertion_error.js': {},
+          'vendor/node-v24.23.0/lib/assert.js': {},
+          'vendor/node-v24.23.0/lib/internal/assert/assertion_error.js': {},
           [bufferEntry]: {},
         },
         outPath,
       );
       const content = await readFile(outPath, 'utf8');
       expect(content).toContain('=== buffer@');
-      expect(content).toContain('=== node@22.18.0 (MIT) ===');
+      expect(content).toContain('=== node@24.23.0 (MIT) ===');
       expect(content).toContain('Node.js is licensed for use as follows:');
       expect(content).toContain('Copyright Node.js contributors. All rights reserved.');
-      expect(content.match(/=== node@22\.18\.0 \(MIT\) ===/g)).toHaveLength(1);
+      expect(content.match(/=== node@24\.23\.0 \(MIT\) ===/g)).toHaveLength(1);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
 
-  it('omits node@22.18.0 license when no vendor/node-v22.18.0 files are in inputs', async () => {
+  it('omits node@24.23.0 license when no vendor/node-v24.23.0 files are in inputs', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'notices-unit-'));
     try {
       const outPath = path.join(dir, 'THIRD_PARTY_NOTICES.txt');
@@ -47,7 +47,7 @@ describe('writeNotices', () => {
       );
       const content = await readFile(outPath, 'utf8');
       expect(content).toContain('=== buffer@');
-      expect(content).not.toContain('node@22.18.0');
+      expect(content).not.toContain('node@24.23.0');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

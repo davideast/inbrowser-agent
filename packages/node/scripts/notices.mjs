@@ -31,8 +31,8 @@ export async function writeNotices(
   for (const filename of Object.keys(inputs)) {
     const normalized = filename.replaceAll('\\', '/');
     if (
-      normalized.startsWith('vendor/node-v22.18.0/') ||
-      normalized.includes('/vendor/node-v22.18.0/')
+      normalized.startsWith('vendor/node-v24.23.0/') ||
+      normalized.includes('/vendor/node-v24.23.0/')
     ) {
       hasUpstreamNode = true;
       continue;
@@ -48,8 +48,8 @@ export async function writeNotices(
   }
   const notices = ['Third-party packages included in @inbrowser/node browser bundles.'];
   if (hasUpstreamNode) {
-    notices.push('\n=== node@22.18.0 (MIT) ===');
-    notices.push(await readFile(path.join(pkgRoot, 'vendor/node-v22.18.0/LICENSE'), 'utf8'));
+    notices.push('\n=== node@24.23.0 (MIT) ===');
+    notices.push(await readFile(path.join(pkgRoot, 'vendor/node-v24.23.0/LICENSE'), 'utf8'));
   }
   const entries = [];
   for (const root of rootsByPkg.values()) {
