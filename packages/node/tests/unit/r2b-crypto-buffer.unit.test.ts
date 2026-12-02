@@ -598,10 +598,67 @@ describe('Lane R2b — node:buffer & node:crypto runtime parity', () => {
         ecVerifyP1363.verify({ key: ecPair.publicKey, dsaEncoding: 'ieee-p1363' }, p1363Sig),
       ).toBe(true);
 
-      // Preserves ENOSYS on one-shot sync crypto.sign/crypto.verify without callback
-      expect(() =>
-        callUntyped(crypto.sign, null, Buffer.from('a'), rsaPair.privateKey),
-      ).toThrowError(expect.objectContaining({ code: 'ENOSYS' }));
+      // Supports one-shot sync crypto.sign/crypto.verify (null algorithm defaults to SHA-256 on RSA/EC)
+      const oneShotRsaSig = callUntyped(
+        crypto.sign,
+        null,
+        Buffer.from('a'),
+        rsaPair.privateKey,
+      ) as Buffer;
+      expect(Buffer.isBuffer(oneShotRsaSig)).toBe(true);
+      expect(
+        callUntyped(crypto.verify, 'sha256', Buffer.from('a'), rsaPair.publicKey, oneShotRsaSig),
+      ).toBe(true);
+      expect(
+        callUntyped(crypto.verify, null, Buffer.from('b'), rsaPair.publicKey, oneShotRsaSig),
+      ).toBe(false);
+
+      const oneShotEcSig = callUntyped(
+        crypto.sign,
+        'sha256',
+        Buffer.from('ec-sync'),
+        ecPair.privateKey,
+      ) as Buffer;
+      expect(
+        callUntyped(
+          crypto.verify,
+          'sha256',
+          Buffer.from('ec-sync'),
+          ecPair.publicKey,
+          oneShotEcSig,
+        ),
+      ).toBe(true);
+
+      // RFC 8032 Ed25519 Test Vector 1 (empty message)
+      const edSeed = Buffer.from(
+        '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60',
+        'hex',
+      );
+      const edPkcs8 = Buffer.concat([
+        Buffer.from('302e020100300506032b657004220420', 'hex'),
+        edSeed,
+      ]);
+      const edPriv = crypto.createPrivateKey({ key: edPkcs8, format: 'der', type: 'pkcs8' });
+      const edPub = crypto.createPublicKey(edPriv);
+      const edSig = callUntyped(crypto.sign, null, Buffer.alloc(0), edPriv) as Buffer;
+      expect(edSig.toString('hex')).toBe(
+        'e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b',
+      );
+      expect(callUntyped(crypto.verify, null, Buffer.alloc(0), edPub, edSig)).toBe(true);
+      expect(() => callUntyped(crypto.sign, 'sha256', Buffer.from('a'), edPriv)).toThrowError(
+        expect.objectContaining({ code: 'ERR_OSSL_INVALID_DIGEST' }),
+      );
+
+      // Preserves ENOSYS on one-shot sync crypto.sign/crypto.verify for non-extractable WebCrypto keys
+      const nonExtPair = (await globalThis.crypto.subtle.generateKey(
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        false,
+        ['sign', 'verify'],
+      )) as CryptoKeyPair;
+      const nonExtPriv = crypto.KeyObject.from(nonExtPair.privateKey);
+      expect(() => callUntyped(crypto.sign, 'sha256', Buffer.from('a'), nonExtPriv)).toThrowError(
+        expect.objectContaining({ code: 'ENOSYS' }),
+      );
     });
 
     it('implements RSA publicEncrypt, privateDecrypt, privateEncrypt, and publicDecrypt across OAEP, PKCS1, and NO_PADDING', async () => {

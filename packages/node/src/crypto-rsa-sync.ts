@@ -353,6 +353,70 @@ function edDecompress(enc: Uint8Array): EdExtPoint | null {
   return [x, y, 1n, mod(x * y, P25519)];
 }
 
+function edCompress(pt: EdExtPoint): Uint8Array {
+  const zInv = modInvPrime(pt[2], P25519);
+  const x = mod(pt[0] * zInv, P25519);
+  const y = mod(pt[1] * zInv, P25519);
+  const out = new Uint8Array(32);
+  let rem = y;
+  for (let i = 0; i < 32; i++) {
+    out[i] = Number(rem & 0xffn);
+    rem >>= 8n;
+  }
+  if ((x & 1n) === 1n) {
+    out[31] |= 0x80;
+  }
+  return out;
+}
+
+function bytesLeToBigInt(bytes: Uint8Array): bigint {
+  let out = 0n;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out |= BigInt(bytes[i]) << BigInt(8 * i);
+  }
+  return out;
+}
+
+export function ed25519SignSync(
+  seed: Uint8Array,
+  message: Uint8Array,
+  pubKeyBytes?: Uint8Array,
+): Buffer {
+  const base: EdExtPoint = [ED_BX, ED_BY, 1n, mod(ED_BX * ED_BY, P25519)];
+  const h = shaHash('sha512')
+    .update(Buffer.from(seed.buffer, seed.byteOffset, seed.byteLength))
+    .digest();
+  const clamped = Uint8Array.from(h.subarray(0, 32));
+  clamped[0] &= 248;
+  clamped[31] &= 127;
+  clamped[31] |= 64;
+  const a = bytesLeToBigInt(clamped);
+  const prefix = h.subarray(32, 64);
+  const pubEnc =
+    pubKeyBytes && pubKeyBytes.byteLength === 32
+      ? pubKeyBytes
+      : edCompress(edScalarMulExt(base, a));
+  const msgBuf = Buffer.from(message.buffer, message.byteOffset, message.byteLength);
+  const rDigest = shaHash('sha512').update(prefix).update(msgBuf).digest();
+  const r = bytesLeToBigInt(rDigest) % ED_L;
+  const rEnc = edCompress(edScalarMulExt(base, r));
+  const kDigest = shaHash('sha512')
+    .update(Buffer.from(rEnc.buffer, rEnc.byteOffset, rEnc.byteLength))
+    .update(Buffer.from(pubEnc.buffer, pubEnc.byteOffset, pubEnc.byteLength))
+    .update(msgBuf)
+    .digest();
+  const k = bytesLeToBigInt(kDigest) % ED_L;
+  const s = mod(r + k * a, ED_L);
+  const sig = Buffer.alloc(64);
+  sig.set(rEnc, 0);
+  let rem = s;
+  for (let i = 0; i < 32; i++) {
+    sig[32 + i] = Number(rem & 0xffn);
+    rem >>= 8n;
+  }
+  return sig;
+}
+
 export function ed25519VerifySync(
   pubKeyBytes: Uint8Array,
   message: Uint8Array,

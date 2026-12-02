@@ -3,8 +3,8 @@
   "surface": "crypto",
   "title": "AES-GCM/CBC/CTR and ChaCha20-Poly1305 cipher parity",
   "lane": "sqlite-crypto-zlib",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/crypto-ciphers-aes-chacha.mjs",
+  "notes": "Verified against live v24.23.0: AES-128/256 CBC (with/without autoPadding), CTR, GCM (default and 12-byte authTagLength), and ChaCha20-Poly1305 ciphertext, tag, AAD, and tamper rejection match byte-for-byte."
 }
