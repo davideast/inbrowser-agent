@@ -793,7 +793,7 @@ function ensureFileWriteQuota(
   ensureByteQuota(volume, payloadBytes);
 }
 
-function ensureRecursiveMkdirQuota(filename: string): void {
+function ensureRecursiveMkdirQuota(filename: string): string | undefined {
   const steps = path.normalize(filename).split('/').filter(Boolean);
   let existingPrefix: ReturnType<typeof resolveEntryPath> | undefined;
   let existingDepth = 0;
@@ -810,10 +810,12 @@ function ensureRecursiveMkdirQuota(filename: string): void {
       if (record(error) && error.code === 'ELOOP') throw error;
     }
   }
-  if (!existingPrefix?.stat?.isDirectory() || existingDepth >= steps.length) return;
+  if (!existingPrefix?.stat?.isDirectory() || existingDepth >= steps.length) return undefined;
+  const firstCreated = '/' + steps.slice(0, existingDepth + 1).join('/');
   const prefixNode = volume.getLinkOrThrow(existingPrefix.filename).getNode();
-  if (!prefixNode.canWrite() || !prefixNode.canExecute()) return;
+  if (!prefixNode.canWrite() || !prefixNode.canExecute()) return firstCreated;
   ensureInodeQuota(volume, steps.length - existingDepth);
+  return firstCreated;
 }
 
 function copyFile(args: unknown[]): void {
@@ -1199,6 +1201,10 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
       throw error;
     }
   }
+  if (op === 'existsSync') {
+    if (typeof args[0] !== 'string' || args[0].length === 0 || args[0].includes('\0')) return false;
+    return fs.existsSync(args[0]);
+  }
   if (typeof args[0] === 'number') {
     const descriptor = args[0];
     const sysName = descriptorSyscall(op);
@@ -1499,13 +1505,16 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
       }
     }
   }
+  let recursiveMkdir = false;
+  let firstCreatedDir: string | undefined;
   if (
     op === 'mkdirSync' &&
     typeof args[0] === 'string' &&
     record(args[1]) &&
     args[1].recursive === true
   ) {
-    ensureRecursiveMkdirQuota(path.resolve('/', args[0]));
+    recursiveMkdir = true;
+    firstCreatedDir = ensureRecursiveMkdirQuota(path.resolve('/', args[0]));
   }
   // memfs treats chmod as a modification and stamps mtime; the OS changes only the
   // mode and ctime. Restore the access and modification times around it.
@@ -1518,7 +1527,23 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
       // chmod below reports the missing or unreadable path itself.
     }
   }
-  const value: unknown = Reflect.apply(fn, fs, args);
+  let value: unknown;
+  try {
+    value = Reflect.apply(fn, fs, args);
+  } catch (error) {
+    if (op === 'rmSync' && record(error)) {
+      if (error.code === 'ENOENT') {
+        error.syscall = 'lstat';
+        if (typeof error.message === 'string') {
+          error.message = error.message.replace(', stat ', ', lstat ');
+        }
+      } else if (error.code === 'ERR_FS_EISDIR') {
+        error.syscall = 'rm';
+      }
+    }
+    throw error;
+  }
+  if (recursiveMkdir) return firstCreatedDir;
   if (kept && typeof args[0] === 'string')
     fs.utimesSync(args[0], kept.atimeMs / 1000, kept.mtimeMs / 1000);
   if (

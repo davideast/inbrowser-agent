@@ -1,7 +1,7 @@
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import path from 'path-browserify';
-import { received, validateInteger, validatedPath } from './arg-errors';
+import { invalidArgType, received, validateInteger, validatedPath } from './arg-errors';
 import { ERRNO, nodeError } from './fs-errors';
 import { fault, record } from './protocol';
 
@@ -147,6 +147,93 @@ export function createOpen(
       }
       const bytesRead = fs.readSync(this.#fd, target, targetOffset, targetLength, targetPosition);
       return { bytesRead, buffer: target };
+    }
+
+    async write(
+      buffer: unknown,
+      offsetOrOptions?: unknown,
+      lengthOrEncoding?: unknown,
+      position?: unknown,
+    ) {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('write');
+      if (typeof buffer === 'string') {
+        const bytesWritten = fs.writeSync(this.#fd, buffer, offsetOrOptions, lengthOrEncoding);
+        return Object.setPrototypeOf({ bytesWritten, buffer }, null);
+      }
+      if (!ArrayBuffer.isView(buffer)) {
+        throw invalidArgType(
+          'buffer',
+          'of type string or an instance of Buffer, TypedArray, or DataView',
+          buffer,
+        );
+      }
+      let targetOffset: unknown;
+      let targetLength: unknown;
+      let targetPosition: unknown;
+      if (record(offsetOrOptions)) {
+        targetOffset = offsetOrOptions.offset ?? 0;
+        targetLength =
+          offsetOrOptions.length ??
+          (typeof targetOffset === 'number' ? buffer.byteLength - targetOffset : undefined);
+        targetPosition = offsetOrOptions.position ?? null;
+      } else {
+        targetOffset = offsetOrOptions ?? 0;
+        targetLength =
+          lengthOrEncoding ??
+          (typeof targetOffset === 'number' ? buffer.byteLength - targetOffset : undefined);
+        targetPosition = position ?? null;
+      }
+      const bytesWritten = fs.writeSync(
+        this.#fd,
+        buffer,
+        targetOffset,
+        targetLength,
+        targetPosition,
+      );
+      return Object.setPrototypeOf({ bytesWritten, buffer }, null);
+    }
+
+    async writeFile(data: unknown, options?: unknown): Promise<void> {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('writeFile');
+      fs.writeFileSync(this.#fd, data, options);
+    }
+
+    async appendFile(data: unknown, options?: unknown): Promise<void> {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('writeFile');
+      fs.appendFileSync(this.#fd, data, options);
+    }
+
+    async chmod(mode: unknown): Promise<void> {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('fchmod');
+      fs.fchmodSync(this.#fd, mode);
+    }
+
+    async chown(uid: unknown, gid: unknown): Promise<void> {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('fchown');
+      fs.fchownSync(this.#fd, uid, gid);
+    }
+
+    async utimes(atime: unknown, mtime: unknown): Promise<void> {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('futimes');
+      fs.futimesSync(this.#fd, atime, mtime);
+    }
+
+    async sync(): Promise<void> {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('fsync');
+      fs.fsyncSync(this.#fd);
+    }
+
+    async datasync(): Promise<void> {
+      worked();
+      if (this.#fd === -1) throw closedHandleError('fdatasync');
+      fs.fdatasyncSync(this.#fd);
     }
 
     async readFile(options?: unknown) {

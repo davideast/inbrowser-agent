@@ -65,6 +65,58 @@ const v2 = Buffer.alloc(4);
 const vRes = await vFh.readv([v1, v2], 2);
 await vFh.close();
 
+// write, writeFile, appendFile, chmod, utimes, sync, datasync, chown, and closed EBADF syscalls.
+async function errDetail(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (err) {
+    return err && typeof err === 'object'
+      ? { code: err.code || err.name, syscall: err.syscall ?? null }
+      : { code: String(err), syscall: null };
+  }
+}
+
+const rwFile = path.join(root, 'fh-rw.bin');
+const rwFh = await fs.promises.open(rwFile, 'w+');
+const wBuf = Buffer.from('hello world');
+const wPos = await rwFh.write(wBuf, 0, 5, 0);
+const wStr = await rwFh.write('!', 5, 'utf8');
+const wOpt = await rwFh.write(Buffer.from('XYZ'), { offset: 1, length: 1, position: 6 });
+const wNullLen = await rwFh.write(Buffer.from('ab'), 1, null, 7);
+const wSeq = await rwFh.write(Buffer.from('AB'));
+const wHex = await rwFh.write('4344', null, 'hex');
+const wBadArg = await errDetail(() => rwFh.write(123));
+await rwFh.chmod(0o640);
+await rwFh.utimes(1700001000, 1700002000);
+await rwFh.sync();
+await rwFh.datasync();
+const rwStat = await rwFh.stat();
+const hasChown = typeof rwFh.chown === 'function';
+const rwText = fs.readFileSync(rwFile, 'utf8');
+await rwFh.close();
+
+// writeFile and appendFile advance sequentially from current handle position.
+const wfFile = path.join(root, 'fh-wf.bin');
+fs.writeFileSync(wfFile, '0123456789');
+const wfFh = await fs.promises.open(wfFile, 'r+');
+await wfFh.read(Buffer.alloc(3), 0, 3, null);
+await wfFh.writeFile('AB');
+await wfFh.appendFile('CD');
+await wfFh.close();
+const wfText = fs.readFileSync(wfFile, 'utf8');
+
+const closedSyscalls = {
+  write: await errDetail(() => rwFh.write(Buffer.from('x'))),
+  writeFile: await errDetail(() => rwFh.writeFile('x')),
+  appendFile: await errDetail(() => rwFh.appendFile('x')),
+  chmod: await errDetail(() => rwFh.chmod(0o644)),
+  chown: await errDetail(() => rwFh.chown(0, 0)),
+  utimes: await errDetail(() => rwFh.utimes(1, 1)),
+  sync: await errDetail(() => rwFh.sync()),
+  datasync: await errDetail(() => rwFh.datasync()),
+};
+
 console.log(
   JSON.stringify({
     hasValidFd,
@@ -91,5 +143,24 @@ console.log(
     missingErr,
     readvBytes: vRes.bytesRead,
     readvText: v1.toString('utf8') + '|' + v2.toString('utf8'),
+    writeResults: {
+      posBytes: wPos.bytesWritten,
+      posSameBuf: wPos.buffer === wBuf,
+      posNullProto: Object.getPrototypeOf(wPos) === null,
+      strBytes: wStr.bytesWritten,
+      strBuf: wStr.buffer,
+      strNullProto: Object.getPrototypeOf(wStr) === null,
+      optBytes: wOpt.bytesWritten,
+      nullLenBytes: wNullLen.bytesWritten,
+      seqBytes: wSeq.bytesWritten,
+      hexBytes: wHex.bytesWritten,
+      badArgCode: wBadArg?.code ?? null,
+    },
+    rwText,
+    rwMode: (rwStat.mode & 0o777).toString(8),
+    rwTimesSec: [Math.trunc(rwStat.atimeMs / 1000), Math.trunc(rwStat.mtimeMs / 1000)],
+    hasChown,
+    wfText,
+    closedSyscalls,
   }),
 );
