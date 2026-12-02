@@ -3,6 +3,7 @@ import {
   arrayBuffer as toArrayBuffer,
   blob as toBlob,
   buffer as toBuffer,
+  bytes as toBytes,
   json as toJson,
   text as toText,
 } from 'node:stream/consumers';
@@ -51,6 +52,9 @@ const cJson = await toJson(Readable.from(['{"ok":true,', '"n":24}']));
 const cAb = new Uint8Array(await toArrayBuffer(Readable.from([Buffer.from([9, 8])])));
 const cBlob = await toBlob(Readable.from(['blob-data']));
 const cBlobText = await cBlob.text();
+const cBytes = await toBytes(Readable.from([new Uint8Array([4, 5]), 'xy']));
+const cBytesIsPlainU8 = cBytes instanceof Uint8Array && !Buffer.isBuffer(cBytes);
+const cBytesEmptyLen = (await toBytes(Readable.from([]))).byteLength;
 
 // 5. duplexPair roundtrip
 const [d0, d1] = duplexPair();
@@ -100,6 +104,9 @@ console.log(
       cAb: [...cAb],
       cBlobSize: cBlob.size,
       cBlobText,
+      cBytes: [...cBytes],
+      cBytesIsPlainU8,
+      cBytesEmptyLen,
     },
     pairText,
     dispose: {

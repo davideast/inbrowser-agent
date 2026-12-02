@@ -14,7 +14,8 @@ import {
   viewBytes,
 } from './crypto-args';
 import { fipsDigestError, fipsEnabled } from './crypto-fips';
-import { extractSecretKeyBytes } from './crypto-keys';
+import { KeyObject, extractSecretKeyBytes } from './crypto-keys';
+import { fault } from './protocol';
 
 // HMAC (RFC 2104) over the pinned sha.js digests, and the Node `Hmac` class.
 
@@ -207,4 +208,170 @@ export function createHmacClass(TransformClass: typeof Transform) {
     return new Hmac(algorithm, key, options);
   };
   return { Hmac, createHmac };
+}
+
+const UNSUPPORTED_OPENSSL_MACS = new Set([
+  'blake2bmac',
+  'blake2smac',
+  'cmac',
+  'gmac',
+  'kmac-128',
+  'kmac-256',
+  'kmac128',
+  'kmac256',
+  'poly1305',
+  'siphash',
+]);
+
+const macKeyTypes = typeList([], ['ArrayBuffer', 'Buffer', 'TypedArray', 'DataView', 'KeyObject']);
+
+function macFinalizedError(): Error {
+  return Object.assign(new Error('MAC already finalized'), { code: 'ERR_CRYPTO_MAC_FINALIZED' });
+}
+
+function extractMacKeyBytes(key: unknown): Uint8Array {
+  if (key instanceof KeyObject) {
+    if (key.type !== 'secret') throw invalidArgType('key', macKeyTypes, key);
+    return extractSecretKeyBytes(key, undefined);
+  }
+  if (key instanceof ArrayBuffer) return new Uint8Array(key);
+  if (ArrayBuffer.isView(key)) return viewBytes(key) as Uint8Array;
+  throw invalidArgType('key', macKeyTypes, key);
+}
+
+export function getMacs(): string[] {
+  return ['hmac'];
+}
+
+export function createMacExports(TransformClass: typeof Transform) {
+  const states = new WeakMap<object, HmacState>();
+  const stateOf = (self: object) => states.get(self) as HmacState;
+
+  const Mac = function Mac(this: unknown, algorithm: unknown, key: unknown, options?: unknown) {
+    const algorithmName = validateString(algorithm, 'algorithm');
+    const normalized = algorithmName.toLowerCase();
+    if (normalized !== 'hmac') {
+      if (UNSUPPORTED_OPENSSL_MACS.has(normalized)) {
+        throw fault('ENOSYS', `MAC algorithm ${algorithmName} is not supported in browser Workers`);
+      }
+      throw Object.assign(new TypeError(`Invalid MAC: ${algorithmName}`), {
+        code: 'ERR_CRYPTO_INVALID_MAC',
+      });
+    }
+    const keyBytes = extractMacKeyBytes(key);
+    if (
+      options !== undefined &&
+      (typeof options !== 'object' || options === null || Array.isArray(options))
+    ) {
+      throw invalidArgType('options', 'of type object', options);
+    }
+    const optRec = (options ?? {}) as Record<string, unknown>;
+    if (optRec.outputLength !== undefined) {
+      throw Object.assign(
+        new TypeError("The property 'options.outputLength' is not supported by MAC hmac"),
+        { code: 'ERR_INVALID_ARG_VALUE' },
+      );
+    }
+    const rawDigest = optRec.digest;
+    if (rawDigest === undefined) {
+      throw Object.assign(new TypeError("The property 'options.digest' is required for HMAC"), {
+        code: 'ERR_INVALID_ARG_VALUE',
+      });
+    }
+    if (typeof rawDigest !== 'string') {
+      throw Object.assign(
+        new TypeError(
+          `The "options.digest" property must be of type string. ${received(rawDigest)}`,
+        ),
+        { code: 'ERR_INVALID_ARG_TYPE' },
+      );
+    }
+    let digest: DigestInfo;
+    try {
+      digest = resolveDigest(rawDigest);
+    } catch {
+      throw Object.assign(new Error('error:0308010C:digital envelope routines::unsupported'), {
+        code: 'ERR_OSSL_EVP_UNSUPPORTED',
+      });
+    }
+    if (fipsEnabled()) throw fipsDigestError('hmac');
+    states.set(this as object, { core: createHmacCore(digest, keyBytes), finalized: false });
+    (TransformClass as unknown as (this: object, options?: unknown) => void).call(
+      this as object,
+      options,
+    );
+    const writable = (
+      this as { _writableState: { decodeStrings: boolean; defaultEncoding: string } }
+    )._writableState;
+    writable.decodeStrings = false;
+    if (typeof options !== 'object' || options === null || !('defaultEncoding' in options))
+      writable.defaultEncoding = 'buffer';
+    (this as { _options?: unknown })._options = options;
+  } as unknown as new (
+    algorithm: unknown,
+    key: unknown,
+    options?: unknown,
+  ) => object;
+
+  Object.defineProperty(Mac, 'name', { value: 'Mac', configurable: true });
+  Object.setPrototypeOf(Mac.prototype, TransformClass.prototype);
+  Object.setPrototypeOf(Mac, TransformClass);
+
+  Object.defineProperties(Mac.prototype, {
+    update: {
+      writable: true,
+      configurable: true,
+      value: function update(this: object, data: unknown, encoding?: unknown) {
+        const state = stateOf(this);
+        if (state.finalized) throw macFinalizedError();
+        state.core.update(updateBytes(data, encoding));
+        return this;
+      },
+    },
+    final: {
+      writable: true,
+      configurable: true,
+      value: function final(this: object, outputEncoding?: unknown) {
+        const state = stateOf(this);
+        if (state.finalized) throw macFinalizedError();
+        const bytes = state.core.digest();
+        state.finalized = true;
+        return encodeOutput(bytes, outputEncoding || undefined);
+      },
+    },
+    _flush: {
+      writable: true,
+      configurable: true,
+      value: function _flush(this: { push(chunk: Buffer): void }, callback: () => void) {
+        const state = stateOf(this);
+        if (!state.finalized) {
+          state.finalized = true;
+          this.push(state.core.digest());
+        }
+        callback();
+      },
+    },
+    _transform: {
+      writable: true,
+      configurable: true,
+      value: function _transform(
+        this: object,
+        chunk: unknown,
+        encoding: unknown,
+        callback: () => void,
+      ) {
+        stateOf(this).core.update(
+          typeof chunk === 'string'
+            ? stringBytes(chunk, encoding)
+            : (viewBytes(chunk) as Uint8Array),
+        );
+        callback();
+      },
+    },
+  });
+
+  const createMac = function createMac(algorithm: unknown, key: unknown, options?: unknown) {
+    return new Mac(algorithm, key, options);
+  };
+  return { createMac, getMacs };
 }

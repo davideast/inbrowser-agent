@@ -1,9 +1,24 @@
 import { Buffer } from 'buffer';
 import * as stream from 'readable-stream/lib/stream.js';
+import { nodeError } from '../node-errors';
 import { createStreamConsumers } from '../stream-consumers';
 import { installNodeStream } from '../stream-module';
 
 const guestStream = installNodeStream();
+
+function ReadableStreamTee(stream: unknown): [ReadableStream, ReadableStream] {
+  if (!(stream instanceof ReadableStream)) {
+    throw nodeError(
+      TypeError,
+      'ERR_INVALID_ARG_TYPE',
+      'The "stream" argument must be an instance of ReadableStream.',
+    );
+  }
+  if (stream.locked) {
+    throw nodeError(TypeError, 'ERR_INVALID_STATE', 'Invalid state: ReadableStream is locked');
+  }
+  return stream.tee();
+}
 
 export function createStreamBuiltins(
   capture?: (fn: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
@@ -32,6 +47,7 @@ export function createStreamBuiltins(
     // Keep Web Streams constructor identity with the process Worker's globals.
     'stream/web': {
       ReadableStream,
+      ReadableStreamTee,
       ReadableStreamDefaultReader,
       ReadableStreamBYOBReader,
       ReadableStreamBYOBRequest,

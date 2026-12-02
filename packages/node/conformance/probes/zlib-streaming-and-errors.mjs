@@ -140,5 +140,13 @@ console.log(
       brotliLgwinOk,
       brotliLgwinBad,
     },
+    v24Parity: {
+      createUnzipInstanceof: zlib.createUnzip() instanceof zlib.Unzip,
+      newUnzipInstanceof: new zlib.Unzip() instanceof zlib.Unzip,
+      constantsCount: Object.keys(zlib.constants).length,
+      zlibVernum: zlib.constants.ZLIB_VERNUM,
+      brotliBlockSwitch: zlib.constants.BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH,
+      brotliCompoundDict: zlib.constants.BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY,
+    },
   }),
 );
