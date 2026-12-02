@@ -3,8 +3,8 @@
   "surface": "fs",
   "title": "Removed top-level fs.F_OK/R_OK/W_OK/X_OK constants",
   "lane": "fs-process-http",
-  "status": "diverged",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
   "probe": "probes/fs-no-top-level-f-ok.mjs",
-  "notes": "Removed in Node 24; callers must use fs.constants.*."
+  "notes": "Node 24 defines fs.F_OK/R_OK/W_OK/X_OK as non-enumerable DEP0176 getters on the CJS/default export so they are omitted from Object.keys(fs) and ESM named exports; callers must use fs.constants.*."
 }
