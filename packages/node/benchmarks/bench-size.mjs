@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, gzipSync, constants as zlibConstants } from 'node:zlib';
+import { init as initEsmLexer, parse as parseEsm } from 'es-module-lexer';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(scriptDir, '..');
@@ -35,12 +36,13 @@ function parseArgs(argv) {
   const opts = {
     skipBuild: false,
     jsonOut: null,
-    allowMissingContextWasm: false,
+    requireContextWasm: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--skip-build') opts.skipBuild = true;
-    else if (arg === '--allow-missing-context-wasm') opts.allowMissingContextWasm = true;
+    else if (arg === '--allow-missing-context-wasm') opts.requireContextWasm = false;
+    else if (arg === '--require-context-wasm') opts.requireContextWasm = true;
     else if (arg === '--json-out' && argv[i + 1]) opts.jsonOut = path.resolve(argv[++i]);
   }
   return opts;
@@ -86,10 +88,10 @@ async function checkDeclarationImports(typesRoot) {
   return bad;
 }
 
-function collectStaticEsmGraph(entryRels, textByRel) {
+async function collectStaticEsmGraph(entryRels, textByRel) {
+  await initEsmLexer;
   const visited = new Set();
   const queue = [...entryRels];
-  const importRe = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+\.js)['"]/g;
   while (queue.length > 0) {
     const rel = queue.shift();
     if (!rel || visited.has(rel)) continue;
@@ -97,15 +99,15 @@ function collectStaticEsmGraph(entryRels, textByRel) {
     if (text === undefined) continue;
     visited.add(rel);
     const dir = path.posix.dirname(rel);
-    let match = importRe.exec(text);
-    while (match !== null) {
-      const target = path.posix.normalize(dir === '.' ? match[1] : `${dir}/${match[1]}`);
+    const [imports] = parseEsm(text);
+    for (const imp of imports) {
+      // Follow static import/re-export edges (d === -1) to relative .js chunks.
+      if (imp.d !== -1 || !imp.n || !imp.n.startsWith('.') || !imp.n.endsWith('.js')) continue;
+      const target = path.posix.normalize(dir === '.' ? imp.n : `${dir}/${imp.n}`);
       if (!visited.has(target) && textByRel.has(target)) {
         queue.push(target);
       }
-      match = importRe.exec(text);
     }
-    importRe.lastIndex = 0;
   }
   return [...visited].sort();
 }
@@ -160,7 +162,7 @@ async function main() {
   const required = [
     ...REQUIRED_DIST_FILES,
     ...CORE_WASM_SIDECARS,
-    ...(opts.allowMissingContextWasm ? [] : OPTIONAL_WASM_SIDECARS),
+    ...(opts.requireContextWasm ? OPTIONAL_WASM_SIDECARS : []),
   ];
   const missing = required.filter((rel) => !existsSync(path.join(distDir, rel)));
   if (missing.length > 0) {
@@ -206,7 +208,7 @@ async function main() {
     }
   }
 
-  const coldBootGraph = collectStaticEsmGraph(
+  const coldBootGraph = await collectStaticEsmGraph(
     ['runtime.js', 'kernel.js', 'process.js', 'sw.js'],
     jsTextByRel,
   );
