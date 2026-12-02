@@ -213,9 +213,29 @@ function retainBodyReads(retain: Retain) {
   }
 }
 
-/** Holds the process across Blob (and File) and Response/Request body reads. */
+let wasmRetentionDepth = 0;
+
+/** Suspends WebAssembly promise retention during internal runtime bootstrap (e.g. libsodium). */
+export async function withoutWebAssemblyRetention<T>(fn: () => Promise<T>): Promise<T> {
+  wasmRetentionDepth++;
+  try {
+    return await fn();
+  } finally {
+    wasmRetentionDepth--;
+  }
+}
+
+/** Holds the process across Blob/File, Response/Request body reads, and async WebAssembly APIs. */
 export function retainNativeReads(retain: Retain) {
   retainMethods(Blob.prototype, ['arrayBuffer', 'bytes', 'text'], retain);
   retainBlobStream(retain);
   retainBodyReads(retain);
+  if (typeof WebAssembly === 'object' && WebAssembly !== null) {
+    retainMethods(
+      WebAssembly,
+      ['compile', 'compileStreaming', 'instantiate', 'instantiateStreaming'],
+      retain,
+      () => wasmRetentionDepth > 0,
+    );
+  }
 }
