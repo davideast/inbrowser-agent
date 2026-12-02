@@ -76,7 +76,9 @@ function readStringLiteral(text: string, start: number): { value: string; next: 
           if (close < 0) throw new SyntaxError('Invalid unicode escape');
           const hex = text.slice(i + 1, close);
           if (!/^[0-9a-fA-F]+$/.test(hex)) throw new SyntaxError('Invalid unicode escape');
-          out += String.fromCodePoint(Number.parseInt(hex, 16));
+          const codePoint = Number.parseInt(hex, 16);
+          if (!(codePoint <= 0x10ffff)) throw new SyntaxError('Invalid unicode escape');
+          out += String.fromCodePoint(codePoint);
           i = close + 1;
         } else {
           const hex = text.slice(i, i + 4);
@@ -158,8 +160,20 @@ export function validateImportAttributes(
   url: string,
   format: string,
   attrs: ImportAttributes,
+  cached = false,
 ): void {
   const attrType = Object.hasOwn(attrs, 'type') ? attrs.type : undefined;
+  if (!cached) {
+    for (const key of Object.keys(attrs)) {
+      if (key !== 'type') {
+        throw nodeError(
+          TypeError,
+          'ERR_IMPORT_ATTRIBUTE_UNSUPPORTED',
+          `Import attribute "${key}" with value "${attrs[key]}" is not supported in ${url}`,
+        );
+      }
+    }
+  }
   if (attrType !== undefined && attrType !== 'json') {
     throw nodeError(
       TypeError,

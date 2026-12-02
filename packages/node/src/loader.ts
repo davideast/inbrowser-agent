@@ -70,7 +70,19 @@ export function createLoader(
   const hasUrlScheme = (value: string) => /^[a-zA-Z][\w+.-]*:/.test(value);
   const isTypeScriptFile = (filename: string) =>
     filename.endsWith('.ts') || filename.endsWith('.mts') || filename.endsWith('.cts');
-  const stripTsSource = (raw: string) => stripTypeScriptTypes(raw, { mode: 'strip' });
+  const stripTsSource = (raw: string, filename?: string) => {
+    if (filename?.startsWith('/') && filename.includes('/node_modules/')) {
+      throw Object.assign(
+        new Error(
+          `Stripping types is currently unsupported for files under node_modules, for "${filename}"`,
+        ),
+        { code: 'ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING' },
+      );
+    }
+    return stripTypeScriptTypes(raw, { mode: 'strip' });
+  };
+  const emitJsonModule = (raw: string) =>
+    `export default JSON.parse(${JSON.stringify(JSON.stringify(JSON.parse(raw)))});\n`;
   const toParentURL = (parent: string) =>
     hasUrlScheme(parent) ? parent : pathToFileURL(parent).href;
   const cjsConditions = () => ['node', 'require', ...startup.conditions];
@@ -257,7 +269,7 @@ export function createLoader(
     if (filename.endsWith('.ts')) {
       if (packageTypeIsModule(filename)) return true;
       if (!isFile(filename)) return false;
-      const stripped = stripTsSource(String(fs.readFileSync(filename, 'utf8')));
+      const stripped = stripTsSource(String(fs.readFileSync(filename, 'utf8')), filename);
       const [, , , hasModuleSyntax] = parse(stripped.replace(/^#![^\n]*/, ''), filename);
       return hasModuleSyntax;
     }
@@ -500,11 +512,14 @@ export function createLoader(
         } else if (typeof loaded.source === 'string') {
           const compiled =
             effectiveFormat === 'commonjs-typescript' || effectiveFormat === 'typescript'
-              ? stripTsSource(loaded.source)
+              ? stripTsSource(loaded.source, filename)
               : loaded.source;
           module._compile(compiled, filename);
         } else if (isTypeScriptFile(filename)) {
-          module._compile(stripTsSource(String(fs.readFileSync(filename, 'utf8'))), filename);
+          module._compile(
+            stripTsSource(String(fs.readFileSync(filename, 'utf8')), filename),
+            filename,
+          );
         } else {
           extensions[pickExtension(filename)](module, filename);
         }
@@ -525,7 +540,10 @@ export function createLoader(
     cache[filename] = module;
     try {
       if (isTypeScriptFile(filename)) {
-        module._compile(stripTsSource(String(fs.readFileSync(filename, 'utf8'))), filename);
+        module._compile(
+          stripTsSource(String(fs.readFileSync(filename, 'utf8')), filename),
+          filename,
+        );
       } else {
         extensions[pickExtension(filename)](module, filename);
       }
@@ -869,7 +887,7 @@ export function createLoader(
     seen.add(filename);
     if (filename.startsWith('node:')) return Object.keys(Object(builtins[filename.slice(5)]));
     const raw = String(fs.readFileSync(filename, 'utf8'));
-    const text = isTypeScriptFile(filename) ? stripTsSource(raw) : raw;
+    const text = isTypeScriptFile(filename) ? stripTsSource(raw, filename) : raw;
     const parsed = parseCjs(text, filename);
     return [
       ...parsed.exports,
@@ -893,7 +911,7 @@ export function createLoader(
       if (existing) {
         const cachedFormat = moduleFormats.get(identity);
         if (cachedFormat !== undefined) {
-          validateImportAttributes(identity, cachedFormat, importAttributes);
+          validateImportAttributes(identity, cachedFormat, importAttributes, true);
         }
         return existing;
       }
@@ -943,10 +961,7 @@ export function createLoader(
           validateImportAttributes(identity, overrideFormat, importAttributes);
           moduleFormats.set(identity, overrideFormat);
           if (overrideFormat === 'json') {
-            pending.set(
-              url,
-              `export default ${JSON.stringify(JSON.parse(builtinOverride.source ?? ''))};\n`,
-            );
+            pending.set(url, emitJsonModule(builtinOverride.source ?? ''));
             return url;
           }
           if (overrideFormat === 'commonjs' || overrideFormat === 'commonjs-typescript') {
@@ -1013,29 +1028,27 @@ export function createLoader(
           throw fault('ENOSYS', `ESM import of native addons is not supported: ${filename}`);
         }
         if (effectiveFormat === 'json') {
-          pending.set(
-            url,
-            `export default ${JSON.stringify(JSON.parse(String(loaded.source)))};\n`,
-          );
+          pending.set(url, emitJsonModule(String(loaded.source)));
           return url;
         }
         if (effectiveFormat === 'commonjs' || effectiveFormat === 'commonjs-typescript') {
           const rawCjs = String(loaded.source);
           const cjsSource =
-            effectiveFormat === 'commonjs-typescript' ? stripTsSource(rawCjs) : rawCjs;
+            effectiveFormat === 'commonjs-typescript'
+              ? stripTsSource(rawCjs, isFileUrl ? filename : undefined)
+              : rawCjs;
           return emitCjsFacade(cjsSource, filename, isFileUrl);
         }
         const rawEsm = String(loaded.source);
         source = (
           effectiveFormat === 'module-typescript' || effectiveFormat === 'typescript'
-            ? stripTsSource(rawEsm)
+            ? stripTsSource(rawEsm, isFileUrl ? filename : undefined)
             : rawEsm
         ).replace(/^#![^\n]*/, '');
       } else if (filename.endsWith('.json')) {
         validateImportAttributes(identity, 'json', importAttributes);
         moduleFormats.set(identity, 'json');
-        const parsedJson: unknown = JSON.parse(String(fs.readFileSync(filename, 'utf8')));
-        pending.set(url, `export default ${JSON.stringify(parsedJson)};\n`);
+        pending.set(url, emitJsonModule(String(fs.readFileSync(filename, 'utf8'))));
         return url;
       } else if (!isEsm(filename)) {
         if (filename.endsWith('.node'))
@@ -1056,7 +1069,10 @@ export function createLoader(
         validateImportAttributes(identity, fmt, importAttributes);
         moduleFormats.set(identity, fmt);
         const raw = String(fs.readFileSync(filename, 'utf8'));
-        source = (isTypeScriptFile(filename) ? stripTsSource(raw) : raw).replace(/^#![^\n]*/, '');
+        source = (isTypeScriptFile(filename) ? stripTsSource(raw, filename) : raw).replace(
+          /^#![^\n]*/,
+          '',
+        );
       }
 
       const moduleId = nextModuleId++;
@@ -1157,7 +1173,7 @@ export function createLoader(
     const identity = resolved.url;
     const cachedFormat = moduleFormats.get(identity);
     if (cachedFormat !== undefined) {
-      validateImportAttributes(identity, cachedFormat, resolved.importAttributes);
+      validateImportAttributes(identity, cachedFormat, resolved.importAttributes, true);
     }
     const existing = evaluations.get(identity);
     if (existing) return existing;

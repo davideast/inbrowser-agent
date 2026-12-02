@@ -14,6 +14,7 @@ describe('ESM import attributes helpers', () => {
     expect(() => parseStaticImportAttributes('{ type: "json", type: "json" }')).toThrow(
       SyntaxError,
     );
+    expect(() => parseStaticImportAttributes('{ type: "\\u{110000}" }')).toThrow(SyntaxError);
   });
 
   it('validates dynamic import() options objects and attribute values', () => {
@@ -31,6 +32,15 @@ describe('ESM import attributes helpers', () => {
     ).not.toThrow();
     expect(() =>
       validateImportAttributes('file:///a.json', 'json', { type: 'json', extra: '1' }),
+    ).toThrow(expect.objectContaining({ code: 'ERR_IMPORT_ATTRIBUTE_UNSUPPORTED' }));
+    expect(() => validateImportAttributes('file:///a.mjs', 'module', { foo: 'bar' })).toThrow(
+      expect.objectContaining({ code: 'ERR_IMPORT_ATTRIBUTE_UNSUPPORTED' }),
+    );
+    expect(() =>
+      validateImportAttributes('file:///a.json', 'json', { type: 'json', extra: '1' }, true),
+    ).not.toThrow();
+    expect(() =>
+      validateImportAttributes('file:///a.mjs', 'module', { foo: 'bar' }, true),
     ).not.toThrow();
     expect(() => validateImportAttributes('file:///a.json', 'json', {})).toThrow(
       expect.objectContaining({ code: 'ERR_IMPORT_ATTRIBUTE_MISSING' }),
