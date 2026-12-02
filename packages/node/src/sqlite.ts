@@ -39,6 +39,8 @@ export const SQLITE_WASM_CACHE_KEY = `node-sqlite3-wasm@${nodeSqlite3WasmVersion
 const SQLITE_OK = 0;
 const SQLITE_ERROR = 1;
 const SQLITE_BUSY = 5;
+const SQLITE_DENY = 1;
+const SQLITE_IGNORE = 2;
 const SQLITE_ROW = 100;
 const SQLITE_DONE = 101;
 
@@ -65,6 +67,7 @@ const SQLITE_LOCK_NONE = 0;
 
 const SQLITE_CANTOPEN = 14;
 const SQLITE_CONSTRAINT = 19;
+const SQLITE_AUTH = 23;
 const SQLITE_IOERR_READ = 266;
 const SQLITE_IOERR_SHORT_READ = 522;
 const SQLITE_IOERR_WRITE = 778;
@@ -126,6 +129,43 @@ export const SQLITE_CONSTANTS = Object.freeze({
   SQLITE_CHANGESET_CONFLICT: 3,
   SQLITE_CHANGESET_CONSTRAINT: 4,
   SQLITE_CHANGESET_FOREIGN_KEY: 5,
+  SQLITE_OK: 0,
+  SQLITE_DENY: 1,
+  SQLITE_IGNORE: 2,
+  SQLITE_CREATE_INDEX: 1,
+  SQLITE_CREATE_TABLE: 2,
+  SQLITE_CREATE_TEMP_INDEX: 3,
+  SQLITE_CREATE_TEMP_TABLE: 4,
+  SQLITE_CREATE_TEMP_TRIGGER: 5,
+  SQLITE_CREATE_TEMP_VIEW: 6,
+  SQLITE_CREATE_TRIGGER: 7,
+  SQLITE_CREATE_VIEW: 8,
+  SQLITE_DELETE: 9,
+  SQLITE_DROP_INDEX: 10,
+  SQLITE_DROP_TABLE: 11,
+  SQLITE_DROP_TEMP_INDEX: 12,
+  SQLITE_DROP_TEMP_TABLE: 13,
+  SQLITE_DROP_TEMP_TRIGGER: 14,
+  SQLITE_DROP_TEMP_VIEW: 15,
+  SQLITE_DROP_TRIGGER: 16,
+  SQLITE_DROP_VIEW: 17,
+  SQLITE_INSERT: 18,
+  SQLITE_PRAGMA: 19,
+  SQLITE_READ: 20,
+  SQLITE_SELECT: 21,
+  SQLITE_TRANSACTION: 22,
+  SQLITE_UPDATE: 23,
+  SQLITE_ATTACH: 24,
+  SQLITE_DETACH: 25,
+  SQLITE_ALTER_TABLE: 26,
+  SQLITE_REINDEX: 27,
+  SQLITE_ANALYZE: 28,
+  SQLITE_CREATE_VTABLE: 29,
+  SQLITE_DROP_VTABLE: 30,
+  SQLITE_FUNCTION: 31,
+  SQLITE_SAVEPOINT: 32,
+  SQLITE_COPY: 0,
+  SQLITE_RECURSIVE: 33,
 });
 
 export interface SqliteFs {
@@ -1148,6 +1188,1990 @@ function resolveOriginColumnsForQuery(
   return expandSqlWithCtes(restSql, ctes);
 }
 
+type SqliteAuthorizerFn = (
+  actionCode: number,
+  arg1: string | null,
+  arg2: string | null,
+  dbName: string | null,
+  triggerOrView: string | null,
+) => unknown;
+
+interface SqlToken {
+  kind: 'word' | 'ident' | 'string' | 'number' | 'punct' | 'param';
+  text: string;
+  upper: string;
+  start: number;
+  end: number;
+}
+
+interface SqlSchemaQuery {
+  queryPragmaRows(sql: string): Array<Record<string, unknown>>;
+}
+
+const FTS5_SHADOW_SUFFIXES = ['_data', '_idx', '_content', '_docsize', '_config'] as const;
+
+const SQL_NON_FUNCTION_KEYWORDS = new Set([
+  'ADD',
+  'ALL',
+  'ALTER',
+  'AND',
+  'AS',
+  'ASC',
+  'BETWEEN',
+  'BY',
+  'CASE',
+  'CAST',
+  'CHECK',
+  'COLLATE',
+  'COMMIT',
+  'CONFLICT',
+  'CONSTRAINT',
+  'CREATE',
+  'CROSS',
+  'DEFAULT',
+  'DEFERRABLE',
+  'DELETE',
+  'DESC',
+  'DISTINCT',
+  'DO',
+  'DROP',
+  'ELSE',
+  'END',
+  'ESCAPE',
+  'EXCEPT',
+  'EXCLUDE',
+  'EXISTS',
+  'FILTER',
+  'FIRST',
+  'FOLLOWING',
+  'FOREIGN',
+  'FROM',
+  'FULL',
+  'GENERATED',
+  'GLOB',
+  'GROUP',
+  'GROUPS',
+  'HAVING',
+  'IF',
+  'IGNORE',
+  'IN',
+  'INDEX',
+  'INNER',
+  'INSERT',
+  'INTERSECT',
+  'INTO',
+  'IS',
+  'ISNULL',
+  'JOIN',
+  'KEY',
+  'LAST',
+  'LEFT',
+  'LIKE',
+  'LIMIT',
+  'MATCH',
+  'MATERIALIZED',
+  'NATURAL',
+  'NO',
+  'NOT',
+  'NOTHING',
+  'NOTNULL',
+  'NULL',
+  'NULLS',
+  'OFFSET',
+  'ON',
+  'OR',
+  'ORDER',
+  'OTHERS',
+  'OUTER',
+  'OVER',
+  'PARTITION',
+  'PRAGMA',
+  'PRECEDING',
+  'PRIMARY',
+  'RANGE',
+  'RECURSIVE',
+  'REFERENCES',
+  'REGEXP',
+  'REINDEX',
+  'RELEASE',
+  'RENAME',
+  'REPLACE',
+  'RESTRICT',
+  'RETURNING',
+  'RIGHT',
+  'ROLLBACK',
+  'ROW',
+  'ROWS',
+  'SAVEPOINT',
+  'SELECT',
+  'SET',
+  'TABLE',
+  'TEMP',
+  'TEMPORARY',
+  'THEN',
+  'TIES',
+  'TO',
+  'TRANSACTION',
+  'TRIGGER',
+  'UNBOUNDED',
+  'UNION',
+  'UNIQUE',
+  'UPDATE',
+  'USING',
+  'VALUES',
+  'VIEW',
+  'VIRTUAL',
+  'WHEN',
+  'WHERE',
+  'WINDOW',
+  'WITH',
+]);
+
+const SQL_LITERAL_OR_CLAUSE_KEYWORDS = new Set([
+  ...SQL_NON_FUNCTION_KEYWORDS,
+  'TRUE',
+  'FALSE',
+  'CURRENT_DATE',
+  'CURRENT_TIME',
+  'CURRENT_TIMESTAMP',
+  'BINARY',
+  'NOCASE',
+  'RTRIM',
+  'ABORT',
+  'FAIL',
+  'DEFERRED',
+  'IMMEDIATE',
+  'EXCLUSIVE',
+  'AUTOINCREMENT',
+  'STORED',
+  'INTEGER',
+  'INT',
+  'TEXT',
+  'REAL',
+  'BLOB',
+  'NUMERIC',
+  'VARCHAR',
+  'BOOLEAN',
+  'FLOAT',
+  'DOUBLE',
+]);
+
+function tokenizeSql(sql: string): SqlToken[] {
+  const tokens: SqlToken[] = [];
+  const len = sql.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = sql.charCodeAt(i);
+    if (ch <= 0x20) {
+      i += 1;
+      continue;
+    }
+    if (
+      (ch === 0x2d && i + 1 < len && sql.charCodeAt(i + 1) === 0x2d) ||
+      (ch === 0x2f && i + 1 < len && sql.charCodeAt(i + 1) === 0x2a)
+    ) {
+      i = skipSqlQuotedOrComment(sql, i);
+      continue;
+    }
+    if (ch === 0x27) {
+      const start = i;
+      i = skipSqlQuotedOrComment(sql, i);
+      const raw = sql.slice(start + 1, i > start + 1 && sql.charCodeAt(i - 1) === 0x27 ? i - 1 : i);
+      const text = raw.replaceAll("''", "'");
+      tokens.push({ kind: 'string', text, upper: text.toUpperCase(), start, end: i });
+      continue;
+    }
+    if (ch === 0x22 || ch === 0x60 || ch === 0x5b) {
+      const start = i;
+      i = skipSqlQuotedOrComment(sql, i);
+      const text = unquoteSqlIdent(sql.slice(start, i));
+      tokens.push({ kind: 'ident', text, upper: text.toUpperCase(), start, end: i });
+      continue;
+    }
+    if (ch === 0x3f) {
+      const start = i;
+      i += 1;
+      while (i < len && isDigitChar(sql.charCodeAt(i))) i += 1;
+      const text = sql.slice(start, i);
+      tokens.push({ kind: 'param', text, upper: text, start, end: i });
+      continue;
+    }
+    if (ch === 0x3a || ch === 0x40 || ch === 0x24) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentChar(sql.charCodeAt(i))) i += 1;
+      const text = sql.slice(start, i);
+      tokens.push({ kind: 'param', text, upper: text.toUpperCase(), start, end: i });
+      continue;
+    }
+    if (isDigitChar(ch)) {
+      const start = i;
+      if (
+        ch === 0x30 &&
+        i + 1 < len &&
+        (sql.charCodeAt(i + 1) === 0x78 || sql.charCodeAt(i + 1) === 0x58)
+      ) {
+        i += 2;
+        while (i < len && isIdentChar(sql.charCodeAt(i))) i += 1;
+      } else {
+        while (i < len && isDigitChar(sql.charCodeAt(i))) i += 1;
+        if (i < len && sql.charCodeAt(i) === 0x2e) {
+          i += 1;
+          while (i < len && isDigitChar(sql.charCodeAt(i))) i += 1;
+        }
+        if (i < len && (sql.charCodeAt(i) === 0x65 || sql.charCodeAt(i) === 0x45)) {
+          i += 1;
+          if (i < len && (sql.charCodeAt(i) === 0x2b || sql.charCodeAt(i) === 0x2d)) i += 1;
+          while (i < len && isDigitChar(sql.charCodeAt(i))) i += 1;
+        }
+      }
+      const text = sql.slice(start, i);
+      tokens.push({ kind: 'number', text, upper: text.toUpperCase(), start, end: i });
+      continue;
+    }
+    if (isIdentChar(ch)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentChar(sql.charCodeAt(i))) i += 1;
+      const text = sql.slice(start, i);
+      tokens.push({ kind: 'word', text, upper: text.toUpperCase(), start, end: i });
+      continue;
+    }
+    const text = sql[i]!;
+    tokens.push({ kind: 'punct', text, upper: text, start: i, end: i + 1 });
+    i += 1;
+  }
+
+  return tokens;
+}
+
+function isNameToken(tok: SqlToken | undefined): tok is SqlToken {
+  return tok !== undefined && (tok.kind === 'word' || tok.kind === 'ident');
+}
+
+function findMatchingParen(tokens: SqlToken[], openIdx: number, endIdx = tokens.length): number {
+  let depth = 0;
+  for (let i = openIdx; i < endIdx; i += 1) {
+    const t = tokens[i]!;
+    if (t.kind === 'punct' && t.text === '(') depth += 1;
+    else if (t.kind === 'punct' && t.text === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return endIdx;
+}
+
+function parseQualifiedName(
+  tokens: SqlToken[],
+  idx: number,
+  endIdx = tokens.length,
+): { schema: string | null; name: string; nextIdx: number } | null {
+  const first = tokens[idx];
+  if (!isNameToken(first) || idx >= endIdx) return null;
+  if (
+    idx + 2 < endIdx &&
+    tokens[idx + 1]!.kind === 'punct' &&
+    tokens[idx + 1]!.text === '.' &&
+    isNameToken(tokens[idx + 2])
+  ) {
+    return { schema: first.text, name: tokens[idx + 2]!.text, nextIdx: idx + 3 };
+  }
+  return { schema: null, name: first.text, nextIdx: idx + 1 };
+}
+
+function skipExplainPrefix(tokens: SqlToken[], startIdx = 0): number {
+  let i = startIdx;
+  if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'EXPLAIN') {
+    i += 1;
+    if (
+      tokens[i]?.kind === 'word' &&
+      tokens[i]!.upper === 'QUERY' &&
+      tokens[i + 1]?.kind === 'word' &&
+      tokens[i + 1]!.upper === 'PLAN'
+    ) {
+      i += 2;
+    }
+  }
+  return i;
+}
+
+interface ParsedCteSlice {
+  name: string;
+  bodyStart: number;
+  bodyEnd: number;
+}
+
+function parseWithClauseTokens(
+  tokens: SqlToken[],
+  startIdx: number,
+  endIdx: number,
+): { recursive: boolean; ctes: ParsedCteSlice[]; nextIdx: number } {
+  if (
+    startIdx >= endIdx ||
+    tokens[startIdx]?.kind !== 'word' ||
+    tokens[startIdx]!.upper !== 'WITH'
+  ) {
+    return { recursive: false, ctes: [], nextIdx: startIdx };
+  }
+  let i = startIdx + 1;
+  let recursive = false;
+  if (i < endIdx && tokens[i]!.kind === 'word' && tokens[i]!.upper === 'RECURSIVE') {
+    recursive = true;
+    i += 1;
+  }
+  const ctes: ParsedCteSlice[] = [];
+  while (i < endIdx) {
+    const nameTok = tokens[i];
+    if (!isNameToken(nameTok)) break;
+    i += 1;
+    if (i < endIdx && tokens[i]!.kind === 'punct' && tokens[i]!.text === '(') {
+      i = findMatchingParen(tokens, i, endIdx) + 1;
+    }
+    if (i < endIdx && tokens[i]!.kind === 'word' && tokens[i]!.upper === 'AS') {
+      i += 1;
+    } else {
+      break;
+    }
+    if (i < endIdx && tokens[i]!.kind === 'word' && tokens[i]!.upper === 'NOT') {
+      i += 1;
+    }
+    if (i < endIdx && tokens[i]!.kind === 'word' && tokens[i]!.upper === 'MATERIALIZED') {
+      i += 1;
+    }
+    if (i >= endIdx || tokens[i]!.kind !== 'punct' || tokens[i]!.text !== '(') break;
+    const closeIdx = findMatchingParen(tokens, i, endIdx);
+    ctes.push({ name: nameTok.text, bodyStart: i + 1, bodyEnd: closeIdx });
+    i = closeIdx + 1;
+    if (i < endIdx && tokens[i]!.kind === 'punct' && tokens[i]!.text === ',') {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return { recursive, ctes, nextIdx: i };
+}
+
+function escapeSqlSingleQuoted(value: string): string {
+  return value.replaceAll("'", "''");
+}
+
+function escapeSqlDoubleQuoted(value: string): string {
+  return value.replaceAll('"', '""');
+}
+
+function isVirtualTableInDb(db: SqlSchemaQuery, vtabName: string, schema: string | null): boolean {
+  const escaped = escapeSqlSingleQuoted(vtabName);
+  const schemas = schema
+    ? [schema]
+    : db
+        .queryPragmaRows('PRAGMA database_list')
+        .map((r) => (typeof r.name === 'string' ? r.name : 'main'));
+  for (const s of schemas) {
+    const escapedSchema = escapeSqlDoubleQuoted(s);
+    const rows = db.queryPragmaRows(
+      `SELECT sql FROM "${escapedSchema}".sqlite_master WHERE type = 'table' AND lower(name) = lower('${escaped}')`,
+    );
+    for (const r of rows) {
+      if (typeof r.sql === 'string' && /^\s*create\s+virtual\s+table\b/i.test(r.sql)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function checkDefensiveStatement(db: SqlSchemaQuery, tokens: SqlToken[]): { noop: boolean } {
+  const endIdx =
+    tokens.length > 0 &&
+    tokens[tokens.length - 1]!.kind === 'punct' &&
+    tokens[tokens.length - 1]!.text === ';'
+      ? tokens.length - 1
+      : tokens.length;
+  const start = skipExplainPrefix(tokens, 0);
+  if (start >= endIdx) return { noop: false };
+
+  const afterWith = parseWithClauseTokens(tokens, start, endIdx).nextIdx;
+  if (afterWith >= endIdx) return { noop: false };
+  const head = tokens[afterWith]!;
+  if (head.kind !== 'word') return { noop: false };
+
+  if (head.upper === 'PRAGMA') {
+    const qn = parseQualifiedName(tokens, afterWith + 1, endIdx);
+    if (!qn || qn.name.toLowerCase() !== 'writable_schema') return { noop: false };
+    let valTok: SqlToken | undefined;
+    if (
+      qn.nextIdx < endIdx &&
+      tokens[qn.nextIdx]!.kind === 'punct' &&
+      tokens[qn.nextIdx]!.text === '='
+    ) {
+      valTok = tokens[qn.nextIdx + 1];
+    } else if (
+      qn.nextIdx < endIdx &&
+      tokens[qn.nextIdx]!.kind === 'punct' &&
+      tokens[qn.nextIdx]!.text === '('
+    ) {
+      valTok = tokens[qn.nextIdx + 1];
+    }
+    if (!valTok) return { noop: false };
+    const v = valTok.upper;
+    if (v !== 'OFF' && v !== '0' && v !== 'FALSE' && v !== 'NO' && v !== 'RESET') {
+      return { noop: true };
+    }
+    return { noop: false };
+  }
+
+  let target: { schema: string | null; name: string } | null = null;
+  if (head.upper === 'INSERT' || head.upper === 'REPLACE') {
+    let i = afterWith + 1;
+    if (head.upper === 'INSERT' && tokens[i]?.kind === 'word' && tokens[i]!.upper === 'OR') {
+      i += 2;
+    }
+    if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'INTO') {
+      i += 1;
+    }
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (qn) target = { schema: qn.schema, name: qn.name };
+  } else if (head.upper === 'UPDATE') {
+    let i = afterWith + 1;
+    if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'OR') {
+      i += 2;
+    }
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (qn) target = { schema: qn.schema, name: qn.name };
+  } else if (head.upper === 'DELETE') {
+    let i = afterWith + 1;
+    if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'FROM') i += 1;
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (qn) target = { schema: qn.schema, name: qn.name };
+  } else if (head.upper === 'DROP' && tokens[afterWith + 1]?.upper === 'TABLE') {
+    let i = afterWith + 2;
+    if (tokens[i]?.upper === 'IF' && tokens[i + 1]?.upper === 'EXISTS') i += 2;
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (qn) target = { schema: qn.schema, name: qn.name };
+  } else if (head.upper === 'ALTER' && tokens[afterWith + 1]?.upper === 'TABLE') {
+    const qn = parseQualifiedName(tokens, afterWith + 2, endIdx);
+    if (qn) target = { schema: qn.schema, name: qn.name };
+  } else if (head.upper === 'CREATE') {
+    let i = afterWith + 1;
+    if (
+      tokens[i]?.upper === 'TEMP' ||
+      tokens[i]?.upper === 'TEMPORARY' ||
+      tokens[i]?.upper === 'UNIQUE'
+    ) {
+      i += 1;
+    }
+    if (tokens[i]?.upper === 'INDEX' || tokens[i]?.upper === 'TRIGGER') {
+      for (let j = i + 1; j < endIdx; j += 1) {
+        if (tokens[j]!.kind === 'word' && tokens[j]!.upper === 'ON') {
+          const qn = parseQualifiedName(tokens, j + 1, endIdx);
+          if (qn) target = { schema: qn.schema, name: qn.name };
+          break;
+        }
+      }
+    }
+  }
+
+  if (!target) return { noop: false };
+  const lower = target.name.toLowerCase();
+  if (lower === 'sqlite_master' || lower === 'sqlite_schema') {
+    const label = target.schema?.toLowerCase() === 'temp' ? 'sqlite_temp_master' : 'sqlite_master';
+    throw sqliteErrorFromCode(SQLITE_ERROR, `table ${label} may not be modified`);
+  }
+  if (lower === 'sqlite_temp_master' || lower === 'sqlite_temp_schema') {
+    throw sqliteErrorFromCode(SQLITE_ERROR, 'table sqlite_temp_master may not be modified');
+  }
+  for (const suffix of FTS5_SHADOW_SUFFIXES) {
+    if (lower.endsWith(suffix) && target.name.length > suffix.length) {
+      const prefix = target.name.slice(0, target.name.length - suffix.length);
+      if (isVirtualTableInDb(db, prefix, target.schema)) {
+        throw sqliteErrorFromCode(SQLITE_ERROR, `table ${target.name} may not be modified`);
+      }
+      break;
+    }
+  }
+  return { noop: false };
+}
+
+interface AuthReplacement {
+  start: number;
+  end: number;
+  text: string;
+}
+
+interface SchemaObjectInfo {
+  dbName: string;
+  type: string;
+  name: string;
+  tblName: string | null;
+  sql: string | null;
+}
+
+interface SelectSourceInfo {
+  table: string;
+  alias: string;
+  dbName: string;
+  isCte: boolean;
+  isSubquery: boolean;
+  isView: boolean;
+  viewSql: string | null;
+  cols: string[];
+}
+
+function invokeSqliteAuthorizer(
+  authorizer: SqliteAuthorizerFn,
+  actionCode: number,
+  arg1: string | null,
+  arg2: string | null,
+  dbName: string | null,
+  triggerOrView: string | null,
+): 0 | 2 {
+  const res = Reflect.apply(authorizer, undefined, [actionCode, arg1, arg2, dbName, triggerOrView]);
+  if (typeof res !== 'number' || !Number.isInteger(res)) {
+    throw new TypeError('Authorizer callback must return an integer authorization code');
+  }
+  if (res !== SQLITE_OK && res !== SQLITE_DENY && res !== SQLITE_IGNORE) {
+    throw new RangeError('Authorizer callback returned a invalid authorization code');
+  }
+  if (res === SQLITE_DENY) {
+    throw sqliteErrorFromCode(SQLITE_AUTH, 'not authorized');
+  }
+  return res;
+}
+
+function applySqlReplacements(sql: string, replacements: AuthReplacement[]): string {
+  if (replacements.length === 0) return sql;
+  const sorted = [...replacements].sort((a, b) => b.start - a.start || b.end - a.end);
+  let out = sql;
+  let lastStart = sql.length + 1;
+  for (const rep of sorted) {
+    if (rep.end > lastStart) continue;
+    out = `${out.slice(0, rep.start)}${rep.text}${out.slice(rep.end)}`;
+    lastStart = rep.start;
+  }
+  return out;
+}
+
+function authorizeSqlStatement(
+  db: SqlSchemaQuery,
+  rawSql: string,
+  tokens: SqlToken[],
+  authorizer: SqliteAuthorizerFn,
+): { sql: string; noop: boolean } {
+  const endIdx =
+    tokens.length > 0 &&
+    tokens[tokens.length - 1]!.kind === 'punct' &&
+    tokens[tokens.length - 1]!.text === ';'
+      ? tokens.length - 1
+      : tokens.length;
+  const start = skipExplainPrefix(tokens, 0);
+  if (start >= endIdx) return { sql: rawSql, noop: false };
+
+  const replacements: AuthReplacement[] = [];
+  let cachedSchemas: string[] | null = null;
+  const colsCache = new Map<string, string[]>();
+  const objCache = new Map<string, SchemaObjectInfo | null>();
+
+  const getSchemas = (): string[] => {
+    if (cachedSchemas) return cachedSchemas;
+    const rows = db.queryPragmaRows('PRAGMA database_list');
+    const names = rows.map((r) => (typeof r.name === 'string' ? r.name : 'main'));
+    // SQLite resolves unqualified names in temp first, then main, then attached schemas.
+    cachedSchemas = [];
+    if (names.includes('temp')) cachedSchemas.push('temp');
+    else cachedSchemas.push('temp');
+    for (const n of names) {
+      if (!cachedSchemas.includes(n)) cachedSchemas.push(n);
+    }
+    return cachedSchemas;
+  };
+
+  const lookupObject = (
+    explicitSchema: string | null,
+    name: string,
+    objType?: string,
+  ): SchemaObjectInfo | null => {
+    const key = `${explicitSchema ?? '*'}|${objType ?? '*'}|${name.toLowerCase()}`;
+    const cached = objCache.get(key);
+    if (cached !== undefined) return cached;
+    const lower = name.toLowerCase();
+    if (lower === 'sqlite_master' || lower === 'sqlite_schema') {
+      const info: SchemaObjectInfo = {
+        dbName: explicitSchema ?? 'main',
+        type: 'table',
+        name: 'sqlite_master',
+        tblName: 'sqlite_master',
+        sql: null,
+      };
+      objCache.set(key, info);
+      return info;
+    }
+    if (lower === 'sqlite_temp_master' || lower === 'sqlite_temp_schema') {
+      const info: SchemaObjectInfo = {
+        dbName: 'temp',
+        type: 'table',
+        name: 'sqlite_temp_master',
+        tblName: 'sqlite_temp_master',
+        sql: null,
+      };
+      objCache.set(key, info);
+      return info;
+    }
+    const schemas = explicitSchema ? [explicitSchema] : getSchemas();
+    const escName = escapeSqlSingleQuoted(name);
+    const typeFilter = objType ? ` AND type = '${escapeSqlSingleQuoted(objType)}'` : '';
+    for (const s of schemas) {
+      const escSchema = escapeSqlDoubleQuoted(s);
+      const rows = db.queryPragmaRows(
+        `SELECT type, name, tbl_name, sql FROM "${escSchema}".sqlite_master WHERE lower(name) = lower('${escName}')${typeFilter} LIMIT 1`,
+      );
+      if (rows.length > 0) {
+        const r = rows[0]!;
+        const info: SchemaObjectInfo = {
+          dbName: s,
+          type: typeof r.type === 'string' ? r.type : 'table',
+          name: typeof r.name === 'string' ? r.name : name,
+          tblName: typeof r.tbl_name === 'string' ? r.tbl_name : null,
+          sql: typeof r.sql === 'string' ? r.sql : null,
+        };
+        objCache.set(key, info);
+        return info;
+      }
+    }
+    objCache.set(key, null);
+    return null;
+  };
+
+  const getTableCols = (dbName: string, tableName: string): string[] => {
+    const key = `${dbName.toLowerCase()}|${tableName.toLowerCase()}`;
+    const cached = colsCache.get(key);
+    if (cached) return cached;
+    const lower = tableName.toLowerCase();
+    if (
+      lower === 'sqlite_master' ||
+      lower === 'sqlite_schema' ||
+      lower === 'sqlite_temp_master' ||
+      lower === 'sqlite_temp_schema'
+    ) {
+      const cols = ['type', 'name', 'tbl_name', 'rootpage', 'sql'];
+      colsCache.set(key, cols);
+      return cols;
+    }
+    const rows = db.queryPragmaRows(
+      `PRAGMA "${escapeSqlDoubleQuoted(dbName)}".table_info("${escapeSqlDoubleQuoted(tableName)}")`,
+    );
+    const cols = rows
+      .map((r) => (typeof r.name === 'string' ? r.name : ''))
+      .filter((c) => c.length > 0);
+    colsCache.set(key, cols);
+    return cols;
+  };
+
+  const resolveColumnInSource = (src: SelectSourceInfo, colName: string): string | null => {
+    const lower = colName.toLowerCase();
+    for (const c of src.cols) {
+      if (c.toLowerCase() === lower) return c;
+    }
+    if (lower === 'rowid' || lower === '_rowid_' || lower === 'oid') {
+      return 'ROWID';
+    }
+    return null;
+  };
+
+  const callAuth = (
+    actionCode: number,
+    arg1: string | null,
+    arg2: string | null,
+    dbName: string | null,
+    triggerOrView: string | null,
+  ): 0 | 2 => invokeSqliteAuthorizer(authorizer, actionCode, arg1, arg2, dbName, triggerOrView);
+
+  const authorizeExprRange = (
+    exprTokens: SqlToken[],
+    fromIdx: number,
+    toIdx: number,
+    sources: SelectSourceInfo[],
+    outerCtes: Set<string>,
+    triggerOrView: string | null,
+    allowRewrite: boolean,
+    isProjectionList: boolean,
+    visitedViews: Set<string>,
+  ): void => {
+    const scanSlice = (sIdx: number, eIdx: number, standaloneProj: boolean): void => {
+      let i = sIdx;
+      while (i < eIdx) {
+        const tok = exprTokens[i]!;
+        if (tok.kind === 'punct' && tok.text === '(') {
+          const closeIdx = findMatchingParen(exprTokens, i, eIdx);
+          const innerFirst = exprTokens[i + 1];
+          if (
+            innerFirst &&
+            innerFirst.kind === 'word' &&
+            (innerFirst.upper === 'SELECT' ||
+              innerFirst.upper === 'WITH' ||
+              innerFirst.upper === 'VALUES')
+          ) {
+            authorizeQueryTokens(
+              exprTokens,
+              i + 1,
+              closeIdx,
+              outerCtes,
+              triggerOrView,
+              allowRewrite,
+              visitedViews,
+            );
+          } else {
+            scanSlice(i + 1, closeIdx, false);
+          }
+          i = closeIdx + 1;
+          continue;
+        }
+        if (tok.kind === 'word' && tok.upper === 'AS') {
+          i += 2;
+          continue;
+        }
+        if (tok.kind === 'punct' && tok.text === '*' && isProjectionList && standaloneProj) {
+          if (sources.length > 0) {
+            const expandedParts: string[] = [];
+            let anyIgnored = false;
+            for (const src of sources) {
+              if (src.isCte || src.isSubquery) {
+                for (const c of src.cols) {
+                  expandedParts.push(`"${escapeSqlDoubleQuoted(c)}"`);
+                }
+                continue;
+              }
+              for (const c of src.cols) {
+                const rc = callAuth(
+                  SQLITE_CONSTANTS.SQLITE_READ,
+                  src.table,
+                  c,
+                  src.dbName,
+                  triggerOrView,
+                );
+                if (rc === SQLITE_IGNORE) {
+                  anyIgnored = true;
+                  expandedParts.push(`NULL AS "${escapeSqlDoubleQuoted(c)}"`);
+                } else if (sources.length > 1) {
+                  expandedParts.push(
+                    `"${escapeSqlDoubleQuoted(src.alias)}"."${escapeSqlDoubleQuoted(c)}"`,
+                  );
+                } else {
+                  expandedParts.push(`"${escapeSqlDoubleQuoted(c)}"`);
+                }
+              }
+            }
+            if (anyIgnored && allowRewrite && expandedParts.length > 0) {
+              replacements.push({
+                start: tok.start,
+                end: tok.end,
+                text: expandedParts.join(', '),
+              });
+            }
+          }
+          i += 1;
+          continue;
+        }
+        if (
+          tok.kind === 'word' &&
+          i + 1 < eIdx &&
+          exprTokens[i + 1]!.kind === 'punct' &&
+          exprTokens[i + 1]!.text === '('
+        ) {
+          const closeIdx = findMatchingParen(exprTokens, i + 1, eIdx);
+          if (!SQL_NON_FUNCTION_KEYWORDS.has(tok.upper)) {
+            callAuth(SQLITE_CONSTANTS.SQLITE_FUNCTION, null, tok.text, null, triggerOrView);
+          }
+          scanSlice(i + 2, closeIdx, false);
+          i = closeIdx + 1;
+          continue;
+        }
+        if (
+          isNameToken(tok) &&
+          i + 2 < eIdx &&
+          exprTokens[i + 1]!.kind === 'punct' &&
+          exprTokens[i + 1]!.text === '.'
+        ) {
+          const rhs = exprTokens[i + 2]!;
+          const qualLower = tok.text.toLowerCase();
+          const src = sources.find(
+            (s) => s.alias.toLowerCase() === qualLower || s.table.toLowerCase() === qualLower,
+          );
+          if (rhs.kind === 'punct' && rhs.text === '*') {
+            if (src && !src.isCte && !src.isSubquery) {
+              const parts: string[] = [];
+              let anyIgnored = false;
+              for (const c of src.cols) {
+                const rc = callAuth(
+                  SQLITE_CONSTANTS.SQLITE_READ,
+                  src.table,
+                  c,
+                  src.dbName,
+                  triggerOrView,
+                );
+                if (rc === SQLITE_IGNORE) {
+                  anyIgnored = true;
+                  parts.push(`NULL AS "${escapeSqlDoubleQuoted(c)}"`);
+                } else {
+                  parts.push(`"${escapeSqlDoubleQuoted(tok.text)}"."${escapeSqlDoubleQuoted(c)}"`);
+                }
+              }
+              if (anyIgnored && allowRewrite && parts.length > 0) {
+                replacements.push({
+                  start: tok.start,
+                  end: rhs.end,
+                  text: parts.join(', '),
+                });
+              }
+            }
+            i += 3;
+            continue;
+          }
+          if (isNameToken(rhs)) {
+            if (src && !src.isCte && !src.isSubquery) {
+              const realCol = resolveColumnInSource(src, rhs.text) ?? rhs.text;
+              const rc = callAuth(
+                SQLITE_CONSTANTS.SQLITE_READ,
+                src.table,
+                realCol,
+                src.dbName,
+                triggerOrView,
+              );
+              if (rc === SQLITE_IGNORE && allowRewrite) {
+                const keepAlias = standaloneProj && i === sIdx && i + 3 === eIdx;
+                replacements.push({
+                  start: tok.start,
+                  end: rhs.end,
+                  text: keepAlias ? `NULL AS "${escapeSqlDoubleQuoted(rhs.text)}"` : 'NULL',
+                });
+              }
+            }
+            i += 3;
+            continue;
+          }
+        }
+        if (isNameToken(tok)) {
+          if (tok.kind === 'word' && SQL_LITERAL_OR_CLAUSE_KEYWORDS.has(tok.upper)) {
+            i += 1;
+            continue;
+          }
+          // Skip implicit trailing alias in SELECT projection items like `SELECT id user_id`.
+          if (standaloneProj && i === eIdx - 1 && i > sIdx) {
+            const prev = exprTokens[i - 1]!;
+            if (
+              prev.kind === 'word' ||
+              prev.kind === 'ident' ||
+              prev.kind === 'number' ||
+              prev.kind === 'string' ||
+              (prev.kind === 'punct' && prev.text === ')')
+            ) {
+              if (!(prev.kind === 'word' && SQL_LITERAL_OR_CLAUSE_KEYWORDS.has(prev.upper))) {
+                i += 1;
+                continue;
+              }
+            }
+          }
+          for (const src of sources) {
+            if (src.isCte || src.isSubquery) continue;
+            const realCol = resolveColumnInSource(src, tok.text);
+            if (realCol !== null) {
+              const rc = callAuth(
+                SQLITE_CONSTANTS.SQLITE_READ,
+                src.table,
+                realCol,
+                src.dbName,
+                triggerOrView,
+              );
+              if (rc === SQLITE_IGNORE && allowRewrite) {
+                const keepAlias = standaloneProj && i === sIdx && i + 1 === eIdx;
+                replacements.push({
+                  start: tok.start,
+                  end: tok.end,
+                  text: keepAlias ? `NULL AS "${escapeSqlDoubleQuoted(tok.text)}"` : 'NULL',
+                });
+              }
+              break;
+            }
+          }
+        }
+        i += 1;
+      }
+    };
+
+    if (!isProjectionList) {
+      scanSlice(fromIdx, toIdx, false);
+      return;
+    }
+
+    let itemStart = fromIdx;
+    let depth = 0;
+    for (let i = fromIdx; i <= toIdx; i += 1) {
+      const t = i < toIdx ? exprTokens[i]! : null;
+      if (t && t.kind === 'punct' && t.text === '(') {
+        depth += 1;
+      } else if (t && t.kind === 'punct' && t.text === ')') {
+        if (depth > 0) depth -= 1;
+      } else if (t === null || (depth === 0 && t.kind === 'punct' && t.text === ',')) {
+        if (i > itemStart) {
+          scanSlice(itemStart, i, true);
+        }
+        itemStart = i + 1;
+      }
+    }
+  };
+
+  const parseFromSources = (
+    qTokens: SqlToken[],
+    fromIdx: number,
+    toIdx: number,
+    cteNames: Set<string>,
+    triggerOrView: string | null,
+    allowRewrite: boolean,
+    visitedViews: Set<string>,
+  ): { sources: SelectSourceInfo[]; onRanges: Array<[number, number]> } => {
+    const sources: SelectSourceInfo[] = [];
+    const onRanges: Array<[number, number]> = [];
+    const joinStopWords = new Set([
+      'INNER',
+      'LEFT',
+      'RIGHT',
+      'FULL',
+      'CROSS',
+      'NATURAL',
+      'OUTER',
+      'JOIN',
+      'ON',
+      'USING',
+      'WHERE',
+      'GROUP',
+      'HAVING',
+      'WINDOW',
+      'ORDER',
+      'LIMIT',
+      'UNION',
+      'INTERSECT',
+      'EXCEPT',
+      'SET',
+      'RETURNING',
+    ]);
+    let i = fromIdx;
+    while (i < toIdx) {
+      const tok = qTokens[i]!;
+      if (tok.kind === 'punct' && tok.text === ',') {
+        i += 1;
+        continue;
+      }
+      if (tok.kind === 'word') {
+        if (
+          tok.upper === 'NATURAL' ||
+          tok.upper === 'LEFT' ||
+          tok.upper === 'RIGHT' ||
+          tok.upper === 'FULL' ||
+          tok.upper === 'INNER' ||
+          tok.upper === 'OUTER' ||
+          tok.upper === 'CROSS' ||
+          tok.upper === 'JOIN'
+        ) {
+          i += 1;
+          continue;
+        }
+        if (tok.upper === 'ON') {
+          const onStart = i + 1;
+          let depth = 0;
+          i += 1;
+          while (i < toIdx) {
+            const ct = qTokens[i]!;
+            if (ct.kind === 'punct' && ct.text === '(') depth += 1;
+            else if (ct.kind === 'punct' && ct.text === ')') depth -= 1;
+            else if (
+              depth === 0 &&
+              ((ct.kind === 'punct' && ct.text === ',') ||
+                (ct.kind === 'word' && joinStopWords.has(ct.upper) && ct.upper !== 'ON'))
+            ) {
+              break;
+            }
+            i += 1;
+          }
+          onRanges.push([onStart, i]);
+          continue;
+        }
+        if (tok.upper === 'USING') {
+          i += 1;
+          if (i < toIdx && qTokens[i]!.kind === 'punct' && qTokens[i]!.text === '(') {
+            const closeIdx = findMatchingParen(qTokens, i, toIdx);
+            onRanges.push([i + 1, closeIdx]);
+            i = closeIdx + 1;
+          }
+          continue;
+        }
+      }
+      if (tok.kind === 'punct' && tok.text === '(') {
+        const closeIdx = findMatchingParen(qTokens, i, toIdx);
+        const innerFirst = qTokens[i + 1];
+        if (
+          innerFirst &&
+          innerFirst.kind === 'word' &&
+          (innerFirst.upper === 'SELECT' ||
+            innerFirst.upper === 'WITH' ||
+            innerFirst.upper === 'VALUES')
+        ) {
+          authorizeQueryTokens(
+            qTokens,
+            i + 1,
+            closeIdx,
+            cteNames,
+            triggerOrView,
+            allowRewrite,
+            visitedViews,
+          );
+        }
+        i = closeIdx + 1;
+        let alias = '';
+        if (i < toIdx && qTokens[i]!.kind === 'word' && qTokens[i]!.upper === 'AS') {
+          i += 1;
+          if (isNameToken(qTokens[i])) {
+            alias = qTokens[i]!.text;
+            i += 1;
+          }
+        } else if (
+          i < toIdx &&
+          isNameToken(qTokens[i]) &&
+          !(qTokens[i]!.kind === 'word' && joinStopWords.has(qTokens[i]!.upper))
+        ) {
+          alias = qTokens[i]!.text;
+          i += 1;
+        }
+        sources.push({
+          table: alias,
+          alias,
+          dbName: 'main',
+          isCte: false,
+          isSubquery: true,
+          isView: false,
+          viewSql: null,
+          cols: [],
+        });
+        continue;
+      }
+      const qn = parseQualifiedName(qTokens, i, toIdx);
+      if (!qn) {
+        i += 1;
+        continue;
+      }
+      i = qn.nextIdx;
+      // Table-valued function call like pragma_table_info('t') or json_each(x)
+      if (i < toIdx && qTokens[i]!.kind === 'punct' && qTokens[i]!.text === '(') {
+        const closeIdx = findMatchingParen(qTokens, i, toIdx);
+        onRanges.push([i + 1, closeIdx]);
+        i = closeIdx + 1;
+      }
+      let alias = qn.name;
+      if (i < toIdx && qTokens[i]!.kind === 'word' && qTokens[i]!.upper === 'AS') {
+        i += 1;
+        if (isNameToken(qTokens[i])) {
+          alias = qTokens[i]!.text;
+          i += 1;
+        }
+      } else if (
+        i < toIdx &&
+        isNameToken(qTokens[i]) &&
+        !(qTokens[i]!.kind === 'word' && joinStopWords.has(qTokens[i]!.upper))
+      ) {
+        alias = qTokens[i]!.text;
+        i += 1;
+      }
+      const isCte = qn.schema === null && cteNames.has(qn.name.toLowerCase());
+      if (isCte) {
+        sources.push({
+          table: qn.name,
+          alias,
+          dbName: 'main',
+          isCte: true,
+          isSubquery: false,
+          isView: false,
+          viewSql: null,
+          cols: [],
+        });
+      } else {
+        const obj = lookupObject(qn.schema, qn.name);
+        const dbName = obj?.dbName ?? qn.schema ?? 'main';
+        const tableName = obj?.name ?? qn.name;
+        const isView = obj?.type === 'view';
+        const cols = getTableCols(dbName, tableName);
+        sources.push({
+          table: tableName,
+          alias,
+          dbName,
+          isCte: false,
+          isSubquery: false,
+          isView,
+          viewSql: isView ? obj!.sql : null,
+          cols,
+        });
+      }
+    }
+    return { sources, onRanges };
+  };
+
+  const authorizeSingleSelect = (
+    qTokens: SqlToken[],
+    fromIdx: number,
+    toIdx: number,
+    cteNames: Set<string>,
+    triggerOrView: string | null,
+    allowRewrite: boolean,
+    visitedViews: Set<string>,
+  ): void => {
+    if (fromIdx >= toIdx) return;
+    const first = qTokens[fromIdx]!;
+    if (first.kind === 'word' && first.upper === 'VALUES') {
+      callAuth(SQLITE_CONSTANTS.SQLITE_SELECT, null, null, null, triggerOrView);
+      authorizeExprRange(
+        qTokens,
+        fromIdx + 1,
+        toIdx,
+        [],
+        cteNames,
+        triggerOrView,
+        allowRewrite,
+        false,
+        visitedViews,
+      );
+      return;
+    }
+    if (first.kind !== 'word' || first.upper !== 'SELECT') return;
+    callAuth(SQLITE_CONSTANTS.SQLITE_SELECT, null, null, null, triggerOrView);
+
+    let projStart = fromIdx + 1;
+    if (
+      projStart < toIdx &&
+      qTokens[projStart]!.kind === 'word' &&
+      (qTokens[projStart]!.upper === 'DISTINCT' || qTokens[projStart]!.upper === 'ALL')
+    ) {
+      projStart += 1;
+    }
+
+    let fromClauseIdx = -1;
+    let fromEndIdx = toIdx;
+    const tailRanges: Array<[number, number]> = [];
+    let depth = 0;
+    const postFromKeywords = new Set(['WHERE', 'GROUP', 'HAVING', 'WINDOW', 'ORDER', 'LIMIT']);
+    for (let i = projStart; i < toIdx; i += 1) {
+      const t = qTokens[i]!;
+      if (t.kind === 'punct' && t.text === '(') depth += 1;
+      else if (t.kind === 'punct' && t.text === ')') depth -= 1;
+      else if (depth === 0 && t.kind === 'word') {
+        if (t.upper === 'FROM' && fromClauseIdx === -1) {
+          fromClauseIdx = i;
+        } else if (postFromKeywords.has(t.upper)) {
+          if (fromClauseIdx !== -1 && fromEndIdx === toIdx) {
+            fromEndIdx = i;
+          }
+          tailRanges.push([i, toIdx]);
+          break;
+        }
+      }
+    }
+
+    const projEnd =
+      fromClauseIdx !== -1 ? fromClauseIdx : tailRanges.length > 0 ? tailRanges[0]![0] : toIdx;
+
+    let sources: SelectSourceInfo[] = [];
+    let onRanges: Array<[number, number]> = [];
+    if (fromClauseIdx !== -1) {
+      const parsed = parseFromSources(
+        qTokens,
+        fromClauseIdx + 1,
+        fromEndIdx,
+        cteNames,
+        triggerOrView,
+        allowRewrite,
+        visitedViews,
+      );
+      sources = parsed.sources;
+      onRanges = parsed.onRanges;
+    }
+
+    for (const src of sources) {
+      if (src.isView && src.viewSql && !visitedViews.has(src.table.toLowerCase())) {
+        const nextVisited = new Set(visitedViews);
+        nextVisited.add(src.table.toLowerCase());
+        const viewTokens = tokenizeSql(src.viewSql);
+        const asIdx = viewTokens.findIndex((t) => t.kind === 'word' && t.upper === 'AS');
+        if (asIdx !== -1) {
+          authorizeQueryTokens(
+            viewTokens,
+            asIdx + 1,
+            viewTokens.length,
+            new Set<string>(),
+            src.table,
+            false,
+            nextVisited,
+          );
+        }
+      }
+    }
+
+    authorizeExprRange(
+      qTokens,
+      projStart,
+      projEnd,
+      sources,
+      cteNames,
+      triggerOrView,
+      allowRewrite,
+      true,
+      visitedViews,
+    );
+    for (const [os, oe] of onRanges) {
+      authorizeExprRange(
+        qTokens,
+        os,
+        oe,
+        sources,
+        cteNames,
+        triggerOrView,
+        allowRewrite,
+        false,
+        visitedViews,
+      );
+    }
+    for (const [ts, te] of tailRanges) {
+      authorizeExprRange(
+        qTokens,
+        ts,
+        te,
+        sources,
+        cteNames,
+        triggerOrView,
+        allowRewrite,
+        false,
+        visitedViews,
+      );
+    }
+  };
+
+  const authorizeQueryTokens = (
+    qTokens: SqlToken[],
+    fromIdx: number,
+    toIdx: number,
+    outerCtes: Set<string>,
+    triggerOrView: string | null,
+    allowRewrite: boolean,
+    visitedViews: Set<string>,
+  ): void => {
+    const cteNames = new Set(outerCtes);
+    const withParsed = parseWithClauseTokens(qTokens, fromIdx, toIdx);
+    if (withParsed.recursive) {
+      callAuth(SQLITE_CONSTANTS.SQLITE_RECURSIVE, null, null, null, triggerOrView);
+    }
+    for (const cte of withParsed.ctes) {
+      if (withParsed.recursive) cteNames.add(cte.name.toLowerCase());
+      authorizeQueryTokens(
+        qTokens,
+        cte.bodyStart,
+        cte.bodyEnd,
+        cteNames,
+        triggerOrView,
+        allowRewrite,
+        visitedViews,
+      );
+      cteNames.add(cte.name.toLowerCase());
+    }
+
+    let branchStart = withParsed.nextIdx;
+    let depth = 0;
+    for (let i = withParsed.nextIdx; i <= toIdx; i += 1) {
+      const t = i < toIdx ? qTokens[i]! : null;
+      if (t && t.kind === 'punct' && t.text === '(') depth += 1;
+      else if (t && t.kind === 'punct' && t.text === ')') depth -= 1;
+      else if (
+        t === null ||
+        (depth === 0 &&
+          t.kind === 'word' &&
+          (t.upper === 'UNION' || t.upper === 'INTERSECT' || t.upper === 'EXCEPT'))
+      ) {
+        authorizeSingleSelect(
+          qTokens,
+          branchStart,
+          i,
+          cteNames,
+          triggerOrView,
+          allowRewrite,
+          visitedViews,
+        );
+        if (t && t.upper === 'UNION' && qTokens[i + 1]?.upper === 'ALL') {
+          i += 1;
+        }
+        branchStart = i + 1;
+      }
+    }
+  };
+
+  const withTop = parseWithClauseTokens(tokens, start, endIdx);
+  const topCtes = new Set<string>();
+  if (withTop.recursive) {
+    callAuth(SQLITE_CONSTANTS.SQLITE_RECURSIVE, null, null, null, null);
+  }
+  for (const cte of withTop.ctes) {
+    if (withTop.recursive) topCtes.add(cte.name.toLowerCase());
+    authorizeQueryTokens(
+      tokens,
+      cte.bodyStart,
+      cte.bodyEnd,
+      topCtes,
+      null,
+      true,
+      new Set<string>(),
+    );
+    topCtes.add(cte.name.toLowerCase());
+  }
+
+  const mainIdx = withTop.nextIdx;
+  if (mainIdx >= endIdx) return { sql: rawSql, noop: false };
+  const head = tokens[mainIdx]!;
+  if (head.kind !== 'word') return { sql: rawSql, noop: false };
+
+  if (head.upper === 'SELECT' || head.upper === 'VALUES') {
+    authorizeQueryTokens(tokens, mainIdx, endIdx, topCtes, null, true, new Set<string>());
+    return { sql: applySqlReplacements(rawSql, replacements), noop: false };
+  }
+
+  if (head.upper === 'INSERT' || head.upper === 'REPLACE') {
+    let i = mainIdx + 1;
+    if (head.upper === 'INSERT' && tokens[i]?.kind === 'word' && tokens[i]!.upper === 'OR') {
+      i += 2;
+    }
+    if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'INTO') i += 1;
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (qn) {
+      const obj = lookupObject(qn.schema, qn.name);
+      const dbName = obj?.dbName ?? qn.schema ?? 'main';
+      const tblName = obj?.name ?? qn.name;
+      const rc = callAuth(SQLITE_CONSTANTS.SQLITE_INSERT, tblName, null, dbName, null);
+      if (rc === SQLITE_IGNORE) return { sql: rawSql, noop: true };
+
+      i = qn.nextIdx;
+      if (i < endIdx && tokens[i]!.kind === 'word' && tokens[i]!.upper === 'AS') i += 2;
+      if (i < endIdx && tokens[i]!.kind === 'punct' && tokens[i]!.text === '(') {
+        i = findMatchingParen(tokens, i, endIdx) + 1;
+      }
+      let returningIdx = -1;
+      let depth = 0;
+      for (let j = i; j < endIdx; j += 1) {
+        const ct = tokens[j]!;
+        if (ct.kind === 'punct' && ct.text === '(') depth += 1;
+        else if (ct.kind === 'punct' && ct.text === ')') depth -= 1;
+        else if (depth === 0 && ct.kind === 'word' && ct.upper === 'RETURNING') {
+          returningIdx = j;
+          break;
+        }
+      }
+      const bodyEnd = returningIdx !== -1 ? returningIdx : endIdx;
+      if (
+        i < bodyEnd &&
+        tokens[i]!.kind === 'word' &&
+        (tokens[i]!.upper === 'SELECT' || tokens[i]!.upper === 'WITH')
+      ) {
+        authorizeQueryTokens(tokens, i, bodyEnd, topCtes, null, true, new Set<string>());
+      } else if (i < bodyEnd) {
+        authorizeExprRange(tokens, i, bodyEnd, [], topCtes, null, true, false, new Set<string>());
+      }
+      if (returningIdx !== -1) {
+        const tblSrc: SelectSourceInfo = {
+          table: tblName,
+          alias: tblName,
+          dbName,
+          isCte: false,
+          isSubquery: false,
+          isView: false,
+          viewSql: null,
+          cols: getTableCols(dbName, tblName),
+        };
+        authorizeExprRange(
+          tokens,
+          returningIdx + 1,
+          endIdx,
+          [tblSrc],
+          topCtes,
+          null,
+          true,
+          true,
+          new Set<string>(),
+        );
+      }
+    }
+    return { sql: applySqlReplacements(rawSql, replacements), noop: false };
+  }
+
+  if (head.upper === 'UPDATE') {
+    let i = mainIdx + 1;
+    if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'OR') i += 2;
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (qn) {
+      const obj = lookupObject(qn.schema, qn.name);
+      const dbName = obj?.dbName ?? qn.schema ?? 'main';
+      const tblName = obj?.name ?? qn.name;
+      const cols = getTableCols(dbName, tblName);
+      i = qn.nextIdx;
+      let alias = tblName;
+      if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'AS' && isNameToken(tokens[i + 1])) {
+        alias = tokens[i + 1]!.text;
+        i += 2;
+      } else if (isNameToken(tokens[i]) && tokens[i]!.upper !== 'SET') {
+        alias = tokens[i]!.text;
+        i += 1;
+      }
+      const setIdx =
+        i < endIdx && tokens[i]!.kind === 'word' && tokens[i]!.upper === 'SET' ? i : -1;
+      if (setIdx !== -1) {
+        let fromIdx = -1;
+        let whereIdx = -1;
+        let returningIdx = -1;
+        let depth = 0;
+        for (let j = setIdx + 1; j < endIdx; j += 1) {
+          const ct = tokens[j]!;
+          if (ct.kind === 'punct' && ct.text === '(') depth += 1;
+          else if (ct.kind === 'punct' && ct.text === ')') depth -= 1;
+          else if (depth === 0 && ct.kind === 'word') {
+            if (ct.upper === 'FROM' && fromIdx === -1 && whereIdx === -1) fromIdx = j;
+            else if (ct.upper === 'WHERE' && whereIdx === -1) whereIdx = j;
+            else if (ct.upper === 'RETURNING' && returningIdx === -1) returningIdx = j;
+          }
+        }
+        const setEnd =
+          fromIdx !== -1
+            ? fromIdx
+            : whereIdx !== -1
+              ? whereIdx
+              : returningIdx !== -1
+                ? returningIdx
+                : endIdx;
+
+        const sources: SelectSourceInfo[] = [
+          {
+            table: tblName,
+            alias,
+            dbName,
+            isCte: false,
+            isSubquery: false,
+            isView: false,
+            viewSql: null,
+            cols,
+          },
+        ];
+        if (fromIdx !== -1) {
+          const fromEnd = whereIdx !== -1 ? whereIdx : returningIdx !== -1 ? returningIdx : endIdx;
+          const parsed = parseFromSources(
+            tokens,
+            fromIdx + 1,
+            fromEnd,
+            topCtes,
+            null,
+            true,
+            new Set<string>(),
+          );
+          sources.push(...parsed.sources);
+        }
+
+        const assignments: Array<{
+          start: number;
+          end: number;
+          ignored: boolean;
+          rhsStart: number;
+        }> = [];
+        let aStart = setIdx + 1;
+        depth = 0;
+        for (let j = setIdx + 1; j <= setEnd; j += 1) {
+          const ct = j < setEnd ? tokens[j]! : null;
+          if (ct && ct.kind === 'punct' && ct.text === '(') depth += 1;
+          else if (ct && ct.kind === 'punct' && ct.text === ')') depth -= 1;
+          else if (ct === null || (depth === 0 && ct.kind === 'punct' && ct.text === ',')) {
+            if (j > aStart) {
+              const targetCols: string[] = [];
+              let eqIdx = -1;
+              if (tokens[aStart]!.kind === 'punct' && tokens[aStart]!.text === '(') {
+                const closeP = findMatchingParen(tokens, aStart, j);
+                for (let k = aStart + 1; k < closeP; k += 1) {
+                  if (isNameToken(tokens[k])) targetCols.push(tokens[k]!.text);
+                }
+                if (tokens[closeP + 1]?.kind === 'punct' && tokens[closeP + 1]!.text === '=') {
+                  eqIdx = closeP + 1;
+                }
+              } else if (isNameToken(tokens[aStart])) {
+                targetCols.push(tokens[aStart]!.text);
+                if (tokens[aStart + 1]?.kind === 'punct' && tokens[aStart + 1]!.text === '=') {
+                  eqIdx = aStart + 1;
+                }
+              }
+              let ignored = false;
+              for (const tc of targetCols) {
+                const realCol = resolveColumnInSource(sources[0]!, tc) ?? tc;
+                const rc = callAuth(SQLITE_CONSTANTS.SQLITE_UPDATE, tblName, realCol, dbName, null);
+                if (rc === SQLITE_IGNORE) ignored = true;
+              }
+              assignments.push({
+                start: aStart,
+                end: j,
+                ignored,
+                rhsStart: eqIdx !== -1 ? eqIdx + 1 : j,
+              });
+            }
+            aStart = j + 1;
+          }
+        }
+
+        if (assignments.length > 0 && assignments.every((a) => a.ignored)) {
+          return { sql: rawSql, noop: true };
+        }
+        for (const a of assignments) {
+          if (!a.ignored && a.rhsStart < a.end) {
+            authorizeExprRange(
+              tokens,
+              a.rhsStart,
+              a.end,
+              sources,
+              topCtes,
+              null,
+              true,
+              false,
+              new Set<string>(),
+            );
+          }
+        }
+        if (whereIdx !== -1) {
+          const whereEnd = returningIdx !== -1 ? returningIdx : endIdx;
+          authorizeExprRange(
+            tokens,
+            whereIdx + 1,
+            whereEnd,
+            sources,
+            topCtes,
+            null,
+            true,
+            false,
+            new Set<string>(),
+          );
+        }
+        if (returningIdx !== -1) {
+          authorizeExprRange(
+            tokens,
+            returningIdx + 1,
+            endIdx,
+            sources,
+            topCtes,
+            null,
+            true,
+            true,
+            new Set<string>(),
+          );
+        }
+        if (assignments.some((a) => a.ignored)) {
+          const keptSql = assignments
+            .filter((a) => !a.ignored)
+            .map((a) => rawSql.slice(tokens[a.start]!.start, tokens[a.end - 1]!.end))
+            .join(', ');
+          replacements.push({
+            start: tokens[setIdx + 1]!.start,
+            end: tokens[setEnd - 1]!.end,
+            text: keptSql,
+          });
+        }
+      }
+    }
+    return { sql: applySqlReplacements(rawSql, replacements), noop: false };
+  }
+
+  if (head.upper === 'DELETE') {
+    let i = mainIdx + 1;
+    if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'FROM') i += 1;
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (qn) {
+      const obj = lookupObject(qn.schema, qn.name);
+      const dbName = obj?.dbName ?? qn.schema ?? 'main';
+      const tblName = obj?.name ?? qn.name;
+      callAuth(SQLITE_CONSTANTS.SQLITE_DELETE, tblName, null, dbName, null);
+      i = qn.nextIdx;
+      let alias = tblName;
+      if (tokens[i]?.kind === 'word' && tokens[i]!.upper === 'AS' && isNameToken(tokens[i + 1])) {
+        alias = tokens[i + 1]!.text;
+        i += 2;
+      } else if (
+        isNameToken(tokens[i]) &&
+        tokens[i]!.upper !== 'WHERE' &&
+        tokens[i]!.upper !== 'RETURNING' &&
+        tokens[i]!.upper !== 'ORDER' &&
+        tokens[i]!.upper !== 'LIMIT'
+      ) {
+        alias = tokens[i]!.text;
+        i += 1;
+      }
+      const tblSrc: SelectSourceInfo = {
+        table: tblName,
+        alias,
+        dbName,
+        isCte: false,
+        isSubquery: false,
+        isView: false,
+        viewSql: null,
+        cols: getTableCols(dbName, tblName),
+      };
+      if (i < endIdx) {
+        authorizeExprRange(
+          tokens,
+          i,
+          endIdx,
+          [tblSrc],
+          topCtes,
+          null,
+          true,
+          false,
+          new Set<string>(),
+        );
+      }
+    }
+    return { sql: applySqlReplacements(rawSql, replacements), noop: false };
+  }
+
+  if (head.upper === 'CREATE') {
+    let i = mainIdx + 1;
+    let isTemp = false;
+    if (tokens[i]?.upper === 'TEMP' || tokens[i]?.upper === 'TEMPORARY') {
+      isTemp = true;
+      i += 1;
+    }
+    if (tokens[i]?.upper === 'UNIQUE') i += 1;
+    const kindTok = tokens[i];
+    if (!kindTok || kindTok.kind !== 'word') return { sql: rawSql, noop: false };
+
+    if (kindTok.upper === 'VIRTUAL' && tokens[i + 1]?.upper === 'TABLE') {
+      i += 2;
+      if (
+        tokens[i]?.upper === 'IF' &&
+        tokens[i + 1]?.upper === 'NOT' &&
+        tokens[i + 2]?.upper === 'EXISTS'
+      ) {
+        i += 3;
+      }
+      const qn = parseQualifiedName(tokens, i, endIdx);
+      if (qn) {
+        const dbName = qn.schema ?? (isTemp ? 'temp' : 'main');
+        let modName: string | null = null;
+        if (tokens[qn.nextIdx]?.upper === 'USING' && isNameToken(tokens[qn.nextIdx + 1])) {
+          modName = tokens[qn.nextIdx + 1]!.text;
+        }
+        const rc = callAuth(SQLITE_CONSTANTS.SQLITE_CREATE_VTABLE, qn.name, modName, dbName, null);
+        if (rc === SQLITE_IGNORE) return { sql: rawSql, noop: true };
+      }
+      return { sql: rawSql, noop: false };
+    }
+
+    if (kindTok.upper === 'TABLE' || kindTok.upper === 'VIEW') {
+      i += 1;
+      if (
+        tokens[i]?.upper === 'IF' &&
+        tokens[i + 1]?.upper === 'NOT' &&
+        tokens[i + 2]?.upper === 'EXISTS'
+      ) {
+        i += 3;
+      }
+      const qn = parseQualifiedName(tokens, i, endIdx);
+      if (qn) {
+        const tempFlag = isTemp || qn.schema?.toLowerCase() === 'temp';
+        const dbName = qn.schema ?? (tempFlag ? 'temp' : 'main');
+        const master = tempFlag ? 'sqlite_temp_master' : 'sqlite_master';
+        if (
+          callAuth(SQLITE_CONSTANTS.SQLITE_INSERT, master, null, dbName, null) === SQLITE_IGNORE
+        ) {
+          return { sql: rawSql, noop: true };
+        }
+        const code =
+          kindTok.upper === 'TABLE'
+            ? tempFlag
+              ? SQLITE_CONSTANTS.SQLITE_CREATE_TEMP_TABLE
+              : SQLITE_CONSTANTS.SQLITE_CREATE_TABLE
+            : tempFlag
+              ? SQLITE_CONSTANTS.SQLITE_CREATE_TEMP_VIEW
+              : SQLITE_CONSTANTS.SQLITE_CREATE_VIEW;
+        if (callAuth(code, qn.name, null, dbName, null) === SQLITE_IGNORE) {
+          return { sql: rawSql, noop: true };
+        }
+        if (kindTok.upper === 'TABLE' && tokens[qn.nextIdx]?.upper === 'AS') {
+          authorizeQueryTokens(
+            tokens,
+            qn.nextIdx + 1,
+            endIdx,
+            topCtes,
+            null,
+            true,
+            new Set<string>(),
+          );
+        }
+      }
+      return { sql: applySqlReplacements(rawSql, replacements), noop: false };
+    }
+
+    if (kindTok.upper === 'INDEX' || kindTok.upper === 'TRIGGER') {
+      i += 1;
+      if (
+        tokens[i]?.upper === 'IF' &&
+        tokens[i + 1]?.upper === 'NOT' &&
+        tokens[i + 2]?.upper === 'EXISTS'
+      ) {
+        i += 3;
+      }
+      const qn = parseQualifiedName(tokens, i, endIdx);
+      if (qn) {
+        let onTable: string | null = null;
+        for (let j = qn.nextIdx; j < endIdx; j += 1) {
+          if (
+            tokens[j]!.kind === 'word' &&
+            tokens[j]!.upper === 'ON' &&
+            isNameToken(tokens[j + 1])
+          ) {
+            onTable = tokens[j + 1]!.text;
+            break;
+          }
+        }
+        const parentObj = onTable ? lookupObject(qn.schema, onTable) : null;
+        const tempFlag =
+          isTemp || qn.schema?.toLowerCase() === 'temp' || parentObj?.dbName === 'temp';
+        const dbName = qn.schema ?? parentObj?.dbName ?? (tempFlag ? 'temp' : 'main');
+        const master = tempFlag ? 'sqlite_temp_master' : 'sqlite_master';
+        if (
+          callAuth(SQLITE_CONSTANTS.SQLITE_INSERT, master, null, dbName, null) === SQLITE_IGNORE
+        ) {
+          return { sql: rawSql, noop: true };
+        }
+        const code =
+          kindTok.upper === 'INDEX'
+            ? tempFlag
+              ? SQLITE_CONSTANTS.SQLITE_CREATE_TEMP_INDEX
+              : SQLITE_CONSTANTS.SQLITE_CREATE_INDEX
+            : tempFlag
+              ? SQLITE_CONSTANTS.SQLITE_CREATE_TEMP_TRIGGER
+              : SQLITE_CONSTANTS.SQLITE_CREATE_TRIGGER;
+        if (callAuth(code, qn.name, onTable, dbName, null) === SQLITE_IGNORE) {
+          return { sql: rawSql, noop: true };
+        }
+      }
+      return { sql: rawSql, noop: false };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'DROP') {
+    const kindTok = tokens[mainIdx + 1];
+    if (!kindTok || kindTok.kind !== 'word') return { sql: rawSql, noop: false };
+    let i = mainIdx + 2;
+    if (tokens[i]?.upper === 'IF' && tokens[i + 1]?.upper === 'EXISTS') i += 2;
+    const qn = parseQualifiedName(tokens, i, endIdx);
+    if (!qn) return { sql: rawSql, noop: false };
+    const objType = kindTok.upper.toLowerCase();
+    const obj = lookupObject(qn.schema, qn.name, objType);
+    const dbName = obj?.dbName ?? qn.schema ?? 'main';
+    const tempFlag = dbName.toLowerCase() === 'temp';
+    const master = tempFlag ? 'sqlite_temp_master' : 'sqlite_master';
+    if (callAuth(SQLITE_CONSTANTS.SQLITE_DELETE, master, null, dbName, null) === SQLITE_IGNORE) {
+      return { sql: rawSql, noop: true };
+    }
+    if (kindTok.upper === 'TABLE') {
+      const isVtab =
+        obj?.sql !== null &&
+        obj?.sql !== undefined &&
+        /^\s*create\s+virtual\s+table\b/i.test(obj.sql);
+      if (isVtab) {
+        const modMatch = /\busing\s+([A-Za-z_][A-Za-z0-9_]*)/i.exec(obj.sql!);
+        const rc = callAuth(
+          SQLITE_CONSTANTS.SQLITE_DROP_VTABLE,
+          obj.name,
+          modMatch ? modMatch[1]! : null,
+          dbName,
+          null,
+        );
+        if (rc === SQLITE_IGNORE) return { sql: rawSql, noop: true };
+      } else {
+        const code = tempFlag
+          ? SQLITE_CONSTANTS.SQLITE_DROP_TEMP_TABLE
+          : SQLITE_CONSTANTS.SQLITE_DROP_TABLE;
+        if (callAuth(code, obj?.name ?? qn.name, null, dbName, null) === SQLITE_IGNORE) {
+          return { sql: rawSql, noop: true };
+        }
+      }
+    } else if (kindTok.upper === 'INDEX') {
+      const code = tempFlag
+        ? SQLITE_CONSTANTS.SQLITE_DROP_TEMP_INDEX
+        : SQLITE_CONSTANTS.SQLITE_DROP_INDEX;
+      if (
+        callAuth(code, obj?.name ?? qn.name, obj?.tblName ?? null, dbName, null) === SQLITE_IGNORE
+      ) {
+        return { sql: rawSql, noop: true };
+      }
+    } else if (kindTok.upper === 'VIEW') {
+      const code = tempFlag
+        ? SQLITE_CONSTANTS.SQLITE_DROP_TEMP_VIEW
+        : SQLITE_CONSTANTS.SQLITE_DROP_VIEW;
+      if (callAuth(code, obj?.name ?? qn.name, null, dbName, null) === SQLITE_IGNORE) {
+        return { sql: rawSql, noop: true };
+      }
+    } else if (kindTok.upper === 'TRIGGER') {
+      const code = tempFlag
+        ? SQLITE_CONSTANTS.SQLITE_DROP_TEMP_TRIGGER
+        : SQLITE_CONSTANTS.SQLITE_DROP_TRIGGER;
+      if (
+        callAuth(code, obj?.name ?? qn.name, obj?.tblName ?? null, dbName, null) === SQLITE_IGNORE
+      ) {
+        return { sql: rawSql, noop: true };
+      }
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'ALTER' && tokens[mainIdx + 1]?.upper === 'TABLE') {
+    const qn = parseQualifiedName(tokens, mainIdx + 2, endIdx);
+    if (qn) {
+      const obj = lookupObject(qn.schema, qn.name, 'table');
+      const dbName = obj?.dbName ?? qn.schema ?? 'main';
+      if (
+        callAuth(SQLITE_CONSTANTS.SQLITE_ALTER_TABLE, dbName, obj?.name ?? qn.name, null, null) ===
+        SQLITE_IGNORE
+      ) {
+        return { sql: rawSql, noop: true };
+      }
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'PRAGMA') {
+    const qn = parseQualifiedName(tokens, mainIdx + 1, endIdx);
+    if (qn) {
+      let arg2: string | null = null;
+      if (
+        qn.nextIdx < endIdx &&
+        tokens[qn.nextIdx]!.kind === 'punct' &&
+        (tokens[qn.nextIdx]!.text === '=' || tokens[qn.nextIdx]!.text === '(')
+      ) {
+        const valTok = tokens[qn.nextIdx + 1];
+        if (valTok) arg2 = valTok.text;
+      }
+      if (
+        callAuth(SQLITE_CONSTANTS.SQLITE_PRAGMA, qn.name, arg2, qn.schema, null) === SQLITE_IGNORE
+      ) {
+        return { sql: rawSql, noop: true };
+      }
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'BEGIN' || head.upper === 'COMMIT' || head.upper === 'END') {
+    const op = head.upper === 'END' ? 'COMMIT' : head.upper;
+    if (callAuth(SQLITE_CONSTANTS.SQLITE_TRANSACTION, op, null, null, null) === SQLITE_IGNORE) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'ROLLBACK') {
+    let i = mainIdx + 1;
+    if (tokens[i]?.upper === 'TRANSACTION') i += 1;
+    if (tokens[i]?.upper === 'TO') {
+      i += 1;
+      if (tokens[i]?.upper === 'SAVEPOINT') i += 1;
+      const spName = isNameToken(tokens[i]) ? tokens[i]!.text : null;
+      if (
+        callAuth(SQLITE_CONSTANTS.SQLITE_SAVEPOINT, 'ROLLBACK', spName, null, null) ===
+        SQLITE_IGNORE
+      ) {
+        return { sql: rawSql, noop: true };
+      }
+      return { sql: rawSql, noop: false };
+    }
+    if (
+      callAuth(SQLITE_CONSTANTS.SQLITE_TRANSACTION, 'ROLLBACK', null, null, null) === SQLITE_IGNORE
+    ) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'SAVEPOINT') {
+    const spName = isNameToken(tokens[mainIdx + 1]) ? tokens[mainIdx + 1]!.text : null;
+    if (
+      callAuth(SQLITE_CONSTANTS.SQLITE_SAVEPOINT, 'BEGIN', spName, null, null) === SQLITE_IGNORE
+    ) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'RELEASE') {
+    let i = mainIdx + 1;
+    if (tokens[i]?.upper === 'SAVEPOINT') i += 1;
+    const spName = isNameToken(tokens[i]) ? tokens[i]!.text : null;
+    if (
+      callAuth(SQLITE_CONSTANTS.SQLITE_SAVEPOINT, 'RELEASE', spName, null, null) === SQLITE_IGNORE
+    ) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'ATTACH') {
+    let i = mainIdx + 1;
+    if (tokens[i]?.upper === 'DATABASE') i += 1;
+    const fileArg = tokens[i]?.kind === 'string' ? tokens[i]!.text : null;
+    if (callAuth(SQLITE_CONSTANTS.SQLITE_ATTACH, fileArg, null, null, null) === SQLITE_IGNORE) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'DETACH') {
+    let i = mainIdx + 1;
+    if (tokens[i]?.upper === 'DATABASE') i += 1;
+    const schemaName = isNameToken(tokens[i]) ? tokens[i]!.text : null;
+    if (callAuth(SQLITE_CONSTANTS.SQLITE_DETACH, schemaName, null, null, null) === SQLITE_IGNORE) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'REINDEX') {
+    const qn = parseQualifiedName(tokens, mainIdx + 1, endIdx);
+    if (
+      callAuth(
+        SQLITE_CONSTANTS.SQLITE_REINDEX,
+        qn ? qn.name : null,
+        null,
+        qn ? (qn.schema ?? 'main') : null,
+        null,
+      ) === SQLITE_IGNORE
+    ) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  if (head.upper === 'ANALYZE') {
+    const qn = parseQualifiedName(tokens, mainIdx + 1, endIdx);
+    if (
+      callAuth(
+        SQLITE_CONSTANTS.SQLITE_ANALYZE,
+        qn ? qn.name : null,
+        null,
+        qn ? (qn.schema ?? 'main') : 'main',
+        null,
+      ) === SQLITE_IGNORE
+    ) {
+      return { sql: rawSql, noop: true };
+    }
+    return { sql: rawSql, noop: false };
+  }
+
+  return { sql: rawSql, noop: false };
+}
+
 class SqliteWasmRuntime {
   readonly wasm: RawSqliteWasmExports;
   private readonly fs: SqliteFs;
@@ -1583,6 +3607,7 @@ class SqliteWasmRuntime {
 
 const NO_PENDING_ERROR = Symbol('no-pending-error');
 const kInternalStatementConstruct = Symbol('kInternalStatementConstruct');
+const kInternalTagStoreConstruct = Symbol('kInternalTagStoreConstruct');
 
 const IteratorPrototype: object = Object.getPrototypeOf(
   Object.getPrototypeOf([][Symbol.iterator]()),
@@ -1718,6 +3743,7 @@ interface DatabaseConfigOptions {
   returnArrays: boolean;
   allowBareNamedParameters: boolean;
   allowUnknownNamedParameters: boolean;
+  defensive: boolean;
 }
 
 function parseDatabaseOptions(options: unknown): DatabaseConfigOptions {
@@ -1733,6 +3759,7 @@ function parseDatabaseOptions(options: unknown): DatabaseConfigOptions {
       returnArrays: false,
       allowBareNamedParameters: true,
       allowUnknownNamedParameters: false,
+      defensive: true,
     };
   }
   const rec = toOptionRecord(options);
@@ -1773,6 +3800,7 @@ function parseDatabaseOptions(options: unknown): DatabaseConfigOptions {
     'allowUnknownNamedParameters',
     false,
   );
+  const defensive = validateBooleanOption(rec, 'defensive', true);
   return {
     open,
     readOnly,
@@ -1784,6 +3812,7 @@ function parseDatabaseOptions(options: unknown): DatabaseConfigOptions {
     returnArrays,
     allowBareNamedParameters,
     allowUnknownNamedParameters,
+    defensive,
   };
 }
 
@@ -1813,9 +3842,12 @@ export function createSqliteModule(deps: SqliteDeps) {
     readonly dbPtr: number;
     readonly dqsEnabled: boolean;
     readonly stmtDefaults: StatementDefaults;
+    isDefensive(): boolean;
+    getAuthorizer(): SqliteAuthorizerFn | null;
     consumePendingError(): unknown;
     throwDbError(rc: number): never;
     registerStatement(stmt: InternalStatementHandle): void;
+    unregisterStatement(stmt: InternalStatementHandle): void;
     clearAggregates(): void;
     queryPragmaRows(sql: string): Array<Record<string, unknown>>;
   }
@@ -1823,6 +3855,8 @@ export function createSqliteModule(deps: SqliteDeps) {
   interface StatementState {
     dbCtx: InternalDbContext | null;
     stmtPtr: number;
+    ignoredNoop: boolean;
+    handle: InternalStatementHandle | null;
     sourceSQL: string;
     parsedParams: ParsedSqlParameters;
     boundLiterals: Array<string | null>;
@@ -1843,10 +3877,29 @@ export function createSqliteModule(deps: SqliteDeps) {
     if (!st) {
       throw sqliteTypeError('ERR_INVALID_THIS', 'Value of "this" must be of type StatementSync');
     }
-    if (!st.dbCtx || st.stmtPtr === 0) {
+    if (!st.dbCtx || (st.stmtPtr === 0 && !st.ignoredNoop)) {
       throw sqliteStateError('statement has been finalized');
     }
     return st;
+  }
+
+  function finalizeStmtState(st: StatementState, removeFromDb: boolean): void {
+    const dbCtx = st.dbCtx;
+    if (!dbCtx) return;
+    if (st.stmtPtr !== 0) {
+      if (st.stepping) {
+        st.stepping = false;
+        dbCtx.clearAggregates();
+      }
+      dbCtx.rt.wasm.sqlite3_finalize(st.stmtPtr);
+      st.stmtPtr = 0;
+    }
+    st.ignoredNoop = false;
+    if (removeFromDb && st.handle) {
+      dbCtx.unregisterStatement(st.handle);
+    }
+    st.handle = null;
+    st.dbCtx = null;
   }
 
   function resetStmt(st: StatementState): void {
@@ -1858,9 +3911,10 @@ export function createSqliteModule(deps: SqliteDeps) {
     st.dbCtx.rt.wasm.sqlite3_reset(st.stmtPtr);
   }
 
-  function bindParameters(st: StatementState, args: unknown[]): void {
+  function bindParameters(st: StatementState, args: unknown[], allowNamedObject = true): void {
     const dbCtx = st.dbCtx!;
     const { rt } = dbCtx;
+    if (st.ignoredNoop) return;
     resetStmt(st);
     rt.wasm.sqlite3_clear_bindings(st.stmtPtr);
     st.boundLiterals = new Array<string | null>(st.parsedParams.maxIndex + 1).fill(null);
@@ -1930,6 +3984,7 @@ export function createSqliteModule(deps: SqliteDeps) {
 
     let anonStart = 0;
     if (
+      allowNamedObject &&
       args.length > 0 &&
       typeof args[0] === 'object' &&
       args[0] !== null &&
@@ -2048,6 +4103,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     dbCtx?: InternalDbContext | null,
     stmtPtr?: number,
     sourceSQL?: string,
+    ignoredNoop?: boolean,
   ): void {
     if (token !== kInternalStatementConstruct) {
       throw sqliteIllegalConstructor();
@@ -2055,9 +4111,13 @@ export function createSqliteModule(deps: SqliteDeps) {
     const sqlText = sourceSQL ?? '';
     const parsedParams = parseSqlParameters(sqlText);
     const defaults = dbCtx?.stmtDefaults;
+    const isNoop = Boolean(ignoredNoop);
+    const activeCtx = stmtPtr || isNoop ? (dbCtx ?? null) : null;
     const state: StatementState = {
-      dbCtx: stmtPtr ? (dbCtx ?? null) : null,
+      dbCtx: activeCtx,
       stmtPtr: stmtPtr ?? 0,
+      ignoredNoop: isNoop,
+      handle: null,
       sourceSQL: sqlText,
       parsedParams,
       boundLiterals: new Array<string | null>(parsedParams.maxIndex + 1).fill(null),
@@ -2069,20 +4129,13 @@ export function createSqliteModule(deps: SqliteDeps) {
     };
     stmtStates.set(this, state);
 
-    if (state.dbCtx && state.stmtPtr !== 0) {
+    if (state.dbCtx && (state.stmtPtr !== 0 || state.ignoredNoop)) {
       const handle: InternalStatementHandle = {
         finalizeFromDbClose: () => {
-          if (state.dbCtx && state.stmtPtr !== 0) {
-            if (state.stepping) {
-              state.stepping = false;
-              state.dbCtx.clearAggregates();
-            }
-            state.dbCtx.rt.wasm.sqlite3_finalize(state.stmtPtr);
-            state.stmtPtr = 0;
-            state.dbCtx = null;
-          }
+          finalizeStmtState(state, false);
         },
       };
+      state.handle = handle;
       state.dbCtx.registerStatement(handle);
     }
 
@@ -2113,29 +4166,147 @@ export function createSqliteModule(deps: SqliteDeps) {
     });
   }
 
+  function executeStmtRun(
+    st: StatementState,
+    params: unknown[],
+    allowNamedObject: boolean,
+  ): { lastInsertRowid: number | bigint; changes: number | bigint } {
+    const dbCtx = st.dbCtx!;
+    if (!st.ignoredNoop) {
+      bindParameters(st, params, allowNamedObject);
+      try {
+        stepChecked(st);
+      } finally {
+        resetStmt(st);
+      }
+    }
+    const rawRowid = dbCtx.rt.wasm.sqlite3_last_insert_rowid(dbCtx.dbPtr);
+    const rawChanges = dbCtx.rt.wasm.sqlite3_changes(dbCtx.dbPtr);
+    if (st.readBigInts) {
+      return {
+        changes: BigInt(rawChanges),
+        lastInsertRowid: rawRowid,
+      };
+    }
+    return {
+      changes: rawChanges,
+      lastInsertRowid: Number(rawRowid),
+    };
+  }
+
+  function executeStmtGet(
+    st: StatementState,
+    params: unknown[],
+    allowNamedObject: boolean,
+  ): unknown {
+    if (st.ignoredNoop) return undefined;
+    const { rt } = st.dbCtx!;
+    bindParameters(st, params, allowNamedObject);
+    try {
+      const rc = stepChecked(st);
+      if (rc !== SQLITE_ROW) return undefined;
+      const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
+      const colNames = new Array<string>(count);
+      for (let i = 0; i < count; i += 1) {
+        colNames[i] = rt.readCString(rt.wasm.sqlite3_column_name(st.stmtPtr, i));
+      }
+      return readCurrentRow(st, colNames);
+    } finally {
+      resetStmt(st);
+    }
+  }
+
+  function executeStmtAll(
+    st: StatementState,
+    params: unknown[],
+    allowNamedObject: boolean,
+  ): unknown[] {
+    if (st.ignoredNoop) return [];
+    const { rt } = st.dbCtx!;
+    bindParameters(st, params, allowNamedObject);
+    const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
+    const colNames = new Array<string>(count);
+    for (let i = 0; i < count; i += 1) {
+      colNames[i] = rt.readCString(rt.wasm.sqlite3_column_name(st.stmtPtr, i));
+    }
+    const rows: unknown[] = [];
+    try {
+      while (stepChecked(st) === SQLITE_ROW) {
+        rows.push(readCurrentRow(st, colNames));
+      }
+      return rows;
+    } finally {
+      resetStmt(st);
+    }
+  }
+
+  function executeStmtIterate(
+    st: StatementState,
+    params: unknown[],
+    allowNamedObject: boolean,
+  ): object {
+    const iter: object = Object.create(statementIteratorProto);
+    if (st.ignoredNoop) {
+      iteratorStates.set(iter, {
+        done: true,
+        finish: () => {},
+        nextRow: () => ({ value: undefined, done: true }),
+      });
+      return iter;
+    }
+    const { rt } = st.dbCtx!;
+    bindParameters(st, params, allowNamedObject);
+    const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
+    const colNames = new Array<string>(count);
+    for (let i = 0; i < count; i += 1) {
+      colNames[i] = rt.readCString(rt.wasm.sqlite3_column_name(st.stmtPtr, i));
+    }
+    const iterState: StatementIteratorState = {
+      done: false,
+      finish: () => {
+        resetStmt(st);
+      },
+      nextRow: () => {
+        if (!st.dbCtx || st.stmtPtr === 0) {
+          iterState.done = true;
+          throw sqliteStateError('statement has been finalized');
+        }
+        try {
+          const rc = stepChecked(st);
+          if (rc === SQLITE_ROW) {
+            return { value: readCurrentRow(st, colNames), done: false };
+          }
+          iterState.done = true;
+          resetStmt(st);
+          return { value: undefined, done: true };
+        } catch (err) {
+          iterState.done = true;
+          resetStmt(st);
+          throw err;
+        }
+      },
+    };
+    iteratorStates.set(iter, iterState);
+    return iter;
+  }
+
+  function disposeStatement(this: unknown): void {
+    if (typeof this !== 'object' || this === null) {
+      throw sqliteTypeError('ERR_INVALID_THIS', 'Value of "this" must be of type StatementSync');
+    }
+    const st = stmtStates.get(this);
+    if (!st) {
+      throw sqliteTypeError('ERR_INVALID_THIS', 'Value of "this" must be of type StatementSync');
+    }
+    if (st.dbCtx && (st.stmtPtr !== 0 || st.ignoredNoop)) {
+      finalizeStmtState(st, true);
+    }
+  }
+
   Object.defineProperties(StatementSync.prototype, {
     run: {
       value: function run(this: unknown, ...anonymousParameters: unknown[]) {
-        const st = getStmtState(this);
-        const dbCtx = st.dbCtx!;
-        bindParameters(st, anonymousParameters);
-        try {
-          stepChecked(st);
-        } finally {
-          resetStmt(st);
-        }
-        const rawRowid = dbCtx.rt.wasm.sqlite3_last_insert_rowid(dbCtx.dbPtr);
-        const rawChanges = dbCtx.rt.wasm.sqlite3_changes(dbCtx.dbPtr);
-        if (st.readBigInts) {
-          return {
-            lastInsertRowid: rawRowid,
-            changes: BigInt(rawChanges),
-          };
-        }
-        return {
-          lastInsertRowid: Number(rawRowid),
-          changes: rawChanges,
-        };
+        return executeStmtRun(getStmtState(this), anonymousParameters, true);
       },
       writable: true,
       enumerable: true,
@@ -2143,21 +4314,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     },
     get: {
       value: function get(this: unknown, ...anonymousParameters: unknown[]) {
-        const st = getStmtState(this);
-        const { rt } = st.dbCtx!;
-        bindParameters(st, anonymousParameters);
-        try {
-          const rc = stepChecked(st);
-          if (rc !== SQLITE_ROW) return undefined;
-          const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
-          const colNames = new Array<string>(count);
-          for (let i = 0; i < count; i += 1) {
-            colNames[i] = rt.readCString(rt.wasm.sqlite3_column_name(st.stmtPtr, i));
-          }
-          return readCurrentRow(st, colNames);
-        } finally {
-          resetStmt(st);
-        }
+        return executeStmtGet(getStmtState(this), anonymousParameters, true);
       },
       writable: true,
       enumerable: true,
@@ -2165,23 +4322,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     },
     all: {
       value: function all(this: unknown, ...anonymousParameters: unknown[]) {
-        const st = getStmtState(this);
-        const { rt } = st.dbCtx!;
-        bindParameters(st, anonymousParameters);
-        const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
-        const colNames = new Array<string>(count);
-        for (let i = 0; i < count; i += 1) {
-          colNames[i] = rt.readCString(rt.wasm.sqlite3_column_name(st.stmtPtr, i));
-        }
-        const rows: unknown[] = [];
-        try {
-          while (stepChecked(st) === SQLITE_ROW) {
-            rows.push(readCurrentRow(st, colNames));
-          }
-          return rows;
-        } finally {
-          resetStmt(st);
-        }
+        return executeStmtAll(getStmtState(this), anonymousParameters, true);
       },
       writable: true,
       enumerable: true,
@@ -2189,42 +4330,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     },
     iterate: {
       value: function iterate(this: unknown, ...anonymousParameters: unknown[]) {
-        const st = getStmtState(this);
-        const { rt } = st.dbCtx!;
-        bindParameters(st, anonymousParameters);
-        const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
-        const colNames = new Array<string>(count);
-        for (let i = 0; i < count; i += 1) {
-          colNames[i] = rt.readCString(rt.wasm.sqlite3_column_name(st.stmtPtr, i));
-        }
-        const iter: object = Object.create(statementIteratorProto);
-        const iterState: StatementIteratorState = {
-          done: false,
-          finish: () => {
-            resetStmt(st);
-          },
-          nextRow: () => {
-            if (!st.dbCtx || st.stmtPtr === 0) {
-              iterState.done = true;
-              throw sqliteStateError('statement has been finalized');
-            }
-            try {
-              const rc = stepChecked(st);
-              if (rc === SQLITE_ROW) {
-                return { value: readCurrentRow(st, colNames), done: false };
-              }
-              iterState.done = true;
-              resetStmt(st);
-              return { value: undefined, done: true };
-            } catch (err) {
-              iterState.done = true;
-              resetStmt(st);
-              throw err;
-            }
-          },
-        };
-        iteratorStates.set(iter, iterState);
-        return iter;
+        return executeStmtIterate(getStmtState(this), anonymousParameters, true);
       },
       writable: true,
       enumerable: true,
@@ -2233,6 +4339,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     columns: {
       value: function columns(this: unknown) {
         const st = getStmtState(this);
+        if (st.ignoredNoop) return [];
         const dbCtx = st.dbCtx!;
         const { rt } = dbCtx;
         const count = rt.wasm.sqlite3_column_count(st.stmtPtr);
@@ -2344,6 +4451,221 @@ export function createSqliteModule(deps: SqliteDeps) {
       enumerable: true,
       configurable: true,
     },
+    close: {
+      value: function close(this: unknown): void {
+        const st = getStmtState(this);
+        finalizeStmtState(st, true);
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+  });
+
+  if (typeof Symbol.dispose === 'symbol') {
+    Object.defineProperty(StatementSync.prototype, Symbol.dispose, {
+      value: disposeStatement,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+
+  interface TagStoreState {
+    db: object;
+    dbState: DatabaseState;
+    capacity: number;
+    cache: Map<string, object>;
+  }
+
+  const tagStoreStates = new WeakMap<object, TagStoreState>();
+
+  function getTagStoreState(self: unknown): TagStoreState {
+    if (typeof self !== 'object' || self === null) {
+      throw new TypeError('Illegal invocation');
+    }
+    const st = tagStoreStates.get(self);
+    if (!st) {
+      throw new TypeError('Illegal invocation');
+    }
+    return st;
+  }
+
+  function buildTaggedTemplateSql(strings: unknown, values: unknown[]): string {
+    if (!Array.isArray(strings)) {
+      throw sqliteTypeError(
+        'ERR_INVALID_ARG_TYPE',
+        'First argument must be an array of strings (template literal).',
+      );
+    }
+    if (strings.length === 0) {
+      throw sqliteTypeError('ERR_INVALID_ARG_VALUE', 'The SQL query contains no statements.');
+    }
+    for (let i = 0; i < strings.length; i += 1) {
+      if (typeof strings[i] !== 'string') {
+        throw sqliteTypeError('ERR_INVALID_ARG_TYPE', 'Template literal parts must be strings.');
+      }
+    }
+    if (values.length > strings.length) {
+      throw sqliteTypeError(
+        'ERR_INVALID_ARG_VALUE',
+        'SQLite parameters must be bound using template literal placeholders.',
+      );
+    }
+    let sql = '';
+    for (let i = 0; i < strings.length; i += 1) {
+      sql += strings[i] as string;
+      if (i < values.length) {
+        sql += '?';
+      }
+    }
+    return sql;
+  }
+
+  function getOrPrepareTaggedStmt(store: TagStoreState, sql: string): StatementState {
+    if (store.dbState.dbPtr === 0 || !store.dbState.ctx) {
+      throw sqliteStateError('database is not open');
+    }
+    const existing = store.cache.get(sql);
+    if (existing) {
+      store.cache.delete(sql);
+      store.cache.set(sql, existing);
+      const existingState = stmtStates.get(existing);
+      if (
+        existingState &&
+        existingState.dbCtx === store.dbState.ctx &&
+        (existingState.stmtPtr !== 0 || existingState.ignoredNoop)
+      ) {
+        return existingState;
+      }
+      store.cache.delete(sql);
+    }
+    const dbCtx = store.dbState.ctx;
+    const { stmtPtr, sourceSQL, ignoredNoop } = prepareSingleStatementWithDqs(dbCtx, sql);
+    if (stmtPtr === 0 && !ignoredNoop) {
+      throw sqliteTypeError('ERR_INVALID_ARG_VALUE', 'The SQL query contains no statements.');
+    }
+    const stmtObj: object = Reflect.construct(StatementSync, [
+      kInternalStatementConstruct,
+      dbCtx,
+      stmtPtr,
+      sourceSQL,
+      ignoredNoop,
+    ]);
+    if (store.cache.size >= store.capacity) {
+      const oldestKey = store.cache.keys().next().value;
+      if (oldestKey !== undefined) {
+        const oldestObj = store.cache.get(oldestKey);
+        store.cache.delete(oldestKey);
+        if (oldestObj) {
+          const oldestState = stmtStates.get(oldestObj);
+          if (oldestState) finalizeStmtState(oldestState, true);
+        }
+      }
+    }
+    store.cache.set(sql, stmtObj);
+    return stmtStates.get(stmtObj)!;
+  }
+
+  function SQLTagStore(
+    this: object,
+    token?: symbol,
+    db?: object,
+    dbState?: DatabaseState,
+    capacity?: number,
+  ): void {
+    if (token !== kInternalTagStoreConstruct || !db || !dbState || capacity === undefined) {
+      throw sqliteIllegalConstructor();
+    }
+    tagStoreStates.set(this, {
+      db,
+      dbState,
+      capacity,
+      cache: new Map<string, object>(),
+    });
+    Object.defineProperties(this, {
+      capacity: {
+        enumerable: true,
+        configurable: false,
+        get: function capacityGetter(this: unknown): number {
+          return getTagStoreState(this).capacity;
+        },
+      },
+      db: {
+        enumerable: true,
+        configurable: false,
+        get: function dbGetter(this: unknown): object {
+          return getTagStoreState(this).db;
+        },
+      },
+      size: {
+        enumerable: true,
+        configurable: false,
+        get: function sizeGetter(this: unknown): number {
+          return getTagStoreState(this).cache.size;
+        },
+      },
+    });
+  }
+
+  Object.defineProperties(SQLTagStore.prototype, {
+    get: {
+      value: function get(this: unknown, strings: unknown, ...values: unknown[]) {
+        const store = getTagStoreState(this);
+        const sql = buildTaggedTemplateSql(strings, values);
+        const st = getOrPrepareTaggedStmt(store, sql);
+        return executeStmtGet(st, values, false);
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    all: {
+      value: function all(this: unknown, strings: unknown, ...values: unknown[]) {
+        const store = getTagStoreState(this);
+        const sql = buildTaggedTemplateSql(strings, values);
+        const st = getOrPrepareTaggedStmt(store, sql);
+        return executeStmtAll(st, values, false);
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    iterate: {
+      value: function iterate(this: unknown, strings: unknown, ...values: unknown[]) {
+        const store = getTagStoreState(this);
+        const sql = buildTaggedTemplateSql(strings, values);
+        const st = getOrPrepareTaggedStmt(store, sql);
+        return executeStmtIterate(st, values, false);
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    run: {
+      value: function run(this: unknown, strings: unknown, ...values: unknown[]) {
+        const store = getTagStoreState(this);
+        const sql = buildTaggedTemplateSql(strings, values);
+        const st = getOrPrepareTaggedStmt(store, sql);
+        return executeStmtRun(st, values, false);
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    clear: {
+      value: function clear(this: unknown): void {
+        const store = getTagStoreState(this);
+        for (const stmtObj of store.cache.values()) {
+          const st = stmtStates.get(stmtObj);
+          if (st) finalizeStmtState(st, true);
+        }
+        store.cache.clear();
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
   });
 
   interface RegisteredUdfEntry {
@@ -2354,6 +4676,8 @@ export function createSqliteModule(deps: SqliteDeps) {
   interface DatabaseState {
     locationPath: string;
     config: DatabaseConfigOptions;
+    defensive: boolean;
+    authorizer: SqliteAuthorizerFn | null;
     dbPtr: number;
     pendingError: unknown;
     statements: Set<InternalStatementHandle>;
@@ -2386,8 +4710,40 @@ export function createSqliteModule(deps: SqliteDeps) {
   function prepareSingleStatementWithDqs(
     dbCtx: InternalDbContext,
     rawSql: string,
-  ): { stmtPtr: number; sourceSQL: string } {
+  ): { stmtPtr: number; sourceSQL: string; ignoredNoop: boolean } {
     const { rt, dbPtr, dqsEnabled } = dbCtx;
+    const authorizer = dbCtx.getAuthorizer();
+    const defensive = dbCtx.isDefensive();
+
+    let effectiveSql = rawSql;
+    let originalSourceOverride: string | null = null;
+    if (authorizer !== null || defensive) {
+      const parts = splitSqlStatements(rawSql);
+      const firstPart = parts[0] ?? '';
+      const toks = tokenizeSql(firstPart);
+      const hasStmtTokens =
+        toks.length > 0 &&
+        !(toks.length === 1 && toks[0]!.kind === 'punct' && toks[0]!.text === ';');
+      if (!hasStmtTokens) {
+        return { stmtPtr: 0, sourceSQL: '', ignoredNoop: false };
+      }
+      if (authorizer !== null) {
+        const authRes = authorizeSqlStatement(dbCtx, firstPart, toks, authorizer);
+        if (authRes.noop) {
+          return { stmtPtr: 0, sourceSQL: firstPart, ignoredNoop: true };
+        }
+        if (authRes.sql !== firstPart) {
+          effectiveSql = authRes.sql;
+          originalSourceOverride = firstPart;
+        }
+      }
+      if (defensive) {
+        const defRes = checkDefensiveStatement(dbCtx, toks);
+        if (defRes.noop) {
+          return { stmtPtr: 0, sourceSQL: firstPart, ignoredNoop: true };
+        }
+      }
+    }
 
     const tryPrepareOnce = (
       candidateSql: string,
@@ -2425,21 +4781,22 @@ export function createSqliteModule(deps: SqliteDeps) {
       }
     };
 
-    const firstAttempt = tryPrepareOnce(rawSql);
+    const firstAttempt = tryPrepareOnce(effectiveSql);
     if (firstAttempt.rc === SQLITE_OK) {
       try {
         const sourceSQL =
           firstAttempt.stmtPtr !== 0
-            ? utf8Decoder.decode(
+            ? (originalSourceOverride ??
+              utf8Decoder.decode(
                 rt
                   .u8()
                   .subarray(
                     firstAttempt.sqlPtr >>> 0,
                     (firstAttempt.sqlPtr >>> 0) + firstAttempt.consumedBytes,
                   ),
-              )
+              ))
             : '';
-        return { stmtPtr: firstAttempt.stmtPtr, sourceSQL };
+        return { stmtPtr: firstAttempt.stmtPtr, sourceSQL, ignoredNoop: false };
       } finally {
         if (firstAttempt.sqlPtr) rt.wasm.free(firstAttempt.sqlPtr);
       }
@@ -2449,9 +4806,9 @@ export function createSqliteModule(deps: SqliteDeps) {
       dbCtx.throwDbError(firstAttempt.rc);
     }
 
-    const parts = splitSqlStatements(rawSql);
-    const originalFirstStmt = parts[0] ?? rawSql;
-    let currentSql = originalFirstStmt;
+    const parts = splitSqlStatements(effectiveSql);
+    const originalFirstStmt = originalSourceOverride ?? parts[0] ?? rawSql;
+    let currentSql = parts[0] ?? effectiveSql;
     let lastRc = firstAttempt.rc;
 
     for (let iter = 0; iter < 64; iter += 1) {
@@ -2471,6 +4828,7 @@ export function createSqliteModule(deps: SqliteDeps) {
         return {
           stmtPtr: attempt.stmtPtr,
           sourceSQL: attempt.stmtPtr !== 0 ? originalFirstStmt : '',
+          ignoredNoop: false,
         };
       }
       lastRc = attempt.rc;
@@ -2565,6 +4923,8 @@ export function createSqliteModule(deps: SqliteDeps) {
     }
 
     st.dbPtr = dbPtr;
+    st.defensive = st.config.defensive;
+    st.authorizer = null;
     st.pendingError = NO_PENDING_ERROR;
 
     const execInternal = (pragmaSql: string): void => {
@@ -2591,6 +4951,8 @@ export function createSqliteModule(deps: SqliteDeps) {
         allowBareNamed: st.config.allowBareNamedParameters,
         allowUnknownNamed: st.config.allowUnknownNamedParameters,
       },
+      isDefensive: () => st.defensive,
+      getAuthorizer: () => st.authorizer,
       consumePendingError: () => {
         const err = st.pendingError;
         st.pendingError = NO_PENDING_ERROR;
@@ -2602,6 +4964,9 @@ export function createSqliteModule(deps: SqliteDeps) {
       },
       registerStatement: (stmt) => {
         st.statements.add(stmt);
+      },
+      unregisterStatement: (stmt) => {
+        st.statements.delete(stmt);
       },
       clearAggregates: () => {
         for (const map of st.aggregateMaps) {
@@ -2764,6 +5129,8 @@ export function createSqliteModule(deps: SqliteDeps) {
     const state: DatabaseState = {
       locationPath,
       config,
+      defensive: config.defensive,
+      authorizer: null,
       dbPtr: 0,
       pendingError: NO_PENDING_ERROR,
       statements: new Set(),
@@ -2834,6 +5201,7 @@ export function createSqliteModule(deps: SqliteDeps) {
           }
         }
         st.functionsByKey.clear();
+        st.authorizer = null;
         const rc = rt.wasm.sqlite3_close_v2(st.dbPtr);
         if (rc !== SQLITE_OK) {
           dbCtx.throwDbError(rc);
@@ -2853,7 +5221,7 @@ export function createSqliteModule(deps: SqliteDeps) {
         }
         const dbCtx = st.ctx!;
         const { rt } = dbCtx;
-        if (!dbCtx.dqsEnabled) {
+        if (!dbCtx.dqsEnabled && !dbCtx.isDefensive() && dbCtx.getAuthorizer() === null) {
           const { ptr } = rt.allocCString(sql);
           try {
             const rc = rt.wasm.sqlite3_exec(st.dbPtr, ptr, 0, 0, 0);
@@ -2874,8 +5242,8 @@ export function createSqliteModule(deps: SqliteDeps) {
 
         for (const stmtSql of splitSqlStatements(sql)) {
           if (stmtSql.trim().length === 0) continue;
-          const { stmtPtr } = prepareSingleStatementWithDqs(dbCtx, stmtSql);
-          if (stmtPtr === 0) continue;
+          const { stmtPtr, ignoredNoop } = prepareSingleStatementWithDqs(dbCtx, stmtSql);
+          if (ignoredNoop || stmtPtr === 0) continue;
           try {
             while (true) {
               const rc = rt.wasm.sqlite3_step(stmtPtr);
@@ -2905,14 +5273,40 @@ export function createSqliteModule(deps: SqliteDeps) {
           throw sqliteTypeError('ERR_INVALID_ARG_TYPE', 'The "sql" argument must be a string.');
         }
         const dbCtx = st.ctx!;
-        const { stmtPtr, sourceSQL } = prepareSingleStatementWithDqs(dbCtx, sql);
+        const { stmtPtr, sourceSQL, ignoredNoop } = prepareSingleStatementWithDqs(dbCtx, sql);
         // Invariant: `StatementSync` is invoked as a constructor with the internal token.
         return Reflect.construct(StatementSync, [
           kInternalStatementConstruct,
           dbCtx,
           stmtPtr,
           sourceSQL,
+          ignoredNoop,
         ]);
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    createTagStore: {
+      value: function createTagStore(this: unknown, maxSize?: unknown) {
+        const st = requireOpenDb(this);
+        let capacity = 1000;
+        if (maxSize !== undefined) {
+          if (typeof maxSize !== 'number') {
+            throw sqliteTypeError(
+              'ERR_INVALID_ARG_TYPE',
+              'The "maxSize" argument must be a positive integer.',
+            );
+          }
+          if (!Number.isInteger(maxSize) || maxSize <= 0 || maxSize > INT32_MAX) {
+            throw Object.assign(
+              new RangeError('The "maxSize" argument must be a positive integer.'),
+              { code: 'ERR_OUT_OF_RANGE' },
+            );
+          }
+          capacity = maxSize;
+        }
+        return Reflect.construct(SQLTagStore, [kInternalTagStoreConstruct, this, st, capacity]);
       },
       writable: true,
       enumerable: true,
@@ -3108,6 +5502,30 @@ export function createSqliteModule(deps: SqliteDeps) {
             'Dynamic SQLite native extensions are not supported in browser Workers',
           );
         }
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    enableDefensive: {
+      value: function enableDefensive(this: unknown, active: unknown): void {
+        const st = requireOpenDb(this);
+        st.defensive = validateBoolArg(active, 'active');
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    setAuthorizer: {
+      value: function setAuthorizer(this: unknown, callback: unknown): void {
+        const st = requireOpenDb(this);
+        if (callback !== null && typeof callback !== 'function') {
+          throw sqliteTypeError(
+            'ERR_INVALID_ARG_TYPE',
+            'The "callback" argument must be a function or null.',
+          );
+        }
+        st.authorizer = callback as SqliteAuthorizerFn | null;
       },
       writable: true,
       enumerable: true,
@@ -3328,7 +5746,26 @@ export function createSqliteModule(deps: SqliteDeps) {
           setAllowUnknownNamedParameters(enabled: boolean): void;
           setReadBigInts(enabled: boolean): void;
           setReturnArrays(enabled: boolean): void;
+          close(): void;
         };
+        createTagStore(maxSize?: number): {
+          readonly capacity: number;
+          readonly db: unknown;
+          readonly size: number;
+          get(strings: TemplateStringsArray | string[], ...values: unknown[]): unknown;
+          all(strings: TemplateStringsArray | string[], ...values: unknown[]): unknown[];
+          iterate(
+            strings: TemplateStringsArray | string[],
+            ...values: unknown[]
+          ): IterableIterator<unknown>;
+          run(
+            strings: TemplateStringsArray | string[],
+            ...values: unknown[]
+          ): { lastInsertRowid: number | bigint; changes: number | bigint };
+          clear(): void;
+        };
+        enableDefensive(active: boolean): void;
+        setAuthorizer(callback: SqliteAuthorizerFn | null): void;
         location(dbName?: string): string | null;
         function(name: string, optionsOrFn: unknown, maybeFn?: unknown): void;
         aggregate(name: string, options: Record<string, unknown>): void;
