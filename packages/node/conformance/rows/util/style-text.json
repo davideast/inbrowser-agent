@@ -3,8 +3,8 @@
   "surface": "util",
   "title": "util.styleText ANSI color formatting and options",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/util-style-text.mjs",
+  "notes": "Aligned src/util-style-text.ts with Node v24.23.0 (nested ANSI close-code restoration with keepClose for bold/dim, plus #RGB/#RRGGBB 24-bit hex colors) and verified against Node v24.23.0."
 }

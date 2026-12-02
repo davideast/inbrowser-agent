@@ -3,8 +3,8 @@
   "surface": "events",
   "title": "events.addAbortListener, once, on, and EventTarget interop",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe."
+  "probe": "probes/events-abort-listener-and-statics.mjs",
+  "notes": "Verified addAbortListener (active, Symbol.dispose, pre-aborted, validation), events.once, events.on, EventTarget interop, getEventListeners, and setMaxListeners/getMaxListeners against Node v24.23.0."
 }
