@@ -103,6 +103,8 @@ async function runBuild() {
   const distDir = path.join(pkgRoot, 'dist');
   const req = createRequire(import.meta.url);
   const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
+  const enableSourcemaps =
+    process.argv.includes('--sourcemap') || process.env.INBROWSER_NODE_SOURCEMAPS === '1';
   const includeContextWasm =
     process.argv.includes('--include-context-wasm') ||
     process.env.INBROWSER_NODE_CONTEXT_WASM === '1';
@@ -124,13 +126,16 @@ async function runBuild() {
     format: 'esm',
     platform: 'browser',
     target: 'es2022',
-    sourcemap: true,
-    // Keep identifiers intact on sourcemap-bearing ESM bundles: this preserves
-    // Node-faithful function/class `.name` metadata (e.g. ModuleHooks, Session,
-    // NodeEnvironmentFlagsSet) and avoids Source Map v3 `names` + 5-tuple VLQ
-    // growth that inflates shipped `.js.map` files more than JS gzip shrinks.
+    sourcemap: enableSourcemaps,
+    // Mangle identifiers only when sourcemaps are omitted: under `sourcemap: true`
+    // (--sourcemap / build:debug), identifier mangling emits Source Map v3 `names`
+    // and 5-tuple VLQ mappings that inflate `.js.map` gzip more than JS shrinks.
+    // keepNames preserves Node-faithful function/class `.name` metadata (e.g.
+    // ModuleHooks, Session, NodeEnvironmentFlagsSet) and host class names.
     minifyWhitespace: true,
     minifySyntax: true,
+    minifyIdentifiers: !enableSourcemaps,
+    keepNames: !enableSourcemaps,
     legalComments: 'none',
     define: sharedDefine,
   };
