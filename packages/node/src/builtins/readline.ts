@@ -1,6 +1,6 @@
-import readlineModule from 'internal/nodelib/readline';
-import * as readlineInterfaceInternal from 'internal/nodelib/readline/interface';
-import readlinePromisesModule from 'internal/nodelib/readline/promises';
+import type readlineModuleType from 'internal/nodelib/readline';
+import type * as readlineInterfaceInternalType from 'internal/nodelib/readline/interface';
+import type readlinePromisesModuleType from 'internal/nodelib/readline/promises';
 import { setGuestProcess } from '../node-internal/process-ref';
 import { setGuestTimers } from '../node-internal/timers';
 import { preserveFunctionNames } from '../node-internal/util';
@@ -8,9 +8,14 @@ import { resourceLimits } from '../resource-policy';
 import { fault, record } from '../value-guards';
 
 type AnyCallable = (...args: unknown[]) => unknown;
-type ReadlineBatchThis = InstanceType<typeof readlinePromisesModule.Readline>;
+type ReadlineBatchThis = InstanceType<typeof readlinePromisesModuleType.Readline>;
 
-let initialized = false;
+let cachedReadline:
+  | {
+      readline: typeof readlineModuleType;
+      'readline/promises': typeof readlinePromisesModuleType;
+    }
+  | undefined;
 
 function guardDumbTtyWrite(instance: Record<string | symbol, unknown>): void {
   if (!Object.prototype.hasOwnProperty.call(instance, '_ttyWrite')) return;
@@ -44,9 +49,13 @@ function guardDumbTtyWrite(instance: Record<string | symbol, unknown>): void {
   instance._ttyWrite = wrappedDumb;
 }
 
-function ensureInitialized(): void {
-  if (initialized) return;
-  initialized = true;
+function ensureInitialized() {
+  if (cachedReadline) return cachedReadline;
+  const readlineModule = require('internal/nodelib/readline') as typeof readlineModuleType;
+  const readlineInterfaceInternal =
+    require('internal/nodelib/readline/interface') as typeof readlineInterfaceInternalType;
+  const readlinePromisesModule =
+    require('internal/nodelib/readline/promises') as typeof readlinePromisesModuleType;
 
   // Wrap `readline.Interface` and `readline.createInterface` so `process.env.TERM === 'dumb'`
   // instances enforce `readlineLineBytes` before `_ttyWriteDumb` appends to `this.line`.
@@ -186,6 +195,12 @@ function ensureInitialized(): void {
     readlineModule.Interface.prototype._onLine = wrappedOnLine;
     readlineModule.Interface.prototype._normalWrite = wrappedNormalWrite;
   }
+
+  cachedReadline = {
+    readline: readlineModule,
+    'readline/promises': readlinePromisesModule,
+  };
+  return cachedReadline;
 }
 
 export interface ReadlineBuiltinDeps {
@@ -201,9 +216,5 @@ export interface ReadlineBuiltinDeps {
 export function createReadlineBuiltins({ process, setTimeout, clearTimeout }: ReadlineBuiltinDeps) {
   setGuestProcess(process);
   setGuestTimers(setTimeout, clearTimeout);
-  ensureInitialized();
-  return {
-    readline: readlineModule,
-    'readline/promises': readlinePromisesModule,
-  };
+  return ensureInitialized();
 }

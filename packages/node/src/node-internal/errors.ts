@@ -20,6 +20,7 @@ export interface NodeErrorConstructor {
 
 let registeredInspect: ((value: unknown, options?: Record<string, unknown>) => string) | undefined;
 let registeredFormat: ((...args: unknown[]) => string) | undefined;
+let loadingInspect = false;
 
 export function registerErrorInspect(
   inspectFn: (value: unknown, options?: Record<string, unknown>) => string,
@@ -29,12 +30,31 @@ export function registerErrorInspect(
   registeredFormat = formatFn;
 }
 
+function ensureErrorInspect(): void {
+  if ((registeredInspect && registeredFormat) || loadingInspect) return;
+  loadingInspect = true;
+  try {
+    const mod = require('internal/nodelib/util/inspect') as {
+      inspect?: (value: unknown, options?: Record<string, unknown>) => string;
+      format?: (...args: unknown[]) => string;
+    };
+    if (!registeredInspect && typeof mod.inspect === 'function') registeredInspect = mod.inspect;
+    if (!registeredFormat && typeof mod.format === 'function') registeredFormat = mod.format;
+  } catch {
+    // Non-bundled unit-test environments fall back to lightweight formatters below.
+  } finally {
+    loadingInspect = false;
+  }
+}
+
 function inspectValue(value: unknown, options?: Record<string, unknown>): string {
+  ensureErrorInspect();
   if (registeredInspect) return registeredInspect(value, options);
   return fallbackInspect(value, options);
 }
 
 function formatMessage(...args: unknown[]): string {
+  ensureErrorInspect();
   if (registeredFormat) return registeredFormat(...args);
   return fallbackFormatWithOptions({}, ...args);
 }

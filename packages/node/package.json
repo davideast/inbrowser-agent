@@ -21,16 +21,27 @@
     "./assets/*": "./dist/*",
     "./preview-origin/*": "./dist/preview-origin/*"
   },
-  "files": ["dist", "README.md", "AGENTS.md", "LICENSE", "docs"],
+  "files": [
+    "dist",
+    "!dist/**/*.js.map",
+    "!dist/context-esbuild.wasm",
+    "README.md",
+    "AGENTS.md",
+    "LICENSE",
+    "docs"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs && node scripts/check-boundaries.mjs",
+    "build:debug": "node scripts/build.mjs --sourcemap && node scripts/check-boundaries.mjs",
+    "build:context-wasm": "node scripts/build.mjs --include-context-wasm && node scripts/check-boundaries.mjs",
     "prepublishOnly": "bun run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:e2e": "playwright test",
     "conformance:census": "node conformance/scripts/capture-census.mjs",
     "conformance:diff": "node conformance/scripts/run-diff.mjs",
-    "bench:install": "node benchmarks/bench-install.mjs"
+    "bench:install": "node benchmarks/bench-install.mjs",
+    "bench:size": "node benchmarks/bench-size.mjs"
   },
   "devDependencies": {
     "@oneidentity/zstd-js": "1.0.3",
