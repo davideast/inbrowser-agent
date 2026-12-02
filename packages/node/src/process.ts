@@ -17,7 +17,7 @@ import { fault, record, unwrap } from './value-guards';
 // This module is the process Worker entry: every error it builds may reach guest
 // code, which expects Node's plain Error shape. See errors.ts.
 markGuestRealm();
-import * as url from 'url/';
+import type * as UrlModule from 'url/';
 import { isBuiltin } from './builtin-modules';
 import { createAssertBuiltins } from './builtins/assert';
 import { createBufferBuiltin } from './builtins/buffer';
@@ -31,6 +31,7 @@ import { registerExtraLibBuiltins } from './builtins/extra-lib';
 import { createFsBuiltins } from './builtins/fs';
 import { createHttpBuiltins } from './builtins/http';
 import { createHttp2Builtin } from './builtins/http2';
+import { defineLazyProperties, memoizeOnce } from './builtins/lazy';
 import { createNetBuiltin } from './builtins/net';
 import { createConstantsBuiltin, createOsBuiltin } from './builtins/os';
 import { createPathBuiltins } from './builtins/path';
@@ -55,10 +56,12 @@ import { parseEnv } from './env-file';
 import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from './exec-argv';
 import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from './file-url';
 import { createFs } from './fs';
+import { validateHttpHeaderPolicy } from './http-header-policy';
 import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
 import { createLoader, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
+import { setGuestProcess } from './node-internal/process-ref';
 import { checkOutputPipe, isOutputPipes } from './output-pipe';
 import { requestPageHeap } from './page-memory';
 import { createFinalization } from './process-finalization';
@@ -1274,7 +1277,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       if (savedGetPrototypeOf(value) !== marked) return undefined;
       return generator ? 'AsyncGeneratorFunction' : 'AsyncFunction';
     });
-  const inspector = createInspector(Boolean(boot.thread));
+  setGuestProcess(process);
+  const processBootNow = globalThis.performance.now();
+  const httpAgentMode = boot.httpAgentMode;
+  const httpOmitHeaders = boot.httpOmitHeaders;
+  validateHttpHeaderPolicy(httpOmitHeaders);
+  const getInspectorBuiltins = memoizeOnce(() => createInspector(Boolean(boot.thread)));
   // WebCrypto operations settle off-thread, and pending guest promises alone do not
   // keep a process alive, so installSubtleCryptoKeyCapture replaces all twelve
   // SubtleCrypto.prototype methods once per Worker to hold process retention until
@@ -1284,37 +1292,41 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   // Native Blob and body reads settle off-thread too; see native-read-retention.ts.
   retainNativeReads(holdHandle);
   const streamBuiltins = createStreamBuiltins(asyncContext?.capture);
-  const netBuiltin = createNetBuiltin({
-    sys,
-    process,
-    retain: retainHandle,
-    release: releaseHandle,
-    events: GuestEventEmitter,
-    stream: streamBuiltins.stream,
-    setTimeout: guestSetTimeout,
-    clearTimeout: guestClearTimeout,
-    setImmediate: guestTimers.setImmediate,
-  });
-  const tlsBuiltin = createTlsBuiltin({ net: netBuiltin });
-  const { http, https } = createHttpBuiltins({
-    sys,
-    retain: retainHandle,
-    release: releaseHandle,
-    httpAgentMode: boot.httpAgentMode,
-    httpOmitHeaders: boot.httpOmitHeaders,
-    responseBytes: limits.http.responseBytes,
-    process,
-    events: GuestEventEmitter,
-    stream: streamBuiltins.stream,
-    net: netBuiltin,
-    tls: tlsBuiltin,
-    setTimeout: guestSetTimeout,
-    clearTimeout: guestClearTimeout,
-    setImmediate: guestTimers.setImmediate,
-    clearImmediate: guestTimers.clearImmediate,
-    setInterval: guestSetInterval,
-    clearInterval: guestTimers.clearInterval,
-  });
+  const getNetBuiltin = memoizeOnce(() =>
+    createNetBuiltin({
+      sys,
+      process,
+      retain: retainHandle,
+      release: releaseHandle,
+      events: GuestEventEmitter,
+      stream: streamBuiltins.stream,
+      setTimeout: guestSetTimeout,
+      clearTimeout: guestClearTimeout,
+      setImmediate: guestTimers.setImmediate,
+    }),
+  );
+  const getTlsBuiltin = memoizeOnce(() => createTlsBuiltin({ net: getNetBuiltin() }));
+  const getHttpBuiltins = memoizeOnce(() =>
+    createHttpBuiltins({
+      sys,
+      retain: retainHandle,
+      release: releaseHandle,
+      httpAgentMode,
+      httpOmitHeaders,
+      responseBytes: limits.http.responseBytes,
+      process,
+      events: GuestEventEmitter,
+      stream: streamBuiltins.stream,
+      net: getNetBuiltin(),
+      tls: getTlsBuiltin(),
+      setTimeout: guestSetTimeout,
+      clearTimeout: guestClearTimeout,
+      setImmediate: guestTimers.setImmediate,
+      clearImmediate: guestTimers.clearImmediate,
+      setInterval: guestSetInterval,
+      clearInterval: guestTimers.clearInterval,
+    }),
+  );
   let stdinChunksReceived = 0;
   let stdinEnded = !boot.stdinPipe;
   let wasmStdinReceive: ((id: number, bytes: Uint8Array | null) => void) | null = null;
@@ -1421,7 +1433,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     };
     if (message.version !== VERSION || !(event.ports[0] instanceof MessagePort)) return;
     if (message.type === 'upgrade') {
-      http.upgrade(request, event.ports[0]);
+      getHttpBuiltins().http.upgrade(request, event.ports[0]);
       return;
     }
     // A streamed preview exchange: the body, if any, follows on the port.
@@ -1432,7 +1444,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         message.bodyLength < 0)
     )
       return;
-    http.dispatch({ ...request, bodyLength: message.bodyLength }, event.ports[0]);
+    getHttpBuiltins().http.dispatch({ ...request, bodyLength: message.bodyLength }, event.ports[0]);
   };
   const fsBuiltins = createFsBuiltins({
     fs,
@@ -1480,113 +1492,78 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     clearTimeout: guestClearTimeout,
     setImmediate: guestTimers.setImmediate,
   });
-  const utilBuiltins = createUtilBuiltins(process);
-  const readlineBuiltins = createReadlineBuiltins({
-    process,
-    setTimeout: guestSetTimeout,
-    clearTimeout: guestClearTimeout,
-  });
   const consoleBuiltin = createConsoleBuiltin({ guestConsole, process });
-  const osBuiltin = createOsBuiltin({ process, advisoryFreeMemory });
-  const cryptoBuiltin = createCryptoBuiltin({
-    retain: holdHandle,
-    setImmediate: (callback) => guestTimers.setImmediate(callback),
-    schedule: (callback) => {
-      hostSetTimeout(callback, 0);
-    },
-    process,
-    stream: streamBuiltins.stream,
-  });
-  const builtins = {
-    'timers/promises': timersBuiltins['timers/promises'],
-    ...createAssertBuiltins(),
-    constants: createConstantsBuiltin({
-      osConstants: osBuiltin.constants,
-      fsConstants: fsBuiltins.constants,
-      cryptoConstants: cryptoBuiltin.constants,
-    }),
-    v8: createV8Builtin({
-      advisoryHeapLimit: boot.advisoryHeapLimit,
-      callTimeoutMs: limits.syscall.callTimeoutMs,
-      process,
-      stream: streamBuiltins.stream,
-      fs: fsBuiltins.fs,
-      cwd: () => cwd,
-    }),
-    fs: fsBuiltins.fs,
-    'fs/promises': fsBuiltins['fs/promises'],
-    ...createPathBuiltins(process),
-    buffer: createBufferBuiltin({
-      process,
-      retain: holdHandle,
-    }),
-    events: GuestEventEmitter,
-    timers: timersBuiltins.timers,
-    async_hooks: asyncContext?.hooks ?? {
-      AsyncLocalStorage,
-      createHook: () => {
-        throw fault(
-          'ENOSYS',
-          "Engine async hooks are unsupported; boot with asyncContext: 'experimental' to enable it",
-        );
+  const childProcessBuiltin = (() => {
+    const cp = createChildProcessBuiltin({
+      defaults: () => ({ cwd, env: process.env, execArgv: process.execArgv }),
+      retain: retainHandle,
+      release: releaseHandle,
+      emitOutput,
+      outputPipes,
+      sys,
+      fs,
+      onPrepareSync: (prepare) => {
+        prepareSyncChild = prepare;
       },
+    });
+    const wrapSync = <T extends (...args: never[]) => unknown>(fn: T): T => {
+      const wrapped = function (this: unknown, ...args: Parameters<T>) {
+        try {
+          return Reflect.apply(fn, this, args);
+        } finally {
+          fsVersion++;
+        }
+      };
+      Object.defineProperty(wrapped, 'name', { value: fn.name, configurable: true });
+      Object.defineProperty(wrapped, 'length', { value: fn.length, configurable: true });
+      return wrapped as unknown as T;
+    };
+    return {
+      ...cp,
+      spawnSync: wrapSync(cp.spawnSync),
+      execSync: wrapSync(cp.execSync),
+      execFileSync: wrapSync(cp.execFileSync),
+    };
+  })();
+  const asyncHooksBuiltin = asyncContext?.hooks ?? {
+    AsyncLocalStorage,
+    createHook: () => {
+      throw fault(
+        'ENOSYS',
+        "Engine async hooks are unsupported; boot with asyncContext: 'experimental' to enable it",
+      );
     },
-    ...streamBuiltins,
-    ...utilBuiltins,
-    process,
-    perf_hooks: createPerfHooksBuiltin({
-      setImmediate: (callback) => guestTimers.setImmediate(callback),
-      hrtimeNs,
+  };
+  const getAssertBuiltins = memoizeOnce(() => createAssertBuiltins());
+  const getPathBuiltins = memoizeOnce(() => createPathBuiltins(process));
+  const getUtilBuiltins = memoizeOnce(() => createUtilBuiltins(process));
+  const getReadlineBuiltins = memoizeOnce(() =>
+    createReadlineBuiltins({
+      process,
       setTimeout: guestSetTimeout,
       clearTimeout: guestClearTimeout,
-      setInterval: guestSetInterval,
-      clearInterval: guestTimers.clearInterval,
-      process,
-      getLoopExit: () => loopExitedAt,
     }),
-    diagnostics_channel: createDiagnosticsChannelBuiltin(process),
-    inspector: inspector.inspector,
-    'inspector/promises': inspector.promises,
-    ...readlineBuiltins,
-    os: osBuiltin,
-    child_process: (() => {
-      const cp = createChildProcessBuiltin({
-        defaults: () => ({ cwd, env: process.env, execArgv: process.execArgv }),
-        retain: retainHandle,
-        release: releaseHandle,
-        emitOutput,
-        outputPipes,
-        sys,
-        fs,
-        onPrepareSync: (prepare) => {
-          prepareSyncChild = prepare;
-        },
-      });
-      const wrapSync = <T extends (...args: never[]) => unknown>(fn: T): T => {
-        const wrapped = function (this: unknown, ...args: Parameters<T>) {
-          try {
-            return Reflect.apply(fn, this, args);
-          } finally {
-            fsVersion++;
-          }
-        };
-        Object.defineProperty(wrapped, 'name', { value: fn.name, configurable: true });
-        Object.defineProperty(wrapped, 'length', { value: fn.length, configurable: true });
-        return wrapped as unknown as T;
-      };
-      return {
-        ...cp,
-        spawnSync: wrapSync(cp.spawnSync),
-        execSync: wrapSync(cp.execSync),
-        execFileSync: wrapSync(cp.execFileSync),
-      };
-    })(),
-    worker_threads: threads.module,
-    console: consoleBuiltin,
-    http: http.module,
-    https,
-    url: {
-      ...url,
+  );
+  const getOsBuiltin = memoizeOnce(() => createOsBuiltin({ process, advisoryFreeMemory }));
+  const getCryptoBuiltin = memoizeOnce(() =>
+    createCryptoBuiltin({
+      retain: holdHandle,
+      setImmediate: (callback) => guestTimers.setImmediate(callback),
+      schedule: (callback) => {
+        hostSetTimeout(callback, 0);
+      },
+      process,
+      stream: streamBuiltins.stream,
+    }),
+  );
+  const getTtyBuiltin = memoizeOnce(() =>
+    createTtyBuiltin({ process, getTerminal: () => terminal }),
+  );
+  const getDnsBuiltins = memoizeOnce(() => createDnsBuiltins(getNetBuiltin().isIP));
+  const getUrlBuiltin = memoizeOnce(() => {
+    const legacyUrl = require('url/') as typeof UrlModule;
+    return {
+      ...legacyUrl,
       URL,
       URLPattern: Reflect.get(globalThis, 'URLPattern'),
       URLSearchParams,
@@ -1594,25 +1571,97 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       fileURLToPathBuffer,
       format(urlObject: unknown, options?: unknown): string {
         if (urlObject instanceof URL) return formatWhatwgUrl(urlObject, options);
-        return url.format(urlObject as Parameters<typeof url.format>[0]);
+        return legacyUrl.format(urlObject as Parameters<typeof UrlModule.format>[0]);
       },
       pathToFileURL: (value: string) => pathToFileURL(value, cwd),
       urlToHttpOptions,
       domainToASCII,
       domainToUnicode,
-    },
-    querystring: createQuerystringBuiltin(),
-    string_decoder: createStringDecoderBuiltin(),
-    crypto: cryptoBuiltin,
-    zlib: createZlibBuiltin({
-      retain: holdHandle,
-      setImmediate: (callback) => guestTimers.setImmediate(callback),
-      unzipBytes: limits.install.unzipBytes,
-    }),
-    tty: createTtyBuiltin({ process, getTerminal: () => terminal }),
-    tls: tlsBuiltin,
-    http2: createHttp2Builtin(),
-    net: netBuiltin,
+    };
+  });
+  const builtins = {
+    child_process: childProcessBuiltin,
+  };
+  const createLoaderBuiltins = (): Record<string, unknown> => {
+    const target: Record<string, unknown> = {
+      'timers/promises': timersBuiltins['timers/promises'],
+      fs: fsBuiltins.fs,
+      'fs/promises': fsBuiltins['fs/promises'],
+      events: GuestEventEmitter,
+      timers: timersBuiltins.timers,
+      async_hooks: asyncHooksBuiltin,
+      ...streamBuiltins,
+      process,
+      child_process: childProcessBuiltin,
+      worker_threads: threads.module,
+      console: consoleBuiltin,
+    };
+    defineLazyProperties(target, {
+      assert: () => getAssertBuiltins().assert,
+      'assert/strict': () => getAssertBuiltins()['assert/strict'],
+      constants: () =>
+        createConstantsBuiltin({
+          osConstants: getOsBuiltin().constants,
+          fsConstants: fsBuiltins.constants,
+          cryptoConstants: getCryptoBuiltin().constants,
+        }),
+      v8: () =>
+        createV8Builtin({
+          advisoryHeapLimit: boot.advisoryHeapLimit,
+          callTimeoutMs: limits.syscall.callTimeoutMs,
+          process,
+          stream: streamBuiltins.stream,
+          fs: fsBuiltins.fs,
+          cwd: () => cwd,
+        }),
+      path: () => getPathBuiltins().path,
+      'path/posix': () => getPathBuiltins()['path/posix'],
+      'path/win32': () => getPathBuiltins()['path/win32'],
+      buffer: () =>
+        createBufferBuiltin({
+          process,
+          retain: holdHandle,
+        }),
+      util: () => getUtilBuiltins().util,
+      'util/types': () => getUtilBuiltins()['util/types'],
+      perf_hooks: () =>
+        createPerfHooksBuiltin({
+          setImmediate: (callback) => guestTimers.setImmediate(callback),
+          hrtimeNs,
+          setTimeout: guestSetTimeout,
+          clearTimeout: guestClearTimeout,
+          setInterval: guestSetInterval,
+          clearInterval: guestTimers.clearInterval,
+          process,
+          getLoopExit: () => loopExitedAt,
+          bootNow: processBootNow,
+        }),
+      diagnostics_channel: () => createDiagnosticsChannelBuiltin(process),
+      inspector: () => getInspectorBuiltins().inspector,
+      'inspector/promises': () => getInspectorBuiltins().promises,
+      readline: () => getReadlineBuiltins().readline,
+      'readline/promises': () => getReadlineBuiltins()['readline/promises'],
+      os: getOsBuiltin,
+      http: () => getHttpBuiltins().http.module,
+      https: () => getHttpBuiltins().https,
+      url: getUrlBuiltin,
+      querystring: () => createQuerystringBuiltin(),
+      string_decoder: () => createStringDecoderBuiltin(),
+      crypto: getCryptoBuiltin,
+      zlib: () =>
+        createZlibBuiltin({
+          retain: holdHandle,
+          setImmediate: (callback) => guestTimers.setImmediate(callback),
+          unzipBytes: limits.install.unzipBytes,
+        }),
+      tty: getTtyBuiltin,
+      tls: getTlsBuiltin,
+      http2: () => createHttp2Builtin(),
+      net: getNetBuiltin,
+      dns: () => getDnsBuiltins().dns,
+      'dns/promises': () => getDnsBuiltins()['dns/promises'],
+    });
+    return target;
   };
   try {
     if (boot.command === 'sh' && boot.argv.length === 1 && boot.argv[0] === '-i') {
@@ -1880,7 +1929,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     asyncContext?.install();
     let sqliteBuiltin: ReturnType<typeof createSqliteBuiltin> | undefined;
     const loaderBuiltins: Record<string, unknown> = Object.defineProperty(
-      { ...builtins, ...createDnsBuiltins(builtins.net.isIP) },
+      createLoaderBuiltins(),
       'sqlite',
       {
         enumerable: true,
@@ -2011,14 +2060,22 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       setImmediate: guestTimers.setImmediate,
       retain: retainHandle,
       release: releaseHandle,
-      util: utilBuiltins.util,
+      get util() {
+        return getUtilBuiltins().util;
+      },
       events: GuestEventEmitter,
-      readline: readlineBuiltins.readline,
+      get readline() {
+        return getReadlineBuiltins().readline;
+      },
       stream: streamBuiltins.stream,
-      tty: builtins.tty,
+      get tty() {
+        return getTtyBuiltin();
+      },
       console: consoleBuiltin,
-      asyncHooks: builtins.async_hooks,
-      vm: loaderBuiltins.vm,
+      asyncHooks: asyncHooksBuiltin,
+      get vm() {
+        return loaderBuiltins.vm;
+      },
       module: loaderBuiltins.module,
     });
     registerTestRunnerBuiltins(loaderBuiltins, {
@@ -2038,8 +2095,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       importModule: (specifier: string, parent = '/entry.mjs') => loader.import(parent, specifier),
       events: GuestEventEmitter,
       stream: streamBuiltins.stream,
-      util: utilBuiltins.util,
-      asyncHooks: builtins.async_hooks,
+      get util() {
+        return getUtilBuiltins().util;
+      },
+      asyncHooks: asyncHooksBuiltin,
     });
     if (boot.thread) self.postMessage({ type: 'thread-online', version: VERSION });
     let failure: { error: unknown } | undefined;

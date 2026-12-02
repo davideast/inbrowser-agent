@@ -1,8 +1,13 @@
-import stringDecoder from 'internal/nodelib/string_decoder';
+import type stringDecoderType from 'internal/nodelib/string_decoder';
 import { preserveFunctionNames } from '../node-internal/util';
 
-preserveFunctionNames([[stringDecoder.StringDecoder, 'StringDecoder']]);
+let cachedStringDecoder: typeof stringDecoderType | undefined;
 
 export function createStringDecoderBuiltin() {
-  return stringDecoder;
+  if (!cachedStringDecoder) {
+    const stringDecoder = require('internal/nodelib/string_decoder') as typeof stringDecoderType;
+    preserveFunctionNames([[stringDecoder.StringDecoder, 'StringDecoder']]);
+    cachedStringDecoder = stringDecoder;
+  }
+  return cachedStringDecoder;
 }
