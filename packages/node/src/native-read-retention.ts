@@ -213,7 +213,26 @@ function retainBodyReads(retain: Retain) {
   }
 }
 
-/** Holds the process across Blob/File, Response/Request body reads, and async WebAssembly APIs. */
+/** Holds the process across pending navigator.locks / worker_threads.locks operations. */
+export function retainLockManager(retain: Retain) {
+  const lockManagerCtor = Reflect.get(globalThis, 'LockManager') as
+    | { prototype?: object }
+    | undefined;
+  let prototype = lockManagerCtor?.prototype;
+  if (!prototype) {
+    const locks: unknown = (Reflect.get(globalThis, 'navigator') as { locks?: unknown } | undefined)
+      ?.locks;
+    if (typeof locks === 'object' && locks !== null) {
+      const candidate = Object.getPrototypeOf(locks) as object | null;
+      if (candidate && candidate !== Object.prototype) prototype = candidate;
+    }
+  }
+  if (prototype) {
+    retainMethods(prototype, ['request', 'query'], retain);
+  }
+}
+
+/** Holds the process across Blob/File, Response/Request body reads, WebAssembly, and Web Locks APIs. */
 export function retainNativeReads(retain: Retain) {
   retainMethods(Blob.prototype, ['arrayBuffer', 'bytes', 'text'], retain);
   retainBlobStream(retain);
@@ -225,4 +244,5 @@ export function retainNativeReads(retain: Retain) {
       retain,
     );
   }
+  retainLockManager(retain);
 }

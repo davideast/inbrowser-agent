@@ -93,7 +93,7 @@ export function createWorkerThreads(
   const workerData = context
     ? wrapReceivedThreadPorts(context.data, context.threadPorts, retain, release)
     : null;
-  const currentThreadName = context ? context.name || 'WorkerThread' : '';
+  const currentThreadName = context ? (context.name ?? 'WorkerThread') : '';
 
   function setEnvironmentData(key: unknown, value?: unknown): void {
     if (value === undefined) {
@@ -164,15 +164,17 @@ export function createWorkerThreads(
       )
         throw fault('ENOSYS', 'Unsupported Worker option');
       const rawName = options.name;
-      if (rawName !== undefined && rawName !== null && typeof rawName !== 'string') {
-        throw nodeError(
-          TypeError,
-          'ERR_INVALID_ARG_TYPE',
-          'The "options.name" property must be of type string.',
-        );
+      let workerName = 'WorkerThread';
+      if (rawName) {
+        if (typeof rawName !== 'string') {
+          throw nodeError(
+            TypeError,
+            'ERR_INVALID_ARG_TYPE',
+            'The "options.name" property must be of type string.',
+          );
+        }
+        workerName = rawName.trim();
       }
-      const workerName =
-        typeof rawName === 'string' && rawName.length > 0 ? rawName : 'WorkerThread';
       if (
         new TextEncoder().encode(workerName).byteLength >
         runtimePolicyLimits().child.threadMessageBytes

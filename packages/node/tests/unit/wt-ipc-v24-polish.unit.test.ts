@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { createWorkerThreadsBuiltin } from '../../src/builtins/worker-threads';
 import { decodeAdvanced, encodeAdvanced } from '../../src/ipc-codec';
+import { retainLockManager } from '../../src/native-read-retention';
 import { VERSION } from '../../src/protocol';
 import { snapshotThreadValue } from '../../src/thread-clone';
 
@@ -60,6 +61,9 @@ describe('Node v24.23.0 Float16Array, threadName/locks, and sync transfer receiv
     expect(() => new main.module.Worker('', { eval: true, name: 123 })).toThrowError(
       expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' }),
     );
+    expect(() => new main.module.Worker('', { eval: true, name: true })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' }),
+    );
     expect(
       Object.getOwnPropertyDescriptor(main.module.Worker.prototype, 'threadName')?.get,
     ).toBeTypeOf('function');
@@ -70,6 +74,8 @@ describe('Node v24.23.0 Float16Array, threadName/locks, and sync transfer receiv
       expect(childDefault.module.threadName).toBe('WorkerThread');
       const childNamed = makeThreads({ port: ch.port1, data: null, id: 3, name: 'pool-1' });
       expect(childNamed.module.threadName).toBe('pool-1');
+      const childEmpty = makeThreads({ port: ch.port1, data: null, id: 4, name: '' });
+      expect(childEmpty.module.threadName).toBe('');
     } finally {
       ch.port1.close();
       ch.port2.close();
@@ -87,22 +93,124 @@ describe('Node v24.23.0 Float16Array, threadName/locks, and sync transfer receiv
       },
     });
     try {
-      const w = new main.module.Worker('', { eval: true, name: 'job-runner' });
-      expect(w.threadName).toBe('job-runner');
-      expect((posted?.thread as { name?: string })?.name).toBe('job-runner');
-      const control = posted?.port as MessagePort;
-      const exitP = new Promise<number>((r) => w.once('exit', r));
-      control.postMessage({ type: 'exit', version: VERSION, code: 0 });
-      await exitP;
-      expect(w.threadName).toBeNull();
-      control.close();
-      (posted?.thread as { port: MessagePort }).port.close();
+      const spawnAndExit = async (name: unknown) => {
+        posted = undefined;
+        const w = new main.module.Worker('', { eval: true, name });
+        const msg = posted as Record<string, unknown> | undefined;
+        const propName = w.threadName;
+        const wireName = (msg?.thread as { name?: string } | undefined)?.name;
+        const control = msg?.port as MessagePort;
+        const exitP = new Promise<number>((r) => w.once('exit', r));
+        control.postMessage({ type: 'exit', version: VERSION, code: 0 });
+        await exitP;
+        const afterExit = w.threadName;
+        control.close();
+        (msg?.thread as { port: MessagePort }).port.close();
+        return { propName, wireName, afterExit };
+      };
+      expect(await spawnAndExit('job-runner')).toEqual({
+        propName: 'job-runner',
+        wireName: 'job-runner',
+        afterExit: null,
+      });
+      expect(await spawnAndExit('  padded  ')).toEqual({
+        propName: 'padded',
+        wireName: 'padded',
+        afterExit: null,
+      });
+      expect(await spawnAndExit('   ')).toEqual({
+        propName: '',
+        wireName: '',
+        afterExit: null,
+      });
+      expect(await spawnAndExit(false)).toEqual({
+        propName: 'WorkerThread',
+        wireName: 'WorkerThread',
+        afterExit: null,
+      });
+      expect(await spawnAndExit(0)).toEqual({
+        propName: 'WorkerThread',
+        wireName: 'WorkerThread',
+        afterExit: null,
+      });
     } finally {
       Object.defineProperty(globalThis, 'self', {
         configurable: true,
         writable: true,
         value: prevSelf,
       });
+    }
+  });
+
+  it('retains the event loop across LockManager.prototype.request and query without breaking identity', async () => {
+    const prevDesc = Object.getOwnPropertyDescriptor(globalThis, 'LockManager');
+    let resolveReq!: (value: string) => void;
+    let rejectReq!: (reason: Error) => void;
+    let resolveQuery!: (value: { held: unknown[]; pending: unknown[] }) => void;
+    let reqCalls = 0;
+
+    class FakeLockManager {
+      request(_name: string, _cb: unknown): Promise<string> {
+        reqCalls++;
+        if (reqCalls === 1) {
+          return new Promise<string>((resolve) => {
+            resolveReq = resolve;
+          });
+        }
+        return new Promise<string>((_resolve, reject) => {
+          rejectReq = reject;
+        });
+      }
+      query(): Promise<{ held: unknown[]; pending: unknown[] }> {
+        return new Promise((resolve) => {
+          resolveQuery = resolve;
+        });
+      }
+    }
+
+    Object.defineProperty(globalThis, 'LockManager', {
+      configurable: true,
+      writable: true,
+      value: FakeLockManager,
+    });
+    try {
+      let held = 0;
+      retainLockManager(() => {
+        held++;
+        let released = false;
+        return () => {
+          if (!released) {
+            released = true;
+            held--;
+          }
+        };
+      });
+
+      const mgr = new FakeLockManager();
+      expect(mgr.request.name).toBe('request');
+      expect(mgr.request.length).toBe(2);
+      expect(mgr.query.name).toBe('query');
+      expect(mgr.query.length).toBe(0);
+
+      const p1 = mgr.request('a', () => {});
+      expect(held).toBe(1);
+      const q1 = mgr.query();
+      expect(held).toBe(2);
+      resolveReq('ok');
+      expect(await p1).toBe('ok');
+      expect(held).toBe(1);
+      resolveQuery({ held: [], pending: [] });
+      expect(await q1).toEqual({ held: [], pending: [] });
+      expect(held).toBe(0);
+
+      const p2 = mgr.request('b', () => {});
+      expect(held).toBe(1);
+      rejectReq(new Error('lock-failed'));
+      await expect(p2).rejects.toThrow('lock-failed');
+      expect(held).toBe(0);
+    } finally {
+      if (prevDesc) Object.defineProperty(globalThis, 'LockManager', prevDesc);
+      else Reflect.deleteProperty(globalThis, 'LockManager');
     }
   });
 

@@ -284,6 +284,42 @@ try {
   badNameCode = err && typeof err === 'object' ? err.code || err.name : String(err);
 }
 
+let badBoolNameCode = null;
+try {
+  new Worker('', { eval: true, name: true });
+} catch (err) {
+  badBoolNameCode = err && typeof err === 'object' ? err.code || err.name : String(err);
+}
+
+async function readWorkerName(name) {
+  const w = new Worker(
+    "import { parentPort, threadName } from 'node:worker_threads'; parentPort.postMessage(threadName);",
+    { eval: true, name },
+  );
+  const prop = w.threadName;
+  const inside = await new Promise((resolve, reject) => {
+    w.on('error', reject);
+    w.once('message', resolve);
+  });
+  await new Promise((resolve) => w.once('exit', resolve));
+  return { prop, inside };
+}
+
+const trimmedWorkerName = await readWorkerName('  padded-worker  ');
+const blankWorkerName = await readWorkerName('   ');
+const falseWorkerName = await readWorkerName(false);
+const zeroWorkerName = await readWorkerName(0);
+
+const lockWorker = new Worker(
+  "import { locks, parentPort } from 'node:worker_threads'; parentPort.unref(); const res = await locks.request('wt-probe-lock', async (lock) => { const snap = await locks.query(); return { name: lock?.name ?? null, held: Boolean(snap.held?.some((e) => e.name === 'wt-probe-lock')) }; }); parentPort.postMessage(res);",
+  { eval: true },
+);
+const lockWorkerMsg = await new Promise((resolve, reject) => {
+  lockWorker.on('error', reject);
+  lockWorker.once('message', resolve);
+});
+const lockWorkerExit = await new Promise((resolve) => lockWorker.once('exit', resolve));
+
 const syncXferCh = new MessageChannel();
 const syncInnerCh = new MessageChannel();
 const syncAb = new Uint8Array([11, 22, 33, 44]).buffer;
@@ -350,6 +386,13 @@ console.log(
     defWorkerName,
     nullWorkerName,
     badNameCode,
+    badBoolNameCode,
+    trimmedWorkerName,
+    blankWorkerName,
+    falseWorkerName,
+    zeroWorkerName,
+    lockWorkerMsg,
+    lockWorkerExit,
     locksMatchesNavigator: locks === globalThis.navigator?.locks,
     syncXferSummary,
   }),
