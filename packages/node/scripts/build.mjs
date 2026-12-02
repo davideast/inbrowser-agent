@@ -6,11 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import ts from 'typescript';
-import {
-  HOST_BUNDLE_ALIAS,
-  PROCESS_BUNDLE_ALIAS,
-  createNodeInternalPlugin,
-} from './node-internal-plugin.mjs';
+import { PROCESS_BUNDLE_ALIAS, createNodeInternalPlugin } from './node-internal-plugin.mjs';
 import { writeNotices } from './notices.mjs';
 
 const WASM_HEADER = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -137,12 +133,33 @@ async function runBuild() {
   };
 
   const kernelShimRoot = path.join(pkgRoot, 'src/kernel-shims');
+  const isMemfsImporter = (importer) => /[\\/]memfs[\\/]/.test(importer);
+  const hostPathImporters = new Set([
+    path.join(pkgRoot, 'src/install.ts'),
+    path.join(pkgRoot, 'src/kernel.ts'),
+  ]);
+
   const memfsShimPlugin = {
     name: 'kernel-memfs-shims',
     setup(pluginBuild) {
+      // Keep host/memfs events and path resolution isolated from process.js's
+      // nodeInternalPlugin so runtime, sw, service-worker, and kernel chunks
+      // never pull in vendored Node internals (e.g. inspect.js / acorn).
+      pluginBuild.onResolve({ filter: /^events$/ }, (args) => {
+        if (isMemfsImporter(args.importer)) {
+          return { path: req.resolve('events/') };
+        }
+        return undefined;
+      });
+      pluginBuild.onResolve({ filter: /^(path|path-browserify)$/ }, (args) => {
+        if (isMemfsImporter(args.importer) || hostPathImporters.has(args.importer)) {
+          return { path: req.resolve('path-browserify') };
+        }
+        return undefined;
+      });
       pluginBuild.onResolve({ filter: /^(assert|stream|url|util)$/ }, (args) => {
         if (args.namespace === 'kernel-assert-cjs') return undefined;
-        if (!/[\\/]memfs[\\/]/.test(args.importer)) return undefined;
+        if (!isMemfsImporter(args.importer)) return undefined;
         if (args.path === 'assert') {
           return { path: 'assert', namespace: 'kernel-assert-cjs' };
         }
@@ -153,33 +170,60 @@ async function runBuild() {
         loader: 'js',
         resolveDir: kernelShimRoot,
       }));
+      // Volume.prototype.toTree is never called by kernel.ts; stubbing ./print
+      // drops tree-dump (plus its Apache-2.0 notice) and tslib.
+      pluginBuild.onResolve({ filter: /^\.\/print$/ }, (args) => {
+        if (!isMemfsImporter(args.importer)) return undefined;
+        return { path: 'memfs-print-stub', namespace: 'memfs-print-stub' };
+      });
+      pluginBuild.onLoad({ filter: /.*/, namespace: 'memfs-print-stub' }, () => ({
+        contents:
+          'exports.toTreeSync = function toTreeSync() { throw new Error("Volume.prototype.toTree is not bundled in kernel worker"); };',
+        loader: 'js',
+      }));
     },
   };
 
-  const [hostResult, processResult] = await Promise.all([
-    build({
-      ...sharedBundleOptions,
-      splitting: true,
-      chunkNames: 'chunk-[hash]',
-      entryPoints: {
-        runtime: 'src/index.ts',
-        kernel: 'src/kernel.ts',
-        'context-compiler-worker': 'src/context-compiler-worker.ts',
-        sw: 'src/sw.ts',
-        'service-worker': 'src/service-worker.ts',
-      },
-      plugins: [memfsShimPlugin],
-      alias: HOST_BUNDLE_ALIAS,
-    }),
-    build({
-      ...sharedBundleOptions,
-      entryPoints: {
-        process: 'src/process.ts',
-      },
-      plugins: [nodeInternalPlugin],
-      alias: PROCESS_BUNDLE_ALIAS,
-    }),
-  ]);
+  // Eliminate 2 dead transitive polyfills on ES2022 browsers + buffer@6.0.3:
+  // - abort-controller: only behind globalThis fallback in readable-stream
+  //   (.AbortController / .AbortSignal property reads).
+  // - safe-buffer: no-op re-export of buffer@6.0.3 (used only by sha.js).
+  const deadDepShimsPlugin = {
+    name: 'dead-transitive-dep-shims',
+    setup(pluginBuild) {
+      pluginBuild.onResolve({ filter: /^abort-controller(\/.*)?$/ }, () => ({
+        path: 'native-abort-controller',
+        namespace: 'native-abort-controller',
+      }));
+      pluginBuild.onLoad({ filter: /.*/, namespace: 'native-abort-controller' }, () => ({
+        contents:
+          'module.exports = { AbortController: globalThis.AbortController, AbortSignal: globalThis.AbortSignal, default: globalThis.AbortController };',
+        loader: 'js',
+      }));
+      pluginBuild.onResolve({ filter: /^safe-buffer$/ }, () => ({
+        path: req.resolve('buffer/'),
+      }));
+    },
+  };
+
+  // Bundle all 6 ESM entries together with chunk splitting so shared code
+  // (buffer, base64-js, ieee754, process/browser.js, protocol, errors,
+  // resource-policy, snapshot, sw/service-worker) is emitted once.
+  const esmResult = await build({
+    ...sharedBundleOptions,
+    splitting: true,
+    chunkNames: 'chunk-[hash]',
+    entryPoints: {
+      runtime: 'src/index.ts',
+      kernel: 'src/kernel.ts',
+      'context-compiler-worker': 'src/context-compiler-worker.ts',
+      sw: 'src/sw.ts',
+      'service-worker': 'src/service-worker.ts',
+      process: 'src/process.ts',
+    },
+    plugins: [memfsShimPlugin, deadDepShimsPlugin, nodeInternalPlugin],
+    alias: PROCESS_BUNDLE_ALIAS,
+  });
 
   const writeStrippedWasmFile = async (sourcePath, destPath) => {
     const raw = await readFile(sourcePath);
@@ -260,8 +304,7 @@ async function runBuild() {
 
   const noticeInputs = Object.fromEntries(
     Object.entries({
-      ...hostResult.metafile.inputs,
-      ...processResult.metafile.inputs,
+      ...esmResult.metafile.inputs,
       ...preview.metafile.inputs,
       ...originSocket.metafile.inputs,
       ...previewWorker.metafile.inputs,
