@@ -130,12 +130,11 @@ async function runBuild() {
     // Mangle identifiers only when sourcemaps are omitted: under `sourcemap: true`
     // (--sourcemap / build:debug), identifier mangling emits Source Map v3 `names`
     // and 5-tuple VLQ mappings that inflate `.js.map` gzip more than JS shrinks.
-    // keepNames preserves Node-faithful function/class `.name` metadata (e.g.
-    // ModuleHooks, Session, NodeEnvironmentFlagsSet) and host class names.
+    // Public `.name` descriptors (ModuleHooks, registerHooks, NodeEnvironmentFlagsSet,
+    // Session) are pinned explicitly in source so global `keepNames` is not needed.
     minifyWhitespace: true,
     minifySyntax: true,
     minifyIdentifiers: !enableSourcemaps,
-    keepNames: !enableSourcemaps,
     legalComments: 'none',
     define: sharedDefine,
   };
