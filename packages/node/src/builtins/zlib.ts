@@ -13,8 +13,16 @@ export function createZlibBuiltin({ retain, setImmediate, unzipBytes }: ZlibBuil
   // (minizlib's bounded decoder) and the gzip callback (CompressionStream,
   // bounded by install.gzipBytes and timers.gzipMs) keep their own
   // implementations and resource bounds.
-  return Object.assign(createZlib(setImmediate, retain), {
-    Unzip: createUnzipClass(retain, unzipBytes),
+  const zlibExports = createZlib(setImmediate, retain);
+  const ZlibUnzip = zlibExports.Unzip;
+  const BoundedUnzip = createUnzipClass(retain, unzipBytes);
+  Object.defineProperty(BoundedUnzip, Symbol.hasInstance, {
+    value: (instance: unknown): boolean =>
+      Function.prototype[Symbol.hasInstance].call(BoundedUnzip, instance) ||
+      (typeof ZlibUnzip === 'function' && instance instanceof ZlibUnzip),
+  });
+  return Object.assign(zlibExports, {
+    Unzip: BoundedUnzip,
     gzip: createGzip(retain),
   });
 }

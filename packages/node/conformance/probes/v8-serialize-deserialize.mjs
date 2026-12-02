@@ -72,6 +72,25 @@ const customObj = cd.readTagged();
 // Negative zero check
 const negZeroOut = v8.deserialize(v8.serialize(-0));
 
+const catchCode = (fn) => {
+  try {
+    fn();
+    return null;
+  } catch (err) {
+    return err?.code ?? err?.name ?? String(err);
+  }
+};
+const oneByte = {
+  len: v8.isStringOneByteRepresentation.length,
+  empty: v8.isStringOneByteRepresentation(''),
+  ascii: v8.isStringOneByteRepresentation('hello-v24'),
+  latin1: v8.isStringOneByteRepresentation('caf\u00e9\u00ff'),
+  twoByte: v8.isStringOneByteRepresentation('hi\u0100'),
+  emoji: v8.isStringOneByteRepresentation('\u{1f600}'),
+  badNum: catchCode(() => v8.isStringOneByteRepresentation(123)),
+  badNull: catchCode(() => v8.isStringOneByteRepresentation(null)),
+};
+
 console.log(
   JSON.stringify({
     isBuffer: Buffer.isBuffer(raw),
@@ -95,5 +114,6 @@ console.log(
     wireFormatVersion: dd.getWireFormatVersion(),
     defaultStream: { headerOk, u32, dbl, rawBytesHex, val },
     customSubclass: { customHeader, customObj },
+    oneByte,
   }),
 );

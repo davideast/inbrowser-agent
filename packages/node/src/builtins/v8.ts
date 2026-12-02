@@ -1,4 +1,5 @@
 import type { EventEmitter } from 'events';
+import { nodeError } from '../node-errors';
 import { type PageHeap, requestPageHeap } from '../page-memory';
 import {
   DefaultDeserializer,
@@ -20,6 +21,20 @@ export interface V8BuiltinDeps {
   cwd?: () => string;
 }
 
+function isStringOneByteRepresentation(content: unknown): boolean {
+  if (typeof content !== 'string') {
+    throw nodeError(
+      TypeError,
+      'ERR_INVALID_ARG_TYPE',
+      'The "content" argument must be of type string.',
+    );
+  }
+  for (let i = 0; i < content.length; i += 1) {
+    if (content.charCodeAt(i) > 0xff) return false;
+  }
+  return true;
+}
+
 export function createV8Builtin({
   advisoryHeapLimit,
   callTimeoutMs,
@@ -34,6 +49,7 @@ export function createV8Builtin({
     DefaultDeserializer,
     serialize,
     deserialize,
+    isStringOneByteRepresentation,
     startupSnapshot: { isBuildingSnapshot: () => 0 },
     getHeapStatistics: () => {
       const limit = advisoryHeapLimit;

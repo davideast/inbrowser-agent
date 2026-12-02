@@ -51,6 +51,11 @@ export function createStreamConsumers(Buffer: BufferClass) {
     return Buffer.from(await arrayBuffer(stream));
   }
 
+  async function bytes(stream: unknown): Promise<Uint8Array> {
+    return new Uint8Array(await arrayBuffer(stream));
+  }
+  Object.defineProperty(bytes, 'name', { value: 'bytes', configurable: true });
+
   async function text(stream: unknown): Promise<string> {
     const decoder = new TextDecoder();
     let str = '';
@@ -77,5 +82,5 @@ export function createStreamConsumers(Buffer: BufferClass) {
     return JSON.parse(str);
   }
 
-  return { arrayBuffer, blob, buffer, text, json };
+  return { arrayBuffer, blob, buffer, bytes, text, json };
 }

@@ -19,8 +19,8 @@ import { encoder, fault, record } from './protocol';
 import { createBrotliClasses } from './zlib-brotli';
 import { createZstdClasses } from './zlib-zstd';
 
-// Node 22.18.0's `zlib.constants` (internalBinding('constants').zlib), copied
-// value for value. ZLIB_VERNUM is Node's linked zlib 1.3.1; the engine here is
+// Node 24.23.0's `zlib.constants` (internalBinding('constants').zlib), copied
+// value for value. ZLIB_VERNUM is Node's linked zlib 1.3.2.1; the engine here is
 // pako 3.0.1, a JavaScript port of zlib whose deflate output matched Node's
 // byte for byte on the tested inputs and levels (tests/zlib-streams.spec.ts).
 export const CONSTANTS = {
@@ -48,7 +48,7 @@ export const CONSTANTS = {
   Z_RLE: 3,
   Z_FIXED: 4,
   Z_DEFAULT_STRATEGY: 0,
-  ZLIB_VERNUM: 4880,
+  ZLIB_VERNUM: 4897,
   DEFLATE: 1,
   INFLATE: 2,
   GZIP: 3,
@@ -124,6 +124,8 @@ export const CONSTANTS = {
   BROTLI_DECODER_ERROR_FORMAT_PADDING_1: -14,
   BROTLI_DECODER_ERROR_FORMAT_PADDING_2: -15,
   BROTLI_DECODER_ERROR_FORMAT_DISTANCE: -16,
+  BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH: -17,
+  BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY: -18,
   BROTLI_DECODER_ERROR_DICTIONARY_NOT_SET: -19,
   BROTLI_DECODER_ERROR_INVALID_ARGUMENTS: -20,
   BROTLI_DECODER_ERROR_ALLOC_CONTEXT_MODES: -21,
