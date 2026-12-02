@@ -9,6 +9,21 @@ const portQueues = new WeakMap<MessagePort, unknown[]>();
 const threadPortReceivers = new WeakMap<object, () => { message: unknown } | undefined>();
 
 export const NativeMessageChannel: typeof MessageChannel = globalThis.MessageChannel;
+const NativeMessagePortProto: object | null =
+  typeof globalThis.MessagePort === 'function' ? globalThis.MessagePort.prototype : null;
+
+export function isNativeMessagePort(value: unknown): value is MessagePort {
+  return (
+    NativeMessagePortProto !== null &&
+    typeof value === 'object' &&
+    value !== null &&
+    Object.prototype.isPrototypeOf.call(NativeMessagePortProto, value)
+  );
+}
+
+export function isThreadPort(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && threadPortReceivers.has(value);
+}
 
 let channelSupportInstalled = false;
 
@@ -149,6 +164,15 @@ export function ensureChannelPrototypes(): void {
   if (channelSupportInstalled) return;
   channelSupportInstalled = true;
 
+  if (typeof globalThis.MessagePort === 'function') {
+    Object.defineProperty(globalThis.MessagePort, Symbol.hasInstance, {
+      configurable: true,
+      value(value: unknown): boolean {
+        return isNativeMessagePort(value) || isThreadPort(value);
+      },
+    });
+  }
+
   if (
     typeof globalThis.MessageChannel === 'function' &&
     typeof globalThis.MessagePort === 'function'
@@ -189,7 +213,7 @@ export function ensureChannelPrototypes(): void {
         if (transferList) {
           assertTransferableAllowed(transferList);
           for (const item of transferList) {
-            if (item instanceof globalThis.MessagePort) {
+            if (isNativeMessagePort(item)) {
               const peer = peerPorts.get(item);
               if (peer) peerPorts.delete(peer);
               peerPorts.delete(item);
@@ -240,7 +264,7 @@ export function receiveMessageOnPort(port: unknown): { message: unknown } | unde
       return threadReceiver();
     }
   }
-  if (typeof globalThis.MessagePort === 'function' && port instanceof globalThis.MessagePort) {
+  if (isNativeMessagePort(port)) {
     const q = portQueues.get(port);
     if (!q || q.length === 0) return undefined;
     const message = q.shift();
@@ -254,9 +278,7 @@ export function receiveMessageOnPort(port: unknown): { message: unknown } | unde
 }
 
 export function moveMessagePortToContext<T>(port: T, contextifiedSandbox: unknown): T {
-  const isPort =
-    (typeof port === 'object' && port !== null && threadPortReceivers.has(port)) ||
-    (typeof globalThis.MessagePort === 'function' && port instanceof globalThis.MessagePort);
+  const isPort = isThreadPort(port) || isNativeMessagePort(port);
   if (!isPort) {
     throw nodeError(
       TypeError,

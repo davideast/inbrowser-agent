@@ -1,5 +1,6 @@
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
+import { parse as parseEsm } from 'es-module-lexer/js';
 import path from 'path-browserify';
 import browserProcess from 'process/browser';
 import { createAsyncContext } from './async-context';
@@ -358,7 +359,11 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         !(boot.thread.port instanceof MessagePort) ||
         typeof boot.thread.processId !== 'number' ||
         !Number.isSafeInteger(boot.thread.processId) ||
-        boot.thread.processId < 1)) ||
+        boot.thread.processId < 1 ||
+        (boot.thread.evalSource !== undefined && typeof boot.thread.evalSource !== 'string') ||
+        (boot.thread.threadPorts !== undefined &&
+          (!Array.isArray(boot.thread.threadPorts) ||
+            !boot.thread.threadPorts.every((item) => item instanceof MessagePort))))) ||
     (boot.httpAgentMode !== 'socket' && boot.httpAgentMode !== 'fetch') ||
     (boot.command !== 'node' && boot.command !== 'sh') ||
     !(boot.port instanceof MessagePort) ||
@@ -1433,7 +1438,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     output: emitOutput,
     context:
       record(boot.thread) && boot.thread.port instanceof MessagePort && typeof boot.pid === 'number'
-        ? { port: boot.thread.port, data: boot.thread.data, id: boot.pid }
+        ? {
+            port: boot.thread.port,
+            data: boot.thread.data,
+            id: boot.pid,
+            ...(Array.isArray(boot.thread.threadPorts)
+              ? {
+                  threadPorts: boot.thread.threadPorts.filter(
+                    (item): item is MessagePort => item instanceof MessagePort,
+                  ),
+                }
+              : {}),
+          }
         : undefined,
     process,
     events: GuestEventEmitter,
@@ -1605,11 +1621,31 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return;
     }
     rejectionMode = startup.unhandledRejections ?? environment.mode ?? rejectionMode;
-    const resolvedEntry = path.resolve(cwd, entry);
-    const wasmEntry = isWasmBinary(fs, resolvedEntry);
-    const syncHelperReady = !wasmEntry
-      ? prepareSyncChild?.(resolvedEntry, startup.preloads, cwd)
-      : undefined;
+    const evalSource =
+      record(boot.thread) && typeof boot.thread.evalSource === 'string'
+        ? boot.thread.evalSource
+        : undefined;
+    const isEvalEsm = (source: string): boolean => {
+      try {
+        const [imports, exports, , hasModuleSyntax] = parseEsm(source);
+        return Boolean(
+          hasModuleSyntax ||
+            exports.length > 0 ||
+            imports.some((item) => item.d === -1 || item.d === -2),
+        );
+      } catch {
+        return false;
+      }
+    };
+    const resolvedEntry =
+      evalSource !== undefined
+        ? path.resolve(cwd, isEvalEsm(evalSource) ? '[eval1].mjs' : '[worker eval]')
+        : path.resolve(cwd, entry);
+    const wasmEntry = evalSource === undefined && isWasmBinary(fs, resolvedEntry);
+    const syncHelperReady =
+      !wasmEntry && evalSource === undefined
+        ? prepareSyncChild?.(resolvedEntry, startup.preloads, cwd)
+        : undefined;
     await initializeCryptoComparison();
     if (!wasmEntry && boot.stdinPipe && !terminal && !fileStdio.includes(0) && !stdinEnded) {
       await new Promise<void>((resolve) => hostSetTimeout(resolve, 0));
@@ -1827,8 +1863,44 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         process,
       }),
     });
+    const loaderFs: typeof fs =
+      evalSource !== undefined
+        ? {
+            ...fs,
+            statSync: ((target: unknown, ...rest: unknown[]) =>
+              target === resolvedEntry
+                ? { isFile: () => true, isDirectory: () => false }
+                : Reflect.apply(fs.statSync, fs, [target, ...rest])) as typeof fs.statSync,
+            existsSync: ((target: unknown) =>
+              target === resolvedEntry
+                ? true
+                : fs.existsSync(
+                    target as Parameters<typeof fs.existsSync>[0],
+                  )) as typeof fs.existsSync,
+            realpathSync: ((target: unknown, ...rest: unknown[]) =>
+              target === resolvedEntry
+                ? resolvedEntry
+                : Reflect.apply(fs.realpathSync, fs, [target, ...rest])) as typeof fs.realpathSync,
+            readFileSync: ((target: unknown, opts?: unknown) => {
+              if (target === resolvedEntry) {
+                const enc =
+                  typeof opts === 'string'
+                    ? opts
+                    : record(opts) && typeof opts.encoding === 'string'
+                      ? opts.encoding
+                      : undefined;
+                return enc ? evalSource : Buffer.from(evalSource, 'utf8');
+              }
+              return Reflect.apply(
+                fs.readFileSync,
+                fs,
+                opts === undefined ? [target] : [target, opts],
+              );
+            }) as typeof fs.readFileSync,
+          }
+        : fs;
     const loader = createLoader(
-      fs,
+      loaderFs,
       loaderBuiltins,
       {
         // Node dependencies must not attach browser-worker message handlers to our transport.
@@ -1924,9 +1996,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     try {
       // A CommonJS entry's throw is raised in the turn it happens; returning
       // from `uncaught` means a listener took it and the process goes on.
-      await loader.run(path.resolve(cwd, entry), cwd, (error) =>
-        uncaught(error, 'uncaughtException'),
-      );
+      await loader.run(resolvedEntry, cwd, (error) => uncaught(error, 'uncaughtException'));
     } catch (error) {
       failure = { error };
     }

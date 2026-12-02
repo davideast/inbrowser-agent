@@ -1,6 +1,11 @@
 import { fault } from './protocol';
 import { resourceLimits } from './resource-policy';
-import { assertTransferableAllowed, isMarkedAsUncloneable } from './worker-threads-marks';
+import {
+  assertTransferableAllowed,
+  isMarkedAsUncloneable,
+  isNativeMessagePort,
+  isThreadPort,
+} from './worker-threads-marks';
 
 const views: Array<{
   new (buffer: ArrayBufferLike, offset: number, length: number): ArrayBufferView;
@@ -20,7 +25,7 @@ const views: Array<{
 ];
 
 /** Evaluate accessors once; retain transferable storage until native dispatch. */
-export function snapshotThreadValue(value: unknown, transfer: ArrayBuffer[] = []): unknown {
+export function snapshotThreadValue(value: unknown, transfer: readonly unknown[] = []): unknown {
   const {
     threadCollectionEntries: ENTRIES,
     threadGraphNodes: NODES,
@@ -39,6 +44,16 @@ export function snapshotThreadValue(value: unknown, transfer: ArrayBuffer[] = []
       throw new DOMException('Cannot clone object of unsupported type.', 'DataCloneError');
     if (value === null || typeof value !== 'object') return structuredClone(value);
     if (seen.has(value)) return seen.get(value);
+    if (isThreadPort(value) || isNativeMessagePort(value)) {
+      if (!transferred.has(value)) {
+        throw new DOMException(
+          'Object that needs transfer was found in message but not listed in transferList',
+          'DataCloneError',
+        );
+      }
+      seen.set(value, value);
+      return value;
+    }
     if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) {
       const result =
         value instanceof SharedArrayBuffer || transferred.has(value)

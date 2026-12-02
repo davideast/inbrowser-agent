@@ -5,6 +5,7 @@ export interface WorkerThreadsContext {
   port: MessagePort;
   data: unknown;
   id: number;
+  threadPorts?: MessagePort[];
 }
 
 export interface WorkerThreadsBuiltinDeps {
