@@ -240,7 +240,7 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
       };
     }
 
-    it('exposes SHARE_ENV, isInternalThread, resourceLimits, BroadcastChannel, MessagePort, and keeps MessageChannel ENOSYS', () => {
+    it('exposes SHARE_ENV, isInternalThread, resourceLimits, BroadcastChannel, MessagePort, and MessageChannel', () => {
       const main = makeThreads(false);
       const child = makeThreads(true);
       try {
@@ -276,8 +276,14 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
         expect(bc.ref()).toBe(bc);
         bc.close();
 
-        const ThreadMC = main.wt.MessageChannel as { new (): unknown };
-        expect(() => new ThreadMC()).toThrow(/ENOSYS|not implemented/);
+        const ThreadMC = main.wt.MessageChannel as {
+          new (): { port1: { close(): void }; port2: { close(): void } };
+        };
+        const threadCh = new ThreadMC();
+        expect(threadCh.port1).toBeInstanceOf(globalThis.MessagePort);
+        expect(threadCh.port2).toBeInstanceOf(globalThis.MessagePort);
+        threadCh.port1.close();
+        threadCh.port2.close();
       } finally {
         main.channel.port1.close();
         main.channel.port2.close();

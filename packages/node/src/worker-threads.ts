@@ -6,12 +6,17 @@ import { parseExecArgv } from './exec-argv';
 import { nodeError } from './node-errors';
 import { VERSION, fault, record } from './protocol';
 import { resourceLimits as runtimePolicyLimits } from './resource-policy';
-import { snapshotThreadValue } from './thread-clone';
-import { createThreadPort, threadValueSize } from './thread-port';
+import {
+  createThreadMessageChannel,
+  createThreadPort,
+  prepareThreadTransfer,
+  wrapReceivedThreadPorts,
+} from './thread-port';
 import {
   NativeMessageChannel,
   ensureChannelPrototypes,
   isMarkedAsUntransferable,
+  isNativeMessagePort,
   markAsUncloneable,
   markAsUntransferable,
   moveMessagePortToContext,
@@ -74,11 +79,14 @@ export function createWorkerThreads(
   retain: () => void,
   release: () => void,
   output: (stream: 'stdout' | 'stderr', bytes: Uint8Array) => void,
-  context?: { port: MessagePort; data: unknown; id: number },
+  context?: { port: MessagePort; data: unknown; id: number; threadPorts?: MessagePort[] },
 ) {
   ensureChannelPrototypes();
   const environmentData = new Map<unknown, unknown>();
   const parent = context ? createThreadPort(context.port, retain, release) : undefined;
+  const workerData = context
+    ? wrapReceivedThreadPorts(context.data, context.threadPorts, retain, release)
+    : null;
 
   function setEnvironmentData(key: unknown, value?: unknown): void {
     if (value === undefined) {
@@ -130,14 +138,24 @@ export function createWorkerThreads(
 
     constructor(filename: unknown, options: unknown = {}) {
       super();
-      if (typeof filename !== 'string' || !filename || !record(options))
-        throw fault('EINVAL', 'Invalid Worker arguments');
+      if (!record(options)) throw fault('EINVAL', 'Invalid Worker arguments');
       if (
         Object.keys(options).some(
-          (key) => !['workerData', 'stdout', 'stderr', 'env', 'execArgv'].includes(key),
+          (key) =>
+            !['workerData', 'stdout', 'stderr', 'env', 'execArgv', 'transferList', 'eval'].includes(
+              key,
+            ),
         )
       )
         throw fault('ENOSYS', 'Unsupported Worker option');
+      const isEval = Boolean(options.eval);
+      if (typeof filename !== 'string' || (!isEval && !filename))
+        throw fault('EINVAL', 'Invalid Worker arguments');
+      if (
+        isEval &&
+        new TextEncoder().encode(filename).byteLength > runtimePolicyLimits().modules.sourceBytes
+      )
+        throw fault('E2BIG', 'Worker eval source exceeds limit');
       if (
         (options.stdout !== undefined && typeof options.stdout !== 'boolean') ||
         (options.stderr !== undefined && typeof options.stderr !== 'boolean')
@@ -162,9 +180,11 @@ export function createWorkerThreads(
           .filter(([, value]) => value !== undefined)
           .map(([key, value]) => [key, String(value)]),
       );
-      // Snapshot and validate synchronously, before requesting any host resources.
-      const data = snapshotThreadValue(options.workerData);
-      threadValueSize(data);
+      // Snapshot and validate synchronously before detaching ports or requesting host resources.
+      const prepared = prepareThreadTransfer(options.workerData, options.transferList);
+      if (prepared.size > runtimePolicyLimits().child.threadMessageBytes)
+        throw fault('E2BIG', 'Thread message exceeds limit');
+      const { wireValue: data, nativeTransfer, threadPorts } = prepared.commit();
       const control = new NativeMessageChannel();
       const messages = new NativeMessageChannel();
       this.#messaging = createThreadPort(messages.port1, retain, release, true);
@@ -253,19 +273,29 @@ export function createWorkerThreads(
             type: 'spawn-child',
             version: VERSION,
             command: 'node',
-            args: [filename],
+            args: isEval ? ['[worker eval]'] : [filename],
             execArgv,
             options: { cwd: inherited.cwd, env },
             stdinPipe: false,
             stdinInherit: false,
             port: control.port2,
-            thread: { port: messages.port2, data, processId: inherited.pid },
+            thread: {
+              port: messages.port2,
+              data,
+              processId: inherited.pid,
+              ...(isEval ? { evalSource: filename } : {}),
+              ...(threadPorts.length ? { threadPorts } : {}),
+              ...(nativeTransfer.length ? { transfer: nativeTransfer } : {}),
+            },
           },
-          [control.port2, messages.port2],
+          [control.port2, messages.port2, ...nativeTransfer],
         );
       } catch (error) {
         messages.port2.close();
         control.port2.close();
+        for (const item of nativeTransfer) {
+          if (isNativeMessagePort(item)) item.close();
+        }
         finish(1, error instanceof Error ? error : fault('EIO', String(error)));
       }
     }
@@ -325,16 +355,26 @@ export function createWorkerThreads(
     }
   }
 
+  class GuestMessageChannel {
+    readonly port1: ReturnType<typeof createThreadMessageChannel>['port1'];
+    readonly port2: ReturnType<typeof createThreadMessageChannel>['port2'];
+    constructor() {
+      const pair = createThreadMessageChannel(retain, release);
+      this.port1 = pair.port1;
+      this.port2 = pair.port2;
+    }
+  }
+  Object.defineProperty(GuestMessageChannel, 'name', {
+    configurable: true,
+    value: 'MessageChannel',
+  });
+
   return {
     module: {
       isInternalThread: false,
       isMainThread: !context,
       MessagePort: globalThis.MessagePort,
-      MessageChannel: class {
-        constructor() {
-          throw fault('ENOSYS', 'Guest thread channels are not implemented');
-        }
-      },
+      MessageChannel: GuestMessageChannel,
       BroadcastChannel: globalThis.BroadcastChannel,
       markAsUncloneable,
       markAsUntransferable,
@@ -347,7 +387,7 @@ export function createWorkerThreads(
       SHARE_ENV,
       Worker: GuestWorker,
       parentPort: parent?.api ?? null,
-      workerData: context ? context.data : null,
+      workerData,
       setEnvironmentData,
       getEnvironmentData,
     },

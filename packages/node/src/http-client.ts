@@ -189,6 +189,11 @@ class SocketClientRequest extends BaseClientRequest {
     done();
   }
 
+  override write(...args: unknown[]): boolean {
+    if (!this.#ending) this.#chunkedWrite = true;
+    return Reflect.apply(super.write, this, args) as boolean;
+  }
+
   override end(...args: unknown[]): this {
     this.#ending = true;
     return Reflect.apply(super.end, this, args) as this;

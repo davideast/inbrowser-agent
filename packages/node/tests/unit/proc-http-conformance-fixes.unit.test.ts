@@ -19,11 +19,35 @@ describe('Node 24 child_process & http conformance fixes', () => {
     expect((roundTripped.cause as RangeError).message).toBe('inner');
     expect(roundTripped.extraDropped).toBeUndefined();
 
-    const customName = new Error('named');
+    const customName = new TypeError('named');
     customName.name = 'CustomName';
     const rtNamed = decodeAdvanced(encodeAdvanced(customName)) as Error;
-    expect(rtNamed).toBeInstanceOf(Error);
-    expect(rtNamed.name).toBe('CustomName');
+    expect(rtNamed.constructor).toBe(Error);
+    expect(rtNamed.name).toBe('Error');
+    expect(Object.hasOwn(rtNamed, 'name')).toBe(false);
+    expect(rtNamed.message).toBe('named');
+
+    const knownMutated = new TypeError('switched');
+    knownMutated.name = 'RangeError';
+    const rtKnown = decodeAdvanced(encodeAdvanced(knownMutated)) as RangeError;
+    expect(rtKnown).toBeInstanceOf(RangeError);
+    expect(Object.hasOwn(rtKnown, 'name')).toBe(false);
+
+    const noMsg = decodeAdvanced(encodeAdvanced(new Error())) as Error;
+    expect(Object.hasOwn(noMsg, 'message')).toBe(false);
+    expect(noMsg.message).toBe('');
+
+    const emptyMsg = decodeAdvanced(encodeAdvanced(new Error(''))) as Error;
+    expect(Object.hasOwn(emptyMsg, 'message')).toBe(true);
+    expect(emptyMsg.message).toBe('');
+
+    const agg = decodeAdvanced(
+      encodeAdvanced(new AggregateError([new Error('a')], 'agg-msg', { cause: 7 })),
+    ) as Error & { cause?: unknown; errors?: unknown };
+    expect(agg.constructor).toBe(Error);
+    expect(agg.message).toBe('agg-msg');
+    expect(agg.cause).toBe(7);
+    expect(agg.errors).toBeUndefined();
 
     const cyclic = new Error('self');
     Object.defineProperty(cyclic, 'cause', { value: cyclic, configurable: true });
@@ -51,7 +75,9 @@ describe('Node 24 child_process & http conformance fixes', () => {
       () => {},
       () => {},
     );
-    const run = (invoke: (req: { write(s: string): void; end(s?: string): void }) => void) =>
+    const run = (
+      invoke: (req: { cork(): void; write(s: string): void; end(s?: string): void }) => void,
+    ) =>
       new Promise<{ wire: string; rawTrailers: string[] }>((resolve, reject) => {
         const captured: Buffer[] = [];
         class MockAgent extends client.Agent {
@@ -92,7 +118,7 @@ describe('Node 24 child_process & http conformance fixes', () => {
           },
         );
         req.on('error', reject);
-        invoke(req as unknown as { write(s: string): void; end(s?: string): void });
+        invoke(req as unknown as { cork(): void; write(s: string): void; end(s?: string): void });
       });
 
     const chunked = await run((req) => {
@@ -109,5 +135,13 @@ describe('Node 24 child_process & http conformance fixes', () => {
     });
     expect(single.wire.toLowerCase()).toContain('content-length: 5\r\n');
     expect(single.wire.endsWith('\r\n\r\nhello')).toBe(true);
+
+    const corked = await run((req) => {
+      req.cork();
+      req.write('corked');
+      req.end();
+    });
+    expect(corked.wire.toLowerCase()).toContain('transfer-encoding: chunked\r\n');
+    expect(corked.wire).toContain('6\r\ncorked\r\n0\r\n\r\n');
   });
 });
