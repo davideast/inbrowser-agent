@@ -1,6 +1,8 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,15 +10,23 @@ import { promisify } from 'node:util';
 import { chromium } from '@playwright/test';
 
 const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const conformanceRoot = path.resolve(scriptDir, '..');
 const pkgRoot = path.resolve(conformanceRoot, '..');
 const rowsRoot = path.join(conformanceRoot, 'rows');
 const defaultOracleBin = path.join(os.homedir(), '.local/node-v24.23.0/bin/node');
+const distContextWasmPath = path.join(pkgRoot, 'dist/context-esbuild.wasm');
+const externalContextWasmPath = '/__conformance__/context-esbuild.wasm';
 
 const VALID_STATUSES = new Set(['conforms', 'diverged', 'enosys-intentional', 'unverified']);
 const VALID_LANES = new Set(['core-loader', 'fs-process-http', 'sqlite-crypto-zlib']);
+const VALID_HARNESSES = new Set(['guest', 'outbound-fetch-egress', 'http-preview']);
 const EXPECTED_ORACLE_VERSION = 'v24.23.0';
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function parseArgs(argv) {
   const opts = {
@@ -99,6 +109,15 @@ async function loadAndValidateRows() {
         `${rel}: oracleTarget "${data.oracleTarget}" must equal "${EXPECTED_ORACLE_VERSION}"`,
       );
     }
+    if (data.harness !== undefined && !VALID_HARNESSES.has(data.harness)) {
+      errors.push(`${rel}: invalid harness "${data.harness}"`);
+    }
+    if (data.bootOptions !== undefined && !isPlainObject(data.bootOptions)) {
+      errors.push(`${rel}: bootOptions must be an object`);
+    }
+    if (data.previewOptions !== undefined && !isPlainObject(data.previewOptions)) {
+      errors.push(`${rel}: previewOptions must be an object`);
+    }
     if (data.probe !== undefined && data.probe !== null) {
       const probePath = path.join(conformanceRoot, data.probe);
       if (typeof data.probe !== 'string' || !data.probe.startsWith('probes/')) {
@@ -113,7 +132,7 @@ async function loadAndValidateRows() {
     if (data.status === 'enosys-intentional' && (!data.notes || typeof data.notes !== 'string')) {
       errors.push(`${rel}: status "enosys-intentional" requires rationale in notes`);
     }
-    rows.push({ file: rel, ...data });
+    rows.push({ file: rel, slug, ...data });
   }
   return { rows, errors };
 }
@@ -132,7 +151,7 @@ async function waitForServer(url, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for E2E server at ${url}`);
 }
 
-async function runNativeProbe(oracleBin, probeEntry, probeFiles, cwdName) {
+async function runNativeProbe(oracleBin, probeEntry, probeFiles, cwdName, extraEnv = {}) {
   const tmpBase = await mkdtemp(path.join(os.tmpdir(), 'inbrowser-node-oracle-'));
   try {
     for (const [relPath, content] of Object.entries(probeFiles)) {
@@ -150,6 +169,7 @@ async function runNativeProbe(oracleBin, probeEntry, probeFiles, cwdName) {
           LC_ALL: 'C',
           CONFORMANCE_ROOT: tmpBase,
           CONFORMANCE_CWD: cwdName,
+          ...extraEnv,
         },
       });
       return { exitCode: 0, stdout: stdout.trim(), stderr: stderr.trim() };
@@ -188,7 +208,7 @@ function compareOutputs(nativeRes, browserRes, mode = 'stdout-json') {
   if (nativeRes.exitCode !== browserRes.exitCode) {
     return {
       match: false,
-      reason: `exitCode mismatch: oracle=${nativeRes.exitCode} browser=${browserRes.exitCode}`,
+      reason: `exitCode mismatch: oracle=${nativeRes.exitCode} browser=${browserRes.exitCode} (oracle stderr: ${nativeRes.stderr}, browser stderr: ${browserRes.stderr})`,
     };
   }
   if (mode === 'stdout-json') {
@@ -221,6 +241,600 @@ function compareOutputs(nativeRes, browserRes, mode = 'stdout-json') {
     };
   }
   return { match: true, reason: null };
+}
+
+function resolveBootOptions(rawBootOptions, { previewPort, contextCompilerWasmURL }) {
+  const boot = rawBootOptions ? structuredClone(rawBootOptions) : {};
+  if (boot.asyncContext === 'experimental' && contextCompilerWasmURL) {
+    boot.contextCompilerWasmURL = contextCompilerWasmURL;
+  }
+  if (isPlainObject(boot.preview) && typeof boot.preview.origin === 'string') {
+    boot.preview.origin = boot.preview.origin.replaceAll('{{PREVIEW_PORT}}', String(previewPort));
+  }
+  return boot;
+}
+
+async function ensureContextCompilerWasmRoute(context) {
+  if (existsSync(distContextWasmPath)) {
+    return undefined;
+  }
+  const wasmBytes = await readFile(require.resolve('esbuild-wasm/esbuild.wasm'));
+  await context.route(`**${externalContextWasmPath}`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/wasm',
+      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
+      body: wasmBytes,
+    });
+  });
+  return externalContextWasmPath;
+}
+
+async function runGuestBrowserProbe(
+  page,
+  { mountFiles, entryPath, bootOptions = {}, extraEnv = {} },
+) {
+  return page.evaluate(
+    async ({ mountFiles: files, entryPath: entry, bootOptions: boot, extraEnv: envExtra }) => {
+      const { BrowserContainer } = await import('/runtime.js');
+      const container = await BrowserContainer.boot(boot);
+      try {
+        await container.mount(files);
+        const proc = await container.spawn('node', [entry], {
+          cwd: '/work',
+          env: { CONFORMANCE_ROOT: '/work', HOME: '/work', LC_ALL: 'C', ...envExtra },
+        });
+        const exitCode = await proc.exit;
+        return {
+          exitCode,
+          stdout: proc.stdoutText.trim(),
+          stderr: proc.stderrText.trim(),
+        };
+      } catch (err) {
+        return {
+          exitCode: -1,
+          stdout: '',
+          stderr: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+        };
+      } finally {
+        await container.teardown().catch(() => {});
+      }
+    },
+    { mountFiles, entryPath, bootOptions, extraEnv },
+  );
+}
+
+function listenLocalServer(server) {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const addr = server.address();
+      resolve(typeof addr === 'object' && addr ? addr.port : 0);
+    });
+  });
+}
+
+function closeLocalServer(server) {
+  return new Promise((resolve) => {
+    server.close(() => resolve());
+  });
+}
+
+async function runOutboundFetchEgressRow({ row, oracleBin, page, entry, files }) {
+  const delayTimers = new Set();
+  const allowedServer = http.createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'content-type, x-probe, x-multi, authorization, x-optional',
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'x-echo-method, x-echo-probe, x-echo-multi, x-echo-auth, x-echo-url, x-custom-reply',
+    );
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+    if (req.method === 'OPTIONS' && req.headers['access-control-request-method']) {
+      res.writeHead(204).end();
+      return;
+    }
+
+    const reqUrl = req.url || '/';
+    if (reqUrl.startsWith('/delay')) {
+      const timer = setTimeout(() => {
+        delayTimers.delete(timer);
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('delayed');
+        }
+      }, 450);
+      delayTimers.add(timer);
+      req.on('close', () => {
+        clearTimeout(timer);
+        delayTimers.delete(timer);
+      });
+      return;
+    }
+
+    if (reqUrl.startsWith('/status/201')) {
+      res.writeHead(201, 'Created', {
+        'content-type': 'text/plain',
+        'x-custom-reply': 'created-ok',
+      });
+      res.end('created-body');
+      return;
+    }
+
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const bodyBuf = Buffer.concat(chunks);
+      res.setHeader('content-type', 'application/json');
+      res.setHeader('x-echo-method', req.method || '');
+      res.setHeader('x-echo-url', reqUrl);
+      res.setHeader('x-echo-probe', String(req.headers['x-probe'] ?? ''));
+      res.setHeader('x-echo-multi', String(req.headers['x-multi'] ?? ''));
+      res.setHeader('x-echo-auth', String(req.headers.authorization ?? ''));
+      if (req.method === 'HEAD') {
+        res.writeHead(200);
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          method: req.method,
+          url: reqUrl,
+          probe: req.headers['x-probe'] ?? null,
+          multi: req.headers['x-multi'] ?? null,
+          auth: req.headers.authorization ?? null,
+          contentType: req.headers['content-type'] ?? null,
+          bodyText: bodyBuf.toString('utf8'),
+          bodyHex: bodyBuf.toString('hex'),
+          bodyBytes: bodyBuf.length,
+        }),
+      );
+    });
+  });
+
+  let blockedHits = 0;
+  const blockedServer = http.createServer((_req, res) => {
+    blockedHits++;
+    res.writeHead(200, {
+      'content-type': 'text/plain',
+      'Access-Control-Allow-Origin': '*',
+      'Cross-Origin-Resource-Policy': 'cross-origin',
+    });
+    res.end('blocked-target-reached');
+  });
+
+  const allowedPort = await listenLocalServer(allowedServer);
+  const blockedPort = await listenLocalServer(blockedServer);
+  const allowedUrl = `http://127.0.0.1:${allowedPort}`;
+  const blockedUrl = `http://127.0.0.1:${blockedPort}`;
+
+  try {
+    const nativeRes = await runNativeProbe(oracleBin, entry, files, '/work', {
+      CONFORMANCE_HTTP_TARGET: allowedUrl,
+    });
+
+    const bootOptions = {
+      httpAgentMode: 'fetch',
+      httpEgress: {
+        allowedHosts: [`127.0.0.1:${allowedPort}`],
+        blockedHosts: [`127.0.0.1:${blockedPort}`],
+      },
+    };
+    const browserRes = await runGuestBrowserProbe(page, {
+      mountFiles: files,
+      entryPath: entry,
+      bootOptions,
+      extraEnv: { CONFORMANCE_HTTP_TARGET: allowedUrl },
+    });
+
+    const cmp = compareOutputs(nativeRes, browserRes, row.compare || 'stdout-json');
+    if (!cmp.match) {
+      return { nativeRes, browserRes, cmp };
+    }
+
+    // Verify container HTTP egress policy blocks blockedHosts, unlisted hosts, and
+    // enforces deny-overrides-allow with EACCES before touching the network.
+    const egressScript = [
+      "import http from 'node:http';",
+      'function expectBlocked(makeReq) {',
+      '  return new Promise((resolve) => {',
+      '    let settled = false;',
+      '    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };',
+      '    try {',
+      '      const req = makeReq((res) => {',
+      '        res.resume();',
+      '        finish({ ok: false, status: res.statusCode });',
+      '      });',
+      "      req.on('error', (err) => finish({ ok: true, code: err && err.code ? err.code : String(err) }));",
+      '      if (!req.writableEnded) req.end();',
+      '    } catch (err) {',
+      '      finish({ ok: true, code: err && err.code ? err.code : String(err) });',
+      '    }',
+      '  });',
+      '}',
+      'const blockedUrl = process.env.CONFORMANCE_HTTP_BLOCKED;',
+      'const blockedPort = Number(process.env.CONFORMANCE_HTTP_BLOCKED_PORT);',
+      'const blockedGet = await expectBlocked((cb) => http.get(blockedUrl + "/blocked", cb));',
+      'const blockedPost = await expectBlocked((cb) => {',
+      '  const req = http.request({ hostname: "127.0.0.1", port: blockedPort, method: "POST", path: "/blocked" }, cb);',
+      '  req.end("nope");',
+      '  return req;',
+      '});',
+      'const unlistedGet = await expectBlocked((cb) => http.get("http://disallowed.invalid/test", cb));',
+      'console.log(JSON.stringify({ blockedGet, blockedPost, unlistedGet }));',
+    ].join('\n');
+
+    const egressRes1 = await runGuestBrowserProbe(page, {
+      mountFiles: { '/work/egress.mjs': egressScript },
+      entryPath: '/work/egress.mjs',
+      bootOptions,
+      extraEnv: {
+        CONFORMANCE_HTTP_BLOCKED: blockedUrl,
+        CONFORMANCE_HTTP_BLOCKED_PORT: String(blockedPort),
+      },
+    });
+    const egressRes2 = await runGuestBrowserProbe(page, {
+      mountFiles: { '/work/egress.mjs': egressScript },
+      entryPath: '/work/egress.mjs',
+      bootOptions: {
+        httpAgentMode: 'fetch',
+        httpEgress: {
+          allowedHosts: ['127.0.0.1'],
+          blockedHosts: [`127.0.0.1:${blockedPort}`],
+        },
+      },
+      extraEnv: {
+        CONFORMANCE_HTTP_BLOCKED: blockedUrl,
+        CONFORMANCE_HTTP_BLOCKED_PORT: String(blockedPort),
+      },
+    });
+
+    const egressErrors = [];
+    for (const [label, res] of [
+      ['allowlist+blocklist', egressRes1],
+      ['deny-overrides-allow', egressRes2],
+    ]) {
+      if (res.exitCode !== 0) {
+        egressErrors.push(`${label} exited ${res.exitCode}: ${res.stderr}`);
+        continue;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(res.stdout);
+      } catch {
+        egressErrors.push(`${label} non-JSON stdout: ${res.stdout}`);
+        continue;
+      }
+      for (const checkName of ['blockedGet', 'blockedPost', 'unlistedGet']) {
+        const item = parsed[checkName];
+        if (!item || item.ok !== true || item.code !== 'EACCES') {
+          egressErrors.push(`${label}.${checkName} expected EACCES, got ${JSON.stringify(item)}`);
+        }
+      }
+    }
+    if (blockedHits !== 0) {
+      egressErrors.push(`blockedServer received ${blockedHits} network hit(s); expected 0`);
+    }
+
+    if (egressErrors.length > 0) {
+      return {
+        nativeRes,
+        browserRes,
+        cmp: { match: false, reason: `egress check failed: ${egressErrors.join('; ')}` },
+      };
+    }
+
+    return { nativeRes, browserRes, cmp };
+  } finally {
+    for (const timer of delayTimers) clearTimeout(timer);
+    delayTimers.clear();
+    await Promise.all([closeLocalServer(allowedServer), closeLocalServer(blockedServer)]);
+  }
+}
+
+async function runNativeHttpPreviewProbe({ oracleBin, browser, slug, entry, files }) {
+  const tmpBase = await mkdtemp(path.join(os.tmpdir(), 'inbrowser-node-http-oracle-'));
+  let child;
+  let oracleContext;
+  try {
+    for (const [relPath, content] of Object.entries(files)) {
+      const full = path.join(tmpBase, relPath.replace(/^\/work\//, ''));
+      await writeFile(full, content, 'utf8');
+    }
+    const entryFull = path.join(tmpBase, entry.replace(/^\/work\//, ''));
+    child = spawn(oracleBin, [entryFull], {
+      cwd: tmpBase,
+      env: {
+        PATH: process.env.PATH || '/usr/bin:/bin',
+        HOME: tmpBase,
+        LC_ALL: 'C',
+        CONFORMANCE_ROOT: tmpBase,
+        CONFORMANCE_CWD: '/work',
+        CONFORMANCE_PORT: '0',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    const oraclePort = await new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`Oracle HTTP server timed out before READY (stderr: ${stderrBuf})`)),
+        10000,
+      );
+      child.stdout.on('data', (chunk) => {
+        stdoutBuf += chunk.toString('utf8');
+        const match = /^READY (\d+)$/m.exec(stdoutBuf);
+        if (match) {
+          clearTimeout(timer);
+          resolve(Number(match[1]));
+        }
+      });
+      child.stderr.on('data', (chunk) => {
+        stderrBuf += chunk.toString('utf8');
+      });
+      child.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Oracle HTTP server exited early (${code}): ${stderrBuf}`));
+      });
+    });
+
+    oracleContext = await browser.newContext();
+    const oraclePage = await oracleContext.newPage();
+    const pageErrors = [];
+    oraclePage.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const oracleUrl = `http://oracle-${slug}.localhost:${oraclePort}/`;
+    await oraclePage.goto(oracleUrl, { waitUntil: 'domcontentloaded' });
+    await oraclePage.waitForFunction(
+      () => '__conformanceResult' in window || '__conformanceError' in window,
+      null,
+      { timeout: 20000 },
+    );
+    const outcome = await oraclePage.evaluate(() => ({
+      result: window.__conformanceResult,
+      error: window.__conformanceError,
+    }));
+
+    if (outcome.error || pageErrors.length > 0) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: [outcome.error, ...pageErrors, stderrBuf.trim()].filter(Boolean).join('\n'),
+      };
+    }
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify(outcome.result),
+      stderr: stderrBuf.trim(),
+    };
+  } catch (err) {
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (oracleContext) await oracleContext.close().catch(() => {});
+    if (child && !child.killed) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 2000);
+        child.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    await rm(tmpBase, { recursive: true, force: true });
+  }
+}
+
+async function runHttpPreviewRow({
+  row,
+  oracleBin,
+  browser,
+  context,
+  page,
+  baseUrl,
+  port,
+  previewPort,
+  contextCompilerWasmURL,
+  entry,
+  files,
+}) {
+  const nativeRes = await runNativeHttpPreviewProbe({
+    oracleBin,
+    browser,
+    slug: row.slug,
+    entry,
+    files,
+  });
+
+  const bootOptions = resolveBootOptions(row.bootOptions, {
+    previewPort,
+    contextCompilerWasmURL,
+  });
+  const previewCallOptions = isPlainObject(row.previewOptions?.preview)
+    ? row.previewOptions.preview
+    : {};
+
+  let ownContext;
+  let activeContext = context;
+  let activePage = page;
+  let effectiveBaseUrl = baseUrl;
+  let previewPage;
+  let browserRes;
+  const transportIssues = [];
+
+  try {
+    if (row.previewOptions?.sameSiteHost) {
+      effectiveBaseUrl = `http://host.localhost:${port}`;
+      ownContext = await browser.newContext({ baseURL: effectiveBaseUrl });
+      activeContext = ownContext;
+      activePage = await ownContext.newPage();
+      await activePage.goto('/');
+    }
+
+    const started = await activePage.evaluate(
+      async ({ mountFiles, entryPath, boot, previewOpts }) => {
+        const { BrowserContainer } = await import('/runtime.js');
+        const container = await BrowserContainer.boot(boot);
+        try {
+          await container.mount(mountFiles);
+          const proc = await container.spawn('node', [entryPath], {
+            cwd: '/work',
+            env: {
+              CONFORMANCE_ROOT: '/work',
+              HOME: '/work',
+              LC_ALL: 'C',
+              CONFORMANCE_PORT: '3000',
+            },
+          });
+          const previewUrl = await container.preview(3000, previewOpts);
+          window.__conformancePreviewState = { container, proc };
+          return { ok: true, previewUrl };
+        } catch (err) {
+          await container.teardown().catch(() => {});
+          return {
+            ok: false,
+            error: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+          };
+        }
+      },
+      { mountFiles: files, entryPath: entry, boot: bootOptions, previewOpts: previewCallOptions },
+    );
+
+    if (!started.ok) {
+      browserRes = { exitCode: -1, stdout: '', stderr: started.error };
+      const cmp = compareOutputs(nativeRes, browserRes, row.compare || 'stdout-json');
+      return { nativeRes, browserRes, cmp };
+    }
+
+    if (
+      row.previewOptions?.expectDistinctOrigin &&
+      new URL(started.previewUrl).origin === new URL(effectiveBaseUrl).origin
+    ) {
+      transportIssues.push(
+        `expected distinct preview origin, got same origin ${new URL(started.previewUrl).origin}`,
+      );
+    }
+
+    previewPage = await activeContext.newPage();
+    const pageErrors = [];
+    previewPage.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await previewPage.goto(started.previewUrl, { waitUntil: 'domcontentloaded' });
+    await previewPage.waitForFunction(
+      () => '__conformanceResult' in window || '__conformanceError' in window,
+      null,
+      { timeout: 20000 },
+    );
+    const outcome = await previewPage.evaluate(() => ({
+      result: window.__conformanceResult,
+      error: window.__conformanceError,
+    }));
+    await previewPage.close();
+    previewPage = undefined;
+
+    const cleanup = await activePage.evaluate(async () => {
+      const state = window.__conformancePreviewState;
+      delete window.__conformancePreviewState;
+      if (!state) return null;
+      const { container, proc } = state;
+      try {
+        const rawStreams = container.previewStreams();
+        const streams = {
+          open: rawStreams.open,
+          peakResponseInFlightBytes: rawStreams.peakResponseInFlightBytes,
+          peakRequestInFlightBytes: rawStreams.peakRequestInFlightBytes,
+          lastFailure: rawStreams.lastFailure ? String(rawStreams.lastFailure) : null,
+        };
+        await proc.kill();
+        await proc.exit;
+        const resourcesAfterKill = await container.resources();
+        return {
+          streams,
+          resourcesAfterKill,
+          stderr: proc.stderrText.trim(),
+        };
+      } finally {
+        await container.teardown().catch(() => {});
+      }
+    });
+
+    if (cleanup) {
+      const res = cleanup.resourcesAfterKill;
+      if (res.processes !== 0 || res.descriptors !== 0 || res.listeners !== 0) {
+        transportIssues.push(`leaked resources after kill: ${JSON.stringify(res)}`);
+      }
+      if (typeof row.previewOptions?.maxPeakResponseInFlightBytes === 'number') {
+        const cap = row.previewOptions.maxPeakResponseInFlightBytes;
+        const { streams } = cleanup;
+        if (streams.peakResponseInFlightBytes <= 0 || streams.peakResponseInFlightBytes > cap) {
+          transportIssues.push(
+            `peakResponseInFlightBytes=${streams.peakResponseInFlightBytes} outside (0, ${cap}]`,
+          );
+        }
+        if (streams.open !== 0) {
+          transportIssues.push(`expected 0 open preview streams, got ${streams.open}`);
+        }
+        if (streams.lastFailure) {
+          transportIssues.push(`preview stream failure: ${streams.lastFailure}`);
+        }
+      }
+    }
+
+    if (outcome.error || pageErrors.length > 0) {
+      browserRes = {
+        exitCode: 1,
+        stdout: '',
+        stderr: [outcome.error, ...pageErrors, cleanup?.stderr].filter(Boolean).join('\n'),
+      };
+    } else {
+      browserRes = {
+        exitCode: 0,
+        stdout: JSON.stringify(outcome.result),
+        stderr: cleanup?.stderr || '',
+      };
+    }
+  } catch (err) {
+    browserRes = {
+      exitCode: -1,
+      stdout: '',
+      stderr: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (previewPage) await previewPage.close().catch(() => {});
+    await activePage
+      .evaluate(async () => {
+        const state = window.__conformancePreviewState;
+        delete window.__conformancePreviewState;
+        if (state) {
+          await state.proc.kill().catch(() => {});
+          await state.container.teardown().catch(() => {});
+        }
+      })
+      .catch(() => {});
+    if (ownContext) await ownContext.close().catch(() => {});
+  }
+
+  let cmp = compareOutputs(nativeRes, browserRes, row.compare || 'stdout-json');
+  if (cmp.match && transportIssues.length > 0) {
+    cmp = { match: false, reason: `transport invariant failed: ${transportIssues.join('; ')}` };
+  }
+  return { nativeRes, browserRes, cmp };
 }
 
 async function main() {
@@ -276,42 +890,58 @@ async function main() {
       await waitForServer(baseUrl);
       browser = await chromium.launch({ headless: true });
       const context = await browser.newContext({ baseURL: baseUrl });
+      const needsContextWasm = probeRows.some(
+        (r) => r.bootOptions && r.bootOptions.asyncContext === 'experimental',
+      );
+      const contextCompilerWasmURL = needsContextWasm
+        ? await ensureContextCompilerWasmRoute(context)
+        : undefined;
       const page = await context.newPage();
       await page.goto('/');
 
       for (const row of probeRows) {
         const { entry, files } = await loadProbeSpec(row.probe);
-        const nativeRes = await runNativeProbe(opts.oracleBin, entry, files, '/work');
-        const browserRes = await page.evaluate(
-          async ({ mountFiles, entryPath }) => {
-            const { BrowserContainer } = await import('/runtime.js');
-            const container = await BrowserContainer.boot();
-            try {
-              await container.mount(mountFiles);
-              const proc = await container.spawn('node', [entryPath], {
-                cwd: '/work',
-                env: { CONFORMANCE_ROOT: '/work', HOME: '/work', LC_ALL: 'C' },
-              });
-              const exitCode = await proc.exit;
-              return {
-                exitCode,
-                stdout: proc.stdoutText.trim(),
-                stderr: proc.stderrText.trim(),
-              };
-            } catch (err) {
-              return {
-                exitCode: -1,
-                stdout: '',
-                stderr: err instanceof Error ? `${err.name}: ${err.message}` : String(err),
-              };
-            } finally {
-              await container.teardown().catch(() => {});
-            }
-          },
-          { mountFiles: files, entryPath: entry },
-        );
+        const harness = row.harness || 'guest';
+        let nativeRes;
+        let browserRes;
+        let cmp;
 
-        const cmp = compareOutputs(nativeRes, browserRes, row.compare || 'stdout-json');
+        if (harness === 'outbound-fetch-egress') {
+          ({ nativeRes, browserRes, cmp } = await runOutboundFetchEgressRow({
+            row,
+            oracleBin: opts.oracleBin,
+            page,
+            entry,
+            files,
+          }));
+        } else if (harness === 'http-preview') {
+          ({ nativeRes, browserRes, cmp } = await runHttpPreviewRow({
+            row,
+            oracleBin: opts.oracleBin,
+            browser,
+            context,
+            page,
+            baseUrl,
+            port: opts.port,
+            previewPort,
+            contextCompilerWasmURL,
+            entry,
+            files,
+          }));
+        } else {
+          const bootOptions = resolveBootOptions(row.bootOptions, {
+            previewPort,
+            contextCompilerWasmURL,
+          });
+          nativeRes = await runNativeProbe(opts.oracleBin, entry, files, '/work');
+          browserRes = await runGuestBrowserProbe(page, {
+            mountFiles: files,
+            entryPath: entry,
+            bootOptions,
+          });
+          cmp = compareOutputs(nativeRes, browserRes, row.compare || 'stdout-json');
+        }
+
         probeResults[row.id] = {
           declaredStatus: row.status,
           match: cmp.match,

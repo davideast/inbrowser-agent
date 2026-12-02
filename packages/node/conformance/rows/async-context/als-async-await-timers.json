@@ -3,8 +3,11 @@
   "surface": "async-context",
   "title": "Experimental AsyncLocalStorage across async/await and timers",
   "lane": "core-loader",
-  "status": "unverified",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Needs differential probe with asyncContext: experimental."
+  "probe": "probes/async-context-als-async-await-timers.mjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Verified differentially against Node v24.23.0 with asyncContext: experimental (serving esbuild.wasm via contextCompilerWasmURL against default dist/): concurrent interleaved async/await + timers + microtasks + nextTick, nested run/throw restoration, exit, scoped enterWith, AsyncResource/AsyncLocalStorage.bind/snapshot, disable/re-enable, executionAsyncId/triggerAsyncId, and dynamic Function/AsyncFunction constructors."
 }
