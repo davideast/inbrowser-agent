@@ -54,7 +54,7 @@ import { initializeCryptoComparison } from './crypto-compare';
 import { installSubtleCryptoKeyCapture } from './crypto-keys';
 import { parseEnv } from './env-file';
 import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from './exec-argv';
-import { fileURLToPath, pathToFileURL } from './file-url';
+import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from './file-url';
 import { createFs } from './fs';
 import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
@@ -1561,6 +1561,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       URLPattern: Reflect.get(globalThis, 'URLPattern'),
       URLSearchParams,
       fileURLToPath,
+      fileURLToPathBuffer,
       pathToFileURL: (value: string) => pathToFileURL(value, cwd),
       urlToHttpOptions,
       domainToASCII,

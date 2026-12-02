@@ -105,7 +105,7 @@ const ERRNO_CONSTANTS = {
   EXDEV: 18,
 } as const;
 
-const SIGNALS_CONSTANTS = {
+export const SIGNALS_CONSTANTS = {
   SIGHUP: 1,
   SIGINT: 2,
   SIGQUIT: 3,
