@@ -18,6 +18,7 @@ import { utilTypes } from '../node-internal/util/types';
 import { parseEnv as parseUtilEnv } from '../util-inspect';
 import { createDeprecate, createPromisify } from '../util-promisify';
 import { createStyleText } from '../util-style-text';
+import { convertProcessSignalToExitCode, getCallSites } from '../util-v24';
 
 export interface UtilBuiltinDeps {
   process: UtilHelperProcess & {
@@ -76,10 +77,12 @@ export function createUtilBuiltins(process: UtilBuiltinDeps['process']) {
       MIMEType,
       TextDecoder,
       TextEncoder,
+      convertProcessSignalToExitCode,
       deprecate: createDeprecate(() => process),
       diff,
       format,
       formatWithOptions,
+      getCallSites,
       inspect,
       isDeepStrictEqual(a: unknown, b: unknown, skipPrototype?: boolean): boolean {
         return internalDeepEqual(a, b, skipPrototype);
