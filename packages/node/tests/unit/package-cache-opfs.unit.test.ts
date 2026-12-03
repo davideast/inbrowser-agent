@@ -1530,9 +1530,18 @@ describe('backend resolution and option allowlists', () => {
 
     // Separate provider wrappers simulating two tabs racing the same key:
     // the loser hitting NoModificationAllowedError must not attempt removeEntry on the winner.
+    let tab1WriteStarted!: () => void;
+    const waitTab1Write = new Promise<void>((resolve) => {
+      tab1WriteStarted = resolve;
+    });
+    let releaseTab1Write!: () => void;
+    const tab1WriteGate = new Promise<void>((resolve) => {
+      releaseTab1Write = resolve;
+    });
     const tabMock = createMockOpfs({
       async onWrite() {
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        tab1WriteStarted();
+        await tab1WriteGate;
       },
     });
     const tab1 = createOpfsPackageCacheStore({
@@ -1541,11 +1550,15 @@ describe('backend resolution and option allowlists', () => {
     const tab2 = createOpfsPackageCacheStore({
       provider: { getDirectory: () => tabMock.provider.getDirectory() },
     });
-    const settled = await Promise.allSettled([
-      tab1.put('sha512-tabs==', enc.encode('from-tab-1'), fresh),
-      tab2.put('sha512-tabs==', enc.encode('from-tab-2'), fresh),
-    ]);
-    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const tab1Put = tab1.put('sha512-tabs==', enc.encode('from-tab-1'), fresh);
+    await waitTab1Write;
+    await expect(tab2.put('sha512-tabs==', enc.encode('from-tab-2'), fresh)).rejects.toMatchObject({
+      code: 'EIO',
+      cause: { name: 'NoModificationAllowedError' },
+    });
+    expect(tabMock.stats.removes).toBe(0);
+    releaseTab1Write();
+    await tab1Put;
     expect(tabMock.stats.removes).toBe(0);
     expect(await tab1.get('sha512-tabs==', fresh)).toEqual(enc.encode('from-tab-1'));
   });

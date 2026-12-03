@@ -436,7 +436,7 @@ Pre-1.0. Versions are coordinated manually:
 | `@inbrowser/relay` | 0.5.0 |
 | `@inbrowser/workspace` | 0.5.0 |
 | `@inbrowser/sandbox` | 0.5.0 |
-| `@inbrowser/node` | 0.5.0 |
+| `@inbrowser/node` | 0.6.0 |
 | `@inbrowser/driver` | 0.5.0 |
 | `@inbrowser/agent` | 0.5.0 |
 
