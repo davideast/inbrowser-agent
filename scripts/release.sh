@@ -8,19 +8,23 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-0.5.0}"
+VERSION="${1:-0.6.0}"
 OUT_DIR=".release/v${VERSION}"
 
-PACKAGES=(
-  packages/model
-  packages/resumable
-  packages/workspace
-  packages/node
-  packages/relay
-  packages/sandbox
-  packages/agent
-  packages/driver
-)
+if [[ "$#" -gt 1 ]]; then
+  PACKAGES=("${@:2}")
+else
+  PACKAGES=(
+    packages/model
+    packages/resumable
+    packages/workspace
+    packages/node
+    packages/relay
+    packages/sandbox
+    packages/agent
+    packages/driver
+  )
+fi
 
 echo "Preparing @inbrowser v${VERSION} tarballs"
 echo
@@ -81,8 +85,14 @@ else
   done
 fi
 
+if [[ "${#PACKAGES[@]}" -eq 1 ]]; then
+  tag_name="$(basename "${PACKAGES[0]}")-v${VERSION}"
+else
+  tag_name="v${VERSION}"
+fi
+
 echo
 echo "After npm publish succeeds:"
-echo "git tag v${VERSION}"
-echo "git push origin v${VERSION}"
+echo "git tag ${tag_name}"
+echo "git push origin ${tag_name}"
 echo "Create the GitHub release from releases/v${VERSION}.md"
