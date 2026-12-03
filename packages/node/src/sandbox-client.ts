@@ -12,6 +12,7 @@ import {
   type TerminalDimensions,
 } from './index';
 import { parseMountEntries } from './mount-entries';
+import { type PackageCacheBackend, isPackageCacheBackend } from './package-cache-store';
 import { validatePreviewClientScript } from './preview-client';
 import { VERSION, fault, record, unwrap } from './protocol';
 import { SANDBOX_PROTOCOL_VERSION } from './sandbox-host';
@@ -276,6 +277,7 @@ export class SandboxContainer {
   ): Promise<SandboxContainer> {
     if (
       !record(options) ||
+      Array.isArray(options) ||
       Object.keys(options).some(
         (key) =>
           !['bootOptions', 'connectTimeoutMs', 'rpcTimeoutMs', 'allowSameOrigin'].includes(key),
@@ -288,7 +290,12 @@ export class SandboxContainer {
         (typeof options.rpcTimeoutMs !== 'number' ||
           !Number.isFinite(options.rpcTimeoutMs) ||
           options.rpcTimeoutMs <= 0)) ||
-      (options.allowSameOrigin !== undefined && typeof options.allowSameOrigin !== 'boolean')
+      (options.allowSameOrigin !== undefined && typeof options.allowSameOrigin !== 'boolean') ||
+      (options.bootOptions !== undefined &&
+        (!record(options.bootOptions) ||
+          Array.isArray(options.bootOptions) ||
+          (options.bootOptions.packageCacheBackend !== undefined &&
+            !isPackageCacheBackend(options.bootOptions.packageCacheBackend))))
     )
       throw fault('EINVAL', 'Invalid SandboxContainer connect options');
 
@@ -704,7 +711,22 @@ export class SandboxContainer {
     };
   }
 
-  async install(options: { cwd: string; omitOptional?: boolean }): Promise<void> {
+  async install(options: {
+    cwd: string;
+    omitOptional?: boolean;
+    cacheBackend?: PackageCacheBackend;
+  }): Promise<void> {
+    if (
+      !record(options) ||
+      Array.isArray(options) ||
+      typeof options.cwd !== 'string' ||
+      Object.keys(options).some(
+        (key) => key !== 'cwd' && key !== 'omitOptional' && key !== 'cacheBackend',
+      ) ||
+      (options.omitOptional !== undefined && typeof options.omitOptional !== 'boolean') ||
+      (options.cacheBackend !== undefined && !isPackageCacheBackend(options.cacheBackend))
+    )
+      throw fault('EINVAL', 'Invalid install options');
     await this.rpc({ op: 'install', options });
   }
 

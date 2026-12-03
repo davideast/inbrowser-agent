@@ -11,6 +11,7 @@ import {
   type ResourcePolicyOverrides,
   type SpawnOptions,
 } from './index';
+import { isPackageCacheBackend } from './package-cache-store';
 import { VERSION, errorRecord, fault, record } from './protocol';
 import {
   DEFAULT_RESOURCE_POLICY,
@@ -56,6 +57,7 @@ const BOOT_OPTION_KEYS = new Set([
   'httpAllowedHosts',
   'httpBlockedHosts',
   'httpEgress',
+  'packageCacheBackend',
   'resources',
   'httpResponseLimit',
   'unzipLimit',
@@ -169,10 +171,19 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
   if (clientRaw !== undefined) {
     if (
       !record(clientRaw) ||
+      Array.isArray(clientRaw) ||
       Object.keys(clientRaw).some((key) => !BOOT_OPTION_KEYS.has(key)) ||
-      (clientRaw.asyncContext !== undefined && clientRaw.asyncContext !== 'experimental')
+      (clientRaw.asyncContext !== undefined && clientRaw.asyncContext !== 'experimental') ||
+      (clientRaw.packageCacheBackend !== undefined &&
+        !isPackageCacheBackend(clientRaw.packageCacheBackend))
     )
       throw fault('EINVAL', 'Invalid client bootOptions');
+  }
+  if (
+    hostBoot?.packageCacheBackend !== undefined &&
+    !isPackageCacheBackend(hostBoot.packageCacheBackend)
+  ) {
+    throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
   }
 
   const hostCeilings = resolveResourcePolicy(foldAliases(hostBoot ?? {}));
@@ -208,9 +219,15 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
   const clientAsyncContext =
     record(clientRaw) && clientRaw.asyncContext === 'experimental' ? 'experimental' : undefined;
   const asyncContext = hostBoot?.asyncContext ?? clientAsyncContext;
+  const clientPackageCacheBackend =
+    record(clientRaw) && isPackageCacheBackend(clientRaw.packageCacheBackend)
+      ? clientRaw.packageCacheBackend
+      : undefined;
+  const packageCacheBackend = hostBoot?.packageCacheBackend ?? clientPackageCacheBackend;
 
   return {
     ...(asyncContext !== undefined ? { asyncContext } : {}),
+    ...(packageCacheBackend !== undefined ? { packageCacheBackend } : {}),
     ...(hostBoot?.assetBaseURL !== undefined ? { assetBaseURL: hostBoot.assetBaseURL } : {}),
     ...(hostBoot?.contextCompilerWasmURL !== undefined
       ? { contextCompilerWasmURL: hostBoot.contextCompilerWasmURL }
@@ -712,12 +729,28 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               }
             }
           } else if (op === 'install') {
-            if (!record(request.options) || typeof request.options.cwd !== 'string')
-              throw fault('EINVAL', 'Install options require cwd');
+            if (
+              !record(request.options) ||
+              Array.isArray(request.options) ||
+              typeof request.options.cwd !== 'string' ||
+              Object.keys(request.options).some(
+                (key) => key !== 'cwd' && key !== 'omitOptional' && key !== 'cacheBackend',
+              ) ||
+              (request.options.omitOptional !== undefined &&
+                typeof request.options.omitOptional !== 'boolean') ||
+              (request.options.cacheBackend !== undefined &&
+                !isPackageCacheBackend(request.options.cacheBackend))
+            )
+              throw fault('EINVAL', 'Invalid install options');
+            const effectiveCacheBackend =
+              options.bootOptions?.packageCacheBackend ?? request.options.cacheBackend;
             await container.install({
               cwd: request.options.cwd,
-              ...(typeof request.options.omitOptional === 'boolean'
+              ...(request.options.omitOptional !== undefined
                 ? { omitOptional: request.options.omitOptional }
+                : {}),
+              ...(effectiveCacheBackend !== undefined
+                ? { cacheBackend: effectiveCacheBackend }
                 : {}),
             });
           } else if (op === 'fs.readFile') {

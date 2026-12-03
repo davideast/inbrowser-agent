@@ -39,7 +39,7 @@ await container.teardown();
 | `fs.readFile` / `fs.writeFile` | Host-side asynchronous reads and writes against the canonical VFS. |
 | `fs.readdir`, `fs.stat`, `fs.lstat`, `fs.mkdir`, `fs.rename`, `fs.rm` | Host-side directory and metadata operations (`{ type, mode, size }`). |
 | `fs.watch(path, { recursive? })` | Returns a `ReadableStream` of VFS change events. |
-| `install({ cwd })` | Experimental. Installs registry packages from a mounted v3 lockfile with SHA-512 verification and creates bin symlinks. |
+| `install({ cwd, omitOptional?, cacheBackend?, cacheStore? })` | Experimental. Installs registry packages from a mounted v3 lockfile with SHA-512 verification and creates bin symlinks. `cacheBackend` selects `'indexeddb'` (default), `'opfs'`, or `'auto'`; `cacheStore` overrides with a custom `PackageCacheStore` or `null` to disable caching (`BrowserContainer` only). |
 | `snapshot()`, `restore(snapshot)` | Export and replace the VFS of a stopped container. |
 | `saveSnapshot(name)`, `restoreSnapshot(name)` | Persist and restore a snapshot through IndexedDB on the container host origin. |
 | `checkpoint(name, { startup })`, `recover(name)` | Experimental. Persist VFS contents and startup configuration; `recover` restores files and returns the configuration. |
@@ -57,6 +57,7 @@ await container.teardown();
 | `httpAgentMode` | `'socket'` (default) or `'fetch'` (enables full HTTP methods, outbound request bodies, `AbortSignal`, and `Agent` scheduling). |
 | `httpAllowedHosts`, `httpBlockedHosts`, `httpEgress` | Outbound guest HTTP/HTTPS host and port allowlist/denylist rules (`EACCES` on disallowed targets). |
 | `httpOmitHeaders` | Maps exact HTTP(S) origins to header names omitted from outbound Fetch requests. |
+| `packageCacheBackend` | Default persistent tarball cache backend for `install()`: `'indexeddb'` (default), `'opfs'` (host-thread async Origin Private File System under `inbrowser-node/package-cache/v1/tarballs/`), or `'auto'` (OPFS-first with automatic session fallback to IndexedDB v2 on Safari, where host-thread `createWritable()` is absent, or when OPFS raises `SecurityError`, `NotAllowedError`, `NotSupportedError`, or `TypeError`). |
 | `resources` | Deep-partial override of `DEFAULT_RESOURCE_POLICY` byte caps, counts, and deadlines. See [resource-policy.md](../reference/resource-policy.md). |
 | `preview` | Opt-in per-origin preview `{ origin: 'https://{container}-{port}.preview.example.com', embedderPolicy?: 'require-corp' }`. |
 
@@ -87,7 +88,11 @@ When `clientScript` is provided to `preview(port, { clientScript })`, the Servic
 
 ## 3-origin isolation (`SandboxContainer` + `installSandboxHost`)
 
-`SandboxContainer.boot(sandboxUrl, options)` runs `BrowserContainer`, its Kernel and Process Workers, Service Worker, and IndexedDB inside a dedicated cross-origin host frame (`installSandboxHost` from `@inbrowser/node/sandbox-host`). Combined with per-origin previews, the parent embedder origin, the sandbox runtime origin, and each preview origin are mutually isolated across three origins; see [threat-model.md §7](../reference/threat-model.md#7-cross-origin-sandbox-host).
+`SandboxContainer.boot(sandboxUrl, options)` runs `BrowserContainer`, its Kernel and Process Workers, Service Worker, IndexedDB, and OPFS package cache inside a dedicated cross-origin host frame (`installSandboxHost` from `@inbrowser/node/sandbox-host`). Combined with per-origin previews, the parent embedder origin, the sandbox runtime origin, and each preview origin are mutually isolated across three origins; see [threat-model.md section 7](../reference/threat-model.md#7-cross-origin-sandbox-host). Both `BootOptions.packageCacheBackend` and `SandboxContainer.install({ cwd, cacheBackend })` accept `'indexeddb' | 'opfs' | 'auto'` with strict allowlist validation, keeping cached tarballs on the sandbox host origin; when the host sets `bootOptions.packageCacheBackend`, that pinned backend takes precedence over both client boot options and per-install `cacheBackend`.
+
+## Package cache backends
+
+`install()` caches verified registry tarballs by SHA-512 SRI integrity digest. By default it uses IndexedDB v2 (`'indexeddb'`). Pass `packageCacheBackend: 'opfs'` at boot or `cacheBackend: 'opfs'` per install to store tarballs under `inbrowser-node/package-cache/v1/tarballs/t-<sha256>.bin` in the Origin Private File System using host-thread async `createWritable()` and `getFile().arrayBuffer()`. Pass `'auto'` (or instantiate `createAutoPackageCacheStore()`) to probe OPFS lazily once per session and fall back cleanly to IndexedDB v2 in browsers without host-thread `createWritable()` (such as Safari), non-secure origins, or restricted private contexts. Root exports also provide `createIndexedDbPackageCacheStore`, `createOpfsPackageCacheStore`, `createAutoPackageCacheStore`, and `resolvePackageCacheStore`. Every cached read is still checked against `resources.install.archiveBytes` and re-verified with SHA-512 before extraction; oversized or tampered entries are evicted and refetched automatically.
 
 ## Runtime modes
 
