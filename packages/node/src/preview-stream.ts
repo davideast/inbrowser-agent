@@ -14,6 +14,15 @@ import { type ErrorRecord, VERSION, record } from './protocol';
 /** The fixed transport chunk; see `FIXED_LIMITS.transportChunkBytes`. */
 export const PREVIEW_CHUNK_BYTES = 65536;
 
+/** Hard per-frame bounds enforced regardless of per-container policy. */
+export const PREVIEW_HEADER_BYTES = 1024 * 1024;
+export const PREVIEW_HEADER_COUNT = 2000;
+export const PREVIEW_MIRROR_OPS = 512;
+
+const TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const BAD_VALUE = /[^\t\x20-\x7e\x80-\xff]/;
+const BAD_COOKIE_PART = /[\x00-\x08\x0a-\x1f\x7f;]/;
+
 export type PreviewHeaders = Record<string, string | string[]>;
 
 export type PreviewFrame =
@@ -32,61 +41,190 @@ export type PreviewFrame =
   | { type: 'abort'; error?: ErrorRecord }
   | { type: 'ping' };
 
-function headers(value: unknown): value is PreviewHeaders {
-  if (!record(value) || Array.isArray(value)) return false;
-  for (const item of Object.values(value)) {
-    if (typeof item === 'string') continue;
-    if (!Array.isArray(item) || !item.every((entry) => typeof entry === 'string')) return false;
+/**
+ * Validates and canonicalizes untrusted response headers into a null-prototype
+ * lowercase bag. Duplicate names that differ only by case, invalid tokens or
+ * values, or an exceeded count/byte budget (per standard line overhead) fail.
+ */
+export function normalizePreviewHeaders(
+  value: unknown,
+  maxBytes = PREVIEW_HEADER_BYTES,
+): PreviewHeaders | undefined {
+  if (!record(value) || Array.isArray(value)) return;
+  const out: PreviewHeaders = Object.create(null);
+  let count = 0;
+  let bytes = 0;
+  for (const key of Object.keys(value)) {
+    if (!TOKEN.test(key)) return;
+    const lower = key.toLowerCase();
+    if (lower === '__proto__') continue;
+    if (Object.hasOwn(out, lower)) return;
+    const item = value[key];
+    if (typeof item === 'string') {
+      if (++count > PREVIEW_HEADER_COUNT || BAD_VALUE.test(item)) return;
+      bytes += lower.length + item.length + 4;
+      if (bytes > maxBytes) return;
+      out[lower] = item;
+    } else if (Array.isArray(item) && item.length > 0) {
+      const arr: string[] = [];
+      for (const entry of item) {
+        if (typeof entry !== 'string' || ++count > PREVIEW_HEADER_COUNT || BAD_VALUE.test(entry))
+          return;
+        bytes += lower.length + entry.length + 4;
+        if (bytes > maxBytes) return;
+        arr.push(entry);
+      }
+      out[lower] = arr;
+    } else return;
   }
+  return out;
+}
+
+/** Strict `Array.isArray`-free request-header validator; non-string values fail. */
+export function normalizeRequestHeaders(
+  value: unknown,
+  maxBytes = PREVIEW_HEADER_BYTES,
+): Record<string, string> | undefined {
+  const parsed = normalizePreviewHeaders(value, maxBytes);
+  if (!parsed) return;
+  for (const item of Object.values(parsed)) if (typeof item !== 'string') return;
+  // Every own value verified string above.
+  return parsed as Record<string, string>;
+}
+
+/** Method/URL shape check shared by host http/socket forwarding and the guest. */
+export function validPreviewMethod(method: unknown): method is string {
+  return typeof method === 'string' && method.length <= 64 && TOKEN.test(method);
+}
+
+export function validPreviewUrl(url: unknown): url is string {
+  if (typeof url !== 'string' || url.length > 8192 || !url.startsWith('/')) return false;
+  if (/[^\x21-\x7e]|[#\\]/.test(url)) return false;
+  // Reject `..`/`.` segments and backslashes so cookie path scoping, prefix
+  // rewrites and guest routing agree (WHATWG URL parsing already removes them).
+  const q = url.indexOf('?');
+  const path = q < 0 ? url : url.slice(0, q);
+  for (const seg of path.split('/')) if (seg === '.' || seg === '..') return false;
   return true;
 }
 
-function mirrorOps(value: unknown): value is CookieMirrorOp[] {
-  if (!Array.isArray(value)) return false;
-  return value.every(
-    (op: unknown) =>
-      record(op) &&
-      typeof op.name === 'string' &&
-      op.name !== '' &&
-      typeof op.path === 'string' &&
-      op.path.startsWith('/') &&
-      (op.op === 'delete' ||
-        (op.op === 'set' &&
-          typeof op.value === 'string' &&
-          (op.expires === null ||
-            (typeof op.expires === 'number' && Number.isFinite(op.expires))) &&
-          (op.sameSite === 'strict' || op.sameSite === 'lax' || op.sameSite === 'none'))),
-  );
+function mirrorOps(value: unknown): CookieMirrorOp[] | undefined {
+  if (!Array.isArray(value) || value.length > PREVIEW_MIRROR_OPS) return;
+  const out: CookieMirrorOp[] = [];
+  let total = 0;
+  for (const op of value as unknown[]) {
+    if (
+      !record(op) ||
+      typeof op.name !== 'string' ||
+      op.name === '' ||
+      op.name.length > 4096 ||
+      BAD_COOKIE_PART.test(op.name) ||
+      /[\t =]/.test(op.name) ||
+      typeof op.path !== 'string' ||
+      !op.path.startsWith('/') ||
+      op.path.length > 1024 ||
+      BAD_COOKIE_PART.test(op.path) ||
+      op.path.includes('\t')
+    )
+      return;
+    total += op.name.length + op.path.length;
+    if (op.op === 'delete') {
+      if (total > PREVIEW_HEADER_BYTES) return;
+      out.push({ op: 'delete', name: op.name, path: op.path });
+      continue;
+    }
+    if (
+      op.op !== 'set' ||
+      typeof op.value !== 'string' ||
+      op.name.length + op.value.length > 4096 ||
+      BAD_COOKIE_PART.test(op.value) ||
+      op.value.includes('\t') ||
+      (op.expires !== null &&
+        (typeof op.expires !== 'number' || !Number.isFinite(op.expires) || op.expires < 0)) ||
+      (op.sameSite !== 'strict' && op.sameSite !== 'lax' && op.sameSite !== 'none')
+    )
+      return;
+    total += op.value.length;
+    if (total > PREVIEW_HEADER_BYTES) return;
+    out.push({
+      op: 'set',
+      name: op.name,
+      value: op.value,
+      path: op.path,
+      expires: op.expires,
+      sameSite: op.sameSite,
+    });
+  }
+  return out;
+}
+
+function readError(error: unknown): ErrorRecord | undefined {
+  if (!record(error) || typeof error.message !== 'string' || typeof error.code !== 'string') return;
+  const out: ErrorRecord = {
+    name: typeof error.name === 'string' ? error.name.slice(0, 128) : 'Error',
+    message: error.message.slice(0, 4096),
+    code: error.code.slice(0, 128),
+  };
+  if (typeof error.kind === 'string' && error.kind.length <= 64)
+    // reviveError re-validates via isRuntimeErrorKind; unknown kinds are ignored.
+    (out as unknown as Record<string, unknown>).kind = error.kind;
+  if (typeof error.limit === 'number' && Number.isFinite(error.limit)) out.limit = error.limit;
+  if (typeof error.actual === 'number' && Number.isFinite(error.actual)) out.actual = error.actual;
+  return out;
+}
+
+export interface ReadFrameOptions {
+  /** Overrides `PREVIEW_HEADER_BYTES` when smaller, from `http.headerBytes`. */
+  maxHeaderBytes?: number;
 }
 
 /** Validates one untrusted message; anything else is a protocol violation. */
-export function readFrame(value: unknown): PreviewFrame | undefined {
+export function readFrame(value: unknown, options?: ReadFrameOptions): PreviewFrame | undefined {
   if (!record(value) || value.version !== VERSION) return;
   switch (value.type) {
-    case 'head':
+    case 'head': {
       if (
         typeof value.status !== 'number' ||
         !Number.isInteger(value.status) ||
-        !headers(value.headers) ||
-        (value.cookies !== undefined && !mirrorOps(value.cookies))
+        value.status < 200 ||
+        value.status > 599
       )
         return;
+      const cap =
+        typeof options?.maxHeaderBytes === 'number' && options.maxHeaderBytes > 0
+          ? Math.min(PREVIEW_HEADER_BYTES, options.maxHeaderBytes)
+          : PREVIEW_HEADER_BYTES;
+      const headers = normalizePreviewHeaders(value.headers, cap);
+      if (!headers) return;
+      let cookies: CookieMirrorOp[] | undefined;
+      if (value.cookies !== undefined) {
+        cookies = mirrorOps(value.cookies);
+        if (!cookies) return;
+      }
       return {
         type: 'head',
         status: value.status,
-        headers: value.headers,
+        headers,
         ...(value.previewSocket === true ? { previewSocket: true } : {}),
         ...(value.previewClient === true ? { previewClient: true } : {}),
-        ...(value.cookies !== undefined ? { cookies: value.cookies } : {}),
+        ...(cookies !== undefined ? { cookies } : {}),
       };
-    case 'data':
+    }
+    case 'data': {
+      const bytes = value.bytes;
+      // Reject SAB-backed or oversized/aliased views: metering uses byteLength
+      // and forward() transfers bytes.buffer, so they must cover the same bytes.
       if (
-        !(value.bytes instanceof Uint8Array) ||
-        value.bytes.length < 1 ||
-        value.bytes.length > PREVIEW_CHUNK_BYTES
+        !(bytes instanceof Uint8Array) ||
+        bytes.byteLength < 1 ||
+        bytes.byteLength > PREVIEW_CHUNK_BYTES ||
+        !(bytes.buffer instanceof ArrayBuffer) ||
+        bytes.byteOffset !== 0 ||
+        bytes.buffer.byteLength !== bytes.byteLength
       )
         return;
-      return { type: 'data', bytes: value.bytes };
+      return { type: 'data', bytes };
+    }
     case 'credit':
       if (typeof value.bytes !== 'number' || !Number.isSafeInteger(value.bytes) || value.bytes < 1)
         return;
@@ -96,12 +234,9 @@ export function readFrame(value: unknown): PreviewFrame | undefined {
     case 'ping':
       return { type: 'ping' };
     case 'abort': {
-      const error = value.error;
-      if (error === undefined) return { type: 'abort' };
-      if (!record(error) || typeof error.message !== 'string' || typeof error.code !== 'string')
-        return;
-      // Shape checked above; the remaining ErrorRecord fields are optional.
-      return { type: 'abort', error: error as unknown as ErrorRecord };
+      if (value.error === undefined) return { type: 'abort' };
+      const error = readError(value.error);
+      return error ? { type: 'abort', error } : undefined;
     }
   }
   return;
@@ -187,7 +322,7 @@ export class FrameSender {
     this.#pump();
     return true;
   }
-  /** Drops queued chunks without running their callbacks; the stream is gone. */
+  /** Drops queued chunks without running their callbacks; the transport is gone. */
   close(): void {
     this.#closed = true;
     this.#queue.length = 0;
@@ -200,10 +335,11 @@ export class FrameSender {
       if (remaining > 0) {
         const size = Math.min(frame, remaining, this.meter.available);
         if (size < 1) return;
-        // Copy into an exact-size buffer: a structured clone of a view would
-        // serialize the writer's whole backing buffer for every frame, and the
-        // writer's own buffer must never be transferred away from it.
-        const bytes = new Uint8Array(head.bytes.subarray(head.offset, head.offset + size));
+        // Copy into an exact-size non-shared ArrayBuffer: a structured clone of
+        // a view would serialize the writer's whole backing buffer per frame,
+        // and the writer's own buffer must never be transferred away from it.
+        const bytes = new Uint8Array(size);
+        bytes.set(head.bytes.subarray(head.offset, head.offset + size));
         head.offset += size;
         this.meter.add(size);
         this.post(bytes);

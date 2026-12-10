@@ -1,57 +1,115 @@
 import { SOCKET_LIMIT, VERSION, record } from './protocol';
-import { resourceLimits } from './resource-policy';
 
 // Host-owned relays remain reachable when a guest Worker is forcibly terminated.
 export class SocketRelay {
   private closed = false;
   private lastSeen = Date.now();
   private waiting = [false, false];
+  private ended = [false, false];
   private timer: ReturnType<typeof setInterval>;
   constructor(
     readonly pid: number,
     private client: MessagePort,
     private guest: MessagePort,
     private removed: () => void,
+    idleMs: number,
   ) {
+    // Clamp so client ping/pong and background timer clamping have room to run.
+    const idle = Math.max(idleMs, 1500);
+    const interval = Math.max(500, Math.min(5000, Math.floor(idle / 3)));
+    let lastTick = Date.now();
     this.timer = setInterval(() => {
-      if (Date.now() - this.lastSeen > resourceLimits().timers.previewSocketIdleMs) this.close();
-      // The 5 s poll interval is a fixed sampling rate, not a resource bound.
-    }, 5000);
+      const now = Date.now();
+      const gap = now - lastTick;
+      lastTick = now;
+      // Background-tab / sleep throttling can delay ticks well past idle; give
+      // the peer a fresh window on resume so foreground HMR sockets survive.
+      if (gap > interval * 2 + 2000) this.lastSeen = now;
+      else if (now - this.lastSeen > idle) this.close();
+    }, interval);
     const ports = [client, guest];
     ports.forEach((port, index) => {
       port.onmessage = (event: MessageEvent<unknown>) => {
-        const message = event.data;
-        if (!record(message) || message.version !== VERSION) return this.close();
-        if (index === 0 && message.type === 'ping') {
-          this.lastSeen = Date.now();
-          client.postMessage({ version: VERSION, type: 'pong' });
-          return;
-        }
-        if (message.type === 'bytes') {
-          if (
-            this.waiting[index] ||
-            !(message.bytes instanceof Uint8Array) ||
-            message.bytes.length > SOCKET_LIMIT ||
-            !Number.isSafeInteger(message.id)
-          )
+        if (this.closed) return;
+        try {
+          const message = event.data;
+          if (!record(message) || message.version !== VERSION || typeof message.type !== 'string')
             return this.close();
-          this.waiting[index] = true;
-        } else if (message.type === 'ack') {
-          if (!this.waiting[1 - index]) return this.close();
-          this.waiting[1 - index] = false;
-        } else if (!['end', 'close', 'error'].includes(String(message.type))) return this.close();
-        ports[1 - index].postMessage(message);
-        if (message.type === 'close' || message.type === 'error') this.close(false);
+          if (index === 0 && message.type === 'ping') {
+            this.lastSeen = Date.now();
+            client.postMessage({ version: VERSION, type: 'pong', idle });
+            return;
+          }
+          const peer = ports[1 - index];
+          if (message.type === 'bytes') {
+            if (
+              this.waiting[index] ||
+              this.ended[index] ||
+              !(message.bytes instanceof Uint8Array) ||
+              message.bytes.byteLength > SOCKET_LIMIT ||
+              typeof message.id !== 'number' ||
+              !Number.isSafeInteger(message.id) ||
+              message.id < 1
+            )
+              return this.close();
+            // Reconstruct + tight-copy: drop forged extra fields and reject
+            // oversized backing or SAB pass-through across realms.
+            const bytes = new Uint8Array(message.bytes.byteLength);
+            bytes.set(message.bytes);
+            this.waiting[index] = true;
+            peer.postMessage({ version: VERSION, type: 'bytes', id: message.id, bytes }, [
+              bytes.buffer,
+            ]);
+            return;
+          }
+          if (message.type === 'ack') {
+            if (
+              !this.waiting[1 - index] ||
+              typeof message.id !== 'number' ||
+              !Number.isSafeInteger(message.id) ||
+              message.id < 1
+            )
+              return this.close();
+            this.waiting[1 - index] = false;
+            peer.postMessage({ version: VERSION, type: 'ack', id: message.id });
+            return;
+          }
+          if (message.type === 'end') {
+            if (this.ended[index]) return this.close();
+            this.ended[index] = true;
+            peer.postMessage({ version: VERSION, type: 'end' });
+            return;
+          }
+          if (message.type === 'close' || message.type === 'error') {
+            peer.postMessage({ version: VERSION, type: message.type });
+            this.close(false);
+            return;
+          }
+          this.close();
+        } catch {
+          this.close();
+        }
       };
       port.onmessageerror = () => this.close();
     });
+    try {
+      client.postMessage({ version: VERSION, type: 'pong', idle });
+    } catch {
+      // Ignored.
+    }
   }
   close(notify = true) {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.timer);
     for (const port of [this.client, this.guest]) {
-      if (notify) port.postMessage({ version: VERSION, type: 'error' });
+      port.onmessage = null;
+      port.onmessageerror = null;
+      try {
+        if (notify) port.postMessage({ version: VERSION, type: 'error' });
+      } catch {
+        // Closed below.
+      }
       port.close();
     }
     this.removed();

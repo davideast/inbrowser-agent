@@ -2,7 +2,15 @@ import { PREVIEW_CLIENT_PATH } from './preview-client';
 import type { CookieMirrorOp } from './preview-cookies';
 import { HeadInjector } from './preview-inject';
 import { rewritePreviewLocation } from './preview-location';
-import { FrameSender, type PreviewFrame, WindowMeter, readFrame } from './preview-stream';
+import {
+  FrameSender,
+  type PreviewFrame,
+  WindowMeter,
+  normalizeRequestHeaders,
+  readFrame,
+  validPreviewMethod,
+  validPreviewUrl,
+} from './preview-stream';
 import { VERSION, errorRecord, fault, reviveError } from './protocol';
 import type { ResourcePolicy } from './resource-policy';
 
@@ -16,8 +24,10 @@ import type { ResourcePolicy } from './resource-policy';
 //     choice) plus at most `preview.requestWindowBytes` posted and not yet
 //     credited by the guest;
 //   - response: at most `preview.responseWindowBytes` received and not yet
-//     taken by the browser's reader, plus the bounded prefix the head
-//     injector may hold.
+//     taken by the browser's reader (or, when decoded, also at most a window
+//     plus one inflate step of unconsumed decompressed bytes), plus the bounded
+//     prefix the head injector may hold; totals capped by `responseBytes` both
+//     pre- and post-inflate.
 
 export interface PreviewTarget {
   containerId: string;
@@ -41,7 +51,12 @@ export interface PreviewTarget {
    * Origin mode: what the host's cookie jar needs about this request - its
    * SameSite context and the Cookie header page script's cookies would form.
    */
-  cookieContext?: { crossSite: boolean; navigation: boolean; cookie?: string };
+  cookieContext?: {
+    crossSite: boolean;
+    navigation: boolean;
+    cookie?: string;
+    omitCredentials?: boolean;
+  };
   /**
    * Origin mode: replays guest cookie changes into the page-visible store
    * before the page sees the response.
@@ -52,30 +67,87 @@ export interface PreviewTarget {
 type Read = ReadableStreamReadResult<Uint8Array>;
 /** The encodings the preview decodes (DecompressionStream), offered to the guest. */
 export const ACCEPT_ENCODING = 'gzip, deflate';
+/** Per-write slice fed to inflate; deflate's worst-case ~1032x stays near 1 MiB. */
+const DECODE_SLICE_BYTES = 1024;
 
 function isEventStreamAccept(accept: string | null): boolean {
-  return accept !== null && /\btext\/event-stream\b/i.test(accept);
+  if (accept === null) return false;
+  for (const part of accept.split(',')) {
+    const [media, ...params] = part.split(';');
+    if (media.trim().toLowerCase() !== 'text/event-stream') continue;
+    const q = params.find((p) => p.trim().toLowerCase().startsWith('q='));
+    if (!q || Number.parseFloat(q.split('=')[1]) > 0) return true;
+  }
+  return false;
 }
 
-/** The head injector as a stream stage, for a body decoded before injection. */
-function injectStream(injector: HeadInjector): TransformStream<Uint8Array, Uint8Array> {
-  return new TransformStream({
-    transform(chunk, controller) {
-      for (const part of injector.write(chunk)) controller.enqueue(part);
-    },
-    flush(controller) {
-      for (const part of injector.end()) controller.enqueue(part);
-    },
-  });
+/** True when ASCII script bytes splice cleanly (UTF-8 / ASCII-superset or unset). */
+function injectableCharset(contentType: string): boolean {
+  const match = /;\s*charset\s*=\s*"?([^";,\s]+)/i.exec(contentType);
+  if (!match) return true;
+  const charset = match[1].toLowerCase();
+  return (
+    charset === 'utf-8' ||
+    charset === 'utf8' ||
+    charset === 'us-ascii' ||
+    charset === 'ascii' ||
+    charset === 'iso-8859-1' ||
+    charset === 'latin1' ||
+    charset === 'windows-1252'
+  );
 }
+
 const tick = () => new Promise<undefined>((resolve) => setTimeout(resolve, 0));
 const ignore = () => {};
 
+/** Builds an error response embeddable under require-corp for this target's mode. */
+function errResponse(
+  status: number,
+  text: string,
+  mode: 'prefix' | 'origin' | undefined,
+): Response {
+  return new Response(text, {
+    status,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cross-Origin-Resource-Policy': mode === 'origin' ? 'cross-origin' : 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+    },
+  });
+}
+
 export async function previewFetch(request: Request, target: PreviewTarget): Promise<Response> {
   if (request.signal.aborted) return Response.error();
+  const mode = target.mode;
+  if (!validPreviewMethod(request.method) || !validPreviewUrl(target.url))
+    return errResponse(400, 'Bad request', mode);
   const limits = target.policy.preview;
   const timers = target.policy.timers;
-  const overflow = () => new Response('Request exceeds 1 MiB', { status: 413 });
+  const headerCap = target.policy.http.headerBytes;
+
+  const builtHeaders: Record<string, string> = Object.create(null);
+  for (const [name, value] of request.headers) {
+    const lower = name.toLowerCase();
+    if (lower === '__proto__' || lower === 'cookie') continue;
+    builtHeaders[lower] = value;
+  }
+  // A fetch event does not show the Accept-Encoding of fetch() or navigation
+  // requests, so offer the guest what the head handler can decode. A browser
+  // sends identity with Range (compressed bytes do not line up with byte
+  // ranges) and with EventSource (`Accept: text/event-stream`, so compression
+  // middleware never buffers small SSE frames in a deflate window): forward
+  // the request's own value when the event carries one (media elements send
+  // `identity;q=1, *;q=0`), else identity.
+  builtHeaders['accept-encoding'] =
+    request.headers.has('range') || isEventStreamAccept(request.headers.get('accept'))
+      ? (request.headers.get('accept-encoding') ?? 'identity')
+      : ACCEPT_ENCODING;
+  if (target.cookieContext?.cookie && !target.cookieContext.omitCredentials)
+    builtHeaders.cookie = target.cookieContext.cookie;
+  const outHeaders = normalizeRequestHeaders(builtHeaders, headerCap);
+  if (!outHeaders) return errResponse(431, 'Request headers too large or invalid', mode);
+
+  const overflow = () => errResponse(413, 'Request exceeds 1 MiB', mode);
 
   // Learn the shape of the request body without waiting for a slow one. A body
   // the browser already holds in memory (bytes, text, URL-encoded forms) is
@@ -83,29 +155,39 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
   // length is known and the guest gets a Content-Length, as it would over a
   // socket. Anything still arriving after a task - a ReadableStream, a Blob, a
   // file-backed form - is dispatched at once as a body of unknown length.
-  const reader = request.body?.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let pending: Promise<Read> | undefined;
   let first: Uint8Array | undefined;
   let bodyLength: number | null = 0;
-  if (reader) {
-    pending = reader.read();
-    const head = await Promise.race([pending, tick()]);
-    if (!head) bodyLength = null;
-    else if (head.done) pending = undefined;
-    else {
-      first = head.value;
+  try {
+    reader = request.body?.getReader();
+    if (reader) {
       pending = reader.read();
-      const tail = await Promise.race([pending, tick()]);
-      bodyLength = tail?.done ? first.length : null;
-      if (tail?.done) pending = undefined;
+      const head = await Promise.race([pending, tick()]);
+      if (!head) bodyLength = null;
+      else if (head.done) pending = undefined;
+      else {
+        first = head.value;
+        pending = reader.read();
+        const tail = await Promise.race([pending, tick()]);
+        bodyLength = tail?.done ? first.length : null;
+        if (tail?.done) pending = undefined;
+      }
     }
+  } catch {
+    pending?.catch(ignore);
+    reader?.cancel().catch(ignore);
+    return Response.error();
   }
   if (request.signal.aborted) {
     pending?.catch(ignore);
     reader?.cancel().catch(ignore);
     return Response.error();
   }
-  if (bodyLength !== null && bodyLength > limits.requestBodyBytes) {
+  if (
+    (bodyLength !== null && bodyLength > limits.requestBodyBytes) ||
+    (first !== undefined && first.length > limits.requestBodyBytes)
+  ) {
     pending?.catch(ignore);
     reader?.cancel().catch(ignore);
     return overflow();
@@ -114,9 +196,16 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
   return new Promise<Response>((resolve) => {
     const channel = new MessageChannel();
     const port = channel.port1;
-    const post = (frame: PreviewFrame, transfer: Transferable[] = []) =>
-      port.postMessage({ version: VERSION, ...frame }, transfer);
+    const post = (frame: PreviewFrame, transfer: Transferable[] = []) => {
+      if (hostClosed) return;
+      try {
+        port.postMessage({ version: VERSION, ...frame }, transfer);
+      } catch {
+        // Ignore on a torn-down port; liveness/head timers clean up otherwise.
+      }
+    };
     let closed = false;
+    let hostClosed = false;
     let responded = false;
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
     let injector: HeadInjector | undefined;
@@ -133,22 +222,30 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
     let ended = false;
     let received = 0;
 
+    // Decode pipeline state; populated in head() when a body is decompressed.
+    let decoding = false;
+    let decodeDone = false;
+    let unconsumedDecoded = 0;
+    const outQueue: Uint8Array[] = [];
+    let kickDecode: (() => void) | undefined;
+    let cancelDecode: (() => void) | undefined;
+
     // The page that owns the container cannot tell the service worker that it
     // closed. Poll for it, and ping unconditionally each tick so a busy host
     // or in-flight origin-mode alive round-trip cannot starve the relay sweep.
     let aliveInFlight = false;
     const liveness = setInterval(
       () => {
-        if (closed) return;
+        if (closed || hostClosed) return;
         post({ type: 'ping' });
         if (aliveInFlight) return;
         aliveInFlight = true;
         void target.alive().then(
           (ok) => {
             aliveInFlight = false;
-            if (closed || ok) return;
+            if (closed || hostClosed || ok) return;
             fail(
-              () => new Response('Container host unavailable', { status: 503 }),
+              () => errResponse(503, 'Container host unavailable', mode),
               fault('EPIPE', 'Container host unavailable'),
             );
           },
@@ -159,19 +256,30 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
       },
       Math.max(1, Math.min(5000, Math.floor(timers.previewStreamIdleMs / 3))),
     );
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
+    const closeHost = () => {
+      if (hostClosed) return;
+      hostClosed = true;
       clearTimeout(headTimer);
       clearInterval(liveness);
       uploads.close();
       port.onmessage = null;
       port.onmessageerror = null;
       port.close();
-      request.signal.removeEventListener('abort', aborted);
       // Whatever of the request is unread is no longer wanted by anyone.
       pending?.catch(ignore);
       reader?.cancel().catch(ignore);
+    };
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      closeHost();
+      request.signal.removeEventListener('abort', aborted);
+      queue.length = 0;
+      outQueue.length = 0;
+      cancelDecode?.();
+      cancelDecode = undefined;
+      kickDecode?.();
+      kickDecode = undefined;
     };
     /**
      * Ends the exchange early. Before the head the browser gets `response`;
@@ -193,17 +301,25 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
       cleanup();
     }
     const invalid = (error?: Error) =>
-      fail(() => new Response('Invalid guest reply', { status: 502 }), error);
+      fail(
+        () => errResponse(502, 'Invalid guest reply', mode),
+        error ?? fault('EPROTO', 'Invalid preview response'),
+      );
     function aborted() {
       fail(() => Response.error());
     }
     /** Restarts the wait for a response head; request progress counts as activity. */
     function awaitHead() {
       clearTimeout(headTimer);
-      if (responded || closed) return;
+      if (responded || closed || hostClosed) return;
+      const limit = timers.previewGuestRequestMs;
       headTimer = setTimeout(
-        () => fail(() => new Response('Guest request timed out', { status: 504 })),
-        timers.previewGuestRequestMs,
+        () =>
+          fail(
+            () => errResponse(504, 'Guest request timed out', mode),
+            fault('ETIMEDOUT', 'Preview response head timed out', { limit }),
+          ),
+        limit,
       );
     }
 
@@ -215,7 +331,7 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
           if (chunk === undefined) {
             if (!pending || !reader) break;
             const read = await pending;
-            if (closed) return;
+            if (closed || hostClosed) return;
             if (read.done) break;
             chunk = read.value;
             pending = reader.read();
@@ -235,25 +351,42 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
           // so a guest that stops reading stops this loop reading the browser.
           const sending = chunk;
           await new Promise<void>((sent) => uploads.send(sending, sent));
-          if (closed) return;
+          if (closed || hostClosed) return;
           chunk = undefined;
         }
         post({ type: 'end' });
         awaitHead();
       } catch {
-        // The page aborted or errored its own request body.
-        fail(() => Response.error());
+        // The page aborted or errored its own request body. After the response
+        // ended, hostClosed canceled the reader and this is not a failure.
+        if (!hostClosed) fail(() => Response.error());
       }
     };
 
     const credit = (bytes: number) => {
-      if (closed || bytes < 1 || !inbound.remove(bytes)) return;
+      if (closed || hostClosed || bytes < 1 || !inbound.remove(bytes)) return;
       post({ type: 'credit', bytes });
     };
     /** Hands queued chunks to the browser, one per outstanding read. */
     const deliver = () => {
       if (delivering || !controller) return;
       delivering = true;
+      if (decoding) {
+        let drained = false;
+        while (wanted && outQueue.length && !closed) {
+          const chunk = outQueue.shift()!;
+          unconsumedDecoded -= chunk.byteLength;
+          drained = true;
+          wanted = false;
+          controller.enqueue(chunk);
+        }
+        delivering = false;
+        if (decodeDone && !outQueue.length && !closed) {
+          controller.close();
+          cleanup();
+        } else if (drained && !closed) kickDecode?.();
+        return;
+      }
       while (wanted && queue.length && !closed) {
         const item = queue.shift()!;
         wanted = false;
@@ -280,6 +413,11 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
       }
       // A response that cannot have a body: nothing reads it, so return the credit.
       if (!controller) return credit(bytes.length);
+      if (decoding) {
+        queue.push({ bytes, credit: bytes.length });
+        kickDecode?.();
+        return;
+      }
       const parts = injector ? injector.write(bytes) : [bytes];
       // Held by the injector, inside its own bound.
       if (!parts.length) return credit(bytes.length);
@@ -287,6 +425,107 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
         queue.push({ bytes: part, credit: index === parts.length - 1 ? bytes.length : 0 }),
       );
       deliver();
+    };
+    const startDecode = (format: CompressionFormat, inject: HeadInjector | undefined) => {
+      decoding = true;
+      const ds = new DecompressionStream(format) as unknown as ReadableWritablePair<
+        Uint8Array,
+        Uint8Array
+      >;
+      const dw = ds.writable.getWriter();
+      const dr = ds.readable.getReader();
+      let failed = false;
+      let readCount = 0;
+      let totalDecoded = 0;
+      cancelDecode = () => {
+        failed = true;
+        void dw.abort().catch(ignore);
+        void dr.cancel().catch(ignore);
+      };
+      const onError = (err: unknown) => {
+        if (closed || failed) return;
+        failed = true;
+        const message = err instanceof Error ? err.message : String(err);
+        invalid(fault('EPROTO', `Preview decompression failed: ${message}`));
+      };
+      const pushOut = (parts: Uint8Array[]) => {
+        for (const part of parts) {
+          if (!part.byteLength) continue;
+          unconsumedDecoded += part.byteLength;
+          outQueue.push(part);
+        }
+      };
+      const startRead = () => {
+        dr.read().then((res) => {
+          if (closed || failed) return;
+          readCount++;
+          if (res.done) {
+            if (inject) pushOut(inject.end());
+            decodeDone = true;
+            deliver();
+            kickDecode?.();
+            return;
+          }
+          totalDecoded += res.value.byteLength;
+          if (totalDecoded > limits.responseBytes) {
+            failed = true;
+            invalid(
+              fault('E2BIG', 'Decoded preview response exceeds its budget', {
+                limit: limits.responseBytes,
+                actual: totalDecoded,
+              }),
+            );
+            return;
+          }
+          pushOut(inject ? inject.write(res.value) : [res.value]);
+          deliver();
+          if (!closed && !failed) startRead();
+        }, onError);
+      };
+      startRead();
+      void (async () => {
+        let offset = 0;
+        try {
+          while (!closed && !failed) {
+            if (unconsumedDecoded < limits.responseWindowBytes && queue.length) {
+              const front = queue[0];
+              const next = Math.min(front.bytes.byteLength, offset + DECODE_SLICE_BYTES);
+              // Own-buffer slice in case `write` detaches or yields views sharing backing.
+              const slice = front.bytes.slice(offset, next);
+              offset = next;
+              if (offset >= front.bytes.byteLength) {
+                queue.shift();
+                offset = 0;
+              }
+              await dw.write(slice);
+              if (closed || failed) return;
+              credit(slice.byteLength);
+              // Drain inflate output produced by this write so unconsumedDecoded
+              // reflects amplification before feeding/crediting further slices.
+              let last = -1;
+              while (last !== readCount && !closed && !failed) {
+                last = readCount;
+                await Promise.resolve();
+                await Promise.resolve();
+                await Promise.resolve();
+              }
+              continue;
+            }
+            if (ended && !queue.length) {
+              await dw.close();
+              return;
+            }
+            await new Promise<void>((wake) => {
+              kickDecode = () => {
+                kickDecode = undefined;
+                wake();
+              };
+            });
+          }
+        } catch (err) {
+          onError(err);
+        }
+      })();
     };
     const head = (frame: Extract<PreviewFrame, { type: 'head' }>) => {
       clearTimeout(headTimer);
@@ -296,25 +535,53 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
         // The single place a guest head becomes a browser response: keep a
         // root-relative Location inside the preview prefix.
         const guestHeaders =
-          target.mode === 'origin'
+          mode === 'origin'
             ? frame.headers
             : rewritePreviewLocation(frame.headers, target.containerId, target.port);
         for (const [name, value] of Object.entries(guestHeaders)) {
-          if (name === 'connection') continue;
+          if (name.toLowerCase() === 'connection') continue;
           for (const item of Array.isArray(value) ? value : [value]) headers.append(name, item);
         }
         headers.set(
           'Cross-Origin-Resource-Policy',
-          target.mode === 'origin' ? 'cross-origin' : 'same-origin',
+          mode === 'origin' ? 'cross-origin' : 'same-origin',
         );
         headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
-        const bodyless = [204, 205, 304].includes(frame.status) || request.method === 'HEAD';
+        if (mode === 'origin') {
+          // A no-referrer policy nulls out `request.referrer` and unsafe `Origin`
+          // on same-origin navigations, and Chromium fetch events expose no
+          // sec-fetch-site nor initiator-bound clientId (a cross-origin parent
+          // retargeting the frame reports the frame's prior document). Bump
+          // no-referrer to same-origin so in-app Lax/Strict cookies survive while
+          // cross-origin requests still carry no Referer. <meta>/rel overrides
+          // or unsafe unresolvable fallbacks stay conservatively cross-site.
+          const rp = headers.get('referrer-policy');
+          if (rp !== null && /\bno-referrer\b/i.test(rp)) {
+            headers.set(
+              'Referrer-Policy',
+              rp
+                .split(',')
+                .map((t) => (t.trim().toLowerCase() === 'no-referrer' ? 'same-origin' : t.trim()))
+                .filter(Boolean)
+                .join(', '),
+            );
+          }
+        }
+        const nullBody = frame.status === 204 || frame.status === 205 || frame.status === 304;
+        const bodyless = nullBody || request.method === 'HEAD';
+        if (frame.status === 204 || frame.status === 205) {
+          headers.delete('content-length');
+          headers.delete('transfer-encoding');
+          headers.delete('content-encoding');
+        }
         // Chromium does not decode a worker-built Response by its Content-Encoding,
         // so a body in an encoding this realm offered (ACCEPT_ENCODING) is decoded
         // here and the page gets identity bytes. Anything else passes as sent.
+        // HEAD/304 carry no bytes; preserve their metadata verbatim.
         const encoding = headers.get('content-encoding')?.trim().toLowerCase();
-        const decode: CompressionFormat | undefined =
-          encoding === 'gzip' || encoding === 'x-gzip'
+        const decode: CompressionFormat | undefined = bodyless
+          ? undefined
+          : encoding === 'gzip' || encoding === 'x-gzip'
             ? 'gzip'
             : encoding === 'deflate'
               ? 'deflate'
@@ -322,7 +589,11 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
         if (decode) {
           headers.delete('content-encoding');
           headers.delete('content-length');
+          headers.delete('transfer-encoding');
         }
+        const identity = !encoding || encoding === 'identity' || decode !== undefined;
+        const ctype = headers.get('content-type') ?? '';
+        const attachment = /^\s*attachment\b/i.test(headers.get('content-disposition') ?? '');
         let inject: HeadInjector | undefined;
         // Inject whenever preview scripts are active for a rendered top-level
         // or framed html document, including 4xx/5xx error pages so ws HMR and
@@ -333,27 +604,34 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
         if (
           !bodyless &&
           !isRedirect &&
+          identity &&
+          !attachment &&
           (frame.previewSocket === true || frame.previewClient === true) &&
-          (target.mode !== 'origin' || request.mode === 'navigate') &&
+          (mode !== 'origin' || request.mode === 'navigate') &&
           (frame.status === 200 || request.mode === 'navigate') &&
-          headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html'
+          ctype.split(';')[0].trim().toLowerCase() === 'text/html' &&
+          injectableCharset(ctype)
         ) {
+          const esc = (u: string) => u.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
           const scripts: string[] = [];
           if (frame.previewSocket === true) {
             scripts.push(
               '<script src="' +
-                new URL('preview-socket.js', target.assetBaseURL).href.replaceAll('&', '&amp;') +
+                esc(new URL('preview-socket.js', target.assetBaseURL).href) +
                 '"></script>',
             );
           }
           if (frame.previewClient === true) {
+            // Absolute URL in both modes so a guest <base href> preceding the
+            // head/injection cannot redirect the prefix script off-origin.
             const clientScriptUrl =
-              target.mode === 'origin'
+              mode === 'origin'
                 ? new URL('preview-client.js', target.assetBaseURL).href
-                : `/__preview__/${encodeURIComponent(target.containerId)}/${target.port}${PREVIEW_CLIENT_PATH}`;
-            scripts.push(
-              '<script src="' + clientScriptUrl.replaceAll('&', '&amp;') + '"></script>',
-            );
+                : new URL(
+                    `/__preview__/${encodeURIComponent(target.containerId)}/${target.port}${PREVIEW_CLIENT_PATH}`,
+                    request.url,
+                  ).href;
+            scripts.push('<script src="' + esc(clientScriptUrl) + '"></script>');
           }
           inject = new HeadInjector(scripts.join(''));
           // The inserted script changes the length the guest declared.
@@ -361,7 +639,7 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
           // Without decoding, inject as frames arrive; otherwise after decoding.
           if (!decode) injector = inject;
         }
-        const raw = bodyless
+        const body = bodyless
           ? null
           : new ReadableStream<Uint8Array>(
               {
@@ -377,27 +655,16 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
                   fail(() => Response.error());
                 },
               },
-              // No queue of its own: a chunk leaves the window only when the
-              // browser asks for one.
+              // No queue of its own: a chunk leaves bounded SW buffers only when asked.
               { highWaterMark: 0 },
             );
-        let body: ReadableStream<Uint8Array> | null = raw;
-        if (raw && decode) {
-          // DecompressionStream reads any BufferSource and yields Uint8Array chunks;
-          // the frames it is given are Uint8Array, so the narrower pair type holds.
-          body = raw.pipeThrough(
-            new DecompressionStream(decode) as unknown as ReadableWritablePair<
-              Uint8Array,
-              Uint8Array
-            >,
-          );
-          if (inject) body = body.pipeThrough(injectStream(inject));
-        }
+        if (body && decode) startDecode(decode, inject);
         const response = new Response(body, { status: frame.status, headers });
         responded = true;
         // The page reads document.cookie as of the response, as with a network
-        // Set-Cookie; body frames queue inside the window meanwhile.
-        if (frame.cookies && target.mirrorCookies)
+        // Set-Cookie; body frames queue inside the window meanwhile. Omit-
+        // credentials fetches and their bridge handling suppress mirror ops.
+        if (frame.cookies && target.mirrorCookies && !target.cookieContext?.omitCredentials)
           void target.mirrorCookies(frame.cookies).then(
             () => resolve(response),
             () => resolve(response),
@@ -409,8 +676,10 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
       }
     };
 
+    const readOpts = { maxHeaderBytes: headerCap };
     port.onmessage = (event: MessageEvent<unknown>) => {
-      const frame = readFrame(event.data);
+      if (closed || hostClosed) return;
+      const frame = readFrame(event.data, readOpts);
       if (frame?.type === 'credit' && uploads.credit(frame.bytes)) return awaitHead();
       if (frame?.type === 'head' && !responded) return head(frame);
       if (frame?.type === 'data' && responded && !ended && inbound.add(frame.bytes.length))
@@ -418,13 +687,15 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
       if (frame?.type === 'end' && responded && !ended) {
         ended = true;
         if (injector) for (const part of injector.end()) queue.push({ bytes: part, credit: 0 });
-        if (controller) deliver();
+        closeHost();
+        if (decoding) kickDecode?.();
+        else if (controller) deliver();
         else cleanup();
         return;
       }
       if (frame?.type === 'abort')
         return fail(
-          () => Response.error(),
+          () => errResponse(502, 'Invalid guest reply', mode),
           frame.error ? reviveError({ ...frame.error }) : undefined,
           false,
         );
@@ -433,40 +704,36 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
     port.onmessageerror = () => invalid(fault('EPROTO', 'Invalid preview response frame'));
     request.signal.addEventListener('abort', aborted);
 
-    target.send(
-      {
-        type: 'http',
-        version: VERSION,
-        containerId: target.containerId,
-        port: target.port,
-        method: request.method,
-        url: target.url,
-        headers: {
-          ...Object.fromEntries(request.headers),
-          // A fetch event does not show the Accept-Encoding of fetch() or
-          // navigation requests, so offer the guest what the head handler
-          // above can decode. A browser sends identity with Range (compressed
-          // bytes do not line up with byte ranges) and with EventSource
-          // (`Accept: text/event-stream`, so compression middleware never
-          // buffers small SSE frames in a deflate window): forward the
-          // request's own value when the event carries one (media elements
-          // send `identity;q=1, *;q=0`), else identity.
-          'accept-encoding':
-            request.headers.has('range') || isEventStreamAccept(request.headers.get('accept'))
-              ? (request.headers.get('accept-encoding') ?? 'identity')
-              : ACCEPT_ENCODING,
-          ...(target.cookieContext?.cookie ? { cookie: target.cookieContext.cookie } : {}),
+    try {
+      target.send(
+        {
+          type: 'http',
+          version: VERSION,
+          containerId: target.containerId,
+          port: target.port,
+          method: request.method,
+          url: target.url,
+          headers: outHeaders,
+          bodyLength,
+          ...(target.cookieContext
+            ? {
+                crossSite: target.cookieContext.crossSite,
+                navigation: target.cookieContext.navigation,
+                ...(target.cookieContext.omitCredentials ? { omitCredentials: true } : {}),
+              }
+            : {}),
         },
-        bodyLength,
-        ...(target.cookieContext
-          ? {
-              crossSite: target.cookieContext.crossSite,
-              navigation: target.cookieContext.navigation,
-            }
-          : {}),
-      },
-      [channel.port2],
-    );
+        [channel.port2],
+      );
+    } catch {
+      channel.port2.close();
+      fail(
+        () => errResponse(503, 'Container host unavailable', mode),
+        fault('EPIPE', 'Container host unavailable'),
+        false,
+      );
+      return;
+    }
     awaitHead();
     if (bodyLength !== 0) void upload();
   });

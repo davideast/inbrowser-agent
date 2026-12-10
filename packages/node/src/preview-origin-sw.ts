@@ -9,6 +9,7 @@ import { PREVIEW_CLIENT_PATH, buildPreviewClientBundle } from './preview-client'
 import { type CookieMirrorOp, type CookieRequest, pageCookieHeader } from './preview-cookies';
 import { previewFetch } from './preview-fetch';
 import { parseCommitmentInput, verifyPreviewOrigin } from './preview-origin';
+import { validPreviewUrl } from './preview-stream';
 import { VERSION, record } from './protocol';
 import { DEFAULT_RESOURCE_POLICY, type ResourcePolicy, policyOrDefault } from './resource-policy';
 
@@ -109,7 +110,16 @@ function liveHost(fallback: Host): Host | undefined {
  * rest. Without a host the page's end hears an error at once.
  */
 async function relaySocket(data: Record<string, unknown>, socket: MessagePort): Promise<void> {
-  const got = await connected();
+  const got = validPreviewUrl(data.url) ? await connected() : undefined;
+  let cookie: string | undefined;
+  if (got && liveHost(got) && typeof data.url === 'string') {
+    cookie = await pageCookies({
+      path: data.url.split('?')[0],
+      crossSite: false,
+      navigation: false,
+      method: 'GET',
+    });
+  }
   const target = got ? liveHost(got) : undefined;
   if (!target) {
     socket.postMessage({ version: VERSION, type: 'error' });
@@ -118,11 +128,16 @@ async function relaySocket(data: Record<string, unknown>, socket: MessagePort): 
   }
   target.channel.postMessage(
     {
-      ...data,
       type: 'socket',
       version: VERSION,
       containerId: target.containerId,
       port: target.port,
+      url: data.url,
+      key: data.key,
+      protocols: data.protocols,
+      host: data.host,
+      origin: data.origin,
+      ...(cookie ? { cookie } : {}),
     },
     [socket],
   );
@@ -140,11 +155,11 @@ async function relayPreviewClient(
   }
   target.channel.postMessage(
     {
-      ...data,
       type: 'preview-client',
       version: VERSION,
       containerId: target.containerId,
       port: target.port,
+      origin: data.origin,
     },
     [clientPort],
   );
@@ -275,14 +290,16 @@ async function connected(): Promise<Host | undefined> {
 // so page script sees them in document.cookie, and cookies page script wrote are
 // read back for each request. The bridge reports whether a framed document on this
 // origin can use cookies at all (not when the host is cross-site and the frame is
-// a third party); if not, or on the first Cookie Store failure, the mirror is off
-// until the next port and the jar works alone.
+// a third party); per-op rejections are skipped so one odd set/delete cannot
+// disable unheld page->guest propagation for the session, while timeouts disable.
 const MIRROR_MS = 1000;
 let mirroring = false;
 
+class MirrorTimeout extends Error {}
+
 function bounded<T>(operation: Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Cookie Store timed out')), MIRROR_MS);
+    const timer = setTimeout(() => reject(new MirrorTimeout('Cookie Store timed out')), MIRROR_MS);
     operation.then(
       (value) => {
         clearTimeout(timer);
@@ -297,8 +314,9 @@ function bounded<T>(operation: Promise<T>): Promise<T> {
 }
 
 async function mirrorCookies(ops: CookieMirrorOp[]): Promise<void> {
+  const deadline = Date.now() + 3000;
   for (const op of ops) {
-    if (!mirroring) return;
+    if (!mirroring || Date.now() > deadline) return;
     try {
       if (op.op === 'set')
         await bounded(
@@ -311,8 +329,8 @@ async function mirrorCookies(ops: CookieMirrorOp[]): Promise<void> {
           }),
         );
       else await bounded(sw.cookieStore.delete({ name: op.name, path: op.path }));
-    } catch {
-      mirroring = false;
+    } catch (err) {
+      if (err instanceof MirrorTimeout) mirroring = false;
     }
   }
 }
@@ -345,11 +363,23 @@ async function pageCookies(request: CookieRequest): Promise<string | undefined> 
  */
 function crossSite(request: Request): boolean {
   if (request.mode !== 'navigate') return false;
-  try {
-    return new URL(request.referrer).origin !== sw.location.origin;
-  } catch {
-    return true;
+  if (request.referrer) {
+    try {
+      return new URL(request.referrer).origin !== sw.location.origin;
+    } catch {
+      return true;
+    }
   }
+  const sfs = request.headers.get('sec-fetch-site')?.toLowerCase();
+  if (sfs === 'same-origin') return false;
+  if (sfs === 'cross-site' || sfs === 'same-site' || sfs === 'none') return true;
+  if (
+    request.method !== 'GET' &&
+    request.method !== 'HEAD' &&
+    request.headers.get('origin') === sw.location.origin
+  )
+    return false;
+  return true;
 }
 
 /** True while `current` is not dropped and its host page answers. */
@@ -480,13 +510,16 @@ sw.addEventListener('fetch', (event) => {
       const got = await connected();
       if (!got || !liveHost(got)) return unavailable();
       if (request.signal.aborted) return Response.error();
+      // `omit` suppresses jar/page send and store; `same-origin` and `include`
+      // both carry credentials for this same-origin handled fetch.
+      const omit = request.credentials === 'omit';
       const context: CookieRequest = {
         path: url.pathname,
         crossSite: crossSite(request),
         navigation: request.mode === 'navigate',
         method: request.method,
       };
-      const cookie = await pageCookies(context);
+      const cookie = omit ? undefined : await pageCookies(context);
       const target = liveHost(got);
       if (!target) return unavailable();
       if (request.signal.aborted) return Response.error();
@@ -516,8 +549,9 @@ sw.addEventListener('fetch', (event) => {
             crossSite: context.crossSite,
             navigation: context.navigation,
             ...(cookie ? { cookie } : {}),
+            ...(omit ? { omitCredentials: true } : {}),
           },
-          mirrorCookies,
+          ...(omit ? {} : { mirrorCookies }),
           send: (message, transfer) => {
             const cur = liveHost(target);
             if (cur) sentOn = cur;

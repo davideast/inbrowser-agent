@@ -28,7 +28,14 @@ export const PREVIEW_COOKIE_LIMITS = Object.freeze({
   attributeBytes: 1024,
   /** Bytes taken from cookies page script wrote (through the Cookie Store mirror). */
   pageHeaderBytes: 8192,
+  /** Max total serialized cookie-header bytes (jar + page). */
+  totalHeaderBytes: 32768,
+  /** Max Set-Cookie values and mirror ops processed per response. */
+  setCookiesPerResponse: 180,
 });
+
+const MAX_AGE_MS = 400 * 24 * 60 * 60 * 1000;
+const TOMBSTONE_MS = 5000;
 
 export type CookieSameSite = 'strict' | 'lax' | 'none' | 'default';
 
@@ -88,8 +95,10 @@ interface StoredCookie {
 
 const encoder = new TextEncoder();
 const bytes = (text: string) => encoder.encode(text).length;
-// RFC 6265bis: a cookie whose name or value has a control character other than HTAB is ignored.
-const CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f]/;
+// Reject controls (including HTAB, which cookieStore/document.cookie reject)
+// and non-latin1 so assembled Cookie headers stay valid byte-string values.
+const CONTROL = /[^\x20-\x7e\x80-\xff]/;
+const BAD_MIRROR_CHAR = /[^\x21-\x3a\x3c\x3e-\x7e]/;
 
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
@@ -139,17 +148,18 @@ export function parseCookieDate(text: string): number | undefined {
     return;
   const value = Date.UTC(year, month, day, time[0], time[1], time[2]);
   // Date.UTC rolls 31 Feb over into March; the algorithm calls that a failure.
-  if (new Date(value).getUTCDate() !== day) return;
+  if (!Number.isFinite(value) || new Date(value).getUTCDate() !== day) return;
   return value;
 }
 
 /** RFC 6265 section 5.2 with the 6265bis bounds; undefined when the cookie is ignored. */
 export function parseSetCookie(header: string): ParsedCookie | undefined {
+  if (typeof header !== 'string' || header.length > 16384) return;
   const [pair, ...attributes] = header.split(';');
   const equals = pair.indexOf('=');
   const name = (equals < 0 ? '' : pair.slice(0, equals)).trim();
   const value = (equals < 0 ? pair : pair.slice(equals + 1)).trim();
-  if (!name && !value) return;
+  if (!name && (!value || value.includes('='))) return;
   if (CONTROL.test(name) || CONTROL.test(value)) return;
   if (bytes(name) + bytes(value) > PREVIEW_COOKIE_LIMITS.pairBytes) return;
   const cookie: ParsedCookie = {
@@ -163,12 +173,15 @@ export function parseSetCookie(header: string): ParsedCookie | undefined {
     const at = attribute.indexOf('=');
     const key = (at < 0 ? attribute : attribute.slice(0, at)).trim().toLowerCase();
     const raw = at < 0 ? '' : attribute.slice(at + 1).trim();
-    if (bytes(raw) > PREVIEW_COOKIE_LIMITS.attributeBytes) continue;
+    if (bytes(raw) > PREVIEW_COOKIE_LIMITS.attributeBytes || CONTROL.test(raw)) continue;
     if (key === 'expires') {
       const date = parseCookieDate(raw);
       if (date !== undefined) cookie.expires = date;
     } else if (key === 'max-age') {
-      if (/^-?\d+$/.test(raw)) cookie.maxAge = Number(raw);
+      if (/^-?\d+$/.test(raw)) {
+        const n = Number(raw);
+        cookie.maxAge = Number.isFinite(n) ? n : raw.startsWith('-') ? -1 : MAX_AGE_MS;
+      }
     } else if (key === 'domain') {
       const domain = raw.replace(/^\./, '').toLowerCase();
       if (domain) cookie.domain = domain;
@@ -189,7 +202,9 @@ export function parseSetCookie(header: string): ParsedCookie | undefined {
 function defaultPath(path: string): string {
   if (!path.startsWith('/')) return '/';
   const last = path.lastIndexOf('/');
-  return last <= 0 ? '/' : path.slice(0, last);
+  const res = last <= 0 ? '/' : path.slice(0, last);
+  // Keep implicit paths within attribute/mirror bounds and free of controls.
+  return bytes(res) > PREVIEW_COOKIE_LIMITS.attributeBytes || CONTROL.test(res) ? '/' : res;
 }
 
 /** RFC 6265 section 5.1.4 path-match. */
@@ -236,6 +251,23 @@ function sameSiteAllows(
 }
 
 /**
+ * Skips ops cookieStore/document.cookie would reject per-call (nameless, 1024-byte
+ * paths, problematic chars, lowercase/non-canonical __*- prefixes) so they
+ * neither 502 via readFrame nor churn the worker mirror loop. The jar still
+ * owns the cookie server-side.
+ */
+function mirrorable(name: string, path: string, value?: string): boolean {
+  if (!name || BAD_MIRROR_CHAR.test(name)) return false;
+  if (path.length >= 1024 || /[^\x21-\x3a\x3c-\x7e]/.test(path)) return false;
+  if (value !== undefined && /[^\x20-\x3a\x3c-\x7e]/.test(value)) return false;
+  const lower = name.toLowerCase();
+  if (lower.startsWith('__host-') && !name.startsWith('__Host-')) return false;
+  if (lower.startsWith('__secure-') && !name.startsWith('__Secure-')) return false;
+  if (lower.startsWith('__http-') || lower.startsWith('__host-http-')) return false;
+  return true;
+}
+
+/**
  * The Cookie header formed by cookies page script wrote, from the items the
  * preview worker's `cookieStore.getAll()` returned, filtered by path and
  * SameSite as the jar filters its own. Chromium answers a worker's `getAll()`
@@ -243,27 +275,38 @@ function sameSiteAllows(
  * `url` option naming any request path; a page cookie with a narrower Path
  * therefore never reaches the guest (docs/guide/limits.md). Items are
  * untrusted shapes: one without string name and value, or with a control
- * character, is skipped; one without a string `path` counts as `/`, the URL
- * the browser matched; one without a known `sameSite` counts as Strict.
- * Undefined when nothing is sent.
+ * character or non-host-only domain, is skipped; one without a string `path`
+ * counts as `/`; one without a known `sameSite` counts as Strict.
  */
 export function pageCookieHeader(
   items: readonly unknown[],
   request: CookieRequest,
 ): string | undefined {
   const pairs: string[] = [];
+  let total = 0;
   for (const item of items) {
     if (typeof item !== 'object' || item === null) continue;
     const name: unknown = Reflect.get(item, 'name');
     const value: unknown = Reflect.get(item, 'value');
     const path: unknown = Reflect.get(item, 'path');
     const sameSite: unknown = Reflect.get(item, 'sameSite');
+    const domain: unknown = Reflect.get(item, 'domain');
+    // Ignore domain cookies (null is host-only in cookieStore): a sibling or
+    // parent-domain tossed cookie must not reach this preview's guest.
+    if (domain !== undefined && domain !== null) continue;
     if (typeof name !== 'string' || typeof value !== 'string') continue;
     if (CONTROL.test(name) || CONTROL.test(value)) continue;
-    if (!pathMatches(request.path, typeof path === 'string' ? path : '/')) continue;
+    if (name.includes('=') || name.includes(';') || value.includes(';')) continue;
+    if (!name && (!value || value.includes('='))) continue;
+    if (name.length + value.length > PREVIEW_COOKIE_LIMITS.pairBytes) continue;
+    if (!pathMatches(request.path, typeof path === 'string' && path.startsWith('/') ? path : '/'))
+      continue;
     const mode = sameSite === 'lax' || sameSite === 'none' ? sameSite : 'strict';
     if (!sameSiteAllows(mode, request)) continue;
-    pairs.push(name ? name + '=' + value : value);
+    const piece = name ? name + '=' + value : value;
+    total += bytes(piece) + 2;
+    if (total > PREVIEW_COOKIE_LIMITS.pageHeaderBytes) break;
+    pairs.push(piece);
   }
   return pairs.length ? pairs.join('; ') : undefined;
 }
@@ -273,6 +316,7 @@ export class PreviewCookieJar {
   private readonly host: string;
   private readonly secureOrigin: boolean;
   private cookies: StoredCookie[] = [];
+  private tombstones = new Map<string, { value: string; until: number }>();
   private order = 0;
   constructor(origin: string) {
     const url = new URL(origin);
@@ -285,26 +329,43 @@ export class PreviewCookieJar {
    * (section 5.3) and returns the changes to mirror into the page-visible store.
    */
   store(values: readonly string[], requestPath: string, now = Date.now()): CookieMirrorOp[] {
-    const mirror: CookieMirrorOp[] = [];
-    for (const header of values) {
+    // Dedup by name+path last-wins so mirror awaits are bounded even for noisy responses.
+    const ops = new Map<string, CookieMirrorOp>();
+    const put = (op: CookieMirrorOp) => {
+      const k = `${op.name}\0${op.path}`;
+      ops.delete(k);
+      ops.set(k, op);
+    };
+    const safePath =
+      typeof requestPath === 'string' && requestPath.startsWith('/') ? requestPath : '/';
+    const limit = Math.min(values.length, PREVIEW_COOKIE_LIMITS.setCookiesPerResponse);
+    for (let vi = 0; vi < limit; vi++) {
+      const header = values[vi];
+      if (typeof header !== 'string') continue;
       const parsed = parseSetCookie(header);
       if (!parsed) continue;
       if (parsed.domain !== undefined && !domainMatches(this.host, parsed.domain)) continue;
       if (parsed.secure && !this.secureOrigin) continue;
       if (parsed.sameSite === 'none' && !parsed.secure) continue;
-      const path = parsed.path ?? defaultPath(requestPath);
-      if (parsed.name.startsWith('__Secure-') && !parsed.secure) continue;
+      const path = parsed.path ?? defaultPath(safePath);
+      const lower = parsed.name.toLowerCase();
+      if (lower.startsWith('__secure-') && !parsed.secure) continue;
       if (
-        parsed.name.startsWith('__Host-') &&
+        (lower.startsWith('__host-') || lower.startsWith('__host-http-')) &&
         (!parsed.secure || parsed.domain !== undefined || parsed.path !== '/')
       )
         continue;
-      const expires =
+      if (lower.startsWith('__http-') && (!parsed.secure || !parsed.httpOnly)) continue;
+      if (lower.startsWith('__host-http-') && !parsed.httpOnly) continue;
+      let expires: number | undefined =
         parsed.maxAge !== undefined
           ? parsed.maxAge <= 0
             ? Number.NEGATIVE_INFINITY
-            : now + parsed.maxAge * 1000
+            : now + Math.min(parsed.maxAge * 1000, MAX_AGE_MS)
           : parsed.expires;
+      if (expires !== undefined && expires > now + MAX_AGE_MS) expires = now + MAX_AGE_MS;
+      if (expires !== undefined && !Number.isFinite(expires) && expires > now)
+        expires = now + MAX_AGE_MS;
       const index = this.cookies.findIndex(
         (cookie) => cookie.name === parsed.name && cookie.path === path,
       );
@@ -315,8 +376,15 @@ export class PreviewCookieJar {
         if (previous) {
           this.cookies.splice(index, 1);
           if (!previous.httpOnly && previous.name)
-            mirror.push({ op: 'delete', name: previous.name, path });
+            this.tombstones.set(previous.name, {
+              value: previous.value,
+              until: now + TOMBSTONE_MS,
+            });
         }
+        // Always emit delete for mirrorable names so expired or !previous or
+        // previously-HttpOnly deletes clear any page-script zombie under that slot.
+        if (parsed.name && mirrorable(parsed.name, path))
+          put({ op: 'delete', name: parsed.name, path });
         continue;
       }
       const cookie: StoredCookie = {
@@ -333,9 +401,9 @@ export class PreviewCookieJar {
       };
       if (previous) this.cookies[index] = cookie;
       else this.cookies.push(cookie);
-      if (!cookie.name) continue;
-      if (!cookie.httpOnly)
-        mirror.push({
+      if (cookie.name) this.tombstones.delete(cookie.name);
+      if (!cookie.httpOnly && mirrorable(cookie.name, path, cookie.value))
+        put({
           op: 'set',
           name: cookie.name,
           value: cookie.value,
@@ -343,30 +411,51 @@ export class PreviewCookieJar {
           expires: cookie.expires ?? null,
           sameSite: effectiveSameSite(cookie.sameSite),
         });
-      else if (previous && !previous.httpOnly)
-        mirror.push({ op: 'delete', name: cookie.name, path });
+      else if (previous && !previous.httpOnly && mirrorable(cookie.name, path))
+        put({ op: 'delete', name: cookie.name, path });
     }
-    this.evict(now);
-    return mirror;
+    for (const ev of this.evict(now))
+      if (!ev.httpOnly && mirrorable(ev.name, ev.path))
+        put({ op: 'delete', name: ev.name, path: ev.path });
+    return [...ops.values()];
   }
 
-  private evict(now: number) {
-    this.cookies = this.cookies.filter(
-      (cookie) => cookie.expires === undefined || cookie.expires > now,
-    );
+  private evict(now: number): StoredCookie[] {
+    const removed: StoredCookie[] = [];
+    this.cookies = this.cookies.filter((cookie) => {
+      if (cookie.expires === undefined || cookie.expires > now) return true;
+      removed.push(cookie);
+      return false;
+    });
     while (this.cookies.length > PREVIEW_COOKIE_LIMITS.cookies) {
       let oldest = 0;
       for (let index = 1; index < this.cookies.length; index++)
         if (this.cookies[index].lastAccess < this.cookies[oldest].lastAccess) oldest = index;
-      this.cookies.splice(oldest, 1);
+      const [gone] = this.cookies.splice(oldest, 1);
+      if (!gone.httpOnly && gone.name)
+        this.tombstones.set(gone.name, { value: gone.value, until: now + TOMBSTONE_MS });
+      removed.push(gone);
     }
+    for (const [k, t] of this.tombstones) if (t.until <= now) this.tombstones.delete(k);
+    while (this.tombstones.size > 256) {
+      const first = this.tombstones.keys().next().value;
+      if (first === undefined) break;
+      this.tombstones.delete(first);
+    }
+    return removed;
   }
 
   /** The jar's Cookie header for one request (section 5.4), or undefined when none match. */
   header(request: CookieRequest, now = Date.now()): string | undefined {
-    const pairs = this.matching(request, now).map(({ name, value }) =>
-      name ? name + '=' + value : value,
-    );
+    const pairs: string[] = [];
+    let total = 0;
+    for (const { name, value } of this.matching(request, now)) {
+      const piece = name ? name + '=' + value : value;
+      const next = total + bytes(piece) + (pairs.length ? 2 : 0);
+      if (next > PREVIEW_COOKIE_LIMITS.totalHeaderBytes) break;
+      total = next;
+      pairs.push(piece);
+    }
     return pairs.length ? pairs.join('; ') : undefined;
   }
 
@@ -387,7 +476,8 @@ export class PreviewCookieJar {
   /**
    * The Cookie header the guest receives: the jar's cookies, then those page
    * script wrote (`page`, a Cookie header read from the page-visible store)
-   * whose names the jar does not hold, bounded by `pageHeaderBytes`.
+   * whose names the jar does not hold on `/` or a matching path, bounded by
+   * `pageHeaderBytes` and `totalHeaderBytes`.
    */
   cookieHeader(
     request: CookieRequest,
@@ -395,18 +485,46 @@ export class PreviewCookieJar {
     now = Date.now(),
   ): string | undefined {
     const own = this.matching(request, now);
-    const held = new Set(this.cookies.map((cookie) => cookie.name));
-    const pairs = own.map(({ name, value }) => (name ? name + '=' + value : value));
+    const held = new Set<string>();
+    const nameless = new Set<string>();
+    for (const cookie of this.cookies) {
+      if (cookie.path !== '/' && !pathMatches(request.path, cookie.path)) continue;
+      if (cookie.name) held.add(cookie.name);
+      else nameless.add(cookie.value);
+    }
+    const pairs: string[] = [];
+    let total = 0;
+    for (const { name, value } of own) {
+      const piece = name ? name + '=' + value : value;
+      const next = total + bytes(piece) + (pairs.length ? 2 : 0);
+      if (next > PREVIEW_COOKIE_LIMITS.totalHeaderBytes) break;
+      total = next;
+      pairs.push(piece);
+    }
+    if (typeof page !== 'string' || page.length === 0 || page.length > 65536)
+      return pairs.length ? pairs.join('; ') : undefined;
     let budget = PREVIEW_COOKIE_LIMITS.pageHeaderBytes;
-    for (const entry of (page ?? '').split(';')) {
+    for (const entry of page.split(';')) {
       const pair = entry.trim();
       if (!pair || pair.startsWith('=') || CONTROL.test(pair)) continue;
       const at = pair.indexOf('=');
-      if (held.has(at < 0 ? '' : pair.slice(0, at).trim())) continue;
-      const size = bytes(pair) + 2;
+      const pname = at < 0 ? '' : pair.slice(0, at).trim();
+      if (at >= 0 && (!pname || /\s/.test(pname))) continue;
+      if (pname ? held.has(pname) : nameless.has(pair)) continue;
+      if (pname) {
+        const tomb = this.tombstones.get(pname);
+        if (tomb && tomb.until > now && tomb.value === pair.slice(at + 1).trim()) continue;
+      }
+      const b = bytes(pair);
+      if (b > PREVIEW_COOKIE_LIMITS.pairBytes + 1) continue;
+      const size = b + 2;
       if (size > budget) break;
+      const next = total + b + (pairs.length ? 2 : 0);
+      if (next > PREVIEW_COOKIE_LIMITS.totalHeaderBytes) break;
       budget -= size;
-      pairs.push(pair);
+      total = next;
+      // Canonicalize name spacing (value kept raw as sent).
+      pairs.push(pname ? pname + '=' + pair.slice(at + 1) : pair);
     }
     return pairs.length ? pairs.join('; ') : undefined;
   }

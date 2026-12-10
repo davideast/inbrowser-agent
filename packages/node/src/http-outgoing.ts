@@ -107,21 +107,21 @@ export class OutgoingMessage extends Writable {
     if (!isHeadersOrMap(headers)) {
       throw invalidArgType('headers', ['Headers', 'Map'], headers);
     }
-    const cookies: unknown[] = [];
+    let cookies: unknown[] | null = null;
     for (const entry of headers) {
-      const key = String(entry[0]);
-      const val = entry[1];
-      if (key === 'set-cookie') {
-        if (Array.isArray(val)) {
-          cookies.push(...val);
-        } else {
-          cookies.push(val);
-        }
+      if (!record(entry)) throw invalidArgType('headers entry', 'iterable pair', entry);
+      const key = Reflect.get(entry, 0);
+      const val = Reflect.get(entry, 1);
+      if (typeof key === 'string' && key.toLowerCase() === 'set-cookie') {
+        cookies ??= [];
+        if (Array.isArray(val)) cookies.push(...val);
+        else cookies.push(val);
         continue;
       }
-      this.setHeader(key, val);
+      // setHeader validates non-string keys via validateHeaderName.
+      this.setHeader(key as string, val);
     }
-    if (cookies.length > 0) {
+    if (cookies !== null) {
       this.setHeader('set-cookie', cookies);
     }
     return this;

@@ -21,13 +21,14 @@ export interface SocketRoute {
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const EMPTY_BYTES = new Uint8Array(0);
+const TOKEN_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
 // Capture host timer primitives before preview page scripts run.
-const hostSetInterval = globalThis.setInterval.bind(globalThis);
-const hostClearInterval = globalThis.clearInterval.bind(globalThis);
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
+const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
 
 function concatBytes(chunks: readonly Uint8Array[]): Uint8Array<ArrayBuffer> {
   let total = 0;
@@ -155,8 +156,9 @@ interface QueuedWrite {
 
 /**
  * Minimal browser-native peer to `PortSocket` (`src/port-socket.ts`): one
- * acknowledged packet in flight per direction, 1 MiB write queue limit, and
- * 5s/15s heartbeat monitoring against the host relay.
+ * acknowledged packet in flight per direction and heartbeat monitoring against
+ * the host relay. The relay pushes its effective idle in a `pong` so non-default
+ * previewSocketIdleMs overrides are respected here too.
  */
 class PortChannel {
   destroyed = false;
@@ -166,8 +168,10 @@ class PortChannel {
   private ending = false;
   private writableFinished = false;
   private peerEnded = false;
+  private idle = 15000;
   private lastPong = Date.now();
-  private heartbeat: ReturnType<typeof setInterval>;
+  private lastTick = Date.now();
+  private heartbeat?: ReturnType<typeof setTimeout>;
   private pending?: { id: number; length: number; done?: (failed: boolean) => void };
   private queue: QueuedWrite[] = [];
 
@@ -175,10 +179,7 @@ class PortChannel {
     private readonly port: MessagePort,
     private readonly handlers: PortChannelHandlers,
   ) {
-    this.heartbeat = hostSetInterval(() => {
-      if (Date.now() - this.lastPong > 15000) this.destroy(true);
-      else port.postMessage({ version: VERSION, type: 'ping' });
-    }, 5000);
+    this.schedule();
 
     port.onmessage = (event: MessageEvent<unknown>) => {
       if (this.destroyed) return;
@@ -189,13 +190,24 @@ class PortChannel {
       }
       if (message.type === 'pong') {
         this.lastPong = Date.now();
+        if (
+          typeof message.idle === 'number' &&
+          Number.isSafeInteger(message.idle) &&
+          message.idle >= 1500 &&
+          message.idle <= 2147483647 &&
+          message.idle !== this.idle
+        ) {
+          this.idle = message.idle;
+          this.lastTick = Date.now();
+          this.schedule();
+        }
         return;
       }
       if (message.type === 'bytes') {
         if (
           this.peerEnded ||
           !(message.bytes instanceof Uint8Array) ||
-          message.bytes.length > SOCKET_LIMIT ||
+          message.bytes.byteLength > SOCKET_LIMIT ||
           message.id !== this.received + 1
         ) {
           this.destroy(true);
@@ -229,17 +241,49 @@ class PortChannel {
     port.onmessageerror = () => this.destroy(true);
   }
 
+  /** Restarts grace and liveness on visibility resume. */
+  wake(): void {
+    if (this.destroyed) return;
+    this.lastPong = Date.now();
+    this.lastTick = this.lastPong;
+    this.port.postMessage({ version: VERSION, type: 'ping' });
+  }
+
+  private schedule(): void {
+    hostClearTimeout(this.heartbeat);
+    if (this.destroyed) return;
+    const interval = Math.max(500, Math.min(5000, Math.floor(this.idle / 3)));
+    this.heartbeat = hostSetTimeout(() => {
+      if (this.destroyed) return;
+      const now = Date.now();
+      const gap = now - this.lastTick;
+      this.lastTick = now;
+      // Background-tab timer clamping can delay well past idle; ping instead of dropping HMR.
+      if (gap > interval * 2 + 2000) this.lastPong = now;
+      if (now - this.lastPong > this.idle) this.destroy(true);
+      else {
+        this.port.postMessage({ version: VERSION, type: 'ping' });
+        this.schedule();
+      }
+    }, interval);
+  }
+
   write(bytes: Uint8Array, done?: (failed: boolean) => void): boolean {
     if (this.destroyed || this.ending) {
       queueMicrotask(() => done?.(true));
       return false;
     }
-    if (this.writableLength + bytes.length > SOCKET_LIMIT) {
+    // User vs control budgets are enforced by PreviewWebSocket; this is a last-line bound.
+    if (
+      bytes.byteLength > SOCKET_LIMIT ||
+      this.writableLength + bytes.byteLength > SOCKET_LIMIT + 4096 ||
+      this.queue.length >= 4096
+    ) {
       queueMicrotask(() => done?.(true));
       this.destroy(true);
       return false;
     }
-    this.writableLength += bytes.length;
+    this.writableLength += bytes.byteLength;
     this.queue.push({ bytes, done });
     this.flush();
     return true;
@@ -254,7 +298,7 @@ class PortChannel {
   destroy(errored = false): void {
     if (this.destroyed) return;
     this.destroyed = true;
-    hostClearInterval(this.heartbeat);
+    hostClearTimeout(this.heartbeat);
     this.port.onmessage = null;
     this.port.onmessageerror = null;
     const pending = this.pending;
@@ -262,7 +306,11 @@ class PortChannel {
     const queued = this.queue;
     this.queue = [];
     this.writableLength = 0;
-    this.port.postMessage({ version: VERSION, type: 'close' });
+    try {
+      this.port.postMessage({ version: VERSION, type: 'close' });
+    } catch {
+      // Closed below.
+    }
     this.port.close();
     pending?.done?.(true);
     for (let i = 0; i < queued.length; i++) queued[i].done?.(true);
@@ -275,13 +323,10 @@ class PortChannel {
     const next = this.queue.shift();
     if (next) {
       const id = ++this.sequence;
-      this.pending = { id, length: next.bytes.length, done: next.done };
-      this.port.postMessage({
-        version: VERSION,
-        type: 'bytes',
-        id,
-        bytes: new Uint8Array(next.bytes),
-      });
+      this.pending = { id, length: next.bytes.byteLength, done: next.done };
+      const copy = new Uint8Array(next.bytes.byteLength);
+      copy.set(next.bytes);
+      this.port.postMessage({ version: VERSION, type: 'bytes', id, bytes: copy }, [copy.buffer]);
       return;
     }
     if (this.ending && !this.writableFinished) {
@@ -309,10 +354,15 @@ class PreviewWebSocket extends EventTarget {
   private closeCode = 1006;
   private closeReason = '';
   private closeReceived = false;
+  private closeSent = false;
+  private userClosed = false;
+  private failed = false;
+  private errorFired = false;
   private socket: PortChannel;
   // The closing handshake's deadline; armed once the server has read our close frame.
   private timer?: ReturnType<typeof setTimeout>;
-  private queued = 0;
+  private buffered = 0;
+  private controlBuffered = 0;
   private queuedPackets = 0;
   private sends = Promise.resolve();
   onopen: ((event: Event) => void) | null = null;
@@ -326,7 +376,7 @@ class PreviewWebSocket extends EventTarget {
     return this.selected;
   }
   get bufferedAmount() {
-    return this.queued + this.socket.writableLength;
+    return this.state === 3 ? 0 : this.buffered;
   }
   constructor(
     readonly url: string,
@@ -343,40 +393,71 @@ class PreviewWebSocket extends EventTarget {
     this.socket = new PortChannel(channel.port1, {
       onData: (bytes) => {
         try {
-          if (this.input.length + bytes.length > SOCKET_LIMIT + 16384)
+          if (this.closeReceived) {
+            if (bytes.byteLength > 0) throw new Error('Data after close');
+            return;
+          }
+          // A partial unparsed frame plus the next unaligned <=1 MiB packet can
+          // legitimately exceed SOCKET_LIMIT; per-frame and handshake caps below
+          // bound retained input and total fragments.
+          if (this.input.byteLength + bytes.byteLength > SOCKET_LIMIT * 2 + 16384)
             throw new Error('Socket input limit');
-          this.input = this.input.length === 0 ? bytes : concatBytes([this.input, bytes]);
+          this.input = this.input.byteLength === 0 ? bytes : concatBytes([this.input, bytes]);
           if (this.state === 0) {
             const end = indexOfCrlfCrlf(this.input);
             if (end < 0) {
-              if (this.input.length > 16384) throw new Error('Handshake limit');
+              if (this.input.byteLength > 16384) throw new Error('Handshake limit');
               return;
             }
-            const lines = textDecoder.decode(this.input.subarray(0, end)).split('\r\n');
-            const headers = new Map(
-              lines.slice(1).map((line) => {
-                const at = line.indexOf(':');
-                return [line.slice(0, at).toLowerCase(), line.slice(at + 1).trim()];
-              }),
-            );
+            if (end > 16384) throw new Error('Handshake limit');
+            const headBytes = this.input.subarray(0, end);
+            for (let i = 0; i < headBytes.length; i++)
+              if (
+                headBytes[i] > 126 ||
+                (headBytes[i] < 32 &&
+                  headBytes[i] !== 9 &&
+                  headBytes[i] !== 10 &&
+                  headBytes[i] !== 13)
+              )
+                throw new Error('Invalid handshake byte');
+            const lines = textDecoder.decode(headBytes).split('\r\n');
+            const headers = new Map<string, string>();
+            for (let i = 1; i < lines.length; i++) {
+              const line = lines[i];
+              if (/[\r\n]/.test(line)) throw new Error('Bare line ending');
+              const at = line.indexOf(':');
+              if (at < 1) throw new Error('Invalid header line');
+              const name = line.slice(0, at);
+              if (!TOKEN_RE.test(name)) throw new Error('Invalid header name');
+              const lower = name.toLowerCase();
+              const val = line.slice(at + 1).replace(/^[\t ]+|[\t ]+$/g, '');
+              if (headers.has(lower)) {
+                if (lower === 'sec-websocket-accept' || lower === 'sec-websocket-protocol')
+                  throw new Error('Duplicate header');
+                headers.set(lower, `${headers.get(lower)}, ${val}`);
+              } else headers.set(lower, val);
+            }
             const expected = webSocketAcceptKey(key);
             const selected = headers.get('sec-websocket-protocol') ?? '';
             if (
-              !/^HTTP\/1\.1 101(?: |$)/.test(lines[0]) ||
+              !/^HTTP\/1\.1 101(?: [^\r\n]*)?$/.test(lines[0]) ||
               headers.get('upgrade')?.toLowerCase() !== 'websocket' ||
               !headers
                 .get('connection')
                 ?.toLowerCase()
-                .split(/\s*,\s*/)
-                .includes('upgrade') ||
+                .split(',')
+                .some((t) => t.trim() === 'upgrade') ||
               headers.get('sec-websocket-accept') !== expected ||
               headers.has('sec-websocket-extensions') ||
-              (protocols.length ? !protocols.includes(selected) : selected !== '')
+              (protocols.length
+                ? !protocols.includes(selected)
+                : headers.has('sec-websocket-protocol'))
             )
               throw new Error('Invalid handshake');
             this.selected = selected;
             this.state = 1;
-            this.input = end + 4 === this.input.length ? EMPTY_BYTES : this.input.subarray(end + 4);
+            this.input =
+              end + 4 === this.input.byteLength ? EMPTY_BYTES : this.input.subarray(end + 4);
             this.emitEvent(new Event('open'));
           }
           this.frames();
@@ -385,44 +466,71 @@ class PreviewWebSocket extends EventTarget {
         }
       },
       onError: () => this.fail(),
-      onEnd: () => this.socket.end(),
+      onEnd: () => {
+        if (!this.closeReceived) this.fail();
+        else
+          this.sends = this.sends.then(() => {
+            if (!this.socket.destroyed) this.socket.end();
+          });
+      },
       onClose: () => {
         if (this.state === 3) return;
+        const clean = this.closeReceived && !this.failed;
+        if (!clean) {
+          this.failed = true;
+          if (!this.errorFired) {
+            this.errorFired = true;
+            this.emitEvent(new Event('error'));
+          }
+        }
         this.state = 3;
-        clearTimeout(this.timer);
+        this.buffered = 0;
+        this.input = EMPTY_BYTES;
+        this.fragments = [];
+        hostClearTimeout(this.timer);
         active.delete(this);
         this.emitEvent(
           new CloseEvent('close', {
-            code: this.closeCode,
-            reason: this.closeReason,
-            wasClean: this.closeReceived,
+            code: clean ? this.closeCode : 1006,
+            reason: clean ? this.closeReason : '',
+            wasClean: clean,
           }),
         );
       },
     });
     active.add(this);
-    const controller = navigator.serviceWorker.controller;
+    const controller = navigator.serviceWorker?.controller;
     if (!controller) {
       channel.port2.close();
       queueMicrotask(() => this.fail());
       return;
     }
-    controller.postMessage(
-      {
-        type: 'socket',
-        version: VERSION,
-        ...route.fields,
-        url: route.path + parsed.search,
-        key,
-        protocols: protocols.join(', '),
-        host: parsed.host,
-        origin: location.origin,
-      },
-      [channel.port2],
-    );
+    try {
+      controller.postMessage(
+        {
+          __inbrowser: 'runtime',
+          type: 'socket',
+          version: VERSION,
+          ...route.fields,
+          url: route.path + parsed.search,
+          key,
+          protocols: protocols.join(', '),
+          host: parsed.host,
+          origin: location.origin,
+        },
+        [channel.port2],
+      );
+    } catch {
+      channel.port2.close();
+      queueMicrotask(() => this.fail());
+    }
   }
   private emitEvent(event: Event) {
     queueMicrotask(() => {
+      // Suppress 101-bundled message dispatch if open/app code ran close() or a fail.
+      if (event instanceof MessageEvent && (this.userClosed || this.failed || this.state === 3))
+        return;
+      if (event.type === 'open' && (this.userClosed || this.failed || this.state === 3)) return;
       this.dispatchEvent(event);
       if (event instanceof CloseEvent) this.onclose?.(event);
       else if (event instanceof MessageEvent) this.onmessage?.(event);
@@ -432,12 +540,16 @@ class PreviewWebSocket extends EventTarget {
   }
   private fail() {
     if (this.state === 3) return;
-    if (this.state !== 2) this.emitEvent(new Event('error'));
+    this.failed = true;
+    if (!this.errorFired) {
+      this.errorFired = true;
+      this.emitEvent(new Event('error'));
+    }
     this.state = 2;
     this.socket.destroy(false);
   }
-  private frame(opcode: number, payload: Uint8Array, done?: () => void) {
-    const length = payload.length;
+  private writeFrame(opcode: number, payload: Uint8Array, onDone: (failed: boolean) => void) {
+    const length = payload.byteLength;
     const size = length < 126 ? 2 : length <= 65535 ? 4 : 10;
     const frame = new Uint8Array(size + 4 + length);
     frame[0] = 128 | opcode;
@@ -457,13 +569,10 @@ class PreviewWebSocket extends EventTarget {
     const mask = crypto.getRandomValues(new Uint8Array(4));
     frame.set(mask, size);
     for (let i = 0; i < length; i++) frame[size + 4 + i] = payload[i] ^ mask[i & 3];
-    this.socket.write(frame, (failed) => {
-      if (failed) this.fail();
-      else done?.();
-    });
+    this.socket.write(frame, onDone);
   }
   private frames() {
-    while (this.input.length >= 2) {
+    while (this.input.byteLength >= 2) {
       const first = this.input[0];
       const second = this.input[1];
       const opcode = first & 15;
@@ -472,36 +581,69 @@ class PreviewWebSocket extends EventTarget {
       let length = second & 127;
       let at = 2;
       if (length === 126) {
-        if (this.input.length < 4) return;
+        if (this.input.byteLength < 4) return;
         length = readUint16BE(this.input, 2);
         at = 4;
       } else if (length === 127) {
-        if (this.input.length < 10) return;
+        if (this.input.byteLength < 10) return;
         if (readUint32BE(this.input, 2) !== 0) throw new Error('Frame limit');
         length = readUint32BE(this.input, 6);
         at = 10;
       }
       if (length > SOCKET_LIMIT || (opcode >= 8 && (!final || length > 125)))
         throw new Error('Frame limit');
-      if (this.input.length < at + length) return;
+      if (this.input.byteLength < at + length) return;
       const payload = this.input.slice(at, at + length);
       this.input =
-        at + length === this.input.length ? EMPTY_BYTES : this.input.subarray(at + length);
+        at + length === this.input.byteLength ? EMPTY_BYTES : this.input.subarray(at + length);
       if (opcode === 8) {
+        if (this.input.byteLength > 0) throw new Error('Data after close');
         if (length === 1) throw new Error('Invalid close');
         const code = length ? readUint16BE(payload, 0) : 1005;
         if (length && !validClose(code)) throw new Error('Invalid close code');
-        this.closeCode = code;
         this.closeReason = utf8FatalDecoder.decode(payload.subarray(2));
+        this.closeCode = code;
         this.closeReceived = true;
+        // Route echo/end through `sends` so an in-flight blob or queued close()
+        // is not overtaken by half-close.
         if (this.state === 1) {
           this.state = 2;
-          this.frame(8, payload, () => this.socket.end());
-        } else this.socket.end();
+          this.sends = this.sends.then(() => {
+            if (this.socket.destroyed || this.closeSent) return;
+            this.closeSent = true;
+            this.writeFrame(8, payload, (failed) => {
+              if (failed) this.fail();
+              else {
+                this.socket.end();
+                if (!this.socket.destroyed)
+                  this.timer ??= hostSetTimeout(() => this.socket.destroy(false), 5000);
+              }
+            });
+          });
+        } else {
+          this.sends = this.sends.then(() => {
+            if (!this.socket.destroyed) this.socket.end();
+          });
+          this.timer ??= hostSetTimeout(() => this.socket.destroy(false), 5000);
+        }
         return;
       }
       if (opcode === 9) {
-        this.frame(10, payload);
+        // Control replies use headroom separate from user bufferedAmount; excess pings are coalesced away.
+        const cost = payload.byteLength + 6;
+        if (this.controlBuffered + cost <= 2048) {
+          this.controlBuffered += cost;
+          this.sends = this.sends.then(() => {
+            if (this.socket.destroyed || this.closeSent || this.closeReceived) {
+              this.controlBuffered -= cost;
+              return;
+            }
+            this.writeFrame(10, payload, (failed) => {
+              this.controlBuffered -= cost;
+              if (failed) this.fail();
+            });
+          });
+        }
         continue;
       }
       if (opcode === 10) continue;
@@ -533,47 +675,87 @@ class PreviewWebSocket extends EventTarget {
     }
   }
   send(value: string | ArrayBufferLike | Blob | ArrayBufferView) {
+    if (arguments.length < 1)
+      throw new TypeError("Failed to execute 'send' on 'WebSocket': 1 argument required");
     if (this.state === 0) throw new DOMException('Socket is connecting', 'InvalidStateError');
+    // Normalize inputs outside Blob/BufferSource via USVString coercion as text,
+    // matching Web IDL selection on overload union; `new Uint8Array(42)` would
+    // otherwise send 42 zero binary bytes for `send(42)`.
+    let isText = false;
+    let data: Uint8Array | Blob;
+    if (typeof value === 'string') {
+      isText = true;
+      data = textEncoder.encode(value);
+    } else if (value instanceof Blob) {
+      data = value;
+    } else if (ArrayBuffer.isView(value)) {
+      data = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    } else if (
+      value instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+    ) {
+      data = new Uint8Array(value);
+    } else {
+      isText = true;
+      data = textEncoder.encode(String(value));
+    }
     if (this.state !== 1) return;
-    const data =
-      typeof value === 'string'
-        ? textEncoder.encode(value)
-        : value instanceof Blob
-          ? value
-          : ArrayBuffer.isView(value)
-            ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
-            : new Uint8Array(value);
     const size = data instanceof Blob ? data.size : data.byteLength;
+    const total = size + 14;
     if (
-      size + 14 > SOCKET_LIMIT ||
-      this.bufferedAmount + size + 14 > SOCKET_LIMIT ||
+      total > SOCKET_LIMIT ||
+      this.buffered + total > SOCKET_LIMIT ||
       this.queuedPackets >= 1024
     ) {
       this.fail();
       return;
     }
-    const copy = data instanceof Blob ? data : new Uint8Array(data);
-    this.queued += size + 14;
+    let copy: Uint8Array | Blob;
+    if (data instanceof Blob) copy = data;
+    else {
+      copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+    }
+    this.buffered += total;
     this.queuedPackets++;
     this.sends = this.sends
       .then(async () => {
-        const bytes = copy instanceof Blob ? new Uint8Array(await copy.arrayBuffer()) : copy;
-        this.queued -= size + 14;
-        this.queuedPackets--;
-        if (!this.socket.destroyed && !this.closeReceived)
-          this.frame(typeof value === 'string' ? 1 : 2, bytes);
+        let bytes: Uint8Array;
+        try {
+          bytes = copy instanceof Blob ? new Uint8Array(await copy.arrayBuffer()) : copy;
+        } catch (err) {
+          this.buffered -= total;
+          this.queuedPackets--;
+          throw err;
+        }
+        if (bytes.byteLength !== size) {
+          this.buffered -= total;
+          this.queuedPackets--;
+          throw new Error('Blob size mismatch');
+        }
+        if (this.socket.destroyed || this.closeSent || this.closeReceived) {
+          this.buffered -= total;
+          this.queuedPackets--;
+          return;
+        }
+        this.writeFrame(isText ? 1 : 2, bytes, (failed) => {
+          this.buffered -= total;
+          this.queuedPackets--;
+          if (failed) this.fail();
+        });
       })
       .catch(() => this.fail());
   }
   close(code?: number, reason = '') {
     if (
       code !== undefined &&
-      code !== 1000 &&
-      !(code >= 3000 && code <= 4999 && Number.isInteger(code))
+      (typeof code !== 'number' ||
+        (code !== 1000 && !(code >= 3000 && code <= 4999 && Number.isInteger(code))))
     )
       throw new DOMException('Invalid close code', 'InvalidAccessError');
-    const bytes = textEncoder.encode(reason);
-    if (bytes.length > 123) throw new DOMException('Close reason too long', 'SyntaxError');
+    const bytes = textEncoder.encode(String(reason));
+    if (bytes.byteLength > 123) throw new DOMException('Close reason too long', 'SyntaxError');
+    this.userClosed = true;
     if (this.state >= 2) return;
     if (this.state === 0) {
       this.fail();
@@ -584,7 +766,7 @@ class PreviewWebSocket extends EventTarget {
     if (code === undefined) {
       payload = EMPTY_BYTES;
     } else {
-      payload = new Uint8Array(2 + bytes.length);
+      payload = new Uint8Array(2 + bytes.byteLength);
       payload[0] = (code >> 8) & 255;
       payload[1] = code & 255;
       payload.set(bytes, 2);
@@ -593,13 +775,22 @@ class PreviewWebSocket extends EventTarget {
     // its answer starts only then; the deadline bounds a server that has read the
     // close frame and never answers, not one that is busy.
     this.sends = this.sends.then(() => {
-      if (!this.socket.destroyed)
-        this.frame(8, payload, () => {
-          if (!this.socket.destroyed) this.timer = setTimeout(() => this.socket.destroy(), 5000);
-        });
+      if (this.socket.destroyed || this.closeSent) return;
+      this.closeSent = true;
+      this.writeFrame(8, payload, (failed) => {
+        if (failed) this.fail();
+        else if (this.closeReceived) this.socket.end();
+        else if (!this.socket.destroyed)
+          this.timer = hostSetTimeout(() => this.socket.destroy(!this.closeReceived), 5000);
+      });
     });
   }
+  wake() {
+    this.socket.wake();
+  }
   dispose() {
+    this.userClosed = true;
+    this.errorFired = true;
     this.socket.destroy(false);
   }
 }
@@ -615,9 +806,16 @@ function validClose(code: number) {
  */
 export function installPreviewWebSocket(route: (url: URL) => SocketRoute | undefined): void {
   const native = globalThis.WebSocket;
+  const hasInstance = (inst: unknown) => inst instanceof PreviewWebSocket || inst instanceof native;
   globalThis.WebSocket = new Proxy(native, {
+    get(target, prop, receiver) {
+      if (prop === Symbol.hasInstance) return hasInstance;
+      return Reflect.get(target, prop, receiver);
+    },
     construct(target, args) {
-      const url = new URL(String(args[0]), location.href);
+      if (args.length < 1) return Reflect.construct(target, args);
+      const raw = String(args[0]);
+      const url = new URL(raw, location.href);
       if (url.protocol === 'http:') url.protocol = 'ws:';
       if (url.protocol === 'https:') url.protocol = 'wss:';
       const routed =
@@ -625,21 +823,38 @@ export function installPreviewWebSocket(route: (url: URL) => SocketRoute | undef
           ? route(url)
           : undefined;
       if (!routed) return Reflect.construct(target, args);
-      if (url.hash) throw new DOMException('WebSocket URL has a fragment', 'SyntaxError');
-      const requested =
-        args[1] === undefined ? [] : typeof args[1] === 'string' ? [args[1]] : args[1];
-      if (
-        !Array.isArray(requested) ||
-        requested.some(
-          (p: unknown) => typeof p !== 'string' || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(p),
-        ) ||
-        new Set(requested).size !== requested.length
+      // `.hash` is empty for a bare trailing `#`, but RFC 6455 and standard
+      // implementations still reject any URL with a fragment component.
+      if (url.hash || url.href.endsWith('#') || raw.includes('#'))
+        throw new DOMException('WebSocket URL has a fragment', 'SyntaxError');
+      const protoArg: unknown = args[1];
+      let requested: unknown[];
+      if (protoArg === undefined) requested = [];
+      else if (Array.isArray(protoArg)) requested = protoArg.map((p) => String(p));
+      else if (
+        typeof protoArg === 'object' &&
+        protoArg !== null &&
+        typeof Reflect.get(protoArg, Symbol.iterator) === 'function'
       )
-        throw new DOMException('Invalid subprotocol', 'SyntaxError');
-      return new PreviewWebSocket(url.href, requested, routed);
+        requested = Array.from(protoArg as Iterable<unknown>, (p) => String(p));
+      else requested = [String(protoArg)];
+      const strings = requested as string[];
+      if (
+        strings.some((p) => !TOKEN_RE.test(p)) ||
+        new Set(strings).size !== strings.length ||
+        strings.join(', ').length > 1024 ||
+        routed.path.length + url.search.length > 8192
+      )
+        throw new DOMException('Invalid subprotocol or oversize handshake', 'SyntaxError');
+      return new PreviewWebSocket(url.href, strings, routed);
     },
   });
   addEventListener('pagehide', () => {
     for (const socket of active) socket.dispose();
   });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') for (const socket of active) socket.wake();
+    });
+  }
 }

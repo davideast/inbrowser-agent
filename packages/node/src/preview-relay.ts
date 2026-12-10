@@ -1,6 +1,14 @@
 import type { CookieMirrorOp } from './preview-cookies';
-import { type PreviewFrame, type PreviewHeaders, WindowMeter, readFrame } from './preview-stream';
+import {
+  PREVIEW_HEADER_BYTES,
+  type PreviewFrame,
+  type PreviewHeaders,
+  WindowMeter,
+  normalizePreviewHeaders,
+  readFrame,
+} from './preview-stream';
 import { VERSION, errorRecord, fault, reviveError } from './protocol';
+import type { ResourcePolicy } from './resource-policy';
 
 /**
  * Origin mode: rewrites a guest response head before it reaches the preview
@@ -10,7 +18,6 @@ export type PreviewHeadHook = (headers: PreviewHeaders) => {
   headers: PreviewHeaders;
   cookies?: CookieMirrorOp[];
 };
-import type { ResourcePolicy } from './resource-policy';
 
 /** What `BrowserContainer.previewStreams()` reports. */
 export interface PreviewStreams {
@@ -50,7 +57,7 @@ class PreviewRelay {
     private readonly guest: MessagePort,
     private readonly policy: ResourcePolicy,
     private readonly previewSocket: boolean,
-    bodyLength: number | null,
+    private readonly bodyLength: number | null,
     private readonly owner: {
       failed(error: Error): void;
       removed(relay: PreviewRelay): void;
@@ -61,22 +68,39 @@ class PreviewRelay {
     this.requestEnded = bodyLength === 0;
     this.request = new WindowMeter(policy.preview.requestWindowBytes);
     this.response = new WindowMeter(policy.preview.responseWindowBytes);
-    client.onmessage = (event: MessageEvent<unknown>) => this.fromClient(readFrame(event.data));
-    guest.onmessage = (event: MessageEvent<unknown>) => this.fromGuest(readFrame(event.data));
-    client.onmessageerror = () => this.fromClient(undefined);
-    guest.onmessageerror = () => this.fromGuest(undefined);
+    const opts = { maxHeaderBytes: policy.http.headerBytes };
+    client.onmessage = (event: MessageEvent<unknown>) => this.dispatch('client', event.data, opts);
+    guest.onmessage = (event: MessageEvent<unknown>) => this.dispatch('guest', event.data, opts);
+    client.onmessageerror = () => this.dispatch('client', undefined, opts);
+    guest.onmessageerror = () => this.dispatch('guest', undefined, opts);
     this.awaitHead();
   }
   get peaks(): [request: number, response: number] {
     return [this.request.peak, this.response.peak];
   }
+  private dispatch(side: 'client' | 'guest', data: unknown, opts: { maxHeaderBytes: number }) {
+    if (this.closed) return;
+    try {
+      const frame = readFrame(data, opts);
+      if (side === 'client') this.fromClient(frame);
+      else this.fromGuest(frame);
+    } catch {
+      this.fail(502, 'Invalid guest reply', fault('EPROTO', `Invalid preview ${side} frame`));
+    }
+  }
   /** Restarts the wait for a response head; request progress counts as guest activity. */
   private awaitHead() {
     clearTimeout(this.headTimer);
     if (this.headSeen || this.closed) return;
+    const limit = this.policy.timers.previewHostRequestMs;
     this.headTimer = setTimeout(
-      () => this.fail(503, 'Guest unavailable'),
-      this.policy.timers.previewHostRequestMs,
+      () =>
+        this.fail(
+          503,
+          'Guest unavailable',
+          fault('ETIMEDOUT', 'Preview guest did not send a response head in time', { limit }),
+        ),
+      limit,
     );
   }
   private forward(port: MessagePort, frame: PreviewFrame) {
@@ -89,9 +113,9 @@ class PreviewRelay {
     if (this.closed) return;
     this.lastSeen = Date.now();
     if (frame?.type === 'ping') return;
-    if (frame?.type === 'data' && !this.requestEnded && this.request.add(frame.bytes.length)) {
+    if (frame?.type === 'data' && !this.requestEnded && this.request.add(frame.bytes.byteLength)) {
       const limit = this.policy.preview.requestBodyBytes;
-      this.requestBytes += frame.bytes.length;
+      this.requestBytes += frame.bytes.byteLength;
       if (this.requestBytes > limit) {
         this.fail(
           413,
@@ -103,11 +127,33 @@ class PreviewRelay {
         );
         return;
       }
+      if (this.bodyLength !== null && this.requestBytes > this.bodyLength) {
+        this.fail(
+          400,
+          'Bad request',
+          fault('EPROTO', 'Preview request body exceeds declared bodyLength', {
+            limit: this.bodyLength,
+            actual: this.requestBytes,
+          }),
+        );
+        return;
+      }
       this.forward(this.guest, frame);
       this.awaitHead();
       return;
     }
     if (frame?.type === 'end' && !this.requestEnded) {
+      if (this.bodyLength !== null && this.requestBytes !== this.bodyLength) {
+        this.fail(
+          400,
+          'Bad request',
+          fault('EPROTO', 'Preview request ended before declared bodyLength', {
+            limit: this.bodyLength,
+            actual: this.requestBytes,
+          }),
+        );
+        return;
+      }
       this.requestEnded = true;
       this.forward(this.guest, frame);
       this.awaitHead();
@@ -121,8 +167,11 @@ class PreviewRelay {
     // (an overflowing request, a timed-out head, an unusable reply).
     if (frame?.type === 'abort') {
       if (frame.error) this.owner.failed(reviveError({ ...frame.error }));
-      this.forward(this.guest, { type: 'abort' });
-      this.close();
+      try {
+        this.forward(this.guest, { type: 'abort' });
+      } finally {
+        this.close();
+      }
       return;
     }
     this.fail(502, 'Invalid guest reply', fault('EPROTO', 'Invalid preview request frame'));
@@ -130,29 +179,43 @@ class PreviewRelay {
   private fromGuest(frame: PreviewFrame | undefined) {
     if (this.closed) return;
     if (frame?.type === 'head' && !this.headSeen) {
-      this.headSeen = true;
-      clearTimeout(this.headTimer);
-      let head: PreviewFrame = frame;
+      // Guest heads must not carry relay/bridge-populated privileged fields.
+      if (frame.previewSocket || frame.previewClient || frame.cookies !== undefined) {
+        this.fail(502, 'Invalid guest reply', fault('EPROTO', 'Forged preview head fields'));
+        return;
+      }
+      let headers = frame.headers;
+      let cookies: CookieMirrorOp[] | undefined;
       if (this.onHead) {
         try {
-          const { headers, cookies } = this.onHead(frame.headers);
-          head = { ...frame, headers, ...(cookies?.length ? { cookies } : {}) };
+          const rewritten = this.onHead(headers);
+          const cap = Math.min(PREVIEW_HEADER_BYTES, this.policy.http.headerBytes);
+          const checked = normalizePreviewHeaders(rewritten.headers, cap);
+          if (!checked) throw new Error('bad headers');
+          headers = checked;
+          if (rewritten.cookies?.length) cookies = rewritten.cookies;
         } catch {
-          this.headSeen = false;
           this.fail(502, 'Invalid guest reply', fault('EPROTO', 'Invalid preview response head'));
           return;
         }
       }
+      // Built strictly so no guest `...frame` keys leak previewSocket,
+      // previewClient or cookies past embedder policy and onHead stripping.
       this.forward(this.client, {
-        ...head,
+        type: 'head',
+        status: frame.status,
+        headers,
         ...(this.previewSocket ? { previewSocket: true } : {}),
         ...(this.previewClient ? { previewClient: true } : {}),
+        ...(cookies ? { cookies } : {}),
       });
+      this.headSeen = true;
+      clearTimeout(this.headTimer);
       return;
     }
-    if (frame?.type === 'data' && this.headSeen && this.response.add(frame.bytes.length)) {
+    if (frame?.type === 'data' && this.headSeen && this.response.add(frame.bytes.byteLength)) {
       const limit = this.policy.preview.responseBytes;
-      this.responseBytes += frame.bytes.length;
+      this.responseBytes += frame.bytes.byteLength;
       if (this.responseBytes > limit) {
         this.fail(
           502,
@@ -174,14 +237,20 @@ class PreviewRelay {
     }
     if (frame?.type === 'end' && this.headSeen) {
       // The response is complete; whatever of the request is unread is dropped.
-      this.forward(this.client, frame);
-      this.close();
+      try {
+        this.forward(this.client, frame);
+      } finally {
+        this.close();
+      }
       return;
     }
     if (frame?.type === 'abort') {
       if (frame.error) this.owner.failed(reviveError({ ...frame.error }));
-      this.forward(this.client, frame);
-      this.close();
+      try {
+        this.forward(this.client, frame);
+      } finally {
+        this.close();
+      }
       return;
     }
     this.fail(502, 'Invalid guest reply', fault('EPROTO', 'Invalid preview response frame'));
@@ -193,20 +262,41 @@ class PreviewRelay {
    */
   fail(status: number, text: string, error?: Error) {
     if (this.closed) return;
+    this.closed = true;
     if (error) this.owner.failed(error);
-    if (this.headSeen)
-      this.forward(this.client, { type: 'abort', ...(error ? { error: errorRecord(error) } : {}) });
-    else {
-      this.forward(this.client, { type: 'head', status, headers: {} });
-      this.forward(this.client, { type: 'data', bytes: new TextEncoder().encode(text) });
-      this.forward(this.client, { type: 'end' });
+    try {
+      if (this.headSeen)
+        this.forward(this.client, {
+          type: 'abort',
+          ...(error ? { error: errorRecord(error) } : {}),
+        });
+      else {
+        this.forward(this.client, { type: 'head', status, headers: {} });
+        const max = Math.min(
+          65536,
+          this.policy.preview.responseWindowBytes,
+          this.policy.preview.responseBytes,
+        );
+        const bytes = new TextEncoder().encode(text).slice(0, max);
+        if (bytes.byteLength > 0) this.forward(this.client, { type: 'data', bytes });
+        this.forward(this.client, { type: 'end' });
+      }
+    } catch {
+      // A dead port or clone failure still tears the relay down below.
     }
-    this.forward(this.guest, { type: 'abort' });
-    this.close();
+    try {
+      this.forward(this.guest, { type: 'abort' });
+    } catch {
+      // Ignore; teardown closes the port regardless.
+    }
+    this.teardown();
   }
   private close() {
     if (this.closed) return;
     this.closed = true;
+    this.teardown();
+  }
+  private teardown() {
     clearTimeout(this.headTimer);
     for (const port of [this.client, this.guest]) {
       port.onmessage = null;
@@ -217,6 +307,11 @@ class PreviewRelay {
   }
 }
 
+/** Handle returned by open so forward failures tear down only this relay. */
+export interface PreviewRelayHandle {
+  fail(status: number, text: string, error?: Error): void;
+}
+
 /** Every streamed preview exchange of one container. */
 export class PreviewRelays {
   private readonly relays = new Set<PreviewRelay>();
@@ -225,6 +320,9 @@ export class PreviewRelays {
   private peakResponse = 0;
   private lastFailure?: Error;
   constructor(private readonly policy: ResourcePolicy) {}
+  get openCount(): number {
+    return this.relays.size;
+  }
   open(
     pid: number,
     client: MessagePort,
@@ -233,7 +331,7 @@ export class PreviewRelays {
     bodyLength: number | null,
     onHead?: PreviewHeadHook,
     previewClient = false,
-  ): void {
+  ): PreviewRelayHandle {
     const relay = new PreviewRelay(
       pid,
       client,
@@ -273,6 +371,7 @@ export class PreviewRelays {
       },
       Math.max(1, Math.min(5000, Math.floor(idle / 3))),
     );
+    return relay;
   }
   /** The owning process is gone: no frame will ever arrive from it. */
   closeProcess(pid: number, text: string): void {

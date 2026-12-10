@@ -7,6 +7,7 @@ import { createHttpClient } from './http-client';
 import {
   HTTP_METHODS,
   HTTP_TOKEN_REGEXP,
+  INVALID_HEADER_CHAR_REGEXP,
   MAX_HEADER_SIZE,
   isValidHeaderName,
   isValidHeaderValue,
@@ -29,7 +30,7 @@ import {
   setOutgoingHeaderUnchecked,
 } from './http-outgoing';
 import { DEFAULT_HTTP_RESPONSE_LIMIT } from './http-response-limit';
-import { invalidArgType, validateObject } from './node-errors';
+import { invalidArgType, invalidArgValue, nodeError, validateObject } from './node-errors';
 import { PortSocket } from './port-socket';
 import {
   FrameSender,
@@ -45,6 +46,9 @@ import { offerUncaught } from './uncaught-hook';
 export { HTTP_LIMIT, HTTP_RESPONSE_LIMIT } from './http-limits';
 export { IncomingMessage, type HttpRequest };
 import { resourceLimits } from './resource-policy';
+
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
+const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
 
 class VirtualSocket extends EventEmitter {
   remoteAddress = '127.0.0.1';
@@ -76,6 +80,7 @@ export class ServerResponse extends OutgoingMessage {
   #single?: number;
   #disconnected = false;
   #closeEmitted = false;
+  #pendingWrites = new Set<(error?: Error | null) => void>();
   #exchange: Exchange;
   constructor(
     readonly req: IncomingMessage,
@@ -107,17 +112,6 @@ export class ServerResponse extends OutgoingMessage {
   detachSocket(_socket: OutgoingSocketLike): void {
     assignOutgoingSocket(this, null);
   }
-  override setHeader(name: string, value: unknown): this {
-    if (this.headersSent) throw fault('ERR_HTTP_HEADERS_SENT', 'Headers already sent');
-    if (!HTTP_TOKEN_REGEXP.test(name) || /[\r\n]/.test(String(value)))
-      throw fault('ERR_INVALID_HTTP_TOKEN', 'Invalid header');
-    setOutgoingHeaderUnchecked(
-      this,
-      name,
-      Array.isArray(value) ? value.map(String) : String(value),
-    );
-    return this;
-  }
   writeContinue(callback?: () => void): void {
     if (typeof callback === 'function') process.nextTick(callback);
   }
@@ -133,25 +127,84 @@ export class ServerResponse extends OutgoingMessage {
   }
   writeHead(
     status: number,
-    messageOrHeaders?: string | Record<string, string | string[] | number>,
-    headers?: Record<string, string | string[] | number>,
+    messageOrHeaders?: string | Record<string, string | string[] | number> | unknown[],
+    headers?: Record<string, string | string[] | number> | unknown[],
   ) {
-    if (!Number.isInteger(status) || status < 200 || status > 599)
-      throw fault('ENOSYS', 'Preview supports final HTTP statuses 200–599');
-    this.statusCode = status;
-    if (typeof messageOrHeaders === 'string') this.statusMessage = messageOrHeaders;
-    for (const [key, value] of Object.entries(
-      headers ??
-        (typeof messageOrHeaders === 'object' && messageOrHeaders !== null ? messageOrHeaders : {}),
-    ))
-      this.setHeader(key, value);
+    if (this.headersSent || this.#flushed)
+      throw nodeError(
+        Error,
+        'ERR_HTTP_HEADERS_SENT',
+        'Cannot write headers after they are sent to the client',
+      );
+    const code = (status as number) | 0;
+    if (code < 100 || code > 999)
+      throw nodeError(
+        RangeError,
+        'ERR_HTTP_INVALID_STATUS_CODE',
+        `Invalid status code: ${String(status)}`,
+      );
+    if (code < 200 || code > 599)
+      throw fault('ENOSYS', 'Preview supports final HTTP statuses 200-599');
+    let msg: string | undefined;
+    let obj: unknown = headers;
+    if (typeof messageOrHeaders === 'string') {
+      msg = messageOrHeaders;
+    } else {
+      msg =
+        typeof this.statusMessage === 'string' && this.statusMessage
+          ? this.statusMessage
+          : (statusMessages[code] ?? 'unknown');
+      obj ??= messageOrHeaders;
+    }
+    if (INVALID_HEADER_CHAR_REGEXP.test(msg))
+      throw nodeError(TypeError, 'ERR_INVALID_CHAR', 'Invalid character in statusMessage');
+    // Pre-validate/unroll flat `[k, v, ...]` and nested `[[k, v], ...]` arrays and objects
+    // before mutating status or kOutHeaders.
+    const pairs: Array<[string, unknown, boolean]> = [];
+    if (Array.isArray(obj)) {
+      if (obj.length > 0 && Array.isArray(obj[0])) {
+        for (const entry of obj) {
+          if (!Array.isArray(entry) || entry.length !== 2) throw invalidArgValue('headers', obj);
+          validateHeaderName(entry[0]);
+          validateHeaderValue(entry[0], entry[1]);
+          pairs.push([entry[0] as string, entry[1], true]);
+        }
+      } else {
+        if (obj.length % 2 !== 0) throw invalidArgValue('headers', obj);
+        for (let i = 0; i < obj.length; i += 2) {
+          validateHeaderName(obj[i]);
+          validateHeaderValue(obj[i], obj[i + 1]);
+          pairs.push([obj[i] as string, obj[i + 1], true]);
+        }
+      }
+    } else if (typeof obj === 'object' && obj !== null) {
+      for (const [key, value] of Object.entries(obj)) {
+        if (!key) continue;
+        validateHeaderName(key);
+        validateHeaderValue(key, value);
+        pairs.push([key, value, false]);
+      }
+    }
+    this.statusCode = code;
+    this.statusMessage = msg;
+    const cleared = new Set<string>();
+    for (const [key, value, dup] of pairs) {
+      if (dup) {
+        const lower = key.toLowerCase();
+        if (!cleared.has(lower)) {
+          cleared.add(lower);
+          this.removeHeader(key);
+          this.setHeader(key, value);
+        } else this.appendHeader(key, value);
+      } else this.setHeader(key, value);
+    }
     markOutgoingHeadersSent(this, true);
     return this;
   }
   writeHeader(
     status: number,
-    messageOrHeaders?: string | Record<string, string | string[] | number>,
-    headers?: Record<string, string | string[] | number>,
+    messageOrHeaders?: string | Record<string, string | string[] | number> | unknown[],
+    headers?: Record<string, string | string[] | number> | unknown[],
   ) {
     return this.writeHead(status, messageOrHeaders, headers);
   }
@@ -163,23 +216,62 @@ export class ServerResponse extends OutgoingMessage {
     this.#flush();
   }
   #bodyless() {
-    return this.req?.method === 'HEAD' || this.statusCode === 204 || this.statusCode === 304;
+    return (
+      this.req?.method === 'HEAD' ||
+      this.statusCode === 204 ||
+      this.statusCode === 205 ||
+      this.statusCode === 304
+    );
   }
   #previewHeaders(): PreviewHeaders {
     const raw = this.getHeaders();
-    const out: PreviewHeaders = {};
+    const out: PreviewHeaders = Object.create(null);
     for (const key of Object.keys(raw)) {
+      if (key === '__proto__' || !HTTP_TOKEN_REGEXP.test(key)) continue;
       const val = raw[key];
-      out[key] = Array.isArray(val) ? val.map(String) : String(val);
+      if (Array.isArray(val)) {
+        if (val.length === 0) continue;
+        const arr: string[] = [];
+        for (let i = 0; i < val.length; i++) {
+          const s = String(val[i]);
+          if (INVALID_HEADER_CHAR_REGEXP.test(s))
+            throw nodeError(
+              TypeError,
+              'ERR_INVALID_CHAR',
+              `Invalid character in header content ["${key}"]`,
+            );
+          arr.push(s);
+        }
+        out[key] = arr;
+      } else {
+        const s = String(val);
+        if (INVALID_HEADER_CHAR_REGEXP.test(s))
+          throw nodeError(
+            TypeError,
+            'ERR_INVALID_CHAR',
+            `Invalid character in header content ["${key}"]`,
+          );
+        out[key] = s;
+      }
     }
     return out;
   }
   /** Posts the head frame once, with the framing header Node would have chosen. */
   #flush() {
-    markOutgoingHeadersSent(this, true);
-    if (this.#flushed) return;
-    this.#flushed = true;
+    if (this.#flushed) {
+      markOutgoingHeadersSent(this, true);
+      return;
+    }
+    const code = (this.statusCode as number) | 0;
+    if (code < 200 || code > 599)
+      throw nodeError(
+        RangeError,
+        'ERR_HTTP_INVALID_STATUS_CODE',
+        `Invalid status code: ${String(this.statusCode)}`,
+      );
+    this.statusCode = code;
     const headers = this.#previewHeaders();
+    if (this.sendDate && headers.date === undefined) headers.date = new Date().toUTCString();
     if (
       !this.#bodyless() &&
       headers['content-length'] === undefined &&
@@ -189,8 +281,42 @@ export class ServerResponse extends OutgoingMessage {
       // known length; after writeHead or any write(), HTTP/1.1 sends chunked.
       if (this.#single !== undefined) headers['content-length'] = String(this.#single);
       else headers['transfer-encoding'] = 'chunked';
+    } else if (code === 205 && headers['content-length'] === undefined) {
+      headers['content-length'] = '0';
     }
-    this.#exchange.head(this.statusCode, headers);
+    markOutgoingHeadersSent(this, true);
+    this.#flushed = true;
+    this.#exchange.head(code, headers);
+  }
+  #validateChunk(chunk: unknown, encoding: unknown): BufferEncoding | undefined {
+    if (typeof chunk === 'string') {
+      if (encoding === undefined || encoding === null) return undefined;
+      if (typeof encoding !== 'string' || !Buffer.isEncoding(encoding))
+        throw nodeError(TypeError, 'ERR_UNKNOWN_ENCODING', `Unknown encoding: ${String(encoding)}`);
+      return encoding;
+    }
+    if (chunk instanceof Uint8Array) return undefined;
+    throw invalidArgType('chunk', ['string', 'Buffer', 'Uint8Array'], chunk);
+  }
+  #strictLength(): number | undefined {
+    if (!this.strictContentLength || this.#bodyless()) return undefined;
+    if (this.getHeader('transfer-encoding') !== undefined) return undefined;
+    const raw = this.getHeader('content-length');
+    if (raw === undefined || Array.isArray(raw)) return undefined;
+    const s = String(raw).trim();
+    if (!/^\d+$/.test(s)) return undefined;
+    const n = Number(s);
+    return Number.isSafeInteger(n) ? n : undefined;
+  }
+  #checkStrict(actual: number, end: boolean) {
+    const expected = this.#strictLength();
+    if (expected === undefined) return;
+    if (end ? actual !== expected : actual > expected)
+      throw nodeError(
+        Error,
+        'ERR_HTTP_CONTENT_LENGTH_MISMATCH',
+        `Response body's content-length of ${actual} byte(s) does not match the content-length of ${expected} byte(s) set in header`,
+      );
   }
   write(
     chunk: unknown,
@@ -204,55 +330,110 @@ export class ServerResponse extends OutgoingMessage {
       process.nextTick(() => done?.(error));
       return false;
     }
-    this.#wrote = true;
+    if (this.#ending) {
+      const error = nodeError(Error, 'ERR_STREAM_WRITE_AFTER_END', 'write after end');
+      process.nextTick(() => {
+        done?.(error);
+        this.emit('error', error);
+      });
+      return false;
+    }
+    const enc = this.#validateChunk(chunk, typeof encoding === 'function' ? undefined : encoding);
+    if (!this.headersSent) this._implicitHeader();
     const length =
-      typeof chunk === 'string'
-        ? Buffer.byteLength(chunk, typeof encoding === 'string' ? encoding : undefined)
-        : chunk instanceof Uint8Array
-          ? chunk.length
-          : 0;
+      typeof chunk === 'string' ? Buffer.byteLength(chunk, enc) : (chunk as Uint8Array).byteLength;
+    this.#checkStrict(this.#size + length, false);
     // Counted when accepted, not when sent, so a guest that ignores `false`
     // cannot queue more than the budget in its own Writable.
     const limit = resourceLimits().preview.responseBytes;
     if (this.#size + length > limit) {
-      this.destroy(
-        fault(
-          'E2BIG',
-          limit % (1024 * 1024) === 0
-            ? `HTTP response exceeds ${limit / (1024 * 1024)} MiB`
-            : `HTTP response exceeds ${limit} bytes`,
-          { limit, actual: this.#size + length },
-        ),
+      const error = fault(
+        'E2BIG',
+        limit % (1024 * 1024) === 0
+          ? `HTTP response exceeds ${limit / (1024 * 1024)} MiB`
+          : `HTTP response exceeds ${limit} bytes`,
+        { limit, actual: this.#size + length },
       );
+      if (typeof done === 'function') process.nextTick(() => done(error));
+      this.destroy(error);
       return false;
     }
+    this.#wrote = true;
     this.#size += length;
-    // Writable.write accepts (chunk, cb) and (chunk, encoding, cb).
-    return (super.write as (...args: unknown[]) => boolean)(chunk, encoding, callback);
+    let wrapped: ((error?: Error | null) => void) | undefined;
+    if (typeof done === 'function') {
+      let called = false;
+      wrapped = (err) => {
+        if (called) return;
+        called = true;
+        this.#pendingWrites.delete(wrapped!);
+        done(err ?? null);
+      };
+      this.#pendingWrites.add(wrapped);
+    }
+    try {
+      // Writable.write accepts (chunk, cb) and (chunk, encoding, cb). Empty
+      // string/buffer bypasses _write but must still flush the chunked head.
+      const ret =
+        enc !== undefined
+          ? (super.write as (...args: unknown[]) => boolean)(chunk, enc, wrapped)
+          : (super.write as (...args: unknown[]) => boolean)(chunk, wrapped);
+      if (length === 0 && !this.writableCorked) this.#flush();
+      return ret;
+    } catch (err) {
+      if (wrapped) this.#pendingWrites.delete(wrapped);
+      this.#size -= length;
+      throw err;
+    }
   }
   end(...args: unknown[]): this {
-    if (!this.headersSent && !this.#flushed && !this.#wrote && !this.#ending) {
-      const chunk = typeof args[0] === 'function' ? undefined : args[0];
-      const encoding = typeof args[1] === 'string' ? (args[1] as BufferEncoding) : undefined;
-      this.#single =
-        typeof chunk === 'string'
-          ? Buffer.byteLength(chunk, encoding)
-          : chunk instanceof Uint8Array
-            ? chunk.length
-            : 0;
-    }
-    // Writable.end accepts (cb), (chunk, cb) and (chunk, encoding, cb). Its chunk
-    // bypasses this.write() (Node's Writable writes it internally), so the chunk goes
-    // through write() here, where the response budget is counted.
-    const callback = args.find((arg) => typeof arg === 'function');
+    const callback = args.find((arg) => typeof arg === 'function') as (() => void) | undefined;
     const chunk = typeof args[0] === 'function' ? undefined : args[0];
-    if (chunk !== undefined && chunk !== null)
-      this.write(chunk, typeof args[1] === 'string' ? (args[1] as BufferEncoding) : undefined);
+    const hasChunk = chunk !== undefined && chunk !== null;
+    if (this.destroyed || this.#ending) {
+      if (hasChunk)
+        this.write(
+          chunk,
+          typeof args[1] === 'string' ? (args[1] as BufferEncoding) : undefined,
+          callback as ((e?: Error | null) => void) | undefined,
+        );
+      else if (callback) process.nextTick(callback);
+      return this;
+    }
+    const encArg = typeof args[1] === 'function' ? undefined : args[1];
+    const enc = hasChunk ? this.#validateChunk(chunk, encArg) : undefined;
+    const setSingle = !this.headersSent && !this.#flushed && !this.#wrote;
+    const endLen = !hasChunk
+      ? 0
+      : typeof chunk === 'string'
+        ? Buffer.byteLength(chunk, enc)
+        : (chunk as Uint8Array).byteLength;
+    if (setSingle) this.#single = endLen;
+    try {
+      if (!this.headersSent) this._implicitHeader();
+      this.#checkStrict(this.#size + endLen, true);
+      // Writable.end's chunk bypasses this.write(), so route through write()
+      // where the response budget and E2BIG are enforced.
+      if (hasChunk) this.write(chunk, enc);
+    } catch (err) {
+      if (setSingle && !this.headersSent && !this.#flushed) this.#single = undefined;
+      throw err;
+    }
+    if (this.destroyed) {
+      if (callback) process.nextTick(callback);
+      return this;
+    }
     this.#ending = true;
     return (super.end as (...args: unknown[]) => this)(...(callback ? [callback] : []));
   }
   _write(chunk: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
-    this.#flush();
+    try {
+      if (!this.headersSent) this._implicitHeader();
+      this.#flush();
+    } catch (err) {
+      done(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
     if (this.#bodyless()) {
       done();
       return;
@@ -260,7 +441,13 @@ export class ServerResponse extends OutgoingMessage {
     this.#exchange.data(chunk, done);
   }
   _final(done: (error?: Error | null) => void) {
-    this.#flush();
+    try {
+      if (!this.headersSent) this._implicitHeader();
+      this.#flush();
+    } catch (err) {
+      done(err instanceof Error ? err : new Error(String(err)));
+      return;
+    }
     this.finished = true;
     this.#exchange.end();
     done();
@@ -272,7 +459,26 @@ export class ServerResponse extends OutgoingMessage {
   }
   _destroy(error: Error | null, done: (error?: Error | null) => void) {
     this.#exchange.fail(error ?? undefined);
-    done(error);
+    const pending = [...this.#pendingWrites];
+    this.#pendingWrites.clear();
+    if (pending.length) {
+      const cbErr =
+        error ??
+        Object.assign(new Error('write ECANCELED'), { code: 'ECANCELED', syscall: 'write' });
+      if (this.#disconnected) for (const fn of pending) fn(cbErr);
+      else
+        process.nextTick(() => {
+          for (const fn of pending) fn(cbErr);
+        });
+    }
+    // Node's res.destroy(err) forwards to the socket without emitting on res;
+    // write-after-end emits explicitly in write(). Avoid crashing a guest whose
+    // handler has no res error listener (or hit an unthrottled E2BIG abort).
+    done(
+      error && (this.#exchange === detachedExchange || this.listenerCount('error') > 0)
+        ? error
+        : null,
+    );
     const close = () => {
       if (this.#closeEmitted) return;
       this.#closeEmitted = true;
@@ -292,6 +498,16 @@ export function createHttp(
   BaseServerClass: typeof NetServer = NetServer,
 ) {
   const servers = new Map<number, Server>();
+  const serverAborts = new WeakMap<object, Set<() => void>>();
+  const trackAbort = (server: object, abort: () => void) => {
+    let set = serverAborts.get(server);
+    if (!set) {
+      set = new Set();
+      serverAborts.set(server, set);
+    }
+    set.add(abort);
+    return () => set.delete(abort);
+  };
   type RequestListener = (req: IncomingMessage, res: ServerResponse) => void;
   class Server extends EventEmitter {
     timeout = 0;
@@ -365,8 +581,13 @@ export function createHttp(
       }
       return this;
     }
-    closeAllConnections(): void {}
-    closeIdleConnections(): void {}
+    closeAllConnections(): void {
+      const set = serverAborts.get(this);
+      if (set) for (const abort of [...set]) abort();
+    }
+    closeIdleConnections(): void {
+      // Connections are per-exchange over MessagePorts with no keep-alive pooling.
+    }
     async [Symbol.asyncDispose](): Promise<void> {
       await new Promise<void>((resolve, reject) => {
         this.close((err?: Error) => {
@@ -401,8 +622,9 @@ export function createHttp(
       port.postMessage({ version: VERSION, ...frame }, transfer);
     const reply = (status: number, text: string) => {
       post({ type: 'head', status, headers: {} });
-      const bytes = new TextEncoder().encode(text).slice(0, PREVIEW_CHUNK_BYTES);
-      if (bytes.length) post({ type: 'data', bytes });
+      const cap = Math.min(PREVIEW_CHUNK_BYTES, limits.responseWindowBytes, limits.responseBytes);
+      const bytes = new TextEncoder().encode(text).slice(0, cap);
+      if (bytes.byteLength) post({ type: 'data', bytes });
       post({ type: 'end' });
     };
     const server = servers.get(request.port);
@@ -419,9 +641,12 @@ export function createHttp(
     const outbound = new FrameSender(limits.responseWindowBytes, (bytes) =>
       post({ type: 'data', bytes }, [bytes.buffer]),
     );
+    let disconnectFn: (notify: boolean) => void = () => {};
+    const untrack = trackAbort(server, () => disconnectFn(true));
     const close = () => {
       if (!open) return false;
       open = false;
+      untrack();
       outbound.close();
       port.onmessage = null;
       port.onmessageerror = null;
@@ -441,8 +666,8 @@ export function createHttp(
         post({ type: 'head', status, headers });
       },
       data(chunk, done) {
-        if (!open) done();
-        else outbound.send(chunk, done);
+        if (!open) return;
+        outbound.send(chunk, done);
       },
       end() {
         if (!open) return;
@@ -451,35 +676,80 @@ export function createHttp(
       },
       fail(error) {
         if (!open) return;
-        if (!flushed && error !== undefined) reply(500, String(error));
-        else post({ type: 'abort', ...(error !== undefined ? { error: errorRecord(error) } : {}) });
+        const code =
+          error && typeof error === 'object' && typeof Reflect.get(error, 'code') === 'string'
+            ? (Reflect.get(error, 'code') as string)
+            : undefined;
+        // Do not leak String(error) to the preview page; abort propagates
+        // sanitized E2BIG into relay lastFailure and surfaces as 502.
+        if (!flushed && error !== undefined && code !== 'E2BIG')
+          reply(500, 'Internal Server Error');
+        else if (error !== undefined) {
+          const safe =
+            code === 'E2BIG'
+              ? errorRecord(error)
+              : { name: 'Error', message: 'Guest response failed', code: code ?? 'EIO' };
+          post({ type: 'abort', error: safe });
+        } else post({ type: 'abort' });
         close();
       },
     };
     const socket = new VirtualSocket();
     const req = new IncomingMessage(request, socket, exchange);
     const res = new ServerResponse(req, exchange);
+    let uncaught: { value: unknown } | undefined;
+    const step = (fn: () => void) => {
+      try {
+        fn();
+      } catch (err) {
+        if (!offerUncaught(err)) uncaught ??= { value: err };
+      }
+    };
     const disconnect = (notify: boolean) => {
       if (!open) return;
       if (notify) post({ type: 'abort' });
       close();
-      req._abort();
-      res._disconnect();
-      socket.destroy();
+      step(() => req._abort());
+      step(() => res._disconnect());
+      step(() => socket.destroy());
+      if (uncaught) {
+        const err = uncaught.value;
+        uncaught = undefined;
+        throw err;
+      }
     };
+    disconnectFn = disconnect;
     const enter = server.enter;
     const receive = (event: MessageEvent<unknown>) => {
+      if (!open) return;
       const frame = readFrame(event.data);
-      if (frame?.type === 'data' && !requestEnded && inbound.add(frame.bytes.length)) {
-        req._receive(frame.bytes);
+      if (frame?.type === 'data' && !requestEnded && inbound.add(frame.bytes.byteLength)) {
+        try {
+          req._receive(frame.bytes);
+        } catch (err) {
+          if (!offerUncaught(err)) throw err;
+        }
         return;
       }
       if (frame?.type === 'end' && !requestEnded) {
         requestEnded = true;
-        req._receiveEnd();
+        try {
+          req._receiveEnd();
+        } catch (err) {
+          if (!offerUncaught(err)) throw err;
+        }
         return;
       }
-      if (frame?.type === 'credit' && outbound.credit(frame.bytes)) return;
+      if (frame?.type === 'credit') {
+        let ok = false;
+        try {
+          ok = outbound.credit(frame.bytes);
+        } catch (err) {
+          if (!offerUncaught(err)) throw err;
+          return;
+        }
+        if (ok) return;
+      }
       // The client aborted, or the peer broke the protocol: either way the
       // connection is gone and the guest sees a disconnect.
       disconnect(frame?.type !== 'abort');
@@ -489,24 +759,43 @@ export function createHttp(
     // A guest that destroys the connection ends the exchange, as in Node.
     socket.once('close', () => {
       exchange.fail();
-      res._disconnect();
+      if (!res.finished) res._disconnect();
     });
-    res.on('error', (error) => exchange.fail(error));
-    res.once('close', () => req._finish());
+    res.once('close', () => {
+      if (res.finished) req._finish();
+      else if (!req.destroyed) req._abort();
+      socket.destroy();
+    });
     enter(() => {
+      let thrown: { value: unknown } | undefined;
       try {
         server.emit('request', req, res);
       } catch (error) {
         // Node raises a handler's throw as an uncaught exception and leaves the
-        // exchange open. With no consumer it is fatal, as in Node: the rethrow
-        // reaches the Worker's error event and the process ends, which ends the
-        // exchange the way any guest exit does.
-        if (!offerUncaught(error)) throw error;
+        // exchange open (reapable via closeAllConnections or relay timeout).
+        // Unabsorbed throws terminate the guest and the host tears down the relay.
+        if (!offerUncaught(error)) thrown = { value: error };
       }
+      if (request.bodyLength === 0 && !req.destroyed) {
+        try {
+          req._receiveEnd();
+        } catch (err) {
+          if (!offerUncaught(err)) thrown ??= { value: err };
+        }
+      }
+      if (thrown) throw thrown.value;
     });
   }
-  const client = createHttpClient(retain, release, fetchAgents, headerPolicy, responseLimit);
-  let currentGlobalAgent: unknown = new client.Agent();
+  let currentGlobalAgent: unknown;
+  const client = createHttpClient(
+    retain,
+    release,
+    fetchAgents,
+    headerPolicy,
+    responseLimit,
+    () => currentGlobalAgent,
+  );
+  currentGlobalAgent = new client.Agent();
   const httpModule = {
     Server,
     IncomingMessage,
@@ -554,7 +843,23 @@ export function createHttp(
         return;
       }
       retain();
-      socket.once('close', release);
+      const untrack = trackAbort(server, () => socket.destroy());
+      // Guard against ignored upgrades leaking a retain and relay slot forever.
+      const guard = hostSetTimeout(
+        () => socket.destroy(fault('ETIMEDOUT', 'Upgrade response timed out')),
+        resourceLimits().timers.previewHostRequestMs,
+      );
+      const origWrite = socket._write.bind(socket);
+      socket._write = (c, e, cb) => {
+        hostClearTimeout(guard);
+        socket._write = origWrite;
+        origWrite(c, e, cb);
+      };
+      socket.once('close', () => {
+        hostClearTimeout(guard);
+        untrack();
+        release();
+      });
       server.enter(() => {
         try {
           server.emit('upgrade', new IncomingMessage(request, socket), socket, Buffer.alloc(0));

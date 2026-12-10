@@ -54,9 +54,17 @@ async function clearCookies(): Promise<void> {
   // getAll() from this document lists the cookies whose path covers the bridge
   // path; the origin is per preview open, so others die with it.
   for (const cookie of await store.getAll()) {
+    const domain: unknown = Reflect.get(cookie, 'domain');
+    // Skip non-host-only cookies: preview's origin is ephemeral and mirror ops
+    // are host-only; a leftover parent-domain cookie may belong to the host app.
+    if (domain !== undefined && domain !== null) continue;
     const path: unknown = Reflect.get(cookie, 'path');
     if (cookie.name)
-      await store.delete({ name: cookie.name, path: typeof path === 'string' ? path : '/' });
+      try {
+        await store.delete({ name: cookie.name, path: typeof path === 'string' ? path : '/' });
+      } catch {
+        // Best-effort; continue clearing remaining mirrored cookies.
+      }
   }
 }
 

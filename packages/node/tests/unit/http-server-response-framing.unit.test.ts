@@ -10,7 +10,10 @@ function makeExchange() {
   const exchange: Exchange = {
     consumed() {},
     head(status, headers) {
-      heads.push({ status, headers });
+      expect(typeof headers.date).toBe('string');
+      const rest = { ...headers };
+      delete rest.date;
+      heads.push({ status, headers: rest });
     },
     data(chunk, done) {
       chunks.push(Buffer.from(chunk));

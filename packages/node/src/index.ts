@@ -31,6 +31,7 @@ import { PreviewBridges } from './preview-bridge';
 import { validatePreviewClientScript } from './preview-client';
 import { type PreviewOriginOptions, parsePreviewOptions } from './preview-origin';
 import { type PreviewHeadHook, PreviewRelays, type PreviewStreams } from './preview-relay';
+import { normalizeRequestHeaders, validPreviewMethod, validPreviewUrl } from './preview-stream';
 export type { PreviewStreams } from './preview-relay';
 import {
   type CheckpointReceipt,
@@ -294,6 +295,28 @@ export class ContainerProcess {
     (stream === 'stdout' ? this.out : this.err).push(bytes);
   }
 }
+async function sha256Hex(prefix: string, body: string): Promise<string> {
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(prefix + body)),
+  );
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+async function createContainerIdentity(): Promise<{ id: string; secret: string; query: string }> {
+  const raw = new Uint8Array(32);
+  crypto.getRandomValues(raw);
+  let secret = '';
+  for (const b of raw) secret += b.toString(16).padStart(2, '0');
+  const h = (await sha256Hex('inbrowser-container-v1\0', secret)).split('');
+  h[12] = '4';
+  h[16] = ((Number.parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
+  const s = h.slice(0, 32).join('');
+  const id = `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
+  return { id, secret, query: await sha256Hex('inbrowser-discover-v1\0', id) };
+}
+
 export class BrowserContainer {
   // Advisory page measurement only: browsers do not expose the guest Worker's limit.
   private readonly advisoryHeapLimit = (() => {
@@ -345,12 +368,14 @@ export class BrowserContainer {
       },
     );
   };
-  readonly id = crypto.randomUUID();
+  readonly id: string;
+  private readonly secret: string;
+  private readonly discoverQuery: string;
   private readonly serviceMessage = (event: MessageEvent<unknown>) => {
     const message = event.data;
     if (
       !record(message) ||
-      message.containerId !== this.id ||
+      message.__inbrowser !== 'runtime' ||
       message.version !== VERSION ||
       (event.source !== this.serviceWorker &&
         (this.rebindingWorker === undefined || event.source !== this.rebindingWorker)) ||
@@ -360,8 +385,10 @@ export class BrowserContainer {
     const port = event.ports[0];
     if (!port) return;
     if (message.type === 'discover') {
+      if (message.query !== this.discoverQuery) return;
       port.postMessage({
         containerId: this.id,
+        secret: this.secret,
         version: VERSION,
         assetBaseURL: this.assetBaseURL.href,
         resources: this.policy,
@@ -370,6 +397,7 @@ export class BrowserContainer {
       port.close();
       return;
     }
+    if (message.containerId !== this.id) return;
     if (
       message.type === 'module' &&
       typeof message.pid === 'number' &&
@@ -478,7 +506,11 @@ export class BrowserContainer {
     previewOrigin?: PreviewOriginOptions,
     private readonly contextCompilerWasmURL?: string,
     private readonly packageCacheBackend: PackageCacheBackend = 'indexeddb',
+    identity: { id: string; secret: string; query: string } = { id: '', secret: '', query: '' },
   ) {
+    this.id = identity.id;
+    this.secret = identity.secret;
+    this.discoverQuery = identity.query;
     this.kernel = new Worker(new URL('kernel.js', assetBaseURL), { type: 'module' });
     this.streams = new PreviewRelays(policy);
     if (previewOrigin)
@@ -486,7 +518,8 @@ export class BrowserContainer {
         containerId: this.id,
         policy,
         forward: (message, port, onHead) => void this.forwardHttp(message, port, onHead, true),
-        socket: (message, port, origin) => void this.forwardSocket(message, port, origin, true),
+        socket: (message, port, origin, cookie) =>
+          void this.forwardSocket(message, port, origin, true, cookie),
         previewClient: (message, port, origin) =>
           this.forwardPreviewClient(message, port, origin, true),
         clientScript: (port) => this.previewClientScript(port),
@@ -614,16 +647,25 @@ export class BrowserContainer {
       );
     if (typeof WebAssembly !== 'object' || typeof WebAssembly.instantiate !== 'function')
       throw fault('ENOTSUP', 'WebAssembly is required by the guest runtime');
+    if (!crypto.subtle || typeof crypto.subtle.digest !== 'function')
+      throw fault('ENOTSUP', 'Web Crypto subtle.digest is required');
+    const httpOmit = validateHttpHeaderPolicy(options.httpOmitHeaders);
+    const assetBase = assetLocation(options.assetBaseURL, new URL('./', import.meta.url).href);
+    const identity = await createContainerIdentity();
+    // Validate identity derivation after `await` before creating the container
+    // and installing: if multiple parallel boots race, reinstall our policy.
+    installResourcePolicy(policy);
     const container = new BrowserContainer(
       options.asyncContext,
       options.httpAgentMode ?? 'socket',
-      validateHttpHeaderPolicy(options.httpOmitHeaders),
+      httpOmit,
       policy,
-      assetLocation(options.assetBaseURL, new URL('./', import.meta.url).href),
+      assetBase,
       options.serviceWorker ?? 'register',
       previewOrigin,
       contextCompilerWasmURL,
       options.packageCacheBackend ?? 'indexeddb',
+      identity,
     );
     try {
       if ((await container.rpc({ op: 'ready', resources: policy })) !== VERSION)
@@ -685,7 +727,14 @@ export class BrowserContainer {
     // On its own origin the app already sees its real paths.
     if (this.bridges && options.requestPath === 'preserve')
       throw fault('EINVAL', "requestPath 'preserve' has no meaning with a preview origin");
-    await this.connectServiceWorker();
+    // boot() already registered, and serviceChange handles controller swaps. Re-running
+    // connect/register here races unregistration on timeout with in-flight modules/previews.
+    if (
+      !this.serviceWorker ||
+      navigator.serviceWorker.controller !== this.serviceWorker ||
+      this.rebindingWorker
+    )
+      await this.connectServiceWorker();
     throwIfAborted();
     const deadline = Date.now() + this.policy.timers.previewLookupMs;
     let owner = await this.rpc({ op: 'lookup', port });
@@ -776,14 +825,19 @@ export class BrowserContainer {
       return undefined;
     return policy.clientScript;
   }
+  private previewClientWindow = { start: 0, count: 0 };
   private forwardPreviewClient(
     message: Record<string, unknown>,
     port: MessagePort,
     origin = location.origin,
     fromBridge = false,
   ): void {
+    const now = Date.now();
+    if (now - this.previewClientWindow.start > 1000)
+      this.previewClientWindow = { start: now, count: 0 };
     if (
       this.closed ||
+      ++this.previewClientWindow.count > 64 ||
       (this.bridges !== undefined && !fromBridge) ||
       message.version !== VERSION ||
       message.containerId !== this.id ||
@@ -855,13 +909,33 @@ export class BrowserContainer {
   private async connectServiceWorker(): Promise<void> {
     if (this.closed) throw fault('EPIPE', 'Container closed');
     const scriptURL = new URL('sw.js', this.assetBaseURL).href;
-    const registration = await this.serviceTask(
+    const rootScope = new URL('/', location.href).href;
+    const isRoot = (reg: ServiceWorkerRegistration | undefined) =>
+      reg !== undefined && reg.scope === rootScope;
+    const registrationRaw = await this.serviceTask(
       () => navigator.serviceWorker.getRegistration('/'),
       'Service-worker registration lookup timed out; check browser service-worker availability',
     );
+    const registration = isRoot(registrationRaw) ? registrationRaw : undefined;
     if (this.closed) throw fault('EPIPE', 'Container closed');
+    let currentController = navigator.serviceWorker.controller;
+    let regCheck = registration;
+    if (currentController && regCheck?.active !== currentController) {
+      const again = await navigator.serviceWorker.getRegistration('/').catch(() => undefined);
+      if (this.closed) throw fault('EPIPE', 'Container closed');
+      regCheck = isRoot(again) ? again : undefined;
+      currentController = navigator.serviceWorker.controller;
+    }
+    if (currentController && regCheck?.active !== currentController) {
+      // A narrower sub-scope controller intercepts page code but misses root
+      // /__preview__/ and /__modules__/ fetches.
+      throw fault(
+        this.serviceWorkerMode === 'existing' ? 'ENOTSUP' : 'EBUSY',
+        'Page controller is not a root-scope "/" service worker; /__preview__/ and /__modules__/ would hit the network',
+      );
+    }
     const workers = [
-      navigator.serviceWorker.controller,
+      currentController,
       registration?.active,
       registration?.waiting,
       registration?.installing,
@@ -876,10 +950,10 @@ export class BrowserContainer {
       );
     // Never trigger an update of a live controller as a side effect of boot.
     // Its actual protocol is validated by registration acknowledgement below.
-    if (this.serviceWorkerMode === 'existing' && !navigator.serviceWorker.controller)
+    if (this.serviceWorkerMode === 'existing' && !currentController && !registration?.active)
       throw fault(
         'ENOTSUP',
-        'Existing service worker must control this page; reload after host activation',
+        'Existing root-scope service worker required; install and activate the host worker first',
       );
     if (this.serviceWorkerMode === 'register' && !registration?.active)
       await this.serviceTask(
@@ -900,15 +974,47 @@ export class BrowserContainer {
             }),
         'Service-worker registration timed out; check the asset response and hosting configuration',
       );
+    if (this.closed) throw fault('EPIPE', 'Container closed');
+    // Hard-refresh or pre-control bootstrap with an already-active SW skips
+    // activate's claim(); ask the active worker to claim via the runtime channel.
+    if (!navigator.serviceWorker.controller && registration?.active) {
+      try {
+        registration.active.postMessage({
+          __inbrowser: 'runtime',
+          type: 'claim',
+          version: VERSION,
+        });
+      } catch {
+        // Redundant or restarting; polling below will time out with ETIMEDOUT.
+      }
+    }
     const deadline = Date.now() + this.policy.timers.serviceTaskMs;
+    let lastClaim = Date.now();
     while (true) {
       while (!navigator.serviceWorker.controller) {
         if (this.closed) throw fault('EPIPE', 'Container closed');
         if (Date.now() >= deadline) throw fault('ETIMEDOUT', 'Service worker did not take control');
+        if (Date.now() - lastClaim > 250) {
+          lastClaim = Date.now();
+          const reg = await navigator.serviceWorker.getRegistration('/').catch(() => undefined);
+          if (this.closed) throw fault('EPIPE', 'Container closed');
+          if (!navigator.serviceWorker.controller && isRoot(reg) && reg?.active) {
+            try {
+              reg.active.postMessage({ __inbrowser: 'runtime', type: 'claim', version: VERSION });
+            } catch {
+              // Ignored.
+            }
+          }
+        }
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
       if (this.closed) throw fault('EPIPE', 'Container closed');
       const worker = navigator.serviceWorker.controller;
+      const finalReg = await navigator.serviceWorker.getRegistration('/').catch(() => undefined);
+      if (this.closed) throw fault('EPIPE', 'Container closed');
+      if (navigator.serviceWorker.controller !== worker) continue;
+      if (!isRoot(finalReg) || finalReg?.active !== worker)
+        throw fault('ENOTSUP', 'Page became controlled by a non-root service worker');
       try {
         await this.registerController(worker);
         return;
@@ -942,7 +1048,13 @@ export class BrowserContainer {
       const cancel = (error: unknown) => {
         cleanup();
         try {
-          worker.postMessage({ type: 'unregister', version: VERSION, containerId: this.id });
+          if (this.closed || this.serviceWorker !== worker)
+            worker.postMessage({
+              __inbrowser: 'runtime',
+              type: 'unregister',
+              version: VERSION,
+              containerId: this.id,
+            });
         } catch {
           /* A redundant worker owns no usable registration. */
         }
@@ -964,6 +1076,7 @@ export class BrowserContainer {
         const reply = event.data;
         if (
           !record(reply) ||
+          reply.__inbrowser !== 'runtime' ||
           reply.type !== 'registered' ||
           reply.version !== VERSION ||
           reply.containerId !== this.id ||
@@ -986,9 +1099,11 @@ export class BrowserContainer {
       try {
         worker.postMessage(
           {
+            __inbrowser: 'runtime',
             type: 'register',
             version: VERSION,
             containerId: this.id,
+            secret: this.secret,
             assetBaseURL: this.assetBaseURL.href,
             resources: this.policy,
             originMode: this.bridges !== undefined,
@@ -1015,44 +1130,110 @@ export class BrowserContainer {
     fromBridge = false,
   ) {
     let relayOpen = false;
-    const fail = () => {
+    const fail = (status = 503, text = 'Guest unavailable') => {
       if (relayOpen) return;
-      port.postMessage({ version: VERSION, type: 'head', status: 503, headers: {} });
-      port.postMessage({
-        version: VERSION,
-        type: 'data',
-        bytes: new TextEncoder().encode('Guest unavailable'),
-      });
-      port.postMessage({ version: VERSION, type: 'end' });
+      try {
+        port.postMessage({ version: VERSION, type: 'head', status, headers: {} });
+        const bytes = new TextEncoder()
+          .encode(text)
+          .slice(
+            0,
+            Math.min(
+              65536,
+              this.policy.preview.responseWindowBytes,
+              this.policy.preview.responseBytes,
+            ),
+          );
+        if (bytes.byteLength > 0) port.postMessage({ version: VERSION, type: 'data', bytes });
+        port.postMessage({ version: VERSION, type: 'end' });
+      } catch {
+        // Closed below.
+      }
       port.close();
     };
+    let acquired = false;
     try {
-      if (
-        this.closed ||
-        (this.bridges !== undefined && !fromBridge) ||
-        typeof message.port !== 'number' ||
-        !Number.isInteger(message.port) ||
-        !this.previewPaths.has(message.port)
-      ) {
-        fail();
-        return;
-      }
-      const pid = await this.rpc({ op: 'lookup', port: message.port });
-      const policy = this.previewPaths.get(message.port);
-      const process = typeof pid === 'number' ? this.processes.get(pid) : undefined;
-      if (this.closed || !process || typeof pid !== 'number' || policy?.pid !== pid) {
+      if (this.closed || (this.bridges !== undefined && !fromBridge)) {
         fail();
         return;
       }
       const bodyLength = message.bodyLength;
+      const headers = normalizeRequestHeaders(message.headers, this.policy.http.headerBytes);
       if (
-        typeof message.url !== 'string' ||
-        !message.url.startsWith('/') ||
-        typeof message.method !== 'string' ||
-        !record(message.headers) ||
+        message.version !== VERSION ||
+        message.containerId !== this.id ||
+        typeof message.port !== 'number' ||
+        !Number.isInteger(message.port) ||
+        !validPreviewUrl(message.url) ||
+        !validPreviewMethod(message.method) ||
+        !headers ||
         (bodyLength !== null &&
-          (typeof bodyLength !== 'number' || !Number.isSafeInteger(bodyLength) || bodyLength < 0))
+          (typeof bodyLength !== 'number' ||
+            !Number.isSafeInteger(bodyLength) ||
+            bodyLength < 0 ||
+            bodyLength > this.policy.preview.requestBodyBytes))
       ) {
+        fail(400, 'Bad request');
+        return;
+      }
+      // Strip hop-by-hop/framing/forbidden headers a stolen bridge or prefix
+      // caller could smuggle past fetch(); framing is derived from bodyLength.
+      for (const k of Object.keys(headers)) {
+        if (
+          k === 'host' ||
+          k === 'connection' ||
+          k === 'transfer-encoding' ||
+          k === 'content-length' ||
+          k === 'keep-alive' ||
+          k === 'upgrade' ||
+          k === 'te' ||
+          k === 'trailer' ||
+          k === 'expect' ||
+          k.startsWith('proxy-') ||
+          k.startsWith('sec-fetch-')
+        )
+          delete headers[k];
+      }
+      if (!fromBridge) delete headers.cookie;
+      const upper = message.method.toUpperCase();
+      if (upper === 'CONNECT' || upper === 'TRACE') {
+        fail(400, 'Bad request');
+        return;
+      }
+      const method =
+        upper === 'GET' ||
+        upper === 'HEAD' ||
+        upper === 'POST' ||
+        upper === 'PUT' ||
+        upper === 'DELETE' ||
+        upper === 'OPTIONS'
+          ? upper
+          : message.method;
+      if ((method === 'GET' || method === 'HEAD') && bodyLength !== 0) {
+        fail(400, 'Bad request');
+        return;
+      }
+      if (
+        bodyLength !== null &&
+        (bodyLength > 0 || (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'))
+      )
+        headers['content-length'] = String(bodyLength);
+      const maxStreams = Math.max(1024, this.policy.preview.relaysPerContainer * 8);
+      if (
+        !this.previewPaths.has(message.port) ||
+        this.streams.openCount + this.pendingHttp >= maxStreams
+      ) {
+        fail();
+        return;
+      }
+      this.pendingHttp++;
+      acquired = true;
+      const pid = await this.rpc({ op: 'lookup', port: message.port });
+      this.pendingHttp--;
+      acquired = false;
+      const policy = this.previewPaths.get(message.port);
+      const process = typeof pid === 'number' ? this.processes.get(pid) : undefined;
+      if (this.closed || !process || typeof pid !== 'number' || policy?.pid !== pid) {
         fail();
         return;
       }
@@ -1063,7 +1244,7 @@ export class BrowserContainer {
       // credit, enforces the windows and budgets, and fails the browser side
       // if the guest never answers or exits.
       const channel = new MessageChannel();
-      this.streams.open(
+      const relay = this.streams.open(
         pid,
         port,
         channel.port1,
@@ -1080,9 +1261,9 @@ export class BrowserContainer {
             version: VERSION,
             id: this.nextId++,
             port: message.port,
-            method: message.method,
+            method,
             url: requestUrl,
-            headers: message.headers,
+            headers,
             // The body follows as frames on the port; see src/preview-stream.ts.
             body: new Uint8Array(),
             bodyLength,
@@ -1091,47 +1272,69 @@ export class BrowserContainer {
         );
       } catch {
         channel.port2.close();
-        this.streams.closeProcess(pid, 'Guest unavailable');
+        relay.fail(503, 'Guest unavailable');
       }
     } catch {
+      if (acquired) this.pendingHttp--;
       fail();
     }
   }
+  private pendingHttp = 0;
+  private pendingSockets = 0;
   /** `origin` is the page's: the host's own in prefix mode, a preview origin's through a bridge. */
   private async forwardSocket(
     message: Record<string, unknown>,
     port: MessagePort,
     origin = location.origin,
     fromBridge = false,
+    cookie?: string,
   ) {
     const fail = () => {
-      port.postMessage({ version: VERSION, type: 'error' });
+      try {
+        port.postMessage({ version: VERSION, type: 'error' });
+      } catch {
+        // Ignored.
+      }
       port.close();
     };
+    let acquired = false;
+    let relay: SocketRelay | undefined;
     try {
+      let expectedHost = '';
+      try {
+        expectedHost = new URL(origin).host;
+      } catch {
+        return fail();
+      }
       if (
         this.closed ||
         (this.bridges !== undefined && !fromBridge) ||
         message.version !== VERSION ||
+        message.containerId !== this.id ||
         typeof message.port !== 'number' ||
         !Number.isInteger(message.port) ||
-        typeof message.url !== 'string' ||
-        !message.url.startsWith('/') ||
-        message.url.length > 8192 ||
+        !validPreviewUrl(message.url) ||
         typeof message.key !== 'string' ||
         !/^[A-Za-z0-9+/]{22}==$/.test(message.key) ||
         typeof message.protocols !== 'string' ||
         message.protocols.length > 1024 ||
-        /[\r\n]/.test(message.protocols) ||
+        (message.protocols !== '' &&
+          !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:, *[!#$%&'*+.^_`|~0-9A-Za-z-]+)*$/.test(
+            message.protocols,
+          )) ||
         typeof message.host !== 'string' ||
-        message.host.length > 256 ||
-        /[\r\n]/.test(message.host) ||
+        message.host !== expectedHost ||
         typeof message.origin !== 'string' ||
         message.origin !== origin ||
-        this.sockets.size >= this.policy.preview.relaysPerContainer
+        this.previewPaths.get(message.port)?.webSocket !== true ||
+        this.sockets.size + this.pendingSockets >= this.policy.preview.relaysPerContainer
       )
         return fail();
+      this.pendingSockets++;
+      acquired = true;
       const pid = await this.rpc({ op: 'lookup', port: message.port });
+      this.pendingSockets--;
+      acquired = false;
       const owner = typeof pid === 'number' ? this.processes.get(pid) : undefined;
       const policy = this.previewPaths.get(message.port);
       if (
@@ -1143,34 +1346,52 @@ export class BrowserContainer {
         this.sockets.size >= this.policy.preview.relaysPerContainer
       )
         return fail();
+      const rawHeaders: Record<string, string> = {
+        host: message.host,
+        origin: message.origin,
+        upgrade: 'websocket',
+        connection: 'Upgrade',
+        'sec-websocket-key': message.key,
+        'sec-websocket-version': '13',
+        ...(message.protocols ? { 'sec-websocket-protocol': message.protocols } : {}),
+        ...(cookie ? { cookie } : {}),
+      };
+      const headers = normalizeRequestHeaders(rawHeaders, this.policy.http.headerBytes);
+      if (!headers) return fail();
       const channel = new MessageChannel();
-      const relay = new SocketRelay(pid, port, channel.port1, () => this.sockets.delete(relay));
-      this.sockets.add(relay);
-      owner.worker.postMessage(
-        {
-          type: 'upgrade',
-          version: VERSION,
-          id: this.nextId++,
-          port: message.port,
-          method: 'GET',
-          url: policy.preserve
-            ? `/__preview__/${this.id}/${message.port}${message.url}`
-            : message.url,
-          headers: {
-            host: message.host,
-            origin: message.origin,
-            upgrade: 'websocket',
-            connection: 'Upgrade',
-            'sec-websocket-key': message.key,
-            'sec-websocket-version': '13',
-            ...(message.protocols ? { 'sec-websocket-protocol': message.protocols } : {}),
-          },
-          body: new Uint8Array(),
-        },
-        [channel.port2],
+      const created = new SocketRelay(
+        pid,
+        port,
+        channel.port1,
+        () => this.sockets.delete(created),
+        this.policy.timers.previewSocketIdleMs,
       );
+      relay = created;
+      this.sockets.add(created);
+      try {
+        owner.worker.postMessage(
+          {
+            type: 'upgrade',
+            version: VERSION,
+            id: this.nextId++,
+            port: message.port,
+            method: 'GET',
+            url: policy.preserve
+              ? `/__preview__/${this.id}/${message.port}${message.url}`
+              : message.url,
+            headers,
+            body: new Uint8Array(),
+          },
+          [channel.port2],
+        );
+      } catch {
+        channel.port2.close();
+        created.close();
+      }
     } catch {
-      fail();
+      if (acquired) this.pendingSockets--;
+      if (relay) relay.close();
+      else fail();
     }
   }
   async resources(): Promise<{ processes: number; descriptors: number; listeners: number }> {
@@ -2151,6 +2372,7 @@ export class BrowserContainer {
     const bridges = this.bridges?.close();
     try {
       this.serviceWorker?.postMessage({
+        __inbrowser: 'runtime',
         type: 'unregister',
         version: VERSION,
         containerId: this.id,

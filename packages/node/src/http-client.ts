@@ -109,17 +109,19 @@ class Response extends IncomingMessage {
   constructor(
     statusCode: number,
     statusMessage: string,
-    headers: Record<string, string>,
+    headers: Record<string, string | string[] | undefined>,
     rawHeaders: string[] = [],
+    minor = 1,
   ) {
     super(null);
     this.statusCode = statusCode;
     this.statusMessage = statusMessage;
-    this.httpVersion = '1.1';
+    this.httpVersion = `1.${minor}`;
     this.httpVersionMajor = 1;
-    this.httpVersionMinor = 1;
-    this.headers = headers;
+    this.httpVersionMinor = minor;
     this.rawHeaders = rawHeaders;
+    // Lazy getter fold handles set-cookie arrays and joined duplicates when raw populated.
+    if (!rawHeaders.length && Object.keys(headers).length) this.headers = headers;
     this.trailers = {};
   }
   override _read() {}
@@ -129,7 +131,7 @@ class SocketClientRequest extends BaseClientRequest {
   #socket?: Duplex;
   #body: Buffer[] = [];
   #size = 0;
-  #ending = false;
+  #inEnd = false;
   #chunkedWrite = false;
   #ready = false;
   #sent = false;
@@ -138,6 +140,7 @@ class SocketClientRequest extends BaseClientRequest {
   #expectedSize?: number;
   #chunked?: { decoder: HttpChunks; response: Response };
   #ended = false;
+  #interimCount = 0;
   #response?: Response;
   #timer: ReturnType<typeof setTimeout>;
   #release: () => void;
@@ -183,20 +186,23 @@ class SocketClientRequest extends BaseClientRequest {
       this.destroy(error);
       return done(error);
     }
-    if (!this.#ending) this.#chunkedWrite = true;
     this.#size += chunk.length;
     this.#body.push(Buffer.from(chunk));
     done();
   }
 
   override write(...args: unknown[]): boolean {
-    if (!this.#ending) this.#chunkedWrite = true;
+    if (!this.#inEnd) this.#chunkedWrite = true;
     return Reflect.apply(super.write, this, args) as boolean;
   }
 
   override end(...args: unknown[]): this {
-    this.#ending = true;
-    return Reflect.apply(super.end, this, args) as this;
+    this.#inEnd = true;
+    try {
+      return Reflect.apply(super.end, this, args) as this;
+    } finally {
+      this.#inEnd = false;
+    }
   }
 
   override _final(done: (error?: Error | null) => void) {
@@ -225,9 +231,11 @@ class SocketClientRequest extends BaseClientRequest {
         return;
       }
       this.#responseSize += chunk.byteLength;
+      // Headers and chunk metadata add framing overhead; exact body caps are
+      // checked in HttpChunks / #receive as well.
       if (
         this.#responseSize >
-        resourceLimits().http.clientBodyBytes + resourceLimits().http.headerBytes
+        resourceLimits().http.clientBodyBytes + resourceLimits().http.headerBytes * 3 + 16
       ) {
         this.destroy(fault('E2BIG', 'HTTP response exceeds limit'));
         return;
@@ -336,26 +344,51 @@ class SocketClientRequest extends BaseClientRequest {
     if (boundary < 0 || boundary > headerBytes)
       throw fault('EPROTO', 'Invalid HTTP response headers');
     const lines = bytes.subarray(0, boundary).toString('latin1').split('\r\n');
-    const status = /^HTTP\/1\.[01] (\d{3}) (.*)$/.exec(lines.shift() ?? '');
+    const status = /^HTTP\/1\.([01]) (\d{3}) ?(.*)$/.exec(lines.shift() ?? '');
     if (!status) throw fault('EPROTO', 'Invalid HTTP response status');
+    const minor = Number(status[1]);
+    const code = Number(status[2]);
+    const msg = status[3];
     const headers: Record<string, string> = Object.create(null);
     const rawHeaders: string[] = [];
     for (const line of lines) {
       const at = line.indexOf(':');
       if (at < 1) throw fault('EPROTO', 'Invalid HTTP response header');
       const rawName = line.slice(0, at);
+      if (!/^[!#$%&'*+.^_`|~\w-]+$/.test(rawName))
+        throw fault('EPROTO', 'Invalid HTTP response header');
       const name = rawName.toLowerCase();
-      if (name in headers) throw fault('ENOSYS', 'Repeated response headers are not implemented');
       const val = line.slice(at + 1).trim();
-      headers[name] = val;
+      if (name === 'content-length' && name in headers) {
+        if (headers[name] !== val)
+          throw fault('EPROTO', 'Conflicting content-length response headers');
+      } else if (name !== '__proto__')
+        headers[name] = name in headers ? `${headers[name]}, ${val}` : val;
       rawHeaders.push(rawName, val);
     }
     const body = bytes.subarray(boundary + 4);
-    if (this.options.method === 'HEAD' || Number(status[1]) === 204 || Number(status[1]) === 304) {
-      this.#complete(
-        new Response(Number(status[1]), status[2], headers, rawHeaders),
-        Buffer.alloc(0),
-      );
+    if (code >= 100 && code < 200) {
+      if (code === 101) throw fault('ENOSYS', 'HTTP upgrade responses are not implemented');
+      if (++this.#interimCount > 16) throw fault('EPROTO', 'Too many interim responses');
+      const interim = new Response(code, msg, {}, rawHeaders, minor);
+      this.emit('information', {
+        statusCode: code,
+        statusMessage: msg,
+        httpVersion: `1.${minor}`,
+        httpVersionMajor: 1,
+        httpVersionMinor: minor,
+        headers: interim.headers,
+        rawHeaders,
+      });
+      if (code === 100) this.emit('continue');
+      if (this.destroyed) return;
+      this.#responseBytes = body.length ? [Buffer.from(body)] : [];
+      this.#responseSize = body.length;
+      if (body.length || eof) this.#receive(eof);
+      return;
+    }
+    if (this.options.method === 'HEAD' || code === 204 || code === 304) {
+      this.#complete(new Response(code, msg, {}, rawHeaders, minor), Buffer.alloc(0));
       return;
     }
     if (headers['transfer-encoding']) {
@@ -367,7 +400,7 @@ class SocketClientRequest extends BaseClientRequest {
         resourceLimits().http.clientBodyBytes,
         resourceLimits().http.headerBytes,
       );
-      const response = new Response(Number(status[1]), status[2], headers, rawHeaders);
+      const response = new Response(code, msg, {}, rawHeaders, minor);
       this.#chunked = { decoder, response };
       this.#responseBytes = [];
       const result = decoder.write(body);
@@ -391,39 +424,47 @@ class SocketClientRequest extends BaseClientRequest {
       throw fault('E2BIG', 'HTTP response body exceeds 8 MiB');
     if (expected !== undefined && expected !== body.length)
       throw fault('EPROTO', 'Incomplete HTTP response body');
-    this.#complete(new Response(Number(status[1]), status[2], headers, rawHeaders), body);
+    this.#complete(new Response(code, msg, {}, rawHeaders, minor), body);
   }
 
   #complete(
     response: Response,
     body: Buffer,
-    trailers: Record<string, string> = {},
-    rawTrailers: string[] = Object.entries(trailers).flat(),
+    _trailers: Record<string, string> = {},
+    rawTrailers: string[] = [],
   ) {
     this.#ended = true;
     this.#responseBytes = [];
     this.#chunked = undefined;
-    response.trailers = trailers;
-    response.rawTrailers = rawTrailers;
+    cancel(this.#timer);
+    // Let getters fold raw trailers per standard semantics; fallback if custom.
+    response.rawTrailers = rawTrailers.length ? rawTrailers : Object.entries(_trailers).flat();
+    response.trailers = undefined as unknown as Record<string, string>;
     response.socket = this.#socket ?? null;
     this.#response = response;
-    response.once('end', () => this.destroy());
-    response.once('close', () => this.destroy());
-    response.once('error', (error) => this.destroy(error));
     this.emit('response', response);
-    response.push(body);
-    response.complete = true;
-    response.push(null);
+    if (this.destroyed) return;
+    if (!response.destroyed && body.length) response.push(body);
+    if (!this.destroyed && !response.destroyed) {
+      response.complete = true;
+      response.push(null);
+    }
+    if (!response.destroyed) response.complete = true;
+    if (!this.destroyed) this.destroy();
   }
 
+  #released = false;
   override _destroy(error: Error | null, done: (error?: Error | null) => void) {
     cancel(this.#timer);
     this.#socket?.destroy();
-    this.#response?.destroy();
+    if (this.#response && (!this.#response.complete || error)) this.#response.destroy();
     this.#body = [];
     this.#responseBytes = [];
     this.#chunked = undefined;
-    this.#release();
+    if (!this.#released) {
+      this.#released = true;
+      this.#release();
+    }
     done(error);
   }
 }
@@ -434,9 +475,18 @@ export function createHttpClient(
   fetchAgents = false,
   headerPolicy: HttpHeaderPolicy = {},
   responseLimit = DEFAULT_HTTP_RESPONSE_LIMIT,
+  getGlobalAgent?: () => unknown,
 ) {
   if (fetchAgents)
-    return createBrowserHttpClient('http:', retain, release, true, headerPolicy, responseLimit);
+    return createBrowserHttpClient(
+      'http:',
+      retain,
+      release,
+      true,
+      headerPolicy,
+      responseLimit,
+      getGlobalAgent,
+    );
   const browser = createBrowserHttpClient(
     'http:',
     retain,

@@ -17,14 +17,8 @@ const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const TIMEOUT_MAX = 2 ** 31 - 1;
 /**
  * One acknowledged packet per direction bounds the MessagePort delivery queue.
- *
- * As with a native TCP socket, a busy peer never ends the socket: the next
- * packet waits, without a deadline, until the peer reads the last one, and
- * later writes wait in the stream's buffer, which `write` bounds at 1 MiB. The
- * socket ends on the peer's end, close or error packet, or its own destroy. The
- * host relay sends `error` when the guest process ends or the page stops
- * sending heartbeats, and a page socket's heartbeat (`heartbeat = true`), which
- * the host relay answers, not the guest, detects a relay that has gone away.
+ * Inbound acks wait for `_read()` so a paused readable or async upgrade check
+ * back-pressures the peer instead of filling readableLength to an E2BIG abort.
  */
 export class PortSocket extends Duplex {
   readonly remoteAddress = '127.0.0.1';
@@ -34,6 +28,11 @@ export class PortSocket extends Duplex {
   private idleTimer?: ReturnType<typeof setTimeout>;
   private sequence = 0;
   private received = 0;
+  private wanting = false;
+  private inbound?: { id: number; bytes: Buffer };
+  private peerEnded = false;
+  private endPushed = false;
+  private closedPort = false;
   private heartbeat?: ReturnType<typeof setInterval>;
   private lastPong = Date.now();
   private pending?: {
@@ -49,9 +48,10 @@ export class PortSocket extends Duplex {
       this.heartbeat = hostSetInterval(() => {
         if (Date.now() - this.lastPong > 15000)
           this.destroy(fault('ETIMEDOUT', 'Socket host unavailable'));
-        else port.postMessage({ version: VERSION, type: 'ping' });
+        else this.safePost({ version: VERSION, type: 'ping' });
       }, 5000);
     port.onmessage = (event: MessageEvent<unknown>) => {
+      if (this.destroyed || this.closedPort) return;
       const message = event.data;
       if (!record(message) || message.version !== VERSION)
         return this.destroy(fault('EPROTO', 'Invalid socket packet'));
@@ -61,42 +61,76 @@ export class PortSocket extends Duplex {
       }
       if (message.type === 'bytes') {
         if (
+          this.peerEnded ||
+          this.inbound ||
           !(message.bytes instanceof Uint8Array) ||
-          message.bytes.length > SOCKET_LIMIT ||
+          message.bytes.byteLength > SOCKET_LIMIT ||
           message.id !== this.received + 1 ||
-          this.readableLength + message.bytes.length > SOCKET_LIMIT
+          this.readableLength + message.bytes.byteLength > SOCKET_LIMIT + 64 * 1024
         )
           return this.destroy(fault('E2BIG', 'Invalid or oversized socket input'));
         this.received++;
         this.touch();
-        this.push(Buffer.from(message.bytes));
-        port.postMessage({ version: VERSION, type: 'ack', id: message.id });
+        this.inbound = { id: message.id, bytes: Buffer.from(message.bytes) };
+        this.flow();
       } else if (message.type === 'ack') {
         const pending = this.pending;
         if (!pending || message.id !== pending.id)
           return this.destroy(fault('EPROTO', 'Invalid socket acknowledgement'));
         this.pending = undefined;
         pending.done();
-      } else if (message.type === 'end') this.push(null);
-      else if (message.type === 'close') this.destroy();
+      } else if (message.type === 'end') {
+        if (this.peerEnded) return this.destroy(fault('EPROTO', 'Duplicate socket end'));
+        this.peerEnded = true;
+        this.flow();
+      } else if (message.type === 'close') this.destroy();
       else if (message.type === 'error') this.destroy(fault('EPIPE', 'Socket peer unavailable'));
       else this.destroy(fault('EPROTO', 'Unknown socket packet'));
     };
     port.onmessageerror = () =>
       this.destroy(fault('EPROTO', 'Socket message could not be decoded'));
   }
-  _read() {}
+  private safePost(msg: Record<string, unknown>) {
+    if (this.closedPort) return;
+    try {
+      this.port.postMessage(msg);
+    } catch {
+      // Closed.
+    }
+  }
+  _read() {
+    this.wanting = true;
+    this.flow();
+  }
+  private flow() {
+    if (this.destroyed || this.closedPort) return;
+    if (this.wanting && this.inbound) {
+      const cur = this.inbound;
+      this.inbound = undefined;
+      this.wanting = this.push(cur.bytes);
+      if (!this.destroyed) this.safePost({ version: VERSION, type: 'ack', id: cur.id });
+    }
+    if (this.peerEnded && !this.inbound && !this.endPushed && !this.destroyed) {
+      this.endPushed = true;
+      this.push(null);
+    }
+  }
   write(
     chunk: unknown,
     encoding?: BufferEncoding | ((error?: Error | null) => void),
     callback?: (error?: Error | null) => void,
   ): boolean {
     const done = typeof encoding === 'function' ? encoding : callback;
+    if (this.destroyed) {
+      const error = fault('ERR_STREAM_DESTROYED', 'Cannot call write after a stream was destroyed');
+      queueMicrotask(() => done?.(error));
+      return false;
+    }
     const bytes =
       typeof chunk === 'string'
         ? Buffer.from(chunk, typeof encoding === 'string' ? encoding : undefined)
         : chunk;
-    if (!(bytes instanceof Uint8Array) || this.writableLength + bytes.length > SOCKET_LIMIT) {
+    if (!(bytes instanceof Uint8Array) || this.writableLength + bytes.byteLength > SOCKET_LIMIT) {
       const error = fault('E2BIG', 'Socket output exceeds 1 MiB');
       queueMicrotask(() => done?.(error));
       this.destroy(error);
@@ -104,24 +138,41 @@ export class PortSocket extends Duplex {
     }
     return super.write(bytes, done);
   }
+  end(...args: unknown[]): this {
+    const callback = args.find((arg) => typeof arg === 'function');
+    const chunk = typeof args[0] === 'function' ? undefined : args[0];
+    if (chunk !== undefined && chunk !== null)
+      this.write(chunk, typeof args[1] === 'string' ? (args[1] as BufferEncoding) : undefined);
+    return (super.end as (...a: unknown[]) => this)(...(callback ? [callback] : []));
+  }
   _write(bytes: Buffer, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
+    if (this.closedPort) {
+      done(fault('EPIPE', 'Socket closed'));
+      return;
+    }
     this.touch();
     const id = ++this.sequence;
     this.pending = { id, done };
-    this.port.postMessage({ version: VERSION, type: 'bytes', id, bytes: new Uint8Array(bytes) });
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    this.safePost({ version: VERSION, type: 'bytes', id, bytes: copy });
   }
   _final(done: (error?: Error | null) => void) {
-    this.port.postMessage({ version: VERSION, type: 'end' });
+    this.safePost({ version: VERSION, type: 'end' });
     done();
   }
   _destroy(error: Error | null, done: (error?: Error | null) => void) {
     hostClearInterval(this.heartbeat);
     hostClearTimeout(this.idleTimer);
     this.idleMs = 0;
+    this.inbound = undefined;
     const pending = this.pending;
     this.pending = undefined;
     if (pending) pending.done(error ?? fault('EPIPE', 'Socket closed'));
-    this.port.postMessage({ version: VERSION, type: 'close' });
+    this.safePost({ version: VERSION, type: error ? 'error' : 'close' });
+    this.closedPort = true;
+    this.port.onmessage = null;
+    this.port.onmessageerror = null;
     this.port.close();
     done(error);
   }

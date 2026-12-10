@@ -855,8 +855,13 @@ describe('createOpfsPackageCacheStore', () => {
       'ETIMEDOUT',
     );
 
-    // Positive safe integer > 0x7fffffff must not overflow 32-bit setTimeout to 1ms.
-    installResourcePolicy(resolveResourcePolicy({ timers: { storeMs: 0x7fffffff + 10_000 } }));
+    // Policy rejects > 0x7fffffff now; the clamp still protects against bad in-memory values.
+    expect(() => resolveResourcePolicy({ timers: { storeMs: 0x7fffffff + 10_000 } })).toThrow(
+      /out of range/,
+    );
+    const bigPolicy = resolveResourcePolicy({ timers: { storeMs: 0x7fffffff } });
+    bigPolicy.timers.storeMs = 0x7fffffff + 10_000;
+    installResourcePolicy(bigPolicy);
     const slowMock = createMockOpfs({
       async onWrite() {
         await new Promise((resolve) => setTimeout(resolve, 15));

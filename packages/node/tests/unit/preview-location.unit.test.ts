@@ -57,10 +57,21 @@ describe('rewritePreviewLocation', () => {
     for (const value of ['/\t/host', '/\n/host', '/a\rb']) expect(rewrite(value)).toBe(value);
   });
 
-  it('is idempotent: a value already inside the prefix is not rewritten again', () => {
-    for (const value of [P, P + '/', P + '/login', P + '?x=1', P + '#h', P + '/a?b#c'])
+  it('is idempotent and inserts a slash for bare prefix, prefix?, prefix#', () => {
+    for (const value of [P + '/', P + '/login', P + '/?x=1', P + '/a?b#c'])
       expect(rewrite(value)).toBe(value);
+    expect(rewrite(P)).toBe(P + '/');
+    expect(rewrite(P + '?x=1')).toBe(P + '/?x=1');
+    expect(rewrite(P + '#h')).toBe(P + '/#h');
+    expect(rewrite(rewrite(P + '?x=1'))).toBe(P + '/?x=1');
     expect(rewrite(rewrite('/login'))).toBe(P + '/login');
+  });
+
+  it('collapses dot segments and later backslashes so they cannot escape the prefix', () => {
+    expect(rewrite('/../foo')).toBe(P + '/foo');
+    expect(rewrite('/..\\foo')).toBe(P + '/foo');
+    expect(rewrite('/a/../%2e%2e/b?q=..')).toBe(P + '/b?q=..');
+    expect(rewrite(P + '/../foo')).toBe(P + '/__preview__/c-1/foo');
   });
 
   it('does not treat a longer container id or port as the same prefix', () => {
