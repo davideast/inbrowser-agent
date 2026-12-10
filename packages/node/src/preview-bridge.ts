@@ -8,7 +8,12 @@ import {
 import { PreviewCookieJar } from './preview-cookies';
 import { derivePreviewId, newPreviewSecret, previewOriginFor } from './preview-origin';
 import type { PreviewHeadHook } from './preview-relay';
-import type { PreviewHeaders } from './preview-stream';
+import {
+  type PreviewHeaders,
+  normalizeRequestHeaders,
+  validPreviewMethod,
+  validPreviewUrl,
+} from './preview-stream';
 import { VERSION, fault, record } from './protocol';
 import type { ResourcePolicy } from './resource-policy';
 
@@ -38,7 +43,12 @@ interface BridgeHost {
    */
   forward(message: Record<string, unknown>, port: MessagePort, onHead?: PreviewHeadHook): void;
   /** Relays one page WebSocket from `origin` into the guest's upgrade handler. */
-  socket(message: Record<string, unknown>, port: MessagePort, origin: string): void;
+  socket(
+    message: Record<string, unknown>,
+    port: MessagePort,
+    origin: string,
+    cookie?: string,
+  ): void;
   /** Relays one preview client MessagePort from `origin` to `onPreviewClient` listeners. */
   previewClient(message: Record<string, unknown>, port: MessagePort, origin: string): void;
   /** Returns the configured clientScript for `port`, if active. */
@@ -260,9 +270,24 @@ class Bridge {
       return;
     }
     if (data.type === 'socket' && data.version === VERSION && reply) {
-      if (data.containerId === this.host.containerId && data.port === this.port)
-        this.host.socket(data, reply, this.origin);
-      else {
+      if (
+        data.containerId === this.host.containerId &&
+        data.port === this.port &&
+        validPreviewUrl(data.url) &&
+        (data.cookie === undefined ||
+          (typeof data.cookie === 'string' && data.cookie.length <= 65536))
+      ) {
+        const cookie = this.cookies.cookieHeader(
+          {
+            path: data.url.split('?')[0],
+            crossSite: false,
+            navigation: false,
+            method: 'GET',
+          },
+          typeof data.cookie === 'string' ? data.cookie : undefined,
+        );
+        this.host.socket(data, reply, this.origin, cookie);
+      } else {
         reply.postMessage({ version: VERSION, type: 'error' });
         reply.close();
       }
@@ -317,35 +342,55 @@ class Bridge {
    * request's SameSite context and the cookies page script can see.
    */
   private forwardHttp(data: Record<string, unknown>, reply: MessagePort) {
-    if (typeof data.url !== 'string' || typeof data.method !== 'string' || !record(data.headers)) {
-      reply.close();
+    // Pass malformed shapes through with stubbed bad fields so host forwardHttp
+    // returns a clean 400 head/end instead of reply.close() dangling until alive.
+    const headers = normalizeRequestHeaders(data.headers, this.host.policy.http.headerBytes);
+    if (!validPreviewUrl(data.url) || !validPreviewMethod(data.method) || !headers) {
+      this.host.forward({ type: 'http' }, reply);
       return;
     }
     const path = data.url.split('?')[0];
-    const { cookie: page, ...headers } = data.headers;
-    const cookie = this.cookies.cookieHeader(
-      {
-        path,
-        crossSite: data.crossSite === true,
-        navigation: data.navigation === true,
-        method: data.method,
-      },
-      typeof page === 'string' ? page : undefined,
-    );
-    // The SameSite context is for the jar only; the guest sees an ordinary request.
-    const message = { ...data };
-    delete message.crossSite;
-    delete message.navigation;
+    const page = headers.cookie;
+    delete headers.cookie;
+    const omit = data.omitCredentials === true;
+    // Origin/navigation/crossSite all come from the preview realm and so are
+    // spoofable to same-origin-fetch equivalent, but prevent arbitrary Origin
+    // injection under crossSite=false with jar cookies attached.
+    let crossSite = data.crossSite === true;
+    if (Object.hasOwn(headers, 'origin') && headers.origin !== this.origin) crossSite = true;
+    const cookie = omit
+      ? undefined
+      : this.cookies.cookieHeader(
+          {
+            path,
+            crossSite,
+            navigation: data.navigation === true,
+            method: data.method.toUpperCase(),
+          },
+          page,
+        );
+    if (cookie !== undefined) headers.cookie = cookie;
+    // The SameSite context is for the jar only; pass only http envelope fields on.
     this.host.forward(
-      { ...message, headers: cookie === undefined ? headers : { ...headers, cookie } },
+      {
+        type: 'http',
+        version: VERSION,
+        containerId: this.host.containerId,
+        port: this.port,
+        method: data.method,
+        url: data.url,
+        headers,
+        bodyLength: data.bodyLength,
+      },
       reply,
       (head) => {
         const values: string[] = [];
-        const kept: PreviewHeaders = {};
+        const kept: PreviewHeaders = Object.create(null);
         for (const [name, value] of Object.entries(head))
           if (name.toLowerCase() === 'set-cookie') values.push(...[value].flat());
           else kept[name] = value;
         if (!values.length) return { headers: head };
+        if (omit) return { headers: kept };
         return { headers: kept, cookies: this.cookies.store(values, path) };
       },
     );

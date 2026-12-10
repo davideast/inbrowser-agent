@@ -57,11 +57,37 @@ describe('HeadInjector', () => {
     expect(text(plain.write(bytes('just text')))).toBe(SCRIPT + 'just text');
   });
 
-  it('still finds a head tag later in the bytes it has already been given', () => {
-    const injector = new HeadInjector(SCRIPT);
-    expect(text(injector.write(bytes('<p>early</p><head>late')))).toBe(
-      '<p>early</p><head>' + SCRIPT + 'late',
+  it('does not use an unanchored head past body content, comments, or inline script', () => {
+    expect(text(new HeadInjector(SCRIPT).write(bytes('<p>early</p><head>late')))).toBe(
+      SCRIPT + '<p>early</p><head>late',
     );
+    expect(
+      text(new HeadInjector(SCRIPT).write(bytes('<!doctype html><!-- <head> --><html><head>x'))),
+    ).toBe('<!doctype html><!-- <head> --><html><head>' + SCRIPT + 'x');
+    expect(
+      text(
+        new HeadInjector(SCRIPT).write(
+          bytes('<!doctype html><script>const t="<head>";</script><body>'),
+        ),
+      ),
+    ).toBe('<!doctype html>' + SCRIPT + '<script>const t="<head>";</script><body>');
+    expect(text(new HeadInjector(SCRIPT).write(bytes('<!--><html><head>x')))).toBe(
+      '<!--><html><head>' + SCRIPT + 'x',
+    );
+    expect(
+      text(new HeadInjector(SCRIPT).write(bytes('<!doctype html><base href="http://x/"><head>'))),
+    ).toBe('<!doctype html>' + SCRIPT + '<base href="http://x/"><head>');
+    expect(text(new HeadInjector(SCRIPT).write(bytes('<html data-x=">"><head>y')))).toBe(
+      '<html data-x=">"><head>' + SCRIPT + 'y',
+    );
+  });
+
+  it('buffers a partial UTF-8 BOM until disambiguated', () => {
+    const injector = new HeadInjector(SCRIPT);
+    expect(injector.write(new Uint8Array([0xef, 0xbb]))).toEqual([]);
+    const out = injector.write(new Uint8Array([0xbf, ...bytes('<head>z')]));
+    expect(Array.from(out[0].subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+    expect(new TextDecoder().decode(out[0].subarray(3))).toBe('<head>' + SCRIPT + 'z');
   });
 
   it('flushes an undecided prefix at the end of the stream', () => {

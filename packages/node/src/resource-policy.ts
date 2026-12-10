@@ -399,13 +399,15 @@ export const FIXED_LIMITS: Readonly<Record<string, number>> = Object.freeze({
   previewSocketFragments: 1024,
 });
 
-/** Hard maxima the runtime already enforced before the policy existed. */
+const MAX_TIMER_MS = 2147483647;
+
+/** Hard maxima enforced on overrides and peer-supplied policies. */
 export const RESOURCE_POLICY_MAXIMA: {
   readonly [Group in keyof ResourcePolicy]: Readonly<
     Partial<Record<keyof ResourcePolicy[Group], number>>
   >;
 } = Object.freeze({
-  syscall: Object.freeze({}),
+  syscall: Object.freeze({ callTimeoutMs: MAX_TIMER_MS, kernelRequestTimeoutMs: MAX_TIMER_MS }),
   filesystem: Object.freeze({ descriptorReadBytes: 64 * MiB }),
   // The reply length travels in a signed 32-bit header word, and the buffer
   // reserves its maximum as address space up front.
@@ -415,7 +417,12 @@ export const RESOURCE_POLICY_MAXIMA: {
   child: Object.freeze({}),
   snapshot: Object.freeze({}),
   install: Object.freeze({ unzipBytes: 256 * MiB }),
-  timers: Object.freeze({}),
+  // setTimeout/setInterval treat delays beyond a signed 32-bit int as 1 ms.
+  timers: Object.freeze(
+    Object.fromEntries(
+      Object.keys(DEFAULT_RESOURCE_POLICY.timers).map((key) => [key, MAX_TIMER_MS]),
+    ) as Record<keyof TimersPolicy, number>,
+  ),
 });
 
 /**
@@ -904,15 +911,19 @@ export function attachHttpEgressPolicy(
 
 /** Validates a policy that arrived over a boot message from the host. */
 export function isResourcePolicy(value: unknown): value is ResourcePolicy {
-  if (typeof value !== 'object' || value === null) return false;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   const supplied = value as Record<string, unknown>;
   for (const [group, defaults] of Object.entries(DEFAULT_RESOURCE_POLICY)) {
     const values = supplied[group];
-    if (typeof values !== 'object' || values === null) return false;
+    if (typeof values !== 'object' || values === null || Array.isArray(values)) return false;
+    const maxima: Partial<Record<string, number>> =
+      RESOURCE_POLICY_MAXIMA[group as keyof ResourcePolicy];
     for (const key of Object.keys(defaults)) {
       const limit = (values as Record<string, unknown>)[key];
       if (limit === UNBOUNDED && unboundable(group, key)) continue;
       if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1) return false;
+      const maximum = maxima[key];
+      if (maximum !== undefined && limit > maximum) return false;
     }
   }
   if (supplied.httpEgress !== undefined && !isResolvedHttpEgressPolicy(supplied.httpEgress))
@@ -922,7 +933,20 @@ export function isResourcePolicy(value: unknown): value is ResourcePolicy {
 
 /** Falls back to the defaults for a peer that did not send a policy. */
 export function policyOrDefault(value: unknown): ResourcePolicy {
-  return isResourcePolicy(value) ? value : DEFAULT_RESOURCE_POLICY;
+  if (!isResourcePolicy(value)) return DEFAULT_RESOURCE_POLICY;
+  // Rebuild a fresh policy so extra prototype-polluting or oversized payloads
+  // on the message object are not retained in an owner map or spread.
+  const supplied = value as unknown as Record<string, Record<string, number>>;
+  const rebuilt: Record<string, unknown> = {};
+  for (const [group, defaults] of Object.entries(DEFAULT_RESOURCE_POLICY)) {
+    const src = supplied[group];
+    const out: Record<string, number> = {};
+    for (const key of Object.keys(defaults)) out[key] = src[key];
+    rebuilt[group] = out;
+  }
+  const egress: unknown = Reflect.get(value, 'httpEgress');
+  if (egress !== undefined) rebuilt.httpEgress = egress;
+  return rebuilt as unknown as ResourcePolicy;
 }
 
 // One realm, one policy, for the realm's whole lifetime. The host installs the

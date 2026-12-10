@@ -96,9 +96,21 @@ export function validateHeaderValue(name: unknown, value: unknown): void {
       `Invalid value "undefined" for header "${formatHeaderSubject(name)}"`,
     );
   }
-  const hasInvalidChar = Array.isArray(value)
-    ? value.some((item) => INVALID_HEADER_CHAR_REGEXP.test(formatHeaderSubject(item)))
-    : INVALID_HEADER_CHAR_REGEXP.test(formatHeaderSubject(value));
+  let hasInvalidChar = false;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const item: unknown = value[i];
+      if (typeof item === 'symbol')
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      if (INVALID_HEADER_CHAR_REGEXP.test(String(item))) {
+        hasInvalidChar = true;
+        break;
+      }
+    }
+  } else {
+    if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+    hasInvalidChar = INVALID_HEADER_CHAR_REGEXP.test(String(value));
+  }
   if (hasInvalidChar) {
     throw nodeError(
       TypeError,

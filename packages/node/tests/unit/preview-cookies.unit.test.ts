@@ -143,14 +143,18 @@ describe('PreviewCookieJar', () => {
     expect(cookies.store(['z=1; Max-Age=0'], '/', T0)).toEqual([
       { op: 'delete', name: 'z', path: '/' },
     ]);
-    expect(cookies.store(['y=1; Max-Age=-5'], '/', T0)).toEqual([]);
+    expect(cookies.store(['y=1; Max-Age=-5'], '/', T0)).toEqual([
+      { op: 'delete', name: 'y', path: '/' },
+    ]);
     expect(cookies.header(same('/'), T0 + 2000)).toBeUndefined();
   });
 
-  it('does not mirror a deletion of an HttpOnly cookie, and deletes the mirror when one becomes HttpOnly', () => {
+  it('deletes page zombies on HttpOnly expiry, and deletes the mirror when one becomes HttpOnly', () => {
     const cookies = jar();
     cookies.store(['h=1; HttpOnly'], '/', T0);
-    expect(cookies.store(['h=; Max-Age=0'], '/', T0)).toEqual([]);
+    expect(cookies.store(['h=; Max-Age=0'], '/', T0)).toEqual([
+      { op: 'delete', name: 'h', path: '/' },
+    ]);
     cookies.store(['v=1'], '/', T0);
     expect(cookies.store(['v=2; HttpOnly'], '/', T0)).toEqual([
       { op: 'delete', name: 'v', path: '/' },

@@ -5,16 +5,69 @@ import { VERSION, record } from './protocol';
 import { DEFAULT_RESOURCE_POLICY, type ResourcePolicy, policyOrDefault } from './resource-policy';
 let installed = false;
 
-/** Host fetch handlers must leave these same-origin routes to the runtime. */
-export function isRuntimeRequest(request: Request): boolean {
-  const url = new URL(request.url);
-  return (
-    url.origin === self.location.origin &&
-    /^\/__(preview|modules)__\/([\w-]+)\/(\d+)(\/.*)$/.test(url.pathname)
-  );
+const TAG = 'runtime';
+const PATH_RE =
+  /^\/__(preview|modules)__\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/([1-9]\d{0,9})(\/.*)$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+
+function isRuntimePathname(pathname: string): boolean {
+  if (pathname.startsWith('/__preview__/') || pathname.startsWith('/__modules__/')) return true;
+  if (!pathname.startsWith('/') || !pathname.includes('%')) return false;
+  const slash = pathname.indexOf('/', 1);
+  if (slash < 0 || slash > 128) return false;
+  try {
+    const first = decodeURIComponent(pathname.slice(1, slash));
+    return first === '__preview__' || first === '__modules__';
+  } catch {
+    return false;
+  }
 }
 
-/** Install routing only; the host owns installation, activation and client claim. */
+/** Host fetch handlers must leave these same-origin routes to the runtime. */
+export function isRuntimeRequest(request: Request): boolean {
+  try {
+    const url = new URL(request.url);
+    return url.origin === self.location.origin && isRuntimePathname(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+async function digestHex(prefix: string, body: string): Promise<string> {
+  const bytes = new Uint8Array(
+    await crypto.subtle.digest('SHA-256', new TextEncoder().encode(prefix + body)),
+  );
+  let out = '';
+  for (const b of bytes) out += b.toString(16).padStart(2, '0');
+  return out;
+}
+
+async function deriveContainerId(secret: string): Promise<string> {
+  const h = (await digestHex('inbrowser-container-v1\0', secret)).split('');
+  h[12] = '4';
+  h[16] = ((Number.parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
+  const s = h.slice(0, 32).join('');
+  return `${s.slice(0, 8)}-${s.slice(8, 12)}-${s.slice(12, 16)}-${s.slice(16, 20)}-${s.slice(20)}`;
+}
+
+async function validSecret(containerId: string, secret: unknown): Promise<boolean> {
+  if (typeof secret !== 'string' || !HEX64_RE.test(secret)) return false;
+  try {
+    return (await deriveContainerId(secret)) === containerId;
+  } catch {
+    return false;
+  }
+}
+
+interface Owner {
+  clientId: string;
+  assetBaseURL: string;
+  policy: ResourcePolicy;
+  originMode: boolean;
+}
+
+/** Install routing only; the host owns installation and initial activation. */
 export function installRuntimeServiceWorker(): void {
   if (installed) return;
   installed = true;
@@ -22,17 +75,111 @@ export function installRuntimeServiceWorker(): void {
   const sw = self as unknown as ServiceWorkerGlobalScope;
   // One service worker serves several containers, so each container's policy
   // lives in its owner record rather than in a realm-wide accessor.
-  const owners = new Map<
-    string,
-    { clientId: string; assetBaseURL: string; policy: ResourcePolicy; originMode: boolean }
-  >();
+  const owners = new Map<string, Owner>();
+  const discovering = new Map<string, Promise<void>>();
+  const unregSeq = new Map<string, number>();
+  const inflight = new Map<string, number>();
+  let opSeq = 0;
+  const enterOp = (key: string) => {
+    inflight.set(key, (inflight.get(key) ?? 0) + 1);
+    return ++opSeq;
+  };
+  const leaveOp = (key: string) => {
+    const n = (inflight.get(key) ?? 0) - 1;
+    if (n > 0) inflight.set(key, n);
+    else {
+      inflight.delete(key);
+      unregSeq.delete(key);
+    }
+  };
   const assetBase = (value: unknown): string | undefined => {
     if (typeof value !== 'string') return;
     try {
-      return assetLocation(value, sw.location.href).href;
+      const href = assetLocation(value, sw.location.href).href;
+      // Refuse a preview/modules path as asset base so injected scripts are not guest output.
+      const path = new URL(href).pathname;
+      if (path.startsWith('/__preview__/') || path.startsWith('/__modules__/')) return;
+      return href;
     } catch {
       return;
     }
+  };
+  const discoverOnce = (containerId: string): Promise<void> => {
+    const inflight = discovering.get(containerId);
+    if (inflight) return inflight;
+    const op = (async () => {
+      try {
+        const query = await digestHex('inbrowser-discover-v1\0', containerId);
+        const clients = await sw.clients.matchAll({ type: 'window' });
+        if (owners.has(containerId) || !clients.length) return;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const ports: MessagePort[] = [];
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            for (const p of ports) {
+              p.onmessage = null;
+              p.close();
+            }
+            resolve();
+          };
+          // Per-container overrides are gone after restart and unrelated windows
+          // do not reply; early-resolve means only genuine misses wait this out.
+          const timer = setTimeout(
+            done,
+            Math.max(DEFAULT_RESOURCE_POLICY.timers.previewDiscoverMs, 2000),
+          );
+          for (const client of clients) {
+            const channel = new MessageChannel();
+            ports.push(channel.port1);
+            channel.port1.onmessage = (discoverEvent: MessageEvent<unknown>) => {
+              const reply: unknown = discoverEvent.data;
+              const assetBaseURL = record(reply) ? assetBase(reply.assetBaseURL) : undefined;
+              if (
+                settled ||
+                !record(reply) ||
+                reply.version !== VERSION ||
+                reply.containerId !== containerId ||
+                assetBaseURL === undefined
+              )
+                return;
+              const key = `${containerId}:${client.id}`;
+              const seq = enterOp(key);
+              void validSecret(containerId, reply.secret).then(
+                (ok) => {
+                  const stale = (unregSeq.get(key) ?? 0) > seq;
+                  leaveOp(key);
+                  if (settled || !ok || stale) return;
+                  owners.set(containerId, {
+                    clientId: client.id,
+                    assetBaseURL,
+                    policy: policyOrDefault(reply.resources),
+                    originMode: reply.originMode === true,
+                  });
+                  done();
+                },
+                () => {},
+              );
+            };
+            try {
+              client.postMessage({ __inbrowser: TAG, type: 'discover', version: VERSION, query }, [
+                channel.port2,
+              ]);
+            } catch {
+              channel.port2.close();
+            }
+          }
+        });
+      } catch {
+        // Leave owner absent so fetch answers 503.
+      } finally {
+        discovering.delete(containerId);
+      }
+    })();
+    discovering.set(containerId, op);
+    return op;
   };
   const resolveOwner = async (containerId: string) => {
     let owner = owners.get(containerId);
@@ -44,119 +191,192 @@ export function installRuntimeServiceWorker(): void {
     }
     // A service worker may restart between requests. Recover ownership from live hosts.
     if (!owner) {
-      const clients = await sw.clients.matchAll({ type: 'window' });
-      await Promise.all(
-        clients
-          .filter((c) => !new URL(c.url).pathname.startsWith('/__preview__/'))
-          .map(
-            (client) =>
-              new Promise<void>((resolve) => {
-                const channel = new MessageChannel();
-                const timer = setTimeout(() => {
-                  channel.port1.close();
-                  resolve();
-                }, DEFAULT_RESOURCE_POLICY.timers.previewDiscoverMs);
-                channel.port1.onmessage = (discoverEvent) => {
-                  const reply: unknown = discoverEvent.data;
-                  const assetBaseURL = record(reply) ? assetBase(reply.assetBaseURL) : undefined;
-                  if (
-                    record(reply) &&
-                    reply.version === VERSION &&
-                    reply.containerId === containerId &&
-                    assetBaseURL !== undefined
-                  ) {
-                    owner = {
-                      clientId: client.id,
-                      assetBaseURL,
-                      policy: policyOrDefault(reply.resources),
-                      originMode: reply.originMode === true,
-                    };
-                    owners.set(containerId, owner);
-                  }
-                  clearTimeout(timer);
-                  channel.port1.close();
-                  resolve();
-                };
-                client.postMessage({ type: 'discover', version: VERSION, containerId }, [
-                  channel.port2,
-                ]);
-              }),
-          ),
-      );
+      await discoverOnce(containerId);
+      owner = owners.get(containerId);
     }
     const client = owner ? await sw.clients.get(owner.clientId) : undefined;
     if (!client && owner && owners.get(containerId) === owner) owners.delete(containerId);
     return client && owner ? { owner, client } : undefined;
   };
   sw.addEventListener('message', (event) => {
-    if (
-      !record(event.data) ||
-      typeof event.data.containerId !== 'string' ||
-      !event.source ||
-      !('id' in event.source)
-    )
+    const data = event.data;
+    if (!record(data) || data.__inbrowser !== TAG || !event.source || !('id' in event.source))
       return;
-    if (event.data.type === 'register') {
-      const assetBaseURL = assetBase(event.data.assetBaseURL);
-      const ok = event.data.version === VERSION && assetBaseURL !== undefined;
-      if (ok)
-        owners.set(event.data.containerId, {
-          clientId: event.source.id,
-          assetBaseURL,
-          policy: policyOrDefault(event.data.resources),
-          originMode: event.data.originMode === true,
-        });
-      event.ports[0]?.postMessage({
-        type: 'registered',
-        version: VERSION,
-        containerId: event.data.containerId,
-        ok,
-      });
-      event.ports[0]?.close();
+    const source = event.source as Client;
+    // Hard-refresh bypasses the active controller; an activate-only claim would
+    // never fire for an unchanged worker.
+    if (data.type === 'claim' && data.version === VERSION && source.type === 'window') {
+      const reply = event.ports[0];
+      event.waitUntil(
+        sw.clients.claim().then(
+          () => {
+            reply?.postMessage({ __inbrowser: TAG, ok: true });
+            reply?.close();
+          },
+          () => {
+            reply?.postMessage({ __inbrowser: TAG, ok: false });
+            reply?.close();
+          },
+        ),
+      );
+      return;
     }
-    if (
-      event.data.type === 'unregister' &&
-      event.data.version === VERSION &&
-      owners.get(event.data.containerId)?.clientId === event.source.id
-    )
-      owners.delete(event.data.containerId);
-    if (event.data.type === 'socket' && event.data.version === VERSION && event.ports[0]) {
-      const message = event.data;
-      const containerId = event.data.containerId;
+    if (typeof data.containerId !== 'string' || !UUID_RE.test(data.containerId)) {
+      if (data.type === 'register') {
+        event.ports[0]?.postMessage({
+          __inbrowser: TAG,
+          type: 'registered',
+          version: VERSION,
+          containerId: data.containerId,
+          ok: false,
+        });
+      }
+      event.ports[0]?.close();
+      return;
+    }
+    const containerId = data.containerId;
+    if (data.type === 'register') {
+      const reply = event.ports[0];
+      const assetBaseURL = assetBase(data.assetBaseURL);
+      const baseOk =
+        data.version === VERSION && assetBaseURL !== undefined && source.type === 'window';
+      const key = `${containerId}:${source.id}`;
+      const seq = baseOk ? enterOp(key) : 0;
+      event.waitUntil(
+        (async () => {
+          try {
+            let ok = baseOk && (await validSecret(containerId, data.secret));
+            if (ok && owners.size >= 256 && !owners.has(containerId)) {
+              const live = new Set(
+                (await sw.clients.matchAll({ type: 'window', includeUncontrolled: true })).map(
+                  (c) => c.id,
+                ),
+              );
+              for (const [cid, rec] of owners) if (!live.has(rec.clientId)) owners.delete(cid);
+              if (owners.size >= 1024) ok = false;
+            }
+            if (ok && assetBaseURL !== undefined) {
+              const existing = owners.get(containerId);
+              if (
+                existing &&
+                existing.clientId !== source.id &&
+                (await sw.clients.get(existing.clientId))
+              ) {
+                // Reject takeover of a live differing window's binding.
+                reply?.postMessage({
+                  __inbrowser: TAG,
+                  type: 'registered',
+                  version: VERSION,
+                  containerId,
+                  ok: false,
+                });
+                reply?.close();
+                return;
+              }
+              if ((unregSeq.get(key) ?? 0) <= seq)
+                owners.set(containerId, {
+                  clientId: source.id,
+                  assetBaseURL,
+                  policy: policyOrDefault(data.resources),
+                  originMode: data.originMode === true,
+                });
+            }
+            reply?.postMessage({
+              __inbrowser: TAG,
+              type: 'registered',
+              version: VERSION,
+              containerId,
+              ok,
+            });
+            reply?.close();
+          } finally {
+            if (baseOk) leaveOp(key);
+          }
+        })(),
+      );
+      return;
+    }
+    if (data.type === 'unregister' && data.version === VERSION) {
+      const key = `${containerId}:${source.id}`;
+      if (inflight.has(key)) unregSeq.set(key, ++opSeq);
+      if (owners.get(containerId)?.clientId === source.id) owners.delete(containerId);
+      return;
+    }
+    if (data.type === 'socket' && data.version === VERSION && event.ports[0]) {
       const port = event.ports[0];
       event.waitUntil(
         (async () => {
           const resolved = await resolveOwner(containerId);
-          if (resolved && !resolved.owner.originMode) resolved.client.postMessage(message, [port]);
-          else {
+          if (resolved && !resolved.owner.originMode) {
+            resolved.client.postMessage(
+              {
+                __inbrowser: TAG,
+                type: 'socket',
+                version: VERSION,
+                containerId,
+                port: data.port,
+                url: data.url,
+                key: data.key,
+                protocols: data.protocols,
+                host: data.host,
+                origin: data.origin,
+              },
+              [port],
+            );
+          } else {
             port.postMessage({ version: VERSION, type: 'error' });
             port.close();
           }
         })(),
       );
+      return;
     }
-    if (event.data.type === 'preview-client' && event.data.version === VERSION && event.ports[0]) {
-      const message = event.data;
-      const containerId = event.data.containerId;
+    if (data.type === 'preview-client' && data.version === VERSION && event.ports[0]) {
       const port = event.ports[0];
       event.waitUntil(
         (async () => {
           const resolved = await resolveOwner(containerId);
-          if (resolved && !resolved.owner.originMode) resolved.client.postMessage(message, [port]);
-          else port.close();
+          if (resolved && !resolved.owner.originMode) {
+            resolved.client.postMessage(
+              {
+                __inbrowser: TAG,
+                type: 'preview-client',
+                version: VERSION,
+                containerId,
+                port: data.port,
+                origin: data.origin,
+              },
+              [port],
+            );
+          } else port.close();
         })(),
       );
     }
   });
   sw.addEventListener('fetch', (event) => {
     const request = event.request;
-    if (!isRuntimeRequest(request)) return;
-    const url = new URL(request.url);
-    const match = url.pathname.match(/^\/__(preview|modules)__\/([\w-]+)\/(\d+)(\/.*)$/);
-    if (!match) return;
+    let url: URL;
+    try {
+      url = new URL(request.url);
+    } catch {
+      return;
+    }
+    if (url.origin !== sw.location.origin || !isRuntimePathname(url.pathname)) return;
+    // Refuse percent-encoded or non-canonical prefixes so they cannot fall
+    // through to host network handlers that decode differently.
+    const match = url.pathname.match(PATH_RE);
+    if (!match) {
+      event.respondWith(new Response('Bad request', { status: 400 }));
+      return;
+    }
+    const [, route, containerId, portStr, pathname] = match;
+    const portNum = Number(portStr);
+    if (route === 'preview' && portNum > 65535) {
+      event.respondWith(new Response('Bad request', { status: 400 }));
+      return;
+    }
     event.respondWith(
       (async () => {
-        const [, route, containerId, port, pathname] = match;
         const resolved = await resolveOwner(containerId);
         if (!resolved) return new Response('Container host unavailable', { status: 503 });
         const { owner, client } = resolved;
@@ -185,7 +405,7 @@ export function installRuntimeServiceWorker(): void {
               }
               resolve(
                 new Response(
-                  buildPreviewClientBundle(reply.source, { containerId, port: Number(port) }),
+                  buildPreviewClientBundle(reply.source, { containerId, port: portNum }),
                   {
                     headers: {
                       'Content-Type': 'text/javascript; charset=utf-8',
@@ -198,10 +418,11 @@ export function installRuntimeServiceWorker(): void {
             };
             client.postMessage(
               {
+                __inbrowser: TAG,
                 type: 'client-script',
                 version: VERSION,
                 containerId,
-                port: Number(port),
+                port: portNum,
               },
               [channel.port2],
             );
@@ -214,10 +435,10 @@ export function installRuntimeServiceWorker(): void {
               channel.port1.close();
               resolve(new Response('Module host timed out', { status: 504 }));
             }, deadlines.previewModuleRequestMs);
-            channel.port1.onmessage = (event: MessageEvent<unknown>) => {
+            channel.port1.onmessage = (replyEvent: MessageEvent<unknown>) => {
               clearTimeout(timer);
               channel.port1.close();
-              const reply = event.data;
+              const reply = replyEvent.data;
               if (
                 !record(reply) ||
                 typeof reply.source !== 'string' ||
@@ -238,10 +459,11 @@ export function installRuntimeServiceWorker(): void {
             };
             client.postMessage(
               {
+                __inbrowser: TAG,
                 type: 'module',
                 version: VERSION,
                 containerId,
-                pid: Number(port),
+                pid: portNum,
                 url: url.pathname,
               },
               [channel.port2],
@@ -251,11 +473,12 @@ export function installRuntimeServiceWorker(): void {
         const clientId = owner.clientId;
         return previewFetch(request, {
           containerId,
-          port: Number(port),
+          port: portNum,
           url: pathname + url.search,
           assetBaseURL,
           policy: owner.policy,
-          send: (message, transfer) => client.postMessage(message, transfer),
+          send: (message, transfer) =>
+            client.postMessage({ ...message, __inbrowser: TAG }, transfer),
           alive: async () => (await sw.clients.get(clientId)) !== undefined,
         });
       })(),

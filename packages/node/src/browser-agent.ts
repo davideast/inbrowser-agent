@@ -162,7 +162,9 @@ export class BrowserAgent extends EventEmitter {
       if (index >= 0) this.#queue.splice(index, 1);
       this.#drain();
     });
-    // Defer dispatch until the caller can register errors and finish the request.
+    // Defer dispatch until the caller can register errors and finish the request;
+    // un-ended body requests stay queued until ready instead of occupying active.
+    request.bindOnReady(() => queueMicrotask(() => this.#drain()));
     queueMicrotask(() => this.#drain());
   }
 
@@ -170,7 +172,7 @@ export class BrowserAgent extends EventEmitter {
     if (this.#closed) return;
     while (this.#active.size < this.maxTotalSockets) {
       const index = this.#queue.findIndex((request) => {
-        if (request.destroyed) return false;
+        if (request.destroyed || !request.isReady) return false;
         let count = 0;
         for (const active of this.#active) if (active.origin === request.origin) count++;
         return count < this.maxSockets;

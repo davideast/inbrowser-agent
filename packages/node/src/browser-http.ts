@@ -57,6 +57,7 @@ const FORBIDDEN_HEADERS = new Set([
   'origin',
   'permissions-policy',
   'referer',
+  'set-cookie',
   'te',
   'trailer',
   'transfer-encoding',
@@ -229,12 +230,23 @@ export class BrowserRequest extends BaseClientRequest {
     this.#timeout = timeout;
     this.#bodyLimit = resourceLimits().http.clientBodyBytes;
     if (callback) this.once('response', callback);
+    this.#timer = this.#scheduleTimeout(this.#timeout);
     // The stream's error/close delivery is asynchronous and still owns the process.
     this.once('close', release);
   }
 
   get origin() {
     return this.url.origin;
+  }
+
+  get isReady() {
+    return this.#ready;
+  }
+
+  #onReady?: () => void;
+  /** @internal */ bindOnReady(fn: () => void) {
+    this.#onReady = fn;
+    if (this.#ready) queueMicrotask(fn);
   }
 
   override get headersSent() {
@@ -260,8 +272,8 @@ export class BrowserRequest extends BaseClientRequest {
     }
     const cap = resourceLimits().timers.httpRequestMs;
     this.#timeout = msecs > 0 ? Math.min(cap, msecs) : cap;
-    if (!this.destroyed && this.#allowed) {
-      if (this.#timer !== undefined) cancel(this.#timer);
+    if (!this.destroyed && this.#timer !== undefined) {
+      cancel(this.#timer);
       this.#timer = this.#scheduleTimeout(this.#timeout);
     }
     return this;
@@ -302,7 +314,15 @@ export class BrowserRequest extends BaseClientRequest {
     if (FORBIDDEN_HEADERS.has(lower) || lower.startsWith('sec-') || lower.startsWith('proxy-'))
       throw fault('ENOSYS', `Browser-owned header ${validName} cannot be overridden`);
     this.#storedHeaders.set(lower, { name: validName, value: storedValue });
-    if (!this.omitHeaders.includes(lower)) this.#headers.set(validName, wireValue);
+    if (!this.omitHeaders.includes(lower)) {
+      // Request-guard probe so forbidden headers outside the static list fail
+      // at setHeader time instead of being silently dropped by fetch.
+      const probe = new Request('http://localhost/');
+      probe.headers.set(validName, wireValue);
+      if (probe.headers.get(validName) === null)
+        throw fault('ENOSYS', `Browser-owned header ${validName} cannot be overridden`);
+      this.#headers.set(validName, wireValue);
+    }
     return this;
   }
 
@@ -346,11 +366,19 @@ export class BrowserRequest extends BaseClientRequest {
     // Browser Fetch dispatches headers and buffered body atomically when the request ends.
   }
 
+  /** A queued async destroy (e.g. deferred EACCES in request()); suppress _final mismatch masking. */
+  #pendingFailure = false;
+
+  /** @internal */ markPendingFailure() {
+    this.#pendingFailure = true;
+  }
+
   dispatch() {
-    if (this.#allowed || this.destroyed) return;
+    if (this.#allowed || this.destroyed || this.#pendingFailure) return;
     this.#allowed = true;
-    // Start the per-request deadline on dispatch so requests waiting in a
-    // concurrency-bounded BrowserAgent queue do not expire before dispatch.
+    // (Re)start the per-request deadline on dispatch/start so requests waiting
+    // ended in a concurrency-bounded BrowserAgent queue do not expire.
+    if (this.#timer !== undefined) cancel(this.#timer);
     this.#timer = this.#scheduleTimeout(this.#timeout);
     this.#start();
   }
@@ -398,6 +426,10 @@ export class BrowserRequest extends BaseClientRequest {
   }
 
   override _final(done: (error?: Error | null) => void) {
+    if (this.#pendingFailure || this.destroyed) {
+      done();
+      return;
+    }
     if (this.#expectedLength !== undefined && this.#expectedLength !== this.#size) {
       const error = fault('EINVAL', 'Request Content-Length does not match body byte length');
       this.destroy(error);
@@ -406,6 +438,12 @@ export class BrowserRequest extends BaseClientRequest {
     }
     this.#ready = true;
     this.finished = true;
+    if (this.#timer !== undefined) {
+      cancel(this.#timer);
+      this.#timer = undefined;
+    }
+    if (this.#allowed) this.#timer = this.#scheduleTimeout(this.#timeout);
+    this.#onReady?.();
     this.#start();
     done();
   }
@@ -426,14 +464,32 @@ export class BrowserRequest extends BaseClientRequest {
         ? Buffer.concat(this.#body, this.#size)
         : undefined;
     this.#body.length = 0;
-    const result = await browserFetch(this.url, {
-      method: this.method,
-      headers: this.#headers,
-      body,
-      signal: this.#controller.signal,
-      credentials: 'omit',
-      redirect: 'error',
-    });
+    let result: Response;
+    try {
+      result = await browserFetch(this.url, {
+        method: this.method,
+        headers: this.#headers,
+        body,
+        signal: this.#controller.signal,
+        credentials: 'omit',
+        redirect: 'error',
+      });
+    } catch (error) {
+      if (this.#controller.signal.aborted) throw error;
+      if (error instanceof TypeError && !(record(error) && typeof error.code === 'string')) {
+        // redirect:'error' on 3xx, CORS failures and network errors all reject as
+        // uncoded Failed-to-fetch; code the escape so `err.code` branches hold.
+        throw Object.assign(
+          fault(
+            'ENOSYS',
+            `Browser fetch failed for ${this.method} ${this.url.origin} (redirect/CORS/network): ${error.message}`,
+            { kind: 'unsupported' },
+          ),
+          { cause: error },
+        );
+      }
+      throw error;
+    }
     if (this.destroyed) {
       await result.body?.cancel();
       return;
@@ -471,44 +527,63 @@ export class BrowserRequest extends BaseClientRequest {
       }
     }
     if (this.destroyed) return;
-    const headers: Record<string, string> = Object.fromEntries(result.headers);
+    const headers: Record<string, string> = Object.create(null);
+    for (const [k, v] of result.headers) if (k !== '__proto__') headers[k] = v;
     if (Buffer.byteLength(JSON.stringify(headers)) > resourceLimits().http.headerBytes)
       throw fault('E2BIG', 'Browser HTTP response headers exceed 64 KiB');
     // Fetch exposes decoded bytes. Never forward wire framing that contradicts them.
     const encoding = headers['content-encoding'];
-    if (encoding && !['gzip', 'deflate', 'br', 'zstd', 'identity'].includes(encoding.toLowerCase()))
+    const okEncodings = new Set(['gzip', 'x-gzip', 'deflate', 'br', 'zstd', 'identity']);
+    if (
+      encoding &&
+      !encoding
+        .split(',')
+        .every((tok) => tok.trim() !== '' && okEncodings.has(tok.trim().toLowerCase()))
+    )
       throw fault('ENOSYS', 'Unsupported browser HTTP content encoding');
     delete headers['content-encoding'];
     delete headers['transfer-encoding'];
+    const emptyStatus = result.status === 204 || result.status === 205 || result.status === 304;
     if (this.method === 'HEAD') {
       if (encoding) delete headers['content-length'];
+    } else if (emptyStatus) {
+      if (encoding || result.status === 204) delete headers['content-length'];
     } else {
       headers['content-length'] = String(size);
     }
     const rawHeaders: string[] = [];
     for (const [key, val] of Object.entries(headers)) rawHeaders.push(key, val);
     const statusText = result.statusText || statusMessages[result.status] || '';
-    const response = new BrowserResponse(result.status, statusText, headers, rawHeaders);
+    const response = new BrowserResponse(result.status, statusText, { ...headers }, rawHeaders);
     this.#response = response;
-    response.once('end', () => this.destroy());
-    response.once('close', () => this.destroy());
-    response.once('error', (error) => this.destroy(error));
+    // Decoded body is fully buffered: disarm the timeout and close out request/
+    // pool/retain lifetime after emit+push, so an unconsumed or status-only
+    // response callback does not leave a 20s spurious ETIMEDOUT or a held slot.
+    if (this.#timer !== undefined) {
+      cancel(this.#timer);
+      this.#timer = undefined;
+    }
     // Guest callback failures must escape as process errors, outside the Fetch
     // rejection handler. They are not recoverable transport failures.
     queueMicrotask(() => {
       if (this.destroyed) return;
-      this.emit('response', response);
-      // Preserve bounded delivery chunks for consumers such as npm's cache
-      // writer. A complete archive must not become one oversized fs.write.
-      for (const chunk of chunks) {
-        for (let offset = 0; offset < chunk.length; offset += 65536) {
-          if (this.destroyed || response.destroyed) return;
-          response.push(chunk.subarray(offset, offset + 65536));
+      try {
+        this.emit('response', response);
+        // Preserve bounded delivery chunks for consumers such as npm's cache
+        // writer. A complete archive must not become one oversized fs.write.
+        for (const chunk of chunks) {
+          for (let offset = 0; offset < chunk.length; offset += 65536) {
+            if (this.destroyed || response.destroyed) return;
+            response.push(chunk.subarray(offset, offset + 65536));
+          }
         }
+        if (this.destroyed || response.destroyed) return;
+        response.complete = true;
+        response.push(null);
+      } finally {
+        if (!response.destroyed) response.complete = true;
+        if (!this.destroyed) this.destroy();
       }
-      if (this.destroyed || response.destroyed) return;
-      response.complete = true;
-      response.push(null);
     });
   }
 
@@ -522,11 +597,14 @@ export class BrowserRequest extends BaseClientRequest {
   }
 
   override _destroy(error: Error | null, done: (error?: Error | null) => void) {
-    if (this.#timer !== undefined) cancel(this.#timer);
+    if (this.#timer !== undefined) {
+      cancel(this.#timer);
+      this.#timer = undefined;
+    }
     this.#body.length = 0;
     this.#controller.abort();
     void this.#reader?.cancel().catch(() => {});
-    this.#response?.destroy();
+    if (this.#response && (!this.#response.complete || error)) this.#response.destroy();
     done(error);
   }
 }
@@ -606,6 +684,7 @@ interface ParsedTarget {
   headers: Record<string, unknown>;
   signal?: AbortSignal;
   agent?: BrowserAgent;
+  useGlobal: boolean;
   agentOptions: Record<string, unknown>;
   responseCallback?: (response: BrowserResponse) => void;
 }
@@ -734,13 +813,31 @@ function parseFetchTarget(
   const hostnameOpt = validateOptionalHost(merged.hostname, 'hostname');
   const hostOpt = validateOptionalHost(merged.host, 'host');
   const { bareHost, portFromHost } = splitHostAndPort(hostnameOpt, hostOpt);
-  if (bareHost.length === 0) throw nodeError(TypeError, 'ERR_INVALID_URL', 'Invalid HTTP hostname');
+  if (
+    bareHost.length === 0 ||
+    /[\s/?#@\\[\]\x00-\x1f\x7f]/.test(bareHost) ||
+    (bareHost.includes(':') && !/^[0-9a-fA-F:.]+$/.test(bareHost))
+  )
+    throw nodeError(TypeError, 'ERR_INVALID_URL', `Invalid URL hostname: ${bareHost}`);
   const portNumber = resolvePortNumber(merged.port || merged.defaultPort || portFromHost);
   const authorityHost = bareHost.includes(':') ? `[${bareHost}]` : bareHost;
+  // Accepts IDNA / non-canonical forms normalize-able by WHATWG URL while
+  // ensuring bareHost is treated purely as a hostname (no @/# smuggling).
+  const probe = safeParseUrl(`${protocol}//${authorityHost}/`);
+  if (
+    probe.username ||
+    probe.password ||
+    probe.port ||
+    probe.pathname !== '/' ||
+    probe.search ||
+    probe.hash ||
+    !probe.hostname
+  )
+    throw nodeError(TypeError, 'ERR_INVALID_URL', `Invalid URL hostname: ${bareHost}`);
   const url = safeParseUrl(
-    `${protocol}//${authorityHost}${portNumber ? ':' + portNumber : ''}${resolvedPath}`,
+    `${protocol}//${probe.hostname}${portNumber ? ':' + portNumber : ''}${resolvedPath}`,
   );
-  if (stripIpv6Brackets(url.hostname) !== bareHost.toLowerCase())
+  if (url.hostname !== probe.hostname)
     throw nodeError(TypeError, 'ERR_INVALID_URL', `Invalid URL hostname: ${bareHost}`);
 
   if (
@@ -751,6 +848,7 @@ function parseFetchTarget(
   )
     throw fault('ENOSYS', 'Browser HTTP mode requires its Agent');
   const agent = merged.agent instanceof BrowserAgent ? merged.agent : undefined;
+  const useGlobal = merged.agent === undefined || merged.agent === null;
 
   let headers: Record<string, unknown> = {};
   if (merged.headers !== undefined && merged.headers !== null) {
@@ -768,6 +866,7 @@ function parseFetchTarget(
     headers,
     signal,
     agent,
+    useGlobal,
     agentOptions,
     responseCallback,
   };
@@ -780,7 +879,7 @@ function parseSocketModeTarget(
 ): ParsedTarget {
   if (typeof input !== 'string' && !(input instanceof URL))
     throw fault('ENOSYS', 'Browser HTTP adapter requires an absolute URL');
-  const url = input instanceof URL ? input : safeParseUrl(input);
+  const url = input instanceof URL ? new URL(input.href) : safeParseUrl(input);
   if ((options !== undefined && typeof options !== 'function') || callback !== undefined)
     throw fault('ENOSYS', 'Browser HTTP request options are unsupported');
   return {
@@ -789,6 +888,7 @@ function parseSocketModeTarget(
     method: 'GET',
     timeout: resourceLimits().timers.httpRequestMs,
     headers: {},
+    useGlobal: true,
     agentOptions: {},
     responseCallback: asResponseCallback(options),
   };
@@ -818,7 +918,15 @@ export function createBrowserHttpClient(
   fetchAgents = false,
   headerPolicy: HttpHeaderPolicy = {},
   responseLimit = DEFAULT_HTTP_RESPONSE_LIMIT,
+  getGlobalAgent?: () => unknown,
 ) {
+  let ownAgent: BrowserAgent | undefined;
+  const resolveGlobal = (): unknown => {
+    const ext = getGlobalAgent?.();
+    if (ext instanceof BrowserAgent) return ext;
+    ownAgent ??= new (protocol === 'https:' ? HttpsAgent : BrowserAgent)();
+    return ownAgent;
+  };
   const request = (input: unknown, options?: unknown, callback?: unknown) => {
     const target = fetchAgents
       ? parseFetchTarget(protocol, input, options, callback)
@@ -853,6 +961,7 @@ export function createBrowserHttpClient(
         const toAbortError = () =>
           abortError('The operation was aborted', { cause: signal.reason });
         if (signal.aborted) {
+          child.markPendingFailure();
           queueMicrotask(() => child.destroy(toAbortError()));
           return child;
         }
@@ -860,11 +969,16 @@ export function createBrowserHttpClient(
         signal.addEventListener('abort', onAbort, { once: true });
         child.once('close', () => signal.removeEventListener('abort', onAbort));
       }
-      if (target.agent) {
-        const proxy: unknown = Reflect.get(target.agent, 'proxy');
+      let agent = target.agent;
+      if (!agent && target.useGlobal) {
+        const g = resolveGlobal();
+        if (g instanceof BrowserAgent) agent = g;
+      }
+      if (agent) {
+        const proxy: unknown = Reflect.get(agent, 'proxy');
         if (record(proxy) && Object.keys(proxy).length)
           throw fault('ENOSYS', 'Browser HTTP proxy agents are unsupported');
-        target.agent.addRequest(child, {
+        agent.addRequest(child, {
           ...target.agentOptions,
           protocol,
           host: target.hostProperty,
@@ -874,6 +988,7 @@ export function createBrowserHttpClient(
         child.dispatch();
       }
     } catch (error) {
+      child.markPendingFailure();
       queueMicrotask(() =>
         child.destroy(error instanceof Error ? error : new Error(String(error))),
       );

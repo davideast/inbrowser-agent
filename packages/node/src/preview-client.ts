@@ -29,6 +29,7 @@ export function buildPreviewClientBundle(
   routeFields: PreviewClientRouteFields = {},
 ): string {
   const envelope: Record<string, string | number> = {
+    __inbrowser: 'runtime',
     type: 'preview-client',
     version: VERSION,
     ...(routeFields.containerId !== undefined ? { containerId: routeFields.containerId } : {}),

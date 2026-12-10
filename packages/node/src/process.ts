@@ -1410,44 +1410,70 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
       return;
     }
-    if (
-      !record(message) ||
-      (message.type !== 'http' && message.type !== 'upgrade') ||
-      typeof message.id !== 'number' ||
-      typeof message.port !== 'number' ||
-      typeof message.url !== 'string' ||
-      typeof message.method !== 'string' ||
-      !record(message.headers) ||
-      !(message.body instanceof Uint8Array)
-    )
-      return;
-    const headers: Record<string, string> = {};
-    for (const [key, value] of Object.entries(message.headers)) {
-      if (typeof value !== 'string') return;
-      headers[key] = value;
+    if (record(message) && (message.type === 'http' || message.type === 'upgrade')) {
+      const mPort = event.ports[0] instanceof MessagePort ? event.ports[0] : undefined;
+      const failBad = () => {
+        if (!mPort) return;
+        try {
+          if (message.type === 'http')
+            mPort.postMessage({
+              version: VERSION,
+              type: 'abort',
+              error: { name: 'Error', message: 'Invalid http message', code: 'EPROTO' },
+            });
+          else mPort.postMessage({ version: VERSION, type: 'error' });
+        } catch {
+          // Closed below.
+        }
+        mPort.close();
+      };
+      if (
+        message.version !== VERSION ||
+        !mPort ||
+        typeof message.id !== 'number' ||
+        typeof message.port !== 'number' ||
+        typeof message.url !== 'string' ||
+        typeof message.method !== 'string' ||
+        !record(message.headers) ||
+        Array.isArray(message.headers) ||
+        !(message.body instanceof Uint8Array)
+      ) {
+        failBad();
+        return;
+      }
+      const headers: Record<string, string> = Object.create(null);
+      for (const [key, value] of Object.entries(message.headers)) {
+        const lower = key.toLowerCase();
+        if (typeof value !== 'string' || lower === '__proto__' || Object.hasOwn(headers, lower)) {
+          failBad();
+          return;
+        }
+        headers[lower] = value;
+      }
+      const request = {
+        id: message.id,
+        port: message.port,
+        url: message.url,
+        method: message.method,
+        headers,
+        body: message.body,
+      };
+      if (message.type === 'upgrade') {
+        getHttpBuiltins().http.upgrade(request, mPort);
+        return;
+      }
+      // A streamed preview exchange: the body, if any, follows on the port.
+      if (
+        message.bodyLength !== null &&
+        (typeof message.bodyLength !== 'number' ||
+          !Number.isSafeInteger(message.bodyLength) ||
+          message.bodyLength < 0)
+      ) {
+        failBad();
+        return;
+      }
+      getHttpBuiltins().http.dispatch({ ...request, bodyLength: message.bodyLength }, mPort);
     }
-    const request = {
-      id: message.id,
-      port: message.port,
-      url: message.url,
-      method: message.method,
-      headers,
-      body: message.body,
-    };
-    if (message.version !== VERSION || !(event.ports[0] instanceof MessagePort)) return;
-    if (message.type === 'upgrade') {
-      getHttpBuiltins().http.upgrade(request, event.ports[0]);
-      return;
-    }
-    // A streamed preview exchange: the body, if any, follows on the port.
-    if (
-      message.bodyLength !== null &&
-      (typeof message.bodyLength !== 'number' ||
-        !Number.isSafeInteger(message.bodyLength) ||
-        message.bodyLength < 0)
-    )
-      return;
-    getHttpBuiltins().http.dispatch({ ...request, bodyLength: message.bodyLength }, event.ports[0]);
   };
   const fsBuiltins = createFsBuiltins({
     fs,

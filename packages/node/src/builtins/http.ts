@@ -56,6 +56,7 @@ export function createHttpBuiltins({
     fetchMode,
     omitHeaders,
     responseBytes,
+    () => https.globalAgent,
   );
 
   const BaseTlsServer = tls ? tls.Server : (net?.Server ?? NetServer);

@@ -70,23 +70,29 @@ const SINGLE_VALUE_HEADERS = new Set([
   'user-agent',
 ]);
 
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
 function foldHeaderLine(
   field: string,
   value: string,
   dest: Record<string, string | string[] | undefined>,
 ): void {
   const key = field.toLowerCase();
+  // Node silently omits __proto__ from req.headers (Object.prototype setter).
+  if (key === '__proto__' && Object.getPrototypeOf(dest) !== null) return;
   if (key === 'set-cookie') {
-    const cur = dest[key];
+    const cur = hasOwn(dest, key) ? dest[key] : undefined;
     if (Array.isArray(cur)) cur.push(value);
     else dest[key] = [value];
     return;
   }
   if (SINGLE_VALUE_HEADERS.has(key)) {
-    if (dest[key] === undefined) dest[key] = value;
+    if (!hasOwn(dest, key) || dest[key] === undefined) dest[key] = value;
     return;
   }
-  const existing = dest[key];
+  const existing = hasOwn(dest, key) ? dest[key] : undefined;
   if (typeof existing === 'string') {
     dest[key] = key === 'cookie' ? `${existing}; ${value}` : `${existing}, ${value}`;
   } else if (existing === undefined) {
@@ -100,8 +106,14 @@ function foldHeaderLineDistinct(
   dest: Record<string, string[]>,
 ): void {
   const key = field.toLowerCase();
-  const cur = dest[key];
-  if (cur) cur.push(value);
+  if (hasOwn(dest, key) && Array.isArray(dest[key])) dest[key].push(value);
+  else if (key === '__proto__' && Object.getPrototypeOf(dest) !== null)
+    Object.defineProperty(dest, key, {
+      value: [value],
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
   else dest[key] = [value];
 }
 
@@ -166,29 +178,41 @@ export class IncomingMessage extends Readable {
     this.httpVersionMinor = 1;
     this.method = request.method;
     this.url = request.url;
-    const reqHeaders: Record<string, string> = { ...request.headers };
-    const framed = reqHeaders['content-length'] || reqHeaders['transfer-encoding'];
+    const reqHeaders: Record<string, string | string[] | undefined> = {};
+    const raw: string[] = [];
+    for (const [key, value] of Object.entries(request.headers)) {
+      if (typeof value !== 'string') continue;
+      raw.push(key, value);
+      foldHeaderLine(key, value, reqHeaders);
+    }
+    const framed =
+      (hasOwn(reqHeaders, 'content-length') && reqHeaders['content-length']) ||
+      (hasOwn(reqHeaders, 'transfer-encoding') && reqHeaders['transfer-encoding']);
     if (request.bodyLength === undefined) {
       // An upgrade request: whatever body it has is complete on arrival.
       if (request.body.length > 0 && !framed) {
         reqHeaders['content-length'] = String(request.body.length);
+        raw.push('content-length', String(request.body.length));
       }
       if (request.body.length > 0) this.#queue.push(Buffer.from(request.body));
       this.#received = true;
     } else if (request.bodyLength === null) {
       // A body of unknown length is what HTTP/1.1 carries as chunked.
-      if (!framed) reqHeaders['transfer-encoding'] = 'chunked';
+      if (!framed) {
+        reqHeaders['transfer-encoding'] = 'chunked';
+        raw.push('transfer-encoding', 'chunked');
+      }
     } else {
       if (request.bodyLength > 0 && !framed) {
         reqHeaders['content-length'] = String(request.bodyLength);
+        raw.push('content-length', String(request.bodyLength));
       }
       if (request.bodyLength === 0) {
         this.#received = true;
-        this.complete = true;
       }
     }
     this.#headers = reqHeaders;
-    this.rawHeaders = Object.entries(reqHeaders).flat();
+    this.rawHeaders = raw;
     this.once('end', () => {
       this.#endEmitted = true;
     });
@@ -219,7 +243,7 @@ export class IncomingMessage extends Readable {
 
   get headersDistinct(): Record<string, string[]> {
     if (!this.#headersDistinct) {
-      const built: Record<string, string[]> = {};
+      const built: Record<string, string[]> = Object.create(null);
       for (let i = 0; i + 1 < this.rawHeaders.length; i += 2) {
         foldHeaderLineDistinct(this.rawHeaders[i], this.rawHeaders[i + 1], built);
       }
@@ -249,7 +273,7 @@ export class IncomingMessage extends Readable {
 
   get trailersDistinct(): Record<string, string[]> {
     if (!this.#trailersDistinct) {
-      const built: Record<string, string[]> = {};
+      const built: Record<string, string[]> = Object.create(null);
       for (let i = 0; i + 1 < this.rawTrailers.length; i += 2) {
         foldHeaderLineDistinct(this.rawTrailers[i], this.rawTrailers[i + 1], built);
       }
@@ -347,6 +371,7 @@ export class IncomingMessage extends Readable {
   /** The response finished; Node then discards whatever of the request is unread. */
   _finish(): void {
     this.#dumped = true;
+    if (this.#received) this.complete = true;
     this.destroy();
   }
 
@@ -359,10 +384,17 @@ export class IncomingMessage extends Readable {
     }
     if (!this.#dumped && (!this.#endEmitted || !this.complete)) {
       this.aborted = true;
+      if (this.#received) this.complete = true;
       this.emit('aborted');
-      // Node destroys the connection under an aborted request, which ends its
-      // response too.
+      // Node destroys the connection under an aborted request, ending its response too.
       this.socket?.destroy();
+    } else if (this.#dumped) {
+      if (this.#received) this.complete = true;
+      // The response is done; tear down the virtual socket so destroyed/close are observed.
+      this.socket?.destroy();
+    } else if (this.#received) {
+      // Request body consumed (autoDestroy); the response may still be writing.
+      this.complete = true;
     }
     // Node reports the reset only to a request that listens for errors.
     process.nextTick(() => done(error && this.listenerCount('error') > 0 ? error : null));
