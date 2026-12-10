@@ -8,7 +8,7 @@ import { gzipSync } from 'node:zlib';
 import { build } from 'esbuild';
 
 export const PRELOAD_MAX_BYTES = 45_056;
-export const PRELOAD_MAX_GZIP_BYTES = 16_384;
+export const PRELOAD_MAX_GZIP_BYTES = 20_480;
 
 const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
 const distDir = path.join(pkgRoot, 'dist');

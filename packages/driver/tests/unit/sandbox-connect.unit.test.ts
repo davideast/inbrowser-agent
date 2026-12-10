@@ -8,8 +8,8 @@ import {
   buildContainerPreviewClientScript,
   connectContainerPreview,
   connectSandboxPreview,
-  isDriverBindPort,
   isDriverHello,
+  isDriverHelloAck,
   isDriverRpcRequest,
 } from '../../src/index.js';
 
@@ -70,46 +70,27 @@ describe('buildContainerPreviewClientScript & PreviewCapableContainer contract',
     expect(typeof assignableSandbox.onPreviewClient).toBe('function');
   });
 
-  it('embeds the minified preload IIFE (< 64 KiB), deletes globalThis.__inbrowserPreviewPort, and transfers it via a valid DriverBindPortMessage', () => {
+  it('embeds the minified preload IIFE (< 64 KiB), deletes globalThis.__inbrowserPreviewPort, and skips subframes without a port', () => {
     const script = buildContainerPreviewClientScript('globalThis.__extraHookRan = true;');
     const byteLength = new TextEncoder().encode(script).byteLength;
 
     expect(script.length).toBeGreaterThan(1_000);
     expect(byteLength).toBeLessThan(64 * 1024);
-
-    const postedMessages: Array<{
-      readonly message: unknown;
-      readonly targetOrigin: string;
-      readonly transfer: readonly unknown[];
-    }> = [];
-
-    const fakeWindow = Object.assign(new EventTarget(), {
-      postMessage(message: unknown, targetOrigin: string, transfer?: readonly unknown[]): void {
-        postedMessages.push({
-          message,
-          targetOrigin,
-          transfer: transfer ?? [],
-        });
-      },
-    });
+    expect(script).not.toContain('bind_port",protocolVersion:1},"*"');
 
     const channel = new MessageChannel();
     try {
-      Reflect.set(globalThis, '__inbrowserPreviewPort', channel.port1);
+      Reflect.deleteProperty(globalThis, '__inbrowserPreviewPort');
       Reflect.deleteProperty(globalThis, '__extraHookRan');
+      const runner = new Function(script);
+      runner();
+      expect(Reflect.get(globalThis, '__extraHookRan')).toBeUndefined();
 
-      const runner = new Function('window', script);
-      runner(fakeWindow);
+      Reflect.set(globalThis, '__inbrowserPreviewPort', channel.port1);
+      runner();
 
       expect('__inbrowserPreviewPort' in globalThis).toBe(false);
       expect(Reflect.get(globalThis, '__extraHookRan')).toBe(true);
-      expect(postedMessages).toHaveLength(1);
-
-      const firstPost = postedMessages[0];
-      expect(firstPost).toBeDefined();
-      expect(isDriverBindPort(firstPost?.message)).toBe(true);
-      expect(firstPost?.targetOrigin).toBe('*');
-      expect(firstPost?.transfer).toEqual([channel.port1]);
     } finally {
       Reflect.deleteProperty(globalThis, '__inbrowserPreviewPort');
       Reflect.deleteProperty(globalThis, '__extraHookRan');

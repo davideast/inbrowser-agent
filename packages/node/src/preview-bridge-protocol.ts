@@ -5,27 +5,29 @@ import { VERSION, record } from './protocol';
 // protocol has its own version; every message also carries the preview frame
 // protocol VERSION, because the worker speaks the frames of src/preview-stream.ts.
 //
-//   bridge -> host page    need-port | failed | closed           (window.postMessage)
-//   host page -> bridge    port (+ MessagePort) | close          (window.postMessage)
-//   bridge -> worker       port (+ MessagePort), forwarded as received
+//   bridge -> host page    loaded | need-port | failed | closed (window.postMessage)
+//   host page -> bridge    start | port (+ MessagePort) | close (window.postMessage)
+//   bridge -> worker       port (+ MessagePort), validated and forwarded
 //   worker -> bridge       need-port                             (Client.postMessage)
 //   page -> worker         socket (+ MessagePort)                (src/preview-origin-socket.ts)
 //   worker -> host page    ready | refused | http (+ port) | socket (+ port) | alive (+ reply port)
 //   host page -> worker    alive (reply) | closed                (on the bridge port)
 
-export const PREVIEW_BRIDGE_VERSION = 1;
+export const PREVIEW_BRIDGE_VERSION = 2;
 /** The bridge document every preview origin serves. */
 export const PREVIEW_BRIDGE_PATH = '/__inbrowser__/bridge.html';
 /** The WebSocket bridge script, which the preview worker serves itself. */
 export const PREVIEW_SOCKET_PATH = '/__inbrowser__/preview-socket.js';
 /** The preview worker script, at the origin root so it may control `/`. */
 export const PREVIEW_WORKER_PATH = '/__inbrowser_preview_sw.js';
-/** Ports one bridge may be issued over its lifetime (first issue plus reissues). */
+/** Max port issues per sliding window; excess need-ports are dropped. */
 export const PREVIEW_BRIDGE_PORT_ISSUES = 256;
 /** How long teardown waits for a bridge to unregister its worker. */
 export const PREVIEW_BRIDGE_CLOSE_MS = 1000;
 
 export type BridgeMessageType =
+  | 'loaded'
+  | 'start'
   | 'need-port'
   | 'failed'
   | 'closed'

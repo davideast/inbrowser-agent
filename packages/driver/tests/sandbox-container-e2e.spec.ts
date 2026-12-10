@@ -317,6 +317,7 @@ const secondPageHtml = [
   '    <h1>Arrangement View</h1>',
   '    <button id="bounce-btn" type="button">Bounce Arrangement</button>',
   '    <output id="bounce-status">Ready to bounce</output>',
+  '    <iframe src="/widget" title="widget"></iframe>',
   '  </main>',
   '  <script>',
   '    document.getElementById("bounce-btn").addEventListener("click", () => {',
@@ -335,8 +336,13 @@ http.createServer((req, res) => {
     return;
   }
   if (pathname === '/page2') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(201, { 'Content-Type': 'TEXT/HTML; charset=utf-8' });
     res.end(secondPageHtml);
+    return;
+  }
+  if (pathname === '/widget') {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<!doctype html><title>Widget subframe should not steal driver</title>');
     return;
   }
   res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -648,9 +654,16 @@ test.describe('3-origin SandboxContainer E2E', () => {
       expect(distinctOrigins.size).toBe(3);
       expect(e2eResult.embedderOrigin).toBe(harness.hostOrigin);
       expect(e2eResult.sandboxOrigin).toBe(harness.sandboxOrigin);
-      expect(e2eResult.previewOrigin).toBe(
-        `http://${e2eResult.containerId}-3000.localhost:${String(harness.previewPort)}`,
+      expect(e2eResult.containerId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
       );
+      expect(e2eResult.previewOrigin).toMatch(
+        new RegExp(
+          `^http://[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-3000\\.localhost:${String(harness.previewPort)}$`,
+        ),
+      );
+      // {container} is an opaque per-preview handle, not sandbox.id.
+      expect(e2eResult.previewOrigin).not.toContain(e2eResult.containerId);
 
       // 2. Turn 1 observation: heading, refs, and non-blank canvas
       expect(e2eResult.obs1Summary).toContain('Synth Inspector');

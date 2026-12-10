@@ -8,16 +8,18 @@ import {
 import { PREVIEW_CLIENT_PATH, buildPreviewClientBundle } from './preview-client';
 import { type CookieMirrorOp, type CookieRequest, pageCookieHeader } from './preview-cookies';
 import { previewFetch } from './preview-fetch';
+import { parseCommitmentInput, verifyPreviewOrigin } from './preview-origin';
 import { VERSION, record } from './protocol';
 import { DEFAULT_RESOURCE_POLICY, type ResourcePolicy, policyOrDefault } from './resource-policy';
 
-// The service worker of one preview origin (design §5(a)). It is built to
+// The service worker of one preview origin (design section 5(a)). It is built to
 // dist/preview-origin/__inbrowser_preview_sw.js and served by the embedder at
 // the root of every preview origin. It cannot reach the host page itself:
 // `clients` and BroadcastChannel are same-origin only. The bridge document
-// hands it one end of a MessageChannel bound by the host to one container and
-// port, and every same-origin request goes over that port with the ordinary
-// streamed transport (`previewFetch`, frames, windows, budgets).
+// forwards one end of a MessageChannel issued by the host; this worker accepts
+// it only after re-verifying the `hostOrigin`/`containerId`/`port`/secret
+// commitment against its own origin so a bogus same-origin `bridge.html?host=`
+// embed or sibling preview cannot install a hijack binding.
 //
 // The browser may stop this worker at any time, and the port dies with it. The
 // next request finds the bridge among this origin's window clients and asks it
@@ -33,11 +35,24 @@ interface Host {
   containerId: string;
   port: number;
   policy: ResourcePolicy;
+  dead: boolean;
+  lastOkAt: number;
 }
 
+const bootEpoch = crypto.randomUUID();
 let host: Host | undefined;
+let arrivalSeq = 0;
+let acceptedArrival = 0;
 let arrived: ((value: Host | undefined) => void) | undefined;
 let recovering: Promise<Host | undefined> | undefined;
+
+function dropHost(current: Host): void {
+  if (current.dead) return;
+  current.dead = true;
+  current.channel.onmessage = null;
+  current.channel.close();
+  if (host === current) host = undefined;
+}
 
 const unavailable = () =>
   new Response('Preview host unavailable', {
@@ -53,9 +68,28 @@ function isBridge(source: unknown): source is WindowClient {
   if (!record(source) || typeof source.url !== 'string') return false;
   try {
     const url = new URL(source.url);
-    return url.origin === sw.location.origin && url.pathname === PREVIEW_BRIDGE_PATH;
+    if (url.origin !== sw.location.origin || url.pathname !== PREVIEW_BRIDGE_PATH) return false;
+    const rawPort = url.searchParams.get('port');
+    return (
+      parseCommitmentInput({
+        hostOrigin: url.searchParams.get('host'),
+        containerId: url.searchParams.get('cid'),
+        port: rawPort && /^[1-9]\d{0,4}$/.test(rawPort) ? Number(rawPort) : undefined,
+        token: url.searchParams.get('token'),
+        template: url.searchParams.get('tpl'),
+      }) !== undefined
+    );
   } catch {
     return false;
+  }
+}
+
+async function hasBridgeClient(): Promise<boolean> {
+  try {
+    const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    return clients.some(isBridge);
+  } catch {
+    return true;
   }
 }
 
@@ -63,48 +97,108 @@ sw.addEventListener('activate', (event) => {
   event.waitUntil(sw.clients.claim());
 });
 
+/** Picks the freshest live binding in case reissue superseded `fallback` across awaits. */
+function liveHost(fallback: Host): Host | undefined {
+  if (host && !host.dead) return host;
+  return fallback.dead ? undefined : fallback;
+}
+
 /**
  * A page socket (src/preview-origin-socket.ts) goes to the host on this
  * worker's bridge port, bound to its container and port; the host checks the
  * rest. Without a host the page's end hears an error at once.
  */
-function relaySocket(data: Record<string, unknown>, socket: MessagePort) {
-  return connected().then((target) => {
-    if (!target) {
-      socket.postMessage({ version: VERSION, type: 'error' });
-      socket.close();
-      return;
-    }
-    target.channel.postMessage(
-      {
-        ...data,
-        type: 'socket',
-        version: VERSION,
-        containerId: target.containerId,
-        port: target.port,
-      },
-      [socket],
-    );
-  });
+async function relaySocket(data: Record<string, unknown>, socket: MessagePort): Promise<void> {
+  const got = await connected();
+  const target = got ? liveHost(got) : undefined;
+  if (!target) {
+    socket.postMessage({ version: VERSION, type: 'error' });
+    socket.close();
+    return;
+  }
+  target.channel.postMessage(
+    {
+      ...data,
+      type: 'socket',
+      version: VERSION,
+      containerId: target.containerId,
+      port: target.port,
+    },
+    [socket],
+  );
 }
 
-function relayPreviewClient(data: Record<string, unknown>, clientPort: MessagePort) {
-  return connected().then((target) => {
-    if (!target) {
-      clientPort.close();
-      return;
-    }
-    target.channel.postMessage(
-      {
-        ...data,
-        type: 'preview-client',
-        version: VERSION,
-        containerId: target.containerId,
-        port: target.port,
-      },
-      [clientPort],
-    );
+async function relayPreviewClient(
+  data: Record<string, unknown>,
+  clientPort: MessagePort,
+): Promise<void> {
+  const got = await connected();
+  const target = got ? liveHost(got) : undefined;
+  if (!target) {
+    clientPort.close();
+    return;
+  }
+  target.channel.postMessage(
+    {
+      ...data,
+      type: 'preview-client',
+      version: VERSION,
+      containerId: target.containerId,
+      port: target.port,
+    },
+    [clientPort],
+  );
+}
+
+async function acceptPort(data: Record<string, unknown>, channel: MessagePort): Promise<void> {
+  const arrival = ++arrivalSeq;
+  // Install closed tracking before any await so a teardown racing validation
+  // cannot be resurrected by a stale success. Ordering is by arrival, but
+  // only successful validations advance `acceptedArrival` so a forged port
+  // during digest cannot knock out a legitimate one.
+  let earlyClosed = false;
+  channel.onmessage = (incoming: MessageEvent<unknown>) => {
+    if (readBridgeMessage(incoming.data)?.type === 'closed') earlyClosed = true;
+  };
+  const input = parseCommitmentInput({
+    hostOrigin: data.hostOrigin,
+    containerId: data.containerId,
+    port: data.port,
+    token: data.token,
+    template: data.template,
   });
+  const ok = input !== undefined && (await verifyPreviewOrigin(input, sw.location.origin));
+  if (!ok || !input) {
+    channel.onmessage = null;
+    channel.postMessage(bridgeMessage('refused'));
+    channel.close();
+    return;
+  }
+  if (earlyClosed || arrival < acceptedArrival) {
+    channel.onmessage = null;
+    channel.close();
+    return;
+  }
+  acceptedArrival = arrival;
+  const previous = host;
+  const next: Host = {
+    channel,
+    containerId: input.containerId,
+    port: input.port,
+    policy: policyOrDefault(data.resources),
+    dead: false,
+    lastOkAt: Date.now(),
+  };
+  host = next;
+  mirroring = data.cookieMirror === true && 'cookieStore' in sw;
+  channel.onmessage = (incoming: MessageEvent<unknown>) => {
+    // The host tore the container down: forget this port so later requests
+    // answer 503 instead of waiting on a page that will never reply.
+    if (readBridgeMessage(incoming.data)?.type === 'closed') dropHost(next);
+  };
+  if (previous) dropHost(previous);
+  channel.postMessage(bridgeMessage('ready'));
+  arrived?.(next);
 }
 
 sw.addEventListener('message', (event) => {
@@ -128,62 +222,51 @@ sw.addEventListener('message', (event) => {
   }
   const message = readBridgeMessage(event.data);
   const channel = event.ports[0];
-  if (!message || message.type !== 'port' || !channel || !isBridge(event.source)) return;
-  const { containerId, port } = message.data;
-  if (
-    !message.versionMatch ||
-    typeof containerId !== 'string' ||
-    typeof port !== 'number' ||
-    !Number.isInteger(port)
-  ) {
+  if (!message || message.type !== 'port' || !channel || !isBridge(event.source)) {
+    channel?.close();
+    return;
+  }
+  if (!message.versionMatch) {
     channel.postMessage(bridgeMessage('refused'));
     channel.close();
     return;
   }
-  host?.channel.close();
-  const next: Host = {
-    channel,
-    containerId,
-    port,
-    policy: policyOrDefault(message.data.resources),
-  };
-  host = next;
-  mirroring = message.data.cookieMirror === true && 'cookieStore' in sw;
-  channel.onmessage = (incoming: MessageEvent<unknown>) => {
-    // The host tore the container down: forget this port so later requests
-    // answer 503 instead of waiting on a page that will never reply.
-    if (readBridgeMessage(incoming.data)?.type === 'closed' && host === next) {
-      host = undefined;
-      channel.close();
-    }
-  };
-  channel.postMessage(bridgeMessage('ready'));
-  arrived?.(next);
+  event.waitUntil(acceptPort(message.data, channel));
 });
 
 /** The live host port, recovering one through the bridge when this worker restarted. */
-function connected(): Promise<Host | undefined> {
-  if (host) return Promise.resolve(host);
+async function connected(): Promise<Host | undefined> {
+  let current = host && !host.dead ? host : undefined;
+  if (current && Date.now() - current.lastOkAt > 2000) {
+    if (!(await hasBridgeClient())) dropHost(current);
+    current = host && !host.dead ? host : undefined;
+  }
+  if (current) return current;
   recovering ??= (async () => {
-    const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const bridges = clients.filter(isBridge);
-    if (!bridges.length) return undefined;
-    const wait = new Promise<Host | undefined>((resolve) => {
-      const timer = setTimeout(
-        () => resolve(undefined),
-        DEFAULT_RESOURCE_POLICY.timers.previewDiscoverMs,
-      );
-      arrived = (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      };
-    });
-    for (const bridge of bridges) bridge.postMessage(bridgeMessage('need-port'));
-    return wait;
-  })().finally(() => {
-    recovering = undefined;
-    arrived = undefined;
-  });
+    try {
+      const clients = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      // A port may have landed while matchAll was pending.
+      if (host && !host.dead) return host;
+      const bridges = clients.filter(isBridge);
+      if (!bridges.length) return undefined;
+      const wait = new Promise<Host | undefined>((resolve) => {
+        const timer = setTimeout(
+          () => resolve(host && !host.dead ? host : undefined),
+          Math.max(DEFAULT_RESOURCE_POLICY.timers.previewDiscoverMs, 5000),
+        );
+        arrived = (value) => {
+          clearTimeout(timer);
+          resolve(value && !value.dead ? value : host && !host.dead ? host : undefined);
+        };
+      });
+      for (const bridge of bridges)
+        bridge.postMessage(bridgeMessage('need-port', { epoch: bootEpoch }));
+      return await wait;
+    } finally {
+      recovering = undefined;
+      arrived = undefined;
+    }
+  })();
   return recovering;
 }
 
@@ -269,22 +352,42 @@ function crossSite(request: Request): boolean {
   }
 }
 
-/** True while the host page answers on the current port. */
-function alive(): Promise<boolean> {
-  const current = host;
-  if (!current) return Promise.resolve(false);
+/** True while `current` is not dropped and its host page answers. */
+async function alive(current: Host): Promise<boolean> {
+  if (current.dead) return false;
+  // Fast gone-check analogous to prefix mode's `clients.get`: an ungracefully
+  // discarded host removes its bridge iframe even if no `closed` arrived.
+  if (!(await hasBridgeClient())) {
+    dropHost(current);
+    return false;
+  }
+  if (current.dead) return false;
   return new Promise((resolve) => {
     const reply = new MessageChannel();
     const timer = setTimeout(() => {
       reply.port1.close();
+      dropHost(current);
       resolve(false);
     }, current.policy.timers.previewStreamIdleMs);
     reply.port1.onmessage = () => {
       clearTimeout(timer);
       reply.port1.close();
+      if (current.dead) {
+        resolve(false);
+        return;
+      }
+      current.lastOkAt = Date.now();
       resolve(true);
     };
-    current.channel.postMessage(bridgeMessage('alive'), [reply.port2]);
+    try {
+      current.channel.postMessage(bridgeMessage('alive'), [reply.port2]);
+    } catch {
+      clearTimeout(timer);
+      reply.port1.close();
+      reply.port2.close();
+      dropHost(current);
+      resolve(false);
+    }
   });
 }
 
@@ -310,7 +413,8 @@ sw.addEventListener('fetch', (event) => {
   if (url.pathname === PREVIEW_CLIENT_PATH) {
     event.respondWith(
       (async () => {
-        const target = await connected();
+        const got = await connected();
+        const target = got ? liveHost(got) : undefined;
         if (!target) return unavailable();
         return new Promise<Response>((resolve) => {
           const reply = new MessageChannel();
@@ -330,6 +434,7 @@ sw.addEventListener('fetch', (event) => {
           reply.port1.onmessage = (msg: MessageEvent<unknown>) => {
             clearTimeout(timer);
             reply.port1.close();
+            if (!target.dead) target.lastOkAt = Date.now();
             const data = msg.data;
             if (!record(data) || typeof data.source !== 'string') {
               resolve(
@@ -372,8 +477,8 @@ sw.addEventListener('fetch', (event) => {
   event.respondWith(
     (async () => {
       if (request.signal.aborted) return Response.error();
-      const target = await connected();
-      if (!target) return unavailable();
+      const got = await connected();
+      if (!got || !liveHost(got)) return unavailable();
       if (request.signal.aborted) return Response.error();
       const context: CookieRequest = {
         path: url.pathname,
@@ -382,24 +487,77 @@ sw.addEventListener('fetch', (event) => {
         method: request.method,
       };
       const cookie = await pageCookies(context);
+      const target = liveHost(got);
+      if (!target) return unavailable();
       if (request.signal.aborted) return Response.error();
-      return previewFetch(request, {
-        containerId: target.containerId,
-        port: target.port,
-        url: url.pathname + url.search,
-        // The injected bridge script resolves against this: PREVIEW_SOCKET_PATH.
-        assetBaseURL: sw.location.origin + '/__inbrowser__/',
-        policy: target.policy,
-        mode: 'origin',
-        cookieContext: {
-          crossSite: context.crossSite,
-          navigation: context.navigation,
-          ...(cookie ? { cookie } : {}),
-        },
-        mirrorCookies,
-        send: (message, transfer) => target.channel.postMessage(message, transfer),
-        alive,
-      });
+      let sentOn = target;
+      let delivered = false;
+      let deliveryPort: MessagePort | undefined;
+      let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
+      let deliveryDone: Promise<void> | undefined;
+      let resolveDelivery: (() => void) | undefined;
+      const clearDelivery = () => {
+        clearTimeout(deliveryTimer);
+        deliveryPort?.close();
+        deliveryPort = undefined;
+        resolveDelivery?.();
+        resolveDelivery = undefined;
+      };
+      try {
+        const response = await previewFetch(request, {
+          containerId: target.containerId,
+          port: target.port,
+          url: url.pathname + url.search,
+          // The injected bridge script resolves against this: PREVIEW_SOCKET_PATH.
+          assetBaseURL: sw.location.origin + '/__inbrowser__/',
+          policy: target.policy,
+          mode: 'origin',
+          cookieContext: {
+            crossSite: context.crossSite,
+            navigation: context.navigation,
+            ...(cookie ? { cookie } : {}),
+          },
+          mirrorCookies,
+          send: (message, transfer) => {
+            const cur = liveHost(target);
+            if (cur) sentOn = cur;
+            // A dead post is harmlessly dropped by MessagePort semantics.
+            sentOn.channel.postMessage(message, transfer);
+            // FIFO delivery probe: if this answers, `http` above reached host
+            // dispatch and the exchange's own port drives head/body; a later
+            // `host` replacement then cannot strand this fetch.
+            const reply = new MessageChannel();
+            deliveryPort = reply.port1;
+            deliveryDone = new Promise<void>((resolve) => {
+              resolveDelivery = resolve;
+            });
+            const bound = sentOn;
+            reply.port1.onmessage = () => {
+              delivered = true;
+              if (!bound.dead) bound.lastOkAt = Date.now();
+              clearDelivery();
+            };
+            deliveryTimer = setTimeout(clearDelivery, bound.policy.timers.previewStreamIdleMs);
+            bound.channel.postMessage(bridgeMessage('alive'), [reply.port2]);
+          },
+          alive: async () => {
+            if (sentOn.dead && !delivered && deliveryDone) await deliveryDone;
+            if (sentOn.dead && !delivered) return false;
+            for (;;) {
+              const cur = host && !host.dead ? host : undefined;
+              if (!cur) return false;
+              if (await alive(cur)) return true;
+              if (host === cur || !host || host.dead) return false;
+            }
+          },
+        });
+        // A resolved head (or early/cleanup failure) settles delivery; the ack
+        // on `deliveryPort` races the head on `http`'s exchange port.
+        delivered = true;
+        return response;
+      } finally {
+        clearDelivery();
+      }
     })(),
   );
 });

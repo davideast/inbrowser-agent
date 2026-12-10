@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -22,9 +23,29 @@ import { startHarnessServer } from './fixtures/harness-server.js';
 import { runDriverParitySuite } from './shared/driver-parity.js';
 
 async function launchRealCdpChromium(): Promise<PuppeteerBrowser> {
+  let executablePath = chromium.executablePath();
+  let headless: boolean | 'shell' = true;
+  if (!existsSync(executablePath)) {
+    // Support `--only-shell` Playwright installs that ship chrome-headless-shell.
+    const shell = executablePath
+      .replace(/([/\\])chromium-(\d+)([/\\])/, '$1chromium_headless_shell-$2$3')
+      .replace(
+        /([/\\])chrome-linux64([/\\])chrome$/,
+        '$1chrome-headless-shell-linux64$2chrome-headless-shell',
+      )
+      .replace(/([/\\])chrome-([^-]+-[^/\\]+)([/\\])[^/\\]+$/, (m, s1, plat, s2) =>
+        m.includes('headless-shell')
+          ? m
+          : `${s1}chrome-headless-shell-${plat}${s2}chrome-headless-shell`,
+      );
+    if (existsSync(shell)) {
+      executablePath = shell;
+      headless = 'shell';
+    }
+  }
   return puppeteer.launch({
-    executablePath: chromium.executablePath(),
-    headless: true,
+    executablePath,
+    headless,
     args: ['--remote-debugging-port=0', '--no-sandbox'],
   });
 }

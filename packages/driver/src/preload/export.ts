@@ -8,5 +8,5 @@
  */
 export const DRIVER_PRELOAD_SOURCE: string = '';
 
-/** UTF-8 byte length of {@link DRIVER_PRELOAD_SOURCE} (`<= 45_056` bytes minified, `<= 16_384` bytes gzipped). */
+/** UTF-8 byte length of {@link DRIVER_PRELOAD_SOURCE} (`<= 45_056` bytes minified, `<= 20_480` bytes gzipped). */
 export const DRIVER_PRELOAD_BYTE_LENGTH: number = 0;

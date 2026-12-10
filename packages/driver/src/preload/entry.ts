@@ -57,7 +57,13 @@ function isHello(v: unknown): v is DriverHelloMessage {
 
 function installDriverPreload(): void {
   if (!win || typeof MessagePort === 'undefined' || reflectHas(win, INSTALLED_KEY)) return;
-  reflectDefineProperty(win, INSTALLED_KEY, { value: true });
+  const self = win;
+  let cdpBind: ((p: unknown, h: unknown) => void) | undefined;
+  reflectDefineProperty(self, INSTALLED_KEY, {
+    value: (p: unknown, h: unknown): void => {
+      cdpBind?.(p, h);
+    },
+  });
 
   ensureDiagnosticsInstalled();
   installCanvasContextTracker();
@@ -189,12 +195,38 @@ function installDriverPreload(): void {
     }
   });
 
+  const PREVIEW_PORT_KEY = '__inbrowserPreviewPort';
+  const bootstrapPort: unknown = Reflect.get(globalThis, PREVIEW_PORT_KEY);
+  if (bootstrapPort instanceof MessagePort) {
+    Reflect.deleteProperty(globalThis, PREVIEW_PORT_KEY);
+    bindPort(bootstrapPort);
+    // Container-preview mode: bound synchronously from prelude injection; no
+    // window hello/bind_port hijack from subframes or openers can follow. Nav
+    // reloads produce a fresh preload and prelude port.
+    return;
+  }
+
+  let boundOrigin = '';
   onEvent(win, 'message', (ev: Event): void => {
     if (!is(ev, HostMessageEvent)) return;
     const p = ev.ports[0];
     if (!p) return;
     const d: unknown = ev.data;
-    if (isHello(d)) {
+    const hello = isHello(d);
+    if (!hello && envKind(d) !== 'bind_port') return;
+    // Only ancestor frames (not self, subframes, or openers) may drive us.
+    const src = ev.source;
+    let w: Window | null = src ? self : null;
+    while (w && w.parent && w.parent !== w) {
+      w = w.parent;
+      if (w === src) break;
+    }
+    if (!src || src === self || w !== src || (boundOrigin && ev.origin !== boundOrigin)) {
+      portClose(p);
+      return;
+    }
+    boundOrigin = ev.origin || 'null';
+    if (hello) {
       if (
         d.rebindOnlyIfUnbound === true &&
         activePort !== null &&
@@ -205,10 +237,18 @@ function installDriverPreload(): void {
         return;
       }
       bindPort(p, d);
-    } else if (envKind(d) === 'bind_port') {
+    } else {
       bindPort(p);
     }
   });
+
+  // Top-level targets driven via real CDP evaluate have no ancestor host and
+  // call the install marker directly instead of relying on `source === self`.
+  if (self.parent === self) {
+    cdpBind = (p, h): void => {
+      if (p instanceof MessagePort && isHello(h)) bindPort(p, h);
+    };
+  }
 }
 
 installDriverPreload();

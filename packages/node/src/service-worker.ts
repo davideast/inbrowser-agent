@@ -24,7 +24,7 @@ export function installRuntimeServiceWorker(): void {
   // lives in its owner record rather than in a realm-wide accessor.
   const owners = new Map<
     string,
-    { clientId: string; assetBaseURL: string; policy: ResourcePolicy }
+    { clientId: string; assetBaseURL: string; policy: ResourcePolicy; originMode: boolean }
   >();
   const assetBase = (value: unknown): string | undefined => {
     if (typeof value !== 'string') return;
@@ -36,6 +36,12 @@ export function installRuntimeServiceWorker(): void {
   };
   const resolveOwner = async (containerId: string) => {
     let owner = owners.get(containerId);
+    if (owner) {
+      const existing = await sw.clients.get(owner.clientId);
+      if (existing) return { owner, client: existing };
+      if (owners.get(containerId) === owner) owners.delete(containerId);
+      owner = owners.get(containerId);
+    }
     // A service worker may restart between requests. Recover ownership from live hosts.
     if (!owner) {
       const clients = await sw.clients.matchAll({ type: 'window' });
@@ -63,6 +69,7 @@ export function installRuntimeServiceWorker(): void {
                       clientId: client.id,
                       assetBaseURL,
                       policy: policyOrDefault(reply.resources),
+                      originMode: reply.originMode === true,
                     };
                     owners.set(containerId, owner);
                   }
@@ -78,6 +85,7 @@ export function installRuntimeServiceWorker(): void {
       );
     }
     const client = owner ? await sw.clients.get(owner.clientId) : undefined;
+    if (!client && owner && owners.get(containerId) === owner) owners.delete(containerId);
     return client && owner ? { owner, client } : undefined;
   };
   sw.addEventListener('message', (event) => {
@@ -96,6 +104,7 @@ export function installRuntimeServiceWorker(): void {
           clientId: event.source.id,
           assetBaseURL,
           policy: policyOrDefault(event.data.resources),
+          originMode: event.data.originMode === true,
         });
       event.ports[0]?.postMessage({
         type: 'registered',
@@ -118,7 +127,7 @@ export function installRuntimeServiceWorker(): void {
       event.waitUntil(
         (async () => {
           const resolved = await resolveOwner(containerId);
-          if (resolved) resolved.client.postMessage(message, [port]);
+          if (resolved && !resolved.owner.originMode) resolved.client.postMessage(message, [port]);
           else {
             port.postMessage({ version: VERSION, type: 'error' });
             port.close();
@@ -133,7 +142,7 @@ export function installRuntimeServiceWorker(): void {
       event.waitUntil(
         (async () => {
           const resolved = await resolveOwner(containerId);
-          if (resolved) resolved.client.postMessage(message, [port]);
+          if (resolved && !resolved.owner.originMode) resolved.client.postMessage(message, [port]);
           else port.close();
         })(),
       );
@@ -151,6 +160,11 @@ export function installRuntimeServiceWorker(): void {
         const resolved = await resolveOwner(containerId);
         if (!resolved) return new Response('Container host unavailable', { status: 503 });
         const { owner, client } = resolved;
+        // Origin-mode containers only use the root worker for `__modules__/`;
+        // serving host-origin `/__preview__/` would let a navigated preview or
+        // bridge frame execute guest responses as first-party host content.
+        if (route === 'preview' && owner.originMode)
+          return new Response('Prefix preview disabled in origin mode', { status: 503 });
         const assetBaseURL = owner.assetBaseURL;
         const limits = owner.policy.preview;
         const deadlines = owner.policy.timers;

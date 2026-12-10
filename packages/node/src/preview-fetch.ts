@@ -134,18 +134,28 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
     let received = 0;
 
     // The page that owns the container cannot tell the service worker that it
-    // closed. Poll for it, and tell a live host that this reader still exists.
+    // closed. Poll for it, and ping unconditionally each tick so a busy host
+    // or in-flight origin-mode alive round-trip cannot starve the relay sweep.
+    let aliveInFlight = false;
     const liveness = setInterval(
       () => {
-        void target.alive().then((alive) => {
-          if (closed) return;
-          if (alive) post({ type: 'ping' });
-          else
+        if (closed) return;
+        post({ type: 'ping' });
+        if (aliveInFlight) return;
+        aliveInFlight = true;
+        void target.alive().then(
+          (ok) => {
+            aliveInFlight = false;
+            if (closed || ok) return;
             fail(
               () => new Response('Container host unavailable', { status: 503 }),
               fault('EPIPE', 'Container host unavailable'),
             );
-        }, ignore);
+          },
+          () => {
+            aliveInFlight = false;
+          },
+        );
       },
       Math.max(1, Math.min(5000, Math.floor(timers.previewStreamIdleMs / 3))),
     );
@@ -314,14 +324,19 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
           headers.delete('content-length');
         }
         let inject: HeadInjector | undefined;
+        // Inject whenever preview scripts are active for a rendered top-level
+        // or framed html document, including 4xx/5xx error pages so ws HMR and
+        // driver rebind survive act-triggered navigation to non-200 views.
+        // Non-navigate requests in prefix mode (fetch partials) keep the prior
+        // 200 gate; origin non-navigate is always un-injected.
+        const isRedirect = frame.status >= 300 && frame.status <= 399 && headers.has('location');
         if (
           !bodyless &&
+          !isRedirect &&
           (frame.previewSocket === true || frame.previewClient === true) &&
-          // Origin mode has the bridge on by default, so it injects only into
-          // documents: an app's fetch() of an HTML fragment stays byte-exact.
           (target.mode !== 'origin' || request.mode === 'navigate') &&
-          frame.status === 200 &&
-          headers.get('content-type')?.split(';')[0].trim() === 'text/html'
+          (frame.status === 200 || request.mode === 'navigate') &&
+          headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/html'
         ) {
           const scripts: string[] = [];
           if (frame.previewSocket === true) {

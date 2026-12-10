@@ -1,5 +1,7 @@
+import { assetLocation, contextCompilerWasmLocation } from './asset-location';
 import { validateDescriptorReadLimit } from './descriptor-read-limit';
 import type { FilesystemChange } from './filesystem-watch';
+import { validateHttpHeaderPolicy } from './http-header-policy';
 import { validateHttpResponseLimit } from './http-response-limit';
 import {
   type BootOptions,
@@ -12,6 +14,7 @@ import {
   type SpawnOptions,
 } from './index';
 import { isPackageCacheBackend } from './package-cache-store';
+import { parsePreviewOptions } from './preview-origin';
 import { VERSION, errorRecord, fault, record } from './protocol';
 import {
   DEFAULT_RESOURCE_POLICY,
@@ -37,7 +40,10 @@ export interface SandboxHostOptions {
    * host fields (`preview`, `httpAgentMode`, `httpOmitHeaders`, `assetBaseURL`,
    * `serviceWorker`) come exclusively from `bootOptions`; client-supplied
    * `resources` and HTTP egress options can only tighten—never widen—host or
-   * `DEFAULT_RESOURCE_POLICY` ceilings.
+   * `DEFAULT_RESOURCE_POLICY` ceilings. Omit `preview` only for headless /
+   * non-preview workloads: without `bootOptions.preview.origin`, preview RPCs
+   * and `onPreviewClient` are rejected because same-origin `/__preview__/`
+   * fallback is unembeddable under 3-origin COEP and unsafe for host isolation.
    */
   bootOptions?: BootOptions;
   /** Whether client-supplied `BootOptions` are accepted (default `true`). */
@@ -66,6 +72,47 @@ const BOOT_OPTION_KEYS = new Set([
   'serviceWorker',
   'preview',
 ]);
+
+const HOST_BOOT_OPTION_KEYS = new Set([...BOOT_OPTION_KEYS, 'contextCompilerWasmURL']);
+
+function validateAndSnapshotHostBoot(raw: unknown): BootOptions | undefined {
+  if (raw === undefined) return undefined;
+  if (
+    !record(raw) ||
+    Array.isArray(raw) ||
+    Object.keys(raw).some((key) => !HOST_BOOT_OPTION_KEYS.has(key)) ||
+    (raw.asyncContext !== undefined && raw.asyncContext !== 'experimental') ||
+    (raw.serviceWorker !== undefined &&
+      raw.serviceWorker !== 'register' &&
+      raw.serviceWorker !== 'existing') ||
+    (raw.httpAgentMode !== undefined &&
+      raw.httpAgentMode !== 'socket' &&
+      raw.httpAgentMode !== 'fetch') ||
+    (raw.assetBaseURL !== undefined && typeof raw.assetBaseURL !== 'string') ||
+    (raw.contextCompilerWasmURL !== undefined && typeof raw.contextCompilerWasmURL !== 'string') ||
+    (raw.packageCacheBackend !== undefined && !isPackageCacheBackend(raw.packageCacheBackend))
+  )
+    throw fault('EINVAL', 'Invalid sandbox host bootOptions');
+  const locOrigin =
+    typeof location === 'object' && location !== null && typeof location.origin === 'string'
+      ? location.origin
+      : 'null';
+  const preview = parsePreviewOptions(raw.preview, locOrigin);
+  if (typeof location === 'object' && location !== null && typeof location.href === 'string') {
+    if (raw.assetBaseURL !== undefined) assetLocation(raw.assetBaseURL, location.href);
+    contextCompilerWasmLocation(raw.contextCompilerWasmURL, location.href);
+  }
+  const omitHeaders =
+    raw.httpOmitHeaders !== undefined ? validateHttpHeaderPolicy(raw.httpOmitHeaders) : undefined;
+  // mergeBootOptions folds aliases, validates resource and egress bounds, and
+  // deep-copies mutable sub-objects so later `options` mutation is inert.
+  const merged = mergeBootOptions(undefined, raw as BootOptions);
+  return Object.freeze({
+    ...merged,
+    ...(omitHeaders !== undefined ? { httpOmitHeaders: omitHeaders } : {}),
+    ...(preview !== undefined ? { preview: Object.freeze({ ...preview }) } : {}),
+  });
+}
 
 function closePorts(ports: readonly MessagePort[], startIndex = 0): void {
   for (let i = startIndex; i < ports.length; i++) ports[i]?.close();
@@ -550,11 +597,14 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
   )
     throw fault('EINVAL', 'maxSessions must be a positive safe integer');
 
+  const allowClientBootOptions = options.allowClientBootOptions !== false;
+  const hostBootOptions = validateAndSnapshotHostBoot(options.bootOptions);
   const maxSessions = options.maxSessions ?? 1;
   const allowedOrigins = parseAllowedParentOrigins(options.allowedParentOrigins);
   let hostDisposed = false;
   let startingSessions = 0;
   const activeSessions = new Set<() => Promise<void>>();
+  const sessionDone = new Set<Promise<void>>();
 
   const announceReady = (targetOrigin: string) => {
     if (typeof window === 'undefined' || window.parent === window) return;
@@ -577,8 +627,8 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
     let mergedBoot: BootOptions;
     try {
       mergedBoot = mergeBootOptions(
-        options.allowClientBootOptions === false ? undefined : clientBootRaw,
-        options.bootOptions,
+        allowClientBootOptions ? clientBootRaw : undefined,
+        hostBootOptions,
       );
       container = await BrowserContainer.boot(mergedBoot);
     } catch (error) {
@@ -603,26 +653,78 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
         : DEFAULT_RESOURCE_POLICY;
 
     let sessionClosed = false;
+    let disposeAckId: number | undefined;
+    let closePromise: Promise<void> | undefined;
     const isSessionClosed = () => sessionClosed;
     const watchers = new Map<string, () => Promise<void>>();
     const pendingWatchTokens = new Set<string>();
     const processCleanups = new Set<() => void>();
     const previewListeners = new Map<number, () => void>();
+    const previewBuffers = new Map<
+      number,
+      { unsub: () => void; ports: MessagePort[]; timer: ReturnType<typeof setTimeout> }
+    >();
+    const previewAborts = new Map<string, AbortController>();
+    const hasPreviewOrigin = mergedBoot.preview !== undefined;
+    const requirePreviewOrigin = () => {
+      if (!hasPreviewOrigin)
+        throw fault(
+          'ENOTSUP',
+          'Sandboxed preview requires installSandboxHost bootOptions.preview.origin under 3-origin cross-origin isolation; prefix /__preview__/ fallback is not permitted',
+        );
+    };
+    const clearPreviewBuffer = (p: number) => {
+      const buf = previewBuffers.get(p);
+      if (!buf) return;
+      previewBuffers.delete(p);
+      clearTimeout(buf.timer);
+      buf.unsub();
+      for (const bp of buf.ports) bp.close();
+      buf.ports.length = 0;
+    };
 
-    const closeSession = async () => {
-      if (sessionClosed) return;
+    const closeSession = (): Promise<void> => {
+      if (closePromise) return closePromise;
       sessionClosed = true;
-      activeSessions.delete(closeSession);
       port.onmessage = null;
+      for (const ac of previewAborts.values()) ac.abort();
+      previewAborts.clear();
+      for (const bp of Array.from(previewBuffers.keys())) clearPreviewBuffer(bp);
       for (const unsub of previewListeners.values()) unsub();
       previewListeners.clear();
-      const closingWatchers = Array.from(watchers.values(), (cleanup) => cleanup());
-      watchers.clear();
-      await Promise.all(closingWatchers);
       for (const cleanupProc of Array.from(processCleanups)) cleanupProc();
       processCleanups.clear();
-      port.close();
-      await container.teardown();
+      // Abort streams and terminate the kernel via teardown up front: watcher
+      // cancels then see ended/rejected state instead of stalled hostUnwatch
+      // RPCs, and bridge unregister overlaps with local cleanup.
+      const teardownP = container.teardown().catch(() => undefined);
+      const closingWatchers = Array.from(watchers.values(), (cleanup) =>
+        cleanup().catch(() => undefined),
+      );
+      watchers.clear();
+      closePromise = (async () => {
+        try {
+          await Promise.all([teardownP, ...closingWatchers]);
+        } finally {
+          // Keep draining sessions in inFlight until teardown has settled.
+          activeSessions.delete(closeSession);
+          if (disposeAckId !== undefined) {
+            try {
+              port.postMessage({
+                sandbox: SANDBOX_PROTOCOL_VERSION,
+                version: VERSION,
+                id: disposeAckId,
+                ok: true,
+                value: undefined,
+              });
+            } catch {
+              /* Parent already removed or closed. */
+            }
+          }
+          port.close();
+        }
+      })();
+      return closePromise;
     };
     activeSessions.add(closeSession);
     startingSessions--;
@@ -657,13 +759,9 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
           if (sessionClosed) throw fault('EPIPE', 'Sandbox container closed');
           let value: unknown;
           if (op === 'dispose') {
-            port.postMessage({
-              sandbox: SANDBOX_PROTOCOL_VERSION,
-              version: VERSION,
-              id: reqId,
-              ok: true,
-              value: undefined,
-            });
+            // Teardown runs to completion before the ack so `ownsFrame` remove
+            // on the parent does not destroy bridge iframes mid-unregister.
+            disposeAckId ??= reqId;
             await closeSession();
             return;
           }
@@ -681,15 +779,74 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
             // Invariant: BrowserContainer.restore runs parseSnapshot with container bounds before RPC dispatch.
             await container.restore(request.snapshot as unknown as FilesystemSnapshot);
           } else if (op === 'preview') {
-            if (typeof request.port !== 'number') throw fault('EINVAL', 'Invalid preview port');
+            requirePreviewOrigin();
+            if (
+              typeof request.port !== 'number' ||
+              !Number.isInteger(request.port) ||
+              request.port < 1 ||
+              request.port > 65535
+            )
+              throw fault('EINVAL', 'Invalid preview port');
             let previewOpts: PreviewOptions | undefined;
             if (request.options !== undefined) {
-              if (!record(request.options)) throw fault('EINVAL', 'Invalid preview options');
+              if (!record(request.options) || request.options.signal !== undefined)
+                throw fault('EINVAL', 'Invalid preview options');
               // Invariant: BrowserContainer.preview validates option keys and field types.
-              previewOpts = request.options as PreviewOptions;
+              previewOpts = { ...(request.options as PreviewOptions) };
             }
-            value = await container.preview(request.port, previewOpts);
+            const abortToken =
+              typeof request.abortToken === 'string' &&
+              request.abortToken.length > 0 &&
+              request.abortToken.length <= 128 &&
+              !previewAborts.has(request.abortToken)
+                ? request.abortToken
+                : undefined;
+            if (abortToken !== undefined) {
+              const ac = new AbortController();
+              previewAborts.set(abortToken, ac);
+              previewOpts = { ...(previewOpts ?? {}), signal: ac.signal };
+            }
+            try {
+              value = await container.preview(request.port, previewOpts);
+            } finally {
+              if (abortToken !== undefined) previewAborts.delete(abortToken);
+            }
+            if (
+              !sessionClosed &&
+              typeof previewOpts?.clientScript === 'string' &&
+              !previewListeners.has(request.port) &&
+              !previewBuffers.has(request.port)
+            ) {
+              // Buffer briefly for callers that do `await preview()` then
+              // fire-and-forget `onPreviewClient()` before navigating, since
+              // listen propagation is async across the sandbox boundary.
+              const bufPort = request.port;
+              const buffered: MessagePort[] = [];
+              const unsub = container.onPreviewClient(bufPort, (cp) => {
+                if (sessionClosed || buffered.length >= 4) {
+                  cp.close();
+                  return;
+                }
+                buffered.push(cp);
+              });
+              const timer = setTimeout(() => clearPreviewBuffer(bufPort), 10000);
+              previewBuffers.set(bufPort, { unsub, ports: buffered, timer });
+            }
+          } else if (op === 'preview.abort') {
+            if (typeof request.abortToken === 'string')
+              previewAborts.get(request.abortToken)?.abort();
+          } else if (op === 'preview.unpreview') {
+            if (
+              typeof request.port === 'number' &&
+              Number.isInteger(request.port) &&
+              request.port >= 1 &&
+              request.port <= 65535
+            ) {
+              clearPreviewBuffer(request.port);
+              container.unpreview(request.port);
+            }
           } else if (op === 'preview.listen') {
+            requirePreviewOrigin();
             if (
               typeof request.port !== 'number' ||
               !Number.isInteger(request.port) ||
@@ -699,7 +856,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               throw fault('EINVAL', 'Invalid preview port');
             const listenPort = request.port;
             if (!previewListeners.has(listenPort)) {
-              const unsub = container.onPreviewClient(listenPort, (clientPort) => {
+              const relay = (clientPort: MessagePort) => {
                 if (sessionClosed) {
                   clientPort.close();
                   return;
@@ -717,11 +874,20 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
                 } catch {
                   clientPort.close();
                 }
-              });
+              };
+              const buf = previewBuffers.get(listenPort);
+              const drained = buf ? [...buf.ports] : [];
+              if (buf) {
+                buf.ports.length = 0;
+                clearPreviewBuffer(listenPort);
+              }
+              const unsub = container.onPreviewClient(listenPort, relay);
               previewListeners.set(listenPort, unsub);
+              for (const cp of drained) relay(cp);
             }
           } else if (op === 'preview.unlisten') {
             if (typeof request.port === 'number') {
+              clearPreviewBuffer(request.port);
               const unsub = previewListeners.get(request.port);
               if (unsub) {
                 previewListeners.delete(request.port);
@@ -743,7 +909,8 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
             )
               throw fault('EINVAL', 'Invalid install options');
             const effectiveCacheBackend =
-              options.bootOptions?.packageCacheBackend ?? request.options.cacheBackend;
+              hostBootOptions?.packageCacheBackend ??
+              (allowClientBootOptions ? request.options.cacheBackend : 'indexeddb');
             await container.install({
               cwd: request.options.cwd,
               ...(request.options.omitOptional !== undefined
@@ -863,6 +1030,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
         captureBytes: effectivePolicy.child.captureBytes,
         snapshotEntries: effectivePolicy.snapshot.entries,
         snapshotBytes: effectivePolicy.snapshot.bytes,
+        hasPreview: hasPreviewOrigin,
       },
     });
   };
@@ -933,7 +1101,10 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
         return;
       }
       startingSessions++;
-      void attachSession(connectPort, data.bootOptions);
+      const running = attachSession(connectPort, data.bootOptions).finally(() => {
+        sessionDone.delete(running);
+      });
+      sessionDone.add(running);
       return;
     }
     closePorts(event.ports);
@@ -945,12 +1116,20 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
     else for (const origin of allowedOrigins) announceReady(origin);
   }
 
+  let disposePromise: Promise<void> | undefined;
   return {
-    async dispose(): Promise<void> {
-      if (hostDisposed) return;
-      hostDisposed = true;
-      if (typeof window !== 'undefined') window.removeEventListener('message', onWindowMessage);
-      await Promise.all(Array.from(activeSessions, (close) => close()));
+    dispose(): Promise<void> {
+      disposePromise ??= (async () => {
+        hostDisposed = true;
+        if (typeof window !== 'undefined') window.removeEventListener('message', onWindowMessage);
+        while (activeSessions.size > 0 || sessionDone.size > 0) {
+          await Promise.all([
+            ...Array.from(activeSessions, (close) => close()),
+            ...Array.from(sessionDone),
+          ]);
+        }
+      })();
+      return disposePromise;
     },
   };
 }

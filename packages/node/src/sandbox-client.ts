@@ -33,6 +33,12 @@ export interface SandboxConnectOptions {
    * IndexedDB remain origin-isolated from guest execution and previews.
    */
   allowSameOrigin?: boolean;
+  /**
+   * Defense-in-depth `preview()` reply check: when supplied and false/throwing
+   * for `new URL(reply)`, preview rejects as EPROTO before the URL reaches any
+   * `iframe.src`. `preview.origin` is host-privileged and invisible to connect.
+   */
+  previewOriginValidator?: (url: URL) => boolean;
 }
 
 export interface SandboxFilesystem {
@@ -51,7 +57,18 @@ export interface SandboxFilesystem {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
 const DEFAULT_RPC_TIMEOUT_MS = 60000;
-const DISPOSE_GRACE_TIMEOUT_MS = 1000;
+const DISPOSE_GRACE_TIMEOUT_MS = 5000;
+const MAX_INIT_BYTES = 1024 * 1024 * 1024;
+const MAX_INIT_ENTRIES = 16 * 1024 * 1024;
+const CONTAINER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function isBoundedInt(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
 
 function closeEventPorts(ports: readonly MessagePort[]): void {
   for (const port of ports) port.close();
@@ -142,6 +159,9 @@ export class SandboxContainer {
     private readonly captureBytes: number,
     private readonly snapshotEntries: number,
     private readonly snapshotBytes: number,
+    private readonly allowSameOrigin: boolean,
+    private readonly hasPreview: boolean,
+    private readonly previewOriginValidator?: (url: URL) => boolean,
   ) {
     this.port.onmessage = (event: MessageEvent<unknown>) => {
       const reply = event.data;
@@ -166,6 +186,7 @@ export class SandboxContainer {
             listener(clientPort);
           } catch {
             // An embedder listener error must not disrupt sandbox control RPCs.
+            clientPort.close();
           }
         }
         return;
@@ -244,10 +265,18 @@ export class SandboxContainer {
         const value = await this.rpc({ op: 'fs.readdir', path });
         if (
           !Array.isArray(value) ||
-          !value.every((entry): entry is string => typeof entry === 'string')
+          value.length > this.snapshotEntries ||
+          Object.keys(value).length !== value.length
         )
           throw fault('EPROTO', 'Invalid readdir reply');
-        return value;
+        // Indexed loop plus length cap rejects sparse-array holes and oversized stubs.
+        const out: string[] = [];
+        for (let i = 0; i < value.length; i++) {
+          const entry: unknown = value[i];
+          if (typeof entry !== 'string') throw fault('EPROTO', 'Invalid readdir reply');
+          out.push(entry);
+        }
+        return out;
       },
       stat: async (path: string): Promise<FileStat> =>
         fileStat(await this.rpc({ op: 'fs.stat', path })),
@@ -275,12 +304,20 @@ export class SandboxContainer {
     iframeOrUrl: string | URL | HTMLIFrameElement,
     options: SandboxConnectOptions = {},
   ): Promise<SandboxContainer> {
+    const previewOriginValidator =
+      typeof options === 'object' && options !== null ? options.previewOriginValidator : undefined;
     if (
       !record(options) ||
       Array.isArray(options) ||
       Object.keys(options).some(
         (key) =>
-          !['bootOptions', 'connectTimeoutMs', 'rpcTimeoutMs', 'allowSameOrigin'].includes(key),
+          ![
+            'bootOptions',
+            'connectTimeoutMs',
+            'rpcTimeoutMs',
+            'allowSameOrigin',
+            'previewOriginValidator',
+          ].includes(key),
       ) ||
       (options.connectTimeoutMs !== undefined &&
         (typeof options.connectTimeoutMs !== 'number' ||
@@ -291,6 +328,8 @@ export class SandboxContainer {
           !Number.isFinite(options.rpcTimeoutMs) ||
           options.rpcTimeoutMs <= 0)) ||
       (options.allowSameOrigin !== undefined && typeof options.allowSameOrigin !== 'boolean') ||
+      (options.previewOriginValidator !== undefined &&
+        typeof options.previewOriginValidator !== 'function') ||
       (options.bootOptions !== undefined &&
         (!record(options.bootOptions) ||
           Array.isArray(options.bootOptions) ||
@@ -308,6 +347,7 @@ export class SandboxContainer {
     );
     const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    const allowSameOrigin = options.allowSameOrigin === true;
     const expectedOrigin = sandboxUrl.origin;
 
     return new Promise<SandboxContainer>((resolve, reject) => {
@@ -337,6 +377,16 @@ export class SandboxContainer {
         frame.removeEventListener('load', sendPing);
         if (!keepPort) {
           if (controlPort) {
+            try {
+              controlPort.postMessage({
+                op: 'dispose',
+                sandbox: SANDBOX_PROTOCOL_VERSION,
+                version: VERSION,
+                id: 1,
+              });
+            } catch {
+              /* Port already neutered or closed. */
+            }
             controlPort.onmessage = null;
             controlPort.close();
           }
@@ -400,11 +450,14 @@ export class SandboxContainer {
             if (
               !record(init) ||
               typeof init.containerId !== 'string' ||
+              !CONTAINER_ID_RE.test(init.containerId) ||
               typeof init.origin !== 'string' ||
-              typeof init.stdinChunkBytes !== 'number' ||
-              typeof init.captureBytes !== 'number' ||
-              typeof init.snapshotEntries !== 'number' ||
-              typeof init.snapshotBytes !== 'number'
+              init.origin !== expectedOrigin ||
+              !isBoundedInt(init.stdinChunkBytes, 1, MAX_INIT_BYTES) ||
+              !isBoundedInt(init.captureBytes, 1, MAX_INIT_BYTES) ||
+              !isBoundedInt(init.snapshotEntries, 1, MAX_INIT_ENTRIES) ||
+              !isBoundedInt(init.snapshotBytes, 1, MAX_INIT_BYTES) ||
+              typeof init.hasPreview !== 'boolean'
             )
               throw fault('EPROTO', 'Invalid sandbox initialization payload');
             settled = true;
@@ -421,6 +474,9 @@ export class SandboxContainer {
                 init.captureBytes,
                 init.snapshotEntries,
                 init.snapshotBytes,
+                allowSameOrigin,
+                init.hasPreview,
+                previewOriginValidator,
               ),
             );
           } catch (error) {
@@ -545,12 +601,24 @@ export class SandboxContainer {
       throw error;
     }
     if (
+      this.closed ||
       !record(created) ||
-      typeof created.pid !== 'number' ||
+      !isBoundedInt(created.pid, 1, Number.MAX_SAFE_INTEGER) ||
       typeof created.hasStdin !== 'boolean' ||
       typeof created.hasTerminal !== 'boolean'
     ) {
+      try {
+        channel.port1.postMessage({
+          op: 'kill',
+          sandbox: SANDBOX_PROTOCOL_VERSION,
+          version: VERSION,
+          id: 1,
+        });
+      } catch {
+        /* Channel closed or session tearing down. */
+      }
       channel.port1.close();
+      if (this.closed) throw fault('EPIPE', 'Sandbox container closed');
       throw fault('EPROTO', 'Invalid sandbox spawn reply');
     }
 
@@ -598,24 +666,40 @@ export class SandboxContainer {
       procPending.clear();
     };
 
-    const handle = new ContainerProcess(
-      created.pid,
-      async () => {
-        if (!procClosed && !this.closed) await sendProcRpc({ op: 'kill' });
-      },
-      created.hasStdin
-        ? async (bytes: Uint8Array | null) => {
-            await sendProcRpc({ op: 'stdin', bytes });
-          }
-        : undefined,
-      created.hasTerminal
-        ? (dimensions: TerminalDimensions) => {
-            void sendProcRpc({ op: 'resize', dimensions }).catch(() => undefined);
-          }
-        : undefined,
-      this.stdinChunkBytes,
-      this.captureBytes,
-    );
+    let handle: ContainerProcess;
+    try {
+      handle = new ContainerProcess(
+        created.pid,
+        async () => {
+          if (!procClosed && !this.closed) await sendProcRpc({ op: 'kill' });
+        },
+        created.hasStdin
+          ? async (bytes: Uint8Array | null) => {
+              await sendProcRpc({ op: 'stdin', bytes });
+            }
+          : undefined,
+        created.hasTerminal
+          ? (dimensions: TerminalDimensions) => {
+              void sendProcRpc({ op: 'resize', dimensions }).catch(() => undefined);
+            }
+          : undefined,
+        this.stdinChunkBytes,
+        this.captureBytes,
+      );
+    } catch (error) {
+      try {
+        channel.port1.postMessage({
+          op: 'kill',
+          sandbox: SANDBOX_PROTOCOL_VERSION,
+          version: VERSION,
+          id: nextProcRpcId++,
+        });
+      } catch {
+        /* Best-effort remote cleanup. */
+      }
+      channel.port1.close();
+      throw error;
+    }
 
     const recordEntry = { handle, port: channel.port1, failPending: failProcPending };
     this.activeProcesses.add(recordEntry);
@@ -646,7 +730,7 @@ export class SandboxContainer {
         handle.output(msg.stream, msg.bytes);
         return;
       }
-      if (msg.type === 'exit' && typeof msg.code === 'number') {
+      if (msg.type === 'exit' && typeof msg.code === 'number' && Number.isSafeInteger(msg.code)) {
         procClosed = true;
         this.activeProcesses.delete(recordEntry);
         channel.port1.onmessage = null;
@@ -660,23 +744,117 @@ export class SandboxContainer {
   }
 
   async preview(port: number, options?: PreviewOptions): Promise<string> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535)
+      throw fault('EINVAL', 'Invalid preview port');
+    let signal: AbortSignal | undefined;
+    let forwarded: Record<string, unknown> | undefined;
     if (options !== undefined) {
       if (
         !record(options) ||
         Object.keys(options).some(
-          (key) => key !== 'requestPath' && key !== 'webSocket' && key !== 'clientScript',
+          (key) =>
+            key !== 'requestPath' &&
+            key !== 'webSocket' &&
+            key !== 'clientScript' &&
+            key !== 'signal',
         ) ||
         (options.webSocket !== undefined && typeof options.webSocket !== 'boolean') ||
+        (options.signal !== undefined && !(options.signal instanceof AbortSignal)) ||
         (options.requestPath !== undefined &&
           options.requestPath !== 'strip' &&
           options.requestPath !== 'preserve')
       )
-        throw fault('EINVAL', 'Invalid preview path policy');
+        throw fault('EINVAL', 'Invalid preview options');
       validatePreviewClientScript(options.clientScript);
+      signal = options.signal;
+      // AbortSignal is not structured-cloneable; cancellation travels via abortToken below.
+      forwarded = {
+        ...(options.requestPath !== undefined ? { requestPath: options.requestPath } : {}),
+        ...(options.webSocket !== undefined ? { webSocket: options.webSocket } : {}),
+        ...(options.clientScript !== undefined ? { clientScript: options.clientScript } : {}),
+      };
     }
-    const url = await this.rpc({ op: 'preview', port, options });
-    if (typeof url !== 'string') throw fault('EPROTO', 'Invalid sandbox preview URL');
-    return url;
+    if (signal?.aborted) throw fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' });
+    if (this.closed) throw fault('EPIPE', 'Sandbox container closed');
+    if (!this.hasPreview)
+      throw fault(
+        'ENOTSUP',
+        'Sandboxed preview requires installSandboxHost bootOptions.preview.origin under 3-origin cross-origin isolation',
+      );
+    const abortToken = signal ? crypto.randomUUID() : undefined;
+    const onAbort = () => {
+      if (!this.closed && abortToken !== undefined)
+        void this.rpc({ op: 'preview.abort', abortToken }).catch(() => undefined);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let url: unknown;
+    try {
+      const rpcPromise = this.rpc({
+        op: 'preview',
+        port,
+        ...(forwarded !== undefined ? { options: forwarded } : {}),
+        ...(abortToken !== undefined ? { abortToken } : {}),
+      });
+      if (signal) {
+        const sig = signal;
+        url = await new Promise<unknown>((resolve, reject) => {
+          const rej = () => reject(fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' }));
+          sig.addEventListener('abort', rej, { once: true });
+          rpcPromise.then(
+            (v) => {
+              sig.removeEventListener('abort', rej);
+              resolve(v);
+            },
+            (e) => {
+              sig.removeEventListener('abort', rej);
+              reject(e);
+            },
+          );
+        });
+      } else {
+        url = await rpcPromise;
+      }
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+    if (signal?.aborted) throw fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' });
+    if (typeof url !== 'string' || url.length > 2048)
+      throw fault('EPROTO', 'Invalid sandbox preview URL');
+    // The sandbox origin is untrusted under containment: parse with no base and
+    // require credential-free http(s) distinct from parent and sandbox origins
+    // before any caller `iframe.src = url` assignment (blocks javascript:,
+    // data:, parent-origin confusion and prefix-fallback bypasses).
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      throw fault('EPROTO', 'Invalid sandbox preview URL');
+    }
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.username ||
+      parsed.password ||
+      parsed.origin === this.origin ||
+      (!this.allowSameOrigin && parsed.origin === location.origin)
+    )
+      throw fault('EPROTO', 'Invalid sandbox preview URL');
+    if (this.previewOriginValidator) {
+      let ok = false;
+      try {
+        ok = this.previewOriginValidator(new URL(parsed.href)) === true;
+      } catch {
+        ok = false;
+      }
+      if (!ok) throw fault('EPROTO', 'Sandbox preview URL rejected by previewOriginValidator');
+    }
+    return parsed.href;
+  }
+
+  /** Revokes `port`'s sandbox preview forwarding/injection (best-effort async RPC). */
+  unpreview(port: number): void {
+    if (!Number.isInteger(port) || port < 1 || port > 65535)
+      throw fault('EINVAL', 'Invalid preview port');
+    if (!this.closed) void this.rpc({ op: 'preview.unpreview', port }).catch(() => undefined);
   }
 
   onPreviewClient(port: number, listener: (clientPort: MessagePort) => void): () => void {
@@ -685,28 +863,25 @@ export class SandboxContainer {
     if (typeof listener !== 'function')
       throw fault('EINVAL', 'Preview client listener must be a function');
     if (this.closed) throw fault('EPIPE', 'Sandbox container closed');
-    let listeners = this.previewClientListeners.get(port);
-    const isFirst = !listeners || listeners.size === 0;
-    if (!listeners) {
-      listeners = new Set();
-      this.previewClientListeners.set(port, listeners);
-    }
-    listeners.add(listener);
-    if (isFirst) {
-      void this.rpc({ op: 'preview.listen', port }).catch(() => undefined);
-    }
+    if (!this.hasPreview)
+      throw fault(
+        'ENOTSUP',
+        'Sandboxed preview requires installSandboxHost bootOptions.preview.origin under 3-origin cross-origin isolation',
+      );
+    if (this.previewClientListeners.has(port))
+      throw fault('EBUSY', `A preview client listener is already registered for port ${port}`);
+    const wrapped = (clientPort: MessagePort) => listener(clientPort);
+    const listeners = new Set<(clientPort: MessagePort) => void>([wrapped]);
+    this.previewClientListeners.set(port, listeners);
+    void this.rpc({ op: 'preview.listen', port }).catch(() => undefined);
     let active = true;
     return () => {
       if (!active) return;
       active = false;
-      const current = this.previewClientListeners.get(port);
-      if (!current) return;
-      current.delete(listener);
-      if (current.size === 0) {
-        this.previewClientListeners.delete(port);
-        if (!this.closed) {
-          void this.rpc({ op: 'preview.unlisten', port }).catch(() => undefined);
-        }
+      if (this.previewClientListeners.get(port) !== listeners) return;
+      this.previewClientListeners.delete(port);
+      if (!this.closed) {
+        void this.rpc({ op: 'preview.unlisten', port }).catch(() => undefined);
       }
     };
   }
@@ -753,9 +928,9 @@ export class SandboxContainer {
     const counts = await this.rpc({ op: 'resources' });
     if (
       !record(counts) ||
-      typeof counts.processes !== 'number' ||
-      typeof counts.descriptors !== 'number' ||
-      typeof counts.listeners !== 'number'
+      !isNonNegativeInt(counts.processes) ||
+      !isNonNegativeInt(counts.descriptors) ||
+      !isNonNegativeInt(counts.listeners)
     )
       throw fault('EPROTO', 'Invalid sandbox resource accounting');
     return {

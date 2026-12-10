@@ -19,7 +19,7 @@ bun add @inbrowser/driver
 | Entrypoint | Environment | Exports |
 | --- | --- | --- |
 | `@inbrowser/driver` | Browser / Neutral | `PageDriver`, `DriverError`, `connectContainerPreview`, `connectSandboxPreview`, `connectIframe`, `connectPort`, `buildContainerPreviewClientScript`, protocol type guards |
-| `@inbrowser/driver/preload` | Browser / Neutral | `DRIVER_PRELOAD_SOURCE`, `DRIVER_PRELOAD_BYTE_LENGTH` (`<= 44 KiB` minified, `<= 16 KiB` gzipped) |
+| `@inbrowser/driver/preload` | Browser / Neutral | `DRIVER_PRELOAD_SOURCE`, `DRIVER_PRELOAD_BYTE_LENGTH` (`<= 44 KiB` minified, `<= 20 KiB` gzipped) |
 | `@inbrowser/driver/tools` | Browser / Neutral | `createDriverTools` (`ui_observe`, `ui_act`, `ui_capture`, opt-in `ui_eval`), JSON Schemas, compact YAML formatters |
 | `@inbrowser/driver/puppeteer` | Node / CDP (`puppeteer-core`) | `connectPuppeteerDriver`, `PuppeteerDriverOptions`, `ConnectionTransport` |
 

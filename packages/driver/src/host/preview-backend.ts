@@ -64,6 +64,8 @@ interface PendingRpcEntry {
   readonly request: DriverRpcRequest;
   readonly actMeta?: { readonly rev: number; readonly totalSteps: number };
   navigatingInfo?: DriverNavigatingMessage;
+  readonly deadlineMs: number;
+  readonly signal?: AbortSignal;
   readonly cleanup: () => void;
   readonly resolve: (result: unknown) => void;
   readonly reject: (err: DriverError) => void;
@@ -119,7 +121,7 @@ function createPreviewPortDriver(
   sessionId: string,
 ): PageDriver {
   const defaultRpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
-  const allowEval = options.allowEval ?? preloadCapabilities.allowEval;
+  const allowEval = options.allowEval === true;
   let activePort = initialPort;
   let nextRequestId = 1;
   let highestRev = 0;
@@ -236,6 +238,7 @@ function createPreviewPortDriver(
         signal?.removeEventListener('abort', onAbort);
       };
 
+      const deadlineMs = Date.now() + timeoutMs;
       signal?.addEventListener('abort', onAbort, { once: true });
 
       pending.set(id, {
@@ -243,6 +246,8 @@ function createPreviewPortDriver(
         method,
         request,
         ...(callOptions?.actMeta !== undefined ? { actMeta: callOptions.actMeta } : {}),
+        deadlineMs,
+        ...(signal !== undefined ? { signal } : {}),
         cleanup,
         resolve(rawResult: unknown) {
           if (!validateResult(rawResult)) {
@@ -263,8 +268,15 @@ function createPreviewPortDriver(
     });
   }
 
-  const observeInternal = (observeOptions?: ObservationOptions): Promise<ObservationSnapshot> => {
+  const observeInternal = (
+    observeOptions?: ObservationOptions,
+    timeoutMs?: number,
+  ): Promise<ObservationSnapshot> => {
     const params = stripObserveOptions(observeOptions);
+    const execOpts: RpcCallExecutionOptions = {
+      ...(observeOptions?.signal !== undefined ? { signal: observeOptions.signal } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    };
     return sendRpc(
       'observe',
       (id) => ({
@@ -276,7 +288,7 @@ function createPreviewPortDriver(
         ...(params !== undefined ? { params } : {}),
       }),
       isObservationSnapshot,
-      observeOptions?.signal !== undefined ? { signal: observeOptions.signal } : undefined,
+      execOpts,
     ).then((snap) => {
       trackRev(snap.rev);
       return snap;
@@ -288,15 +300,20 @@ function createPreviewPortDriver(
     for (const entry of entries) {
       if (entry.method === 'act') {
         pending.delete(entry.id);
+        entry.cleanup();
         const navInfo = entry.navigatingInfo;
         const fromRev = navInfo?.fromRev ?? entry.actMeta?.rev ?? highestRev;
         const totalSteps = navInfo?.totalSteps ?? entry.actMeta?.totalSteps ?? 1;
         const completedSteps = navInfo?.completedSteps ?? Math.min(1, totalSteps);
         trackRev(fromRev);
-
-        observeInternal()
+        const remainingMs = Math.max(1, entry.deadlineMs - Date.now());
+        // Forward the act's signal and remaining budget into the replacement
+        // observe so abort/timeout and shorter deadlines are not silently lost.
+        observeInternal(
+          entry.signal !== undefined ? { signal: entry.signal } : undefined,
+          remainingMs,
+        )
           .then((afterSnap) => {
-            entry.cleanup();
             const actResult: ActResult = {
               completedSteps,
               totalSteps,
@@ -318,7 +335,6 @@ function createPreviewPortDriver(
             entry.resolve(actResult);
           })
           .catch((err: unknown) => {
-            entry.cleanup();
             entry.reject(
               err instanceof DriverError
                 ? err
@@ -330,6 +346,17 @@ function createPreviewPortDriver(
           });
       } else if (entry.method === 'observe') {
         activePort.postMessage(entry.request);
+      } else {
+        // capture/eval on the torn-down document cannot be safely replayed;
+        // reject rather than stranding until rpc timeout with a dead port.
+        pending.delete(entry.id);
+        entry.cleanup();
+        entry.reject(
+          new DriverError(
+            'DRIVER_PROTOCOL',
+            `Driver '${entry.method}' interrupted by navigation/rebind before completion.`,
+          ),
+        );
       }
     }
   };
@@ -348,6 +375,10 @@ function createPreviewPortDriver(
     const listener = (event: MessageEvent<unknown>): void => {
       if (disposed || candidatePort !== nextPort) return;
       if (!isDriverHelloAck(event.data)) return;
+      if (event.data.capabilities.allowEval && !allowEval) {
+        releaseCandidate();
+        return;
+      }
 
       nextPort.removeEventListener('message', listener);
       candidatePort = null;
@@ -387,15 +418,20 @@ function createPreviewPortDriver(
       if (disposed || iframe.contentWindow === null) return;
       const channel = new MessageChannel();
       initiatePortReplacementHandshake(channel.port1, true, true);
-      iframe.contentWindow.postMessage(
-        buildHelloMessage(allowEval, {
-          sessionId,
-          rebindOnlyIfUnbound: true,
-          minRev: highestRev,
-        }),
-        targetOrigin,
-        [channel.port2],
-      );
+      try {
+        iframe.contentWindow.postMessage(
+          buildHelloMessage(allowEval, {
+            sessionId,
+            rebindOnlyIfUnbound: true,
+            minRev: highestRev,
+          }),
+          targetOrigin,
+          [channel.port2],
+        );
+      } catch {
+        channel.port2.close();
+        releaseCandidate();
+      }
     };
     iframe.addEventListener('load', onIframeLoad);
     detachIframeLoad = (): void => {
@@ -439,14 +475,16 @@ function createPreviewPortDriver(
   ]);
   const capabilities: DriverCapabilities = {
     protocolVersion: PROTOCOL_VERSION,
-    allowEval: preloadCapabilities.allowEval,
+    allowEval,
     captureModes: [...mergedModes],
     trustedInput: preloadCapabilities.trustedInput,
   };
 
   return {
     capabilities,
-    observe: observeInternal,
+    observe(observeOptions?: ObservationOptions): Promise<ObservationSnapshot> {
+      return observeInternal(observeOptions);
+    },
     act(actOptions: ActOptions): Promise<ActResult> {
       trackRev(actOptions.rev);
       const params = {
@@ -489,6 +527,14 @@ function createPreviewPortDriver(
       return hostCapture.capture(captureOptions);
     },
     eval(evalOptions: EvalOptions): Promise<EvalResult> {
+      if (disposed) {
+        return Promise.reject(new DriverError('DRIVER_DISPOSED', 'Driver has been disposed.'));
+      }
+      if (!allowEval) {
+        return Promise.reject(
+          new DriverError('DRIVER_EVAL_DISABLED', 'eval() requires allowEval: true on connect.'),
+        );
+      }
       const params = {
         expression: evalOptions.expression,
         ...(evalOptions.timeoutMs !== undefined ? { timeoutMs: evalOptions.timeoutMs } : {}),
@@ -606,6 +652,15 @@ function awaitPortHandshake(
         const payload: unknown = event.data;
         if (isDriverHelloAck(payload)) {
           if (settled) return;
+          if (payload.capabilities.allowEval && options.allowEval !== true) {
+            fail(
+              new DriverError(
+                'DRIVER_PROTOCOL',
+                'Preload hello_ack escalated allowEval beyond what was requested.',
+              ),
+            );
+            return;
+          }
           settled = true;
           candidatePort.removeEventListener('message', listener);
           activePort = null;
@@ -640,7 +695,18 @@ function awaitPortHandshake(
     }, handshakeTimeoutMs);
 
     options.signal?.addEventListener('abort', onAbort, { once: true });
-    detachTransport = attachTransport({ bindCandidatePort, fail });
+    try {
+      detachTransport = attachTransport({ bindCandidatePort, fail });
+      if (settled) detachTransport();
+    } catch (err) {
+      fail(
+        err instanceof DriverError
+          ? err
+          : new DriverError('DRIVER_PROTOCOL', err instanceof Error ? err.message : String(err), {
+              cause: err,
+            }),
+      );
+    }
   });
 }
 
@@ -654,12 +720,12 @@ export function connectPort(
   port: MessagePort,
   options: ConnectPortOptions = {},
 ): Promise<PageDriver> {
-  const allowEval = options.allowEval ?? false;
+  const allowEval = options.allowEval === true;
   const sessionId = allocateSessionId();
   if (options.signal?.aborted) {
     port.close();
   }
-  return awaitPortHandshake(options, sessionId, ({ bindCandidatePort }) => {
+  return awaitPortHandshake({ ...options, allowEval }, sessionId, ({ bindCandidatePort }) => {
     bindCandidatePort(port);
     port.postMessage(buildHelloMessage(allowEval, { sessionId }));
     return () => {};
@@ -667,10 +733,11 @@ export function connectPort(
 }
 
 export function connectPortStream(options: ConnectPortStreamOptions): Promise<PageDriver> {
-  const allowEval = options.allowEval ?? false;
+  const allowEval = options.allowEval === true;
   const sessionId = allocateSessionId();
   const internalOptions: InternalConnectOptions = {
     ...options,
+    allowEval,
     rebindOnIframeLoad: options.rebindOnIframeLoad ?? false,
   };
   return awaitPortHandshake(internalOptions, sessionId, ({ bindCandidatePort }) =>
@@ -679,6 +746,26 @@ export function connectPortStream(options: ConnectPortStreamOptions): Promise<Pa
       port.postMessage(buildHelloMessage(allowEval, { sessionId }));
     }),
   );
+}
+
+function inferIframeTargetOrigin(iframe: HTMLIFrameElement): string {
+  // sandbox without allow-same-origin, or a srcdoc/blank fallback, yields an
+  // opaque null or non-inferable origin - caller must rely on `*` there and on
+  // `event.source` ancestor checks in preload plus bound port here.
+  const hasAttr = typeof iframe.getAttribute === 'function';
+  const sandboxAttr = hasAttr ? iframe.getAttribute('sandbox') : null;
+  if (typeof sandboxAttr === 'string' && !/\ballow-same-origin\b/i.test(sandboxAttr)) return '*';
+  if (typeof iframe.hasAttribute === 'function' && iframe.hasAttribute('srcdoc')) return '*';
+  const raw = (hasAttr ? iframe.getAttribute('src') : null) || iframe.src;
+  if (typeof raw !== 'string' || !raw || raw === 'about:blank') return '*';
+  try {
+    const base = typeof location === 'object' && location !== null ? location.href : undefined;
+    const url = base ? new URL(raw, base) : new URL(raw);
+    if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin;
+  } catch {
+    // Malformed src; fall back to wildcard.
+  }
+  return '*';
 }
 
 export function connectIframe(
@@ -694,12 +781,12 @@ export function connectIframe(
     );
   }
 
-  const allowEval = options.allowEval ?? false;
-  const targetOrigin = options.targetOrigin ?? '*';
+  const allowEval = options.allowEval === true;
+  const targetOrigin = options.targetOrigin ?? inferIframeTargetOrigin(iframe);
   const sessionId = allocateSessionId();
 
   return awaitPortHandshake(
-    { ...options, iframe, targetOrigin },
+    { ...options, allowEval, iframe, targetOrigin },
     sessionId,
     ({ bindCandidatePort, fail }) => {
       const sendHandshake = (): void => {
@@ -710,9 +797,20 @@ export function connectIframe(
         }
         const channel = new MessageChannel();
         bindCandidatePort(channel.port1);
-        contentWin.postMessage(buildHelloMessage(allowEval, { sessionId }), targetOrigin, [
-          channel.port2,
-        ]);
+        try {
+          contentWin.postMessage(buildHelloMessage(allowEval, { sessionId }), targetOrigin, [
+            channel.port2,
+          ]);
+        } catch (err) {
+          channel.port2.close();
+          fail(
+            new DriverError(
+              'DRIVER_PROTOCOL',
+              `Failed to post hello handshake: ${err instanceof Error ? err.message : String(err)}`,
+              { cause: err },
+            ),
+          );
+        }
       };
 
       iframe.addEventListener('load', sendHandshake);
