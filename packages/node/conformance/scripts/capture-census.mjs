@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -156,9 +156,20 @@ function summarizeFeatures() {
   return out;
 }
 
+const EXPECTED_ORACLE_VERSION = 'v24.23.0';
+
 async function main() {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const outArg = process.argv[2];
+  const args = process.argv.slice(2);
+  const check = args.includes('--check');
+  const allowAny = args.includes('--allow-any');
+  const positional = args.filter((a) => !a.startsWith('--'));
+  if (!allowAny && process.version !== EXPECTED_ORACLE_VERSION) {
+    throw new Error(
+      `capture-census must run under Node ${EXPECTED_ORACLE_VERSION} (got ${process.version}). Pass --allow-any to override.`,
+    );
+  }
+  const outArg = positional[0];
   const outPath = outArg
     ? path.resolve(outArg)
     : path.resolve(scriptDir, `../oracle/census-${process.version}.json`);
@@ -211,6 +222,16 @@ async function main() {
     },
     modules,
   };
+
+  if (check) {
+    const existing = JSON.parse(await readFile(outPath, 'utf8'));
+    if (JSON.stringify(existing) !== JSON.stringify(census)) {
+      console.error(`Census drift detected vs ${outPath}`);
+      process.exit(1);
+    }
+    console.log(`Census matches ${process.version} (${outPath}).`);
+    return;
+  }
 
   await mkdir(path.dirname(outPath), { recursive: true });
   await writeFile(outPath, `${JSON.stringify(census, null, 2)}\n`, 'utf8');

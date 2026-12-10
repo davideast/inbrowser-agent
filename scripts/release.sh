@@ -37,6 +37,7 @@ bun run --cwd site build-graph
 bun run --cwd site build-chunk-index
 bun run typecheck
 bun run smoke
+bun run --cwd packages/node conformance:diff -- --strict --validate-only > /dev/null
 
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
