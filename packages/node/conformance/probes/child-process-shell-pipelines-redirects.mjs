@@ -43,7 +43,17 @@ fs.writeFileSync(
   "process.stdout.write('entry:' + process.argv.slice(2).join('|'));\n",
 );
 
-const toolPath = [binDir, '/bin', process.env.PATH || ''].filter(Boolean).join(':');
+const binDir2 = path.join(base, 'bin2');
+fs.mkdirSync(binDir2, { recursive: true });
+const fallbackFull = path.join(binDir2, 'no-exec');
+fs.writeFileSync(fallbackFull, "#!/usr/bin/env node\nprocess.stdout.write('fallback-ok');\n", {
+  mode: 0o755,
+});
+fs.chmodSync(fallbackFull, 0o755);
+
+const toolPath = [binDir, path.dirname(process.execPath), '/bin', process.env.PATH || '']
+  .filter(Boolean)
+  .join(':');
 
 function runSh(script, extraEnv = {}) {
   return new Promise((resolve, reject) => {
@@ -97,8 +107,11 @@ const r2 = await runSh(
 // 6. Direct `node <entry-file>` invocation with quoted args.
 const nodeEntry = await runSh(`node "${entryScript}" "hello world" 'x y'`);
 
-// 7. Executable bit check (126) and missing command (127).
-const nonExec = await runSh('no-exec');
+// 7. Executable bit check (126 via slash path, since bare-name non-exec exit differs
+// between bash/scoped-sh 126 and dash 127), bare non-exec fallback, and missing command (127).
+const nonExec = await runSh('./bin/no-exec');
+const nonExecBare = await runSh('no-exec');
+const nonExecFallback = await runSh('no-exec', { PATH: `${binDir}:${binDir2}:${toolPath}` });
 const missing = await runSh('definitely-no-such-cmd');
 
 console.log(
@@ -118,6 +131,8 @@ console.log(
     sepErr: fs.readFileSync(path.join(base, 'sep.err'), 'utf8'),
     nodeEntry,
     nonExecCode: nonExec.code,
+    nonExecBareFailed: nonExecBare.code === 126 || nonExecBare.code === 127,
+    nonExecFallback,
     missingCode: missing.code,
   }),
 );

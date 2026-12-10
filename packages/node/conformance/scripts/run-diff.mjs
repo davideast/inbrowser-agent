@@ -15,14 +15,18 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const conformanceRoot = path.resolve(scriptDir, '..');
 const pkgRoot = path.resolve(conformanceRoot, '..');
 const rowsRoot = path.join(conformanceRoot, 'rows');
-const defaultOracleBin = path.join(os.homedir(), '.local/node-v24.23.0/bin/node');
+const EXPECTED_ORACLE_VERSION = 'v24.23.0';
+const PROBE_TIMEOUT_MS = Number(process.env.CONFORMANCE_PROBE_TIMEOUT_MS) || 60_000;
+const defaultOracleBin =
+  process.version === EXPECTED_ORACLE_VERSION && process.release?.name === 'node'
+    ? process.execPath
+    : path.join(os.homedir(), '.local/node-v24.23.0/bin/node');
 const distContextWasmPath = path.join(pkgRoot, 'dist/context-esbuild.wasm');
 const externalContextWasmPath = '/__conformance__/context-esbuild.wasm';
 
 const VALID_STATUSES = new Set(['conforms', 'diverged', 'enosys-intentional', 'unverified']);
 const VALID_LANES = new Set(['core-loader', 'fs-process-http', 'sqlite-crypto-zlib']);
 const VALID_HARNESSES = new Set(['guest', 'outbound-fetch-egress', 'http-preview']);
-const EXPECTED_ORACLE_VERSION = 'v24.23.0';
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -164,7 +168,7 @@ async function runNativeProbe(oracleBin, probeEntry, probeFiles, cwdName, extraE
         cwd: tmpBase,
         timeout: 15000,
         env: {
-          PATH: process.env.PATH || '/usr/bin:/bin',
+          PATH: `${path.dirname(oracleBin)}:${process.env.PATH || '/usr/bin:/bin'}`,
           HOME: tmpBase,
           LC_ALL: 'C',
           CONFORMANCE_ROOT: tmpBase,
@@ -204,7 +208,13 @@ async function loadProbeSpec(relProbe) {
   return { entry, files };
 }
 
-function compareOutputs(nativeRes, browserRes, mode = 'stdout-json') {
+function compareOutputs(nativeRes, browserRes, mode = 'stdout-json', expectedExitCode = 0) {
+  if (nativeRes.exitCode !== expectedExitCode) {
+    return {
+      match: false,
+      reason: `oracle exitCode ${nativeRes.exitCode} !== expected ${expectedExitCode} (stderr: ${nativeRes.stderr})`,
+    };
+  }
   if (nativeRes.exitCode !== browserRes.exitCode) {
     return {
       match: false,
@@ -886,6 +896,7 @@ async function main() {
     });
 
     let browser;
+    activeServer = server;
     try {
       await waitForServer(baseUrl);
       browser = await chromium.launch({ headless: true });
@@ -900,46 +911,66 @@ async function main() {
       await page.goto('/');
 
       for (const row of probeRows) {
-        const { entry, files } = await loadProbeSpec(row.probe);
-        const harness = row.harness || 'guest';
-        let nativeRes;
-        let browserRes;
-        let cmp;
-
-        if (harness === 'outbound-fetch-egress') {
-          ({ nativeRes, browserRes, cmp } = await runOutboundFetchEgressRow({
-            row,
-            oracleBin: opts.oracleBin,
-            page,
-            entry,
-            files,
-          }));
-        } else if (harness === 'http-preview') {
-          ({ nativeRes, browserRes, cmp } = await runHttpPreviewRow({
-            row,
-            oracleBin: opts.oracleBin,
-            browser,
-            context,
-            page,
-            baseUrl,
-            port: opts.port,
-            previewPort,
-            contextCompilerWasmURL,
-            entry,
-            files,
-          }));
-        } else {
+        let timer;
+        const outcomePromise = (async () => {
+          const { entry, files } = await loadProbeSpec(row.probe);
+          const harness = row.harness || 'guest';
+          if (harness === 'outbound-fetch-egress') {
+            return runOutboundFetchEgressRow({
+              row,
+              oracleBin: opts.oracleBin,
+              page,
+              entry,
+              files,
+            });
+          }
+          if (harness === 'http-preview') {
+            return runHttpPreviewRow({
+              row,
+              oracleBin: opts.oracleBin,
+              browser,
+              context,
+              page,
+              baseUrl,
+              port: opts.port,
+              previewPort,
+              contextCompilerWasmURL,
+              entry,
+              files,
+            });
+          }
           const bootOptions = resolveBootOptions(row.bootOptions, {
             previewPort,
             contextCompilerWasmURL,
           });
-          nativeRes = await runNativeProbe(opts.oracleBin, entry, files, '/work');
-          browserRes = await runGuestBrowserProbe(page, {
+          const nRes = await runNativeProbe(opts.oracleBin, entry, files, '/work');
+          const bRes = await runGuestBrowserProbe(page, {
             mountFiles: files,
             entryPath: entry,
             bootOptions,
           });
-          cmp = compareOutputs(nativeRes, browserRes, row.compare || 'stdout-json');
+          return {
+            nativeRes: nRes,
+            browserRes: bRes,
+            cmp: compareOutputs(nRes, bRes, row.compare || 'stdout-json'),
+          };
+        })();
+        // Prevent late rejection noise if a probe times out and finally closes things.
+        outcomePromise.catch(() => {});
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Probe ${row.id} timed out after ${PROBE_TIMEOUT_MS}ms`)),
+            PROBE_TIMEOUT_MS,
+          );
+          timer.unref?.();
+        });
+        let nativeRes;
+        let browserRes;
+        let cmp;
+        try {
+          ({ nativeRes, browserRes, cmp } = await Promise.race([outcomePromise, timeoutPromise]));
+        } finally {
+          clearTimeout(timer);
         }
 
         probeResults[row.id] = {
@@ -958,8 +989,9 @@ async function main() {
       }
       await context.close();
     } finally {
-      if (browser) await browser.close();
-      server.kill('SIGTERM');
+      if (browser) await browser.close().catch(() => {});
+      server.kill('SIGKILL');
+      if (activeServer === server) activeServer = null;
     }
   }
 
@@ -995,6 +1027,22 @@ async function main() {
     probeResults,
   };
 
+  if (opts.strict) {
+    if (trackedRows === 0) mismatches.push('strict: no tracked rows found');
+    if (divergedRows > 0) mismatches.push(`strict: ${divergedRows} diverged row(s) declared`);
+    if (unverifiedRows > 0) {
+      mismatches.push(`strict: ${unverifiedRows} unverified row(s) declared`);
+    }
+    if (opts.filter && probeRows.length === 0) {
+      mismatches.push(`strict: --filter "${opts.filter}" matched no probe rows`);
+    }
+    if (!opts.validateOnly && !opts.filter && summary.probes_passed !== trackedRows) {
+      mismatches.push(
+        `strict: probes_passed ${summary.probes_passed} !== tracked_rows ${trackedRows}`,
+      );
+    }
+  }
+
   if (opts.jsonOut) {
     await writeFile(opts.jsonOut, `${JSON.stringify(summary, null, 2)}\n`, 'utf8');
   }
@@ -1006,4 +1054,23 @@ async function main() {
   }
 }
 
-await main();
+let activeServer = null;
+const hardDeadline = setTimeout(
+  () => {
+    console.error('run-diff hard deadline exceeded; aborting.');
+    try {
+      activeServer?.kill('SIGKILL');
+    } catch {}
+    process.exit(1);
+  },
+  Number(process.env.CONFORMANCE_HARD_TIMEOUT_MS) || 8 * 60_000,
+);
+hardDeadline.unref?.();
+
+try {
+  await main();
+  clearTimeout(hardDeadline);
+} catch (err) {
+  console.error(err);
+  process.exit(1);
+}

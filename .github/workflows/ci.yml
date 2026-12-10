@@ -61,16 +61,28 @@ jobs:
       - run: bun run typecheck
       - run: bun run test
       - run: bun run smoke
+      - name: Bench size sanity for @inbrowser/node
+        run: bun run --cwd packages/node bench:size > /dev/null
+      - name: Unit coverage for @inbrowser/node
+        run: bun run --cwd packages/node test:coverage
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: node-unit-coverage
+          path: packages/node/coverage/
+          if-no-files-found: ignore
+          retention-days: 7
 
   node-e2e:
     needs: changes
     if: needs.changes.outputs.node == 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version: '24.23.0'
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
@@ -80,6 +92,21 @@ jobs:
         working-directory: packages/node
         run: npx --no-install playwright install --with-deps chromium
       - run: bun run test:e2e:node
+      - name: Check oracle census drift
+        run: bun run --cwd packages/node conformance:census -- --check
+      - name: Strict Node v24.23.0 differential conformance
+        env:
+          PORT: '4680'
+        run: |
+          export NODE_ORACLE_BIN="$(command -v node)"
+          bun run --cwd packages/node conformance:diff -- --strict --json-out conformance-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: node-conformance-report
+          path: packages/node/conformance-report.json
+          if-no-files-found: ignore
+          retention-days: 7
 
   driver-e2e:
     needs: changes
