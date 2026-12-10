@@ -271,7 +271,7 @@ test.describe('cross-origin MessageChannel foundation', () => {
                 protocolVersion: PROTOCOL_VERSION,
                 capabilities: {
                   protocolVersion: PROTOCOL_VERSION,
-                  allowEval: true,
+                  allowEval: 'allowEval' in data && data.allowEval === true,
                   captureModes: ['silent'],
                   trustedInput: false,
                 },
@@ -283,7 +283,7 @@ test.describe('cross-origin MessageChannel foundation', () => {
         }
 
         const stalledPort = createStallingPeerChannel();
-        const stalledDriver = await connectPort(stalledPort, { rpcTimeoutMs: 70 });
+        const stalledDriver = await connectPort(stalledPort, { allowEval: true, rpcTimeoutMs: 70 });
 
         // 2a. rpcTimeoutMs triggers DRIVER_TIMEOUT
         const stalledRpcCode = await captureCode(() => stalledDriver.observe());

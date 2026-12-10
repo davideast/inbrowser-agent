@@ -34,8 +34,30 @@ export function buildPreviewClientBundle(
     ...(routeFields.containerId !== undefined ? { containerId: routeFields.containerId } : {}),
     ...(routeFields.port !== undefined ? { port: routeFields.port } : {}),
   };
+  const prefixPath =
+    routeFields.containerId !== undefined && routeFields.port !== undefined
+      ? `/__preview__/${routeFields.containerId}/${routeFields.port}/`
+      : '';
+  // An app under test may embed a same-preview sub-iframe whose navigation is
+  // also injected; do not relay its bootstrap port or it would hijack the
+  // top-of-preview `onPreviewClient` / driver rebind target. Origin mode is
+  // per-preview-origin; prefix mode additionally checks the parent's path is
+  // under this preview (a top-of-preview prefix iframe's parent is the host app
+  // on the same origin but outside `/__preview__/`).
   const prelude =
     `(() => {\n` +
+    `  let sub = false;\n` +
+    `  try {\n` +
+    `    const pre = ${JSON.stringify(prefixPath)};\n` +
+    `    let w = typeof window === 'object' ? window : null;\n` +
+    `    for (let depth = 0; depth < 32 && w && w.parent && w.parent !== w; depth++) {\n` +
+    `      w = w.parent;\n` +
+    `      try {\n` +
+    `        if (w.location.origin === location.origin && (!pre || w.location.pathname.startsWith(pre))) { sub = true; break; }\n` +
+    `      } catch {}\n` +
+    `    }\n` +
+    `  } catch {}\n` +
+    `  if (sub) return;\n` +
     `  const sw = typeof navigator === 'object' && navigator !== null ? navigator.serviceWorker : undefined;\n` +
     `  const controller = sw ? sw.controller : null;\n` +
     `  if (!controller) return;\n` +

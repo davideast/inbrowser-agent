@@ -71,7 +71,7 @@ export function errorRecord(error: unknown): ErrorRecord {
 // `kind` - an older peer, or an error outside the taxonomy - becomes a plain
 // Error carrying the same fields, exactly as before.
 export function reviveError(error: Record<string, unknown>): Error {
-  const message = String(error.message);
+  const message = typeof error.message === 'string' ? error.message : 'Remote error';
   const kind = isRuntimeErrorKind(error.kind) ? error.kind : undefined;
   const revived =
     kind === undefined
@@ -84,7 +84,21 @@ export function reviveError(error: Record<string, unknown>): Error {
   // `runtimeError` already placed the taxonomy where this realm keeps it: own
   // fields on a host class, or the guest side table with no own property.
   const fields = Object.fromEntries(
-    Object.entries(error).filter(([key]) => key !== 'kind' && key !== 'limit' && key !== 'actual'),
+    Object.entries(error).filter(([key, val]) => {
+      if (
+        key === 'kind' ||
+        key === 'limit' ||
+        key === 'actual' ||
+        key === '__proto__' ||
+        key === 'constructor' ||
+        key === 'prototype' ||
+        key === 'stack'
+      )
+        return false;
+      if ((key === 'name' || key === 'message' || key === 'code') && typeof val !== 'string')
+        return false;
+      return true;
+    }),
   );
   return Object.assign(revived, fields);
 }

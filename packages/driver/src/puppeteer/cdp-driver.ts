@@ -1612,7 +1612,15 @@ async function executeInPageBridgeCommand(cmd: BridgeCommand): Promise<unknown> 
         });
         port.start();
 
-        window.postMessage(
+        const binder: unknown = Reflect.get(
+          window,
+          Symbol.for('@inbrowser/driver:preload-installed:v1'),
+        );
+        if (typeof binder !== 'function') {
+          throw new Error('Driver preload CDP binder unavailable.');
+        }
+        Reflect.apply(binder, undefined, [
+          channel.port2,
           {
             channel: CHANNEL,
             kind: 'hello',
@@ -1621,9 +1629,7 @@ async function executeInPageBridgeCommand(cmd: BridgeCommand): Promise<unknown> 
             sessionId,
             minRev,
           },
-          '*',
-          [channel.port2],
-        );
+        ]);
 
         await ackPromise;
         this.port = port;

@@ -149,8 +149,10 @@ export interface BootOptions {
   preview?: {
     /**
      * Origin template with `{container}` and `{port}`, for example
-     * 'https://{container}-{port}.preview.example.com'. Each container and port
-     * must map to a distinct https or localhost origin other than the host's.
+     * 'https://{container}-{port}.preview.example.com'. `{container}` is an
+     * opaque per-preview random v4 UUID (not `container.id`), committed to the
+     * host origin, container, port and bridge secret. Each substitution must
+     * map to a distinct https or localhost origin other than the host's.
      */
     origin: string;
     /** Embedder policy on preview responses. Only 'require-corp' is supported. */
@@ -166,11 +168,14 @@ export interface PreviewOptions {
   webSocket?: boolean;
   /**
    * Optional self-contained client JavaScript source injected into HTML
-   * preview documents (`status === 200`, `text/html`). Inside the preview
-   * document, `globalThis.__inbrowserPreviewPort` exposes a `MessagePort`
-   * relayed to `onPreviewClient`.
+   * preview navigation documents (any non-redirect status, `text/html`). Inside
+   * a top-of-preview document `globalThis.__inbrowserPreviewPort` exposes a
+   * `MessagePort` relayed to `onPreviewClient`; same-origin preview subframes
+   * do not relay.
    */
   clientScript?: string;
+  /** Aborts lookup polling and origin-bridge open for this call. */
+  signal?: AbortSignal;
 }
 export interface SpawnOptions {
   stdin?: 'pipe' | 'ignore';
@@ -355,21 +360,15 @@ export class BrowserContainer {
     const port = event.ports[0];
     if (!port) return;
     if (message.type === 'discover') {
-      if (message.version === VERSION)
-        port.postMessage({
-          containerId: this.id,
-          version: VERSION,
-          assetBaseURL: this.assetBaseURL.href,
-          resources: this.policy,
-        });
+      port.postMessage({
+        containerId: this.id,
+        version: VERSION,
+        assetBaseURL: this.assetBaseURL.href,
+        resources: this.policy,
+        originMode: this.bridges !== undefined,
+      });
       port.close();
-    }
-    if (message.type === 'http') void this.forwardHttp(message, port);
-    if (message.type === 'socket') void this.forwardSocket(message, port);
-    if (message.type === 'preview-client') this.forwardPreviewClient(message, port);
-    if (message.type === 'client-script') {
-      port.postMessage({ source: this.previewClientScript(message.port) });
-      port.close();
+      return;
     }
     if (
       message.type === 'module' &&
@@ -377,6 +376,36 @@ export class BrowserContainer {
       typeof message.url === 'string'
     ) {
       port.postMessage({ source: this.processes.get(message.pid)?.modules.get(message.url) });
+      port.close();
+      return;
+    }
+    // In origin mode previews are served exclusively through per-origin bridges;
+    // refuse root-SW http/socket/client traffic with clean error/close frames
+    // so `/__preview__/` cannot be used as a host-origin execution fallback.
+    if (this.bridges) {
+      if (message.type === 'http') {
+        port.postMessage({ version: VERSION, type: 'head', status: 503, headers: {} });
+        port.postMessage({
+          version: VERSION,
+          type: 'data',
+          bytes: new TextEncoder().encode('Prefix preview disabled in origin mode'),
+        });
+        port.postMessage({ version: VERSION, type: 'end' });
+      } else if (message.type === 'socket') {
+        port.postMessage({ version: VERSION, type: 'error' });
+      } else if (message.type === 'client-script') {
+        port.postMessage({});
+      }
+      port.close();
+      return;
+    }
+    if (message.type === 'http') void this.forwardHttp(message, port);
+    else if (message.type === 'socket') void this.forwardSocket(message, port);
+    else if (message.type === 'preview-client') this.forwardPreviewClient(message, port);
+    else if (message.type === 'client-script') {
+      port.postMessage({ source: this.previewClientScript(message.port) });
+      port.close();
+    } else {
       port.close();
     }
   };
@@ -456,9 +485,10 @@ export class BrowserContainer {
       this.bridges = new PreviewBridges(previewOrigin.origin, {
         containerId: this.id,
         policy,
-        forward: (message, port, onHead) => void this.forwardHttp(message, port, onHead),
-        socket: (message, port, origin) => void this.forwardSocket(message, port, origin),
-        previewClient: (message, port, origin) => this.forwardPreviewClient(message, port, origin),
+        forward: (message, port, onHead) => void this.forwardHttp(message, port, onHead, true),
+        socket: (message, port, origin) => void this.forwardSocket(message, port, origin, true),
+        previewClient: (message, port, origin) =>
+          this.forwardPreviewClient(message, port, origin, true),
         clientScript: (port) => this.previewClientScript(port),
       });
     navigator.serviceWorker.addEventListener('message', this.serviceMessage);
@@ -630,14 +660,24 @@ export class BrowserContainer {
     if (
       !record(options) ||
       Object.keys(options).some(
-        (key) => key !== 'requestPath' && key !== 'webSocket' && key !== 'clientScript',
+        (key) =>
+          key !== 'requestPath' &&
+          key !== 'webSocket' &&
+          key !== 'clientScript' &&
+          key !== 'signal',
       ) ||
       (options.webSocket !== undefined && typeof options.webSocket !== 'boolean') ||
+      (options.signal !== undefined && !(options.signal instanceof AbortSignal)) ||
       (options.requestPath !== undefined &&
         options.requestPath !== 'strip' &&
         options.requestPath !== 'preserve')
     )
-      throw fault('EINVAL', 'Invalid preview path policy');
+      throw fault('EINVAL', 'Invalid preview options');
+    const signal = options.signal;
+    const throwIfAborted = () => {
+      if (signal?.aborted) throw fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' });
+    };
+    throwIfAborted();
     const clientScript = validatePreviewClientScript(options.clientScript);
     if (this.closed) throw fault('EPIPE', 'Container closed');
     if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -646,24 +686,69 @@ export class BrowserContainer {
     if (this.bridges && options.requestPath === 'preserve')
       throw fault('EINVAL', "requestPath 'preserve' has no meaning with a preview origin");
     await this.connectServiceWorker();
+    throwIfAborted();
     const deadline = Date.now() + this.policy.timers.previewLookupMs;
     let owner = await this.rpc({ op: 'lookup', port });
     while (typeof owner !== 'number') {
+      throwIfAborted();
       if (!this.processes.size) throw fault('ESRCH', 'No process is listening');
       if (Date.now() >= deadline) throw fault('ETIMEDOUT', 'Guest did not listen on preview port');
       await new Promise((resolve) => setTimeout(resolve, 10));
+      throwIfAborted();
       owner = await this.rpc({ op: 'lookup', port });
     }
+    throwIfAborted();
+    if (this.closed) throw fault('EPIPE', 'Container closed');
     if (!this.processes.has(owner)) throw fault('ESRCH', 'Preview owner exited');
-    this.previewPaths.set(port, {
+    // If a prior preview/bridge bound this port to another pid, drop it so the
+    // new owner does not share jar/origin state with the old one.
+    const existing = this.previewPaths.get(port);
+    const sameOwnerExisting = existing?.pid === owner ? existing : undefined;
+    if (existing && !sameOwnerExisting) this.bridges?.evict(port);
+    const entry = {
       pid: owner,
       preserve: options.requestPath === 'preserve',
       // Decision 5: the WebSocket bridge is on by default for a preview origin.
       webSocket: this.bridges ? options.webSocket !== false : options.webSocket === true,
       ...(clientScript !== undefined ? { clientScript } : {}),
-    });
-    if (this.bridges) return this.bridges.open(port, deadline);
+    };
+    this.previewPaths.set(port, entry);
+    if (this.bridges) {
+      // Bridge open (iframe load + SW install/claim) gets its own fresh budget
+      // so a slow listen lookup does not starve origin bootstrap.
+      let url: string;
+      try {
+        url = await this.bridges.open(
+          port,
+          Date.now() +
+            Math.max(this.policy.timers.previewLookupMs, this.policy.timers.serviceTaskMs),
+          signal,
+        );
+        throwIfAborted();
+      } catch (error) {
+        if (!this.closed && this.previewPaths.get(port) === entry) {
+          if (sameOwnerExisting && this.processes.has(owner))
+            this.previewPaths.set(port, sameOwnerExisting);
+          else {
+            this.previewPaths.delete(port);
+            this.bridges.evict(port);
+          }
+        }
+        throw error;
+      }
+      if (this.closed) throw fault('EPIPE', 'Container closed');
+      if (!this.processes.has(owner) || this.previewPaths.get(port)?.pid !== owner)
+        throw fault('ESRCH', 'Preview owner exited');
+      return url;
+    }
     return new URL(`/__preview__/${this.id}/${port}/`, location.origin).href;
+  }
+  /** Revokes prefix/origin forwarding and `clientScript` injection for `port` and evicts its bridge. */
+  unpreview(port: number): void {
+    if (!Number.isInteger(port) || port < 1 || port > 65535)
+      throw fault('EINVAL', 'Invalid preview port');
+    this.previewPaths.delete(port);
+    if (!this.closed) this.bridges?.evict(port);
   }
   onPreviewClient(port: number, listener: (clientPort: MessagePort) => void): () => void {
     if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -671,17 +756,17 @@ export class BrowserContainer {
     if (typeof listener !== 'function')
       throw fault('EINVAL', 'Preview client listener must be a function');
     if (this.closed) throw fault('EPIPE', 'Container closed');
-    let listeners = this.previewClientListeners.get(port);
-    if (!listeners) {
-      listeners = new Set();
-      this.previewClientListeners.set(port, listeners);
-    }
-    listeners.add(listener);
+    if (this.previewClientListeners.has(port))
+      throw fault('EBUSY', `A preview client listener is already registered for port ${port}`);
+    const wrapped = (clientPort: MessagePort) => listener(clientPort);
+    const listeners = new Set<(clientPort: MessagePort) => void>([wrapped]);
+    this.previewClientListeners.set(port, listeners);
+    let active = true;
     return () => {
-      const current = this.previewClientListeners.get(port);
-      if (!current) return;
-      current.delete(listener);
-      if (current.size === 0) this.previewClientListeners.delete(port);
+      if (!active) return;
+      active = false;
+      if (this.previewClientListeners.get(port) === listeners)
+        this.previewClientListeners.delete(port);
     };
   }
   private previewClientScript(port: unknown): string | undefined {
@@ -695,15 +780,18 @@ export class BrowserContainer {
     message: Record<string, unknown>,
     port: MessagePort,
     origin = location.origin,
+    fromBridge = false,
   ): void {
     if (
       this.closed ||
+      (this.bridges !== undefined && !fromBridge) ||
       message.version !== VERSION ||
       message.containerId !== this.id ||
       typeof message.port !== 'number' ||
       !Number.isInteger(message.port) ||
       typeof message.origin !== 'string' ||
-      message.origin !== origin
+      message.origin !== origin ||
+      message.subframe === true
     ) {
       port.close();
       return;
@@ -725,6 +813,7 @@ export class BrowserContainer {
         listener(port);
       } catch {
         // An embedder listener error must not crash container message routing.
+        port.close();
       }
     }
   }
@@ -902,6 +991,7 @@ export class BrowserContainer {
             containerId: this.id,
             assetBaseURL: this.assetBaseURL.href,
             resources: this.policy,
+            originMode: this.bridges !== undefined,
           },
           [channel.port2],
         );
@@ -922,8 +1012,11 @@ export class BrowserContainer {
     message: Record<string, unknown>,
     port: MessagePort,
     onHead?: PreviewHeadHook,
+    fromBridge = false,
   ) {
+    let relayOpen = false;
     const fail = () => {
+      if (relayOpen) return;
       port.postMessage({ version: VERSION, type: 'head', status: 503, headers: {} });
       port.postMessage({
         version: VERSION,
@@ -934,15 +1027,25 @@ export class BrowserContainer {
       port.close();
     };
     try {
+      if (
+        this.closed ||
+        (this.bridges !== undefined && !fromBridge) ||
+        typeof message.port !== 'number' ||
+        !Number.isInteger(message.port) ||
+        !this.previewPaths.has(message.port)
+      ) {
+        fail();
+        return;
+      }
       const pid = await this.rpc({ op: 'lookup', port: message.port });
+      const policy = this.previewPaths.get(message.port);
       const process = typeof pid === 'number' ? this.processes.get(pid) : undefined;
-      if (!process || typeof pid !== 'number') {
+      if (this.closed || !process || typeof pid !== 'number' || policy?.pid !== pid) {
         fail();
         return;
       }
       const bodyLength = message.bodyLength;
       if (
-        typeof message.port !== 'number' ||
         typeof message.url !== 'string' ||
         !message.url.startsWith('/') ||
         typeof message.method !== 'string' ||
@@ -953,11 +1056,9 @@ export class BrowserContainer {
         fail();
         return;
       }
-      const policy = this.previewPaths.get(message.port);
-      const requestUrl =
-        policy?.pid === pid && policy.preserve
-          ? `/__preview__/${this.id}/${message.port}${message.url}`
-          : message.url;
+      const requestUrl = policy.preserve
+        ? `/__preview__/${this.id}/${message.port}${message.url}`
+        : message.url;
       // The relay owns both ports from here: it forwards body frames and
       // credit, enforces the windows and budgets, and fails the browser side
       // if the guest never answers or exits.
@@ -966,26 +1067,32 @@ export class BrowserContainer {
         pid,
         port,
         channel.port1,
-        policy?.pid === pid && policy.webSocket,
+        policy.webSocket,
         bodyLength,
         onHead,
-        policy?.pid === pid && policy.clientScript !== undefined,
+        policy.clientScript !== undefined,
       );
-      process.worker.postMessage(
-        {
-          type: 'http',
-          version: VERSION,
-          id: this.nextId++,
-          port: message.port,
-          method: message.method,
-          url: requestUrl,
-          headers: message.headers,
-          // The body follows as frames on the port; see src/preview-stream.ts.
-          body: new Uint8Array(),
-          bodyLength,
-        },
-        [channel.port2],
-      );
+      relayOpen = true;
+      try {
+        process.worker.postMessage(
+          {
+            type: 'http',
+            version: VERSION,
+            id: this.nextId++,
+            port: message.port,
+            method: message.method,
+            url: requestUrl,
+            headers: message.headers,
+            // The body follows as frames on the port; see src/preview-stream.ts.
+            body: new Uint8Array(),
+            bodyLength,
+          },
+          [channel.port2],
+        );
+      } catch {
+        channel.port2.close();
+        this.streams.closeProcess(pid, 'Guest unavailable');
+      }
     } catch {
       fail();
     }
@@ -995,6 +1102,7 @@ export class BrowserContainer {
     message: Record<string, unknown>,
     port: MessagePort,
     origin = location.origin,
+    fromBridge = false,
   ) {
     const fail = () => {
       port.postMessage({ version: VERSION, type: 'error' });
@@ -1002,6 +1110,8 @@ export class BrowserContainer {
     };
     try {
       if (
+        this.closed ||
+        (this.bridges !== undefined && !fromBridge) ||
         message.version !== VERSION ||
         typeof message.port !== 'number' ||
         !Number.isInteger(message.port) ||
@@ -2000,7 +2110,10 @@ export class BrowserContainer {
     this.processes.delete(pid);
     for (const socket of this.sockets) if (socket.pid === pid) socket.close();
     for (const [port, policy] of this.previewPaths)
-      if (policy.pid === pid) this.previewPaths.delete(port);
+      if (policy.pid === pid) {
+        this.previewPaths.delete(port);
+        if (!this.closed) this.bridges?.evict(port);
+      }
     process.worker.terminate();
     for (const [childPid, child] of this.processes)
       if (child.parent === pid) await this.finish(childPid, 137);
@@ -2011,7 +2124,7 @@ export class BrowserContainer {
       if (!this.closed) await this.rpc({ op: 'remove', pid });
     } catch {
       // A failed kernel cleanup means this container cannot safely continue.
-      await this.teardown();
+      if (!this.closed) await this.teardown();
     } finally {
       process.terminal?.device.foreground.delete(pid);
       process.bridge?.postMessage({ type: 'exit', version: VERSION, code, signal });
@@ -2019,11 +2132,17 @@ export class BrowserContainer {
       process.handle.complete(code);
     }
   }
-  async teardown(): Promise<void> {
+  private tearingDown?: Promise<void>;
+  teardown(): Promise<void> {
+    this.tearingDown ??= this.doTeardown();
+    return this.tearingDown;
+  }
+  private async doTeardown(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     this.rebindingWorker = undefined;
     this.previewClientListeners.clear();
+    this.previewPaths.clear();
     this.installation.abort(fault('EPIPE', 'Container closed'));
     navigator.serviceWorker.removeEventListener('message', this.serviceMessage);
     navigator.serviceWorker.removeEventListener('controllerchange', this.serviceChange);

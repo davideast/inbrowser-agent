@@ -1,5 +1,4 @@
 import { DRIVER_PRELOAD_SOURCE } from '../preload/export.js';
-import { DRIVER_CHANNEL, PROTOCOL_VERSION } from '../protocol.js';
 import { type ConnectPortOptions, DriverError, type PageDriver } from '../types.js';
 import { connectPortStream } from './preview-backend.js';
 
@@ -7,20 +6,29 @@ export interface ContainerPreviewOptions {
   readonly requestPath?: 'strip' | 'preserve';
   readonly webSocket?: boolean;
   readonly clientScript?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface PreviewCapableContainer {
   preview(port: number, options?: ContainerPreviewOptions): Promise<string>;
   onPreviewClient(port: number, listener: (clientPort: MessagePort) => void): () => void;
+  unpreview?(port: number): void;
 }
 
 export interface ConnectContainerPreviewOptions
   extends Omit<ConnectPortOptions, 'onPortReplacement'> {
   readonly iframe?: HTMLIFrameElement;
-  readonly previewOptions?: Omit<ContainerPreviewOptions, 'clientScript'> & {
+  readonly previewOptions?: Omit<ContainerPreviewOptions, 'clientScript' | 'signal'> & {
     readonly extraClientScript?: string;
   };
   readonly navigateIframe?: boolean;
+  /**
+   * Deadline for `container.preview()` (lookup + bridge open). Independent of
+   * `handshakeTimeoutMs` (page load + hello ack) so a slow server start does
+   * not starve the preload handshake. Defaults to 35_000 ms, or to
+   * `handshakeTimeoutMs` if only that is supplied.
+   */
+  readonly previewTimeoutMs?: number;
 }
 
 export interface ConnectedContainerPreview {
@@ -29,18 +37,14 @@ export interface ConnectedContainerPreview {
 }
 
 const PREVIEW_PORT_GLOBAL_KEY = '__inbrowserPreviewPort';
-const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5_000;
-
-function nowMs(): number {
-  return typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? performance.now()
-    : Date.now();
-}
+const DEFAULT_PREVIEW_TIMEOUT_MS = 35_000;
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 
 function awaitPreviewUrlWithBudget(
   previewPromise: Promise<string>,
   timeoutMs: number,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  onBudgetExceeded: () => void,
 ): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     if (signal?.aborted) {
@@ -62,6 +66,7 @@ function awaitPreviewUrlWithBudget(
       if (settled) return;
       settled = true;
       cleanup();
+      onBudgetExceeded();
       reject(
         new DriverError('DRIVER_TIMEOUT', 'Driver handshake aborted by signal.', {
           cause: signal?.reason,
@@ -73,10 +78,11 @@ function awaitPreviewUrlWithBudget(
       if (settled) return;
       settled = true;
       cleanup();
+      onBudgetExceeded();
       reject(
         new DriverError(
           'DRIVER_TIMEOUT',
-          `Driver handshake timed out after ${String(timeoutMs)}ms.`,
+          `Container preview timed out after ${String(timeoutMs)}ms.`,
         ),
       );
     }, timeoutMs);
@@ -100,13 +106,39 @@ function awaitPreviewUrlWithBudget(
   });
 }
 
+function validatePreviewUrl(url: unknown): string {
+  if (typeof url !== 'string' || url.length > 2048) {
+    throw new DriverError('DRIVER_PROTOCOL', 'Container preview() returned an invalid URL.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new DriverError('DRIVER_PROTOCOL', 'Container preview() returned a malformed URL.');
+  }
+  // Never assign javascript:/data:/credentialed URLs from a container/sandbox
+  // RPC into an embedder iframe.src.
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new DriverError(
+      'DRIVER_PROTOCOL',
+      'Container preview URL must be http(s) without credentials.',
+    );
+  }
+  return parsed.href;
+}
+
 /**
- * Builds the self-contained preview client script injected into `200 text/html`
- * container preview documents via `PreviewOptions.clientScript`.
+ * Builds the self-contained preview client script injected into `text/html`
+ * container preview navigation documents via `PreviewOptions.clientScript`.
  *
- * Installs `DRIVER_PRELOAD_SOURCE`, consumes and deletes
- * `globalThis.__inbrowserPreviewPort`, and binds the `MessagePort` into the
- * preload's `bind_port` listener before any optional `extraClientScript` runs.
+ * When `globalThis.__inbrowserPreviewPort` is a `MessagePort` (top-of-preview
+ * with a live controller), `DRIVER_PRELOAD_SOURCE` consumes and deletes it and
+ * binds synchronously with no window hello/bind_port hijack surface before any
+ * optional `extraClientScript` runs. Same-preview subframes are skipped.
  */
 export function buildContainerPreviewClientScript(extraClientScript?: string): string {
   if (DRIVER_PRELOAD_SOURCE.length === 0) {
@@ -115,26 +147,16 @@ export function buildContainerPreviewClientScript(extraClientScript?: string): s
       'Preload source bundle is unavailable; build @inbrowser/driver before connecting.',
     );
   }
-  const bindEnvelopeJson = JSON.stringify({
-    channel: DRIVER_CHANNEL,
-    kind: 'bind_port',
-    protocolVersion: PROTOCOL_VERSION,
-  });
-  const bootstrapper =
-    `;(() => {` +
-    `const k=${JSON.stringify(PREVIEW_PORT_GLOBAL_KEY)};` +
-    `const p=Reflect.get(globalThis,k);` +
-    `if(p!==undefined){` +
-    `Reflect.deleteProperty(globalThis,k);` +
-    `if(typeof window==='object'&&window!==null&&typeof MessagePort==='function'&&p instanceof MessagePort){` +
-    `window.postMessage(${bindEnvelopeJson},'*',[p]);` +
-    `}` +
-    `}` +
-    `})();`;
-  if (extraClientScript !== undefined && extraClientScript.length > 0) {
-    return `${DRIVER_PRELOAD_SOURCE}\n${bootstrapper}\n${extraClientScript}`;
-  }
-  return `${DRIVER_PRELOAD_SOURCE}\n${bootstrapper}`;
+  const extra =
+    extraClientScript !== undefined && extraClientScript.length > 0
+      ? `\n;${extraClientScript}\n`
+      : '';
+  const k = JSON.stringify(PREVIEW_PORT_GLOBAL_KEY);
+  return (
+    `;if(typeof MessagePort==='function'&&Reflect.get(globalThis,${k}) instanceof MessagePort){\n` +
+    `${DRIVER_PRELOAD_SOURCE}\n` +
+    `;{const p=Reflect.get(globalThis,${k});if(p!==undefined){Reflect.deleteProperty(globalThis,${k});if(p instanceof MessagePort)p.close();}}${extra}}`
+  );
 }
 
 /**
@@ -154,6 +176,7 @@ export async function connectContainerPreview(
   }
 
   const clientScript = buildContainerPreviewClientScript(options.previewOptions?.extraClientScript);
+  const previewAbort = new AbortController();
   const previewCallOptions: ContainerPreviewOptions = {
     ...(options.previewOptions?.requestPath !== undefined
       ? { requestPath: options.previewOptions.requestPath }
@@ -162,6 +185,7 @@ export async function connectContainerPreview(
       ? { webSocket: options.previewOptions.webSocket }
       : {}),
     clientScript,
+    signal: previewAbort.signal,
   };
 
   let closed = false;
@@ -179,21 +203,10 @@ export async function connectContainerPreview(
     }
   };
 
-  const unsubscribe = container.onPreviewClient(port, (clientPort) => {
-    if (closed) {
-      clientPort.close();
-      return;
-    }
-    if (rebindSink !== null) {
-      rebindSink(clientPort);
-      return;
-    }
-    if (candidatePortSink !== null) {
-      candidatePortSink(clientPort);
-      return;
-    }
-    queuedPorts.push(clientPort);
-  });
+  // Subscribe before preview(): for SandboxContainer this orders `preview.listen`
+  // ahead of `preview` on the control port, and await preview's reply is a
+  // barrier proving listen landed on the host before iframe.src loads anything.
+  let unsubscribe: (() => void) | null = null;
 
   const releaseSubscription = (): void => {
     if (closed) {
@@ -205,24 +218,45 @@ export async function connectContainerPreview(
     while (queuedPorts.length > 0) {
       queuedPorts.shift()?.close();
     }
-    unsubscribe();
+    unsubscribe?.();
+    unsubscribe = null;
   };
 
+  let navigated = false;
+  let previewStarted = false;
   try {
+    unsubscribe = container.onPreviewClient(port, (clientPort) => {
+      if (closed) {
+        clientPort.close();
+        return;
+      }
+      if (rebindSink !== null) {
+        rebindSink(clientPort);
+        return;
+      }
+      if (candidatePortSink !== null) {
+        candidatePortSink(clientPort);
+        return;
+      }
+      queuedPorts.push(clientPort);
+    });
     const handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
-    const startedAtMs = nowMs();
-    const previewUrl = await awaitPreviewUrlWithBudget(
-      container.preview(port, previewCallOptions),
-      handshakeTimeoutMs,
+    const previewTimeoutMs =
+      options.previewTimeoutMs ?? options.handshakeTimeoutMs ?? DEFAULT_PREVIEW_TIMEOUT_MS;
+    const previewPromise = container.preview(port, previewCallOptions);
+    previewStarted = true;
+    const rawUrl = await awaitPreviewUrlWithBudget(
+      previewPromise,
+      previewTimeoutMs,
       options.signal,
+      () => previewAbort.abort(),
     );
-    const elapsedMs = Math.max(0, Math.round(nowMs() - startedAtMs));
-    const remainingHandshakeMs = Math.max(1, handshakeTimeoutMs - elapsedMs);
+    const previewUrl = validatePreviewUrl(rawUrl);
 
     const driver = await connectPortStream({
-      handshakeTimeoutMs: remainingHandshakeMs,
+      handshakeTimeoutMs,
       ...(options.rpcTimeoutMs !== undefined ? { rpcTimeoutMs: options.rpcTimeoutMs } : {}),
-      ...(options.allowEval !== undefined ? { allowEval: options.allowEval } : {}),
+      allowEval: options.allowEval === true,
       ...(options.displayMediaProvider !== undefined
         ? { displayMediaProvider: options.displayMediaProvider }
         : {}),
@@ -233,6 +267,7 @@ export async function connectContainerPreview(
         candidatePortSink = onCandidatePort;
         drainQueuedInto(onCandidatePort);
         if (options.iframe !== undefined && options.navigateIframe !== false) {
+          navigated = true;
           options.iframe.src = previewUrl;
         }
         return () => {
@@ -252,8 +287,30 @@ export async function connectContainerPreview(
 
     return { previewUrl, driver };
   } catch (err) {
+    previewAbort.abort();
+    if (navigated && options.iframe !== undefined) {
+      try {
+        options.iframe.src = 'about:blank';
+      } catch {
+        // Iframe may already be detached.
+      }
+    }
+    if (previewStarted && typeof container.unpreview === 'function') {
+      try {
+        container.unpreview(port);
+      } catch {
+        // Best-effort rollback of clientScript / bridge open.
+      }
+    }
     releaseSubscription();
-    throw err;
+    if (err instanceof DriverError) throw err;
+    const errCode: unknown =
+      typeof err === 'object' && err !== null ? Reflect.get(err, 'code') : undefined;
+    throw new DriverError(
+      errCode === 'ETIMEDOUT' || errCode === 'ABORT_ERR' ? 'DRIVER_TIMEOUT' : 'DRIVER_PROTOCOL',
+      `Container preview connect failed: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err },
+    );
   }
 }
 

@@ -305,7 +305,7 @@ async function runBuild() {
   });
   await writeFile(
     path.join(distDir, 'preview-origin/__inbrowser__/bridge.html'),
-    `<!doctype html><meta charset="utf-8"><title>Preview bridge</title><script>${bridge.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>\n`,
+    `<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>Preview bridge</title><script>${bridge.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>\n`,
   );
   await copyFile(
     path.join(pkgRoot, 'assets/preview-origin-unavailable.html'),
