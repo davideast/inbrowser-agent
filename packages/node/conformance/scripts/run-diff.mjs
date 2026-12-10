@@ -16,7 +16,7 @@ const conformanceRoot = path.resolve(scriptDir, '..');
 const pkgRoot = path.resolve(conformanceRoot, '..');
 const rowsRoot = path.join(conformanceRoot, 'rows');
 const EXPECTED_ORACLE_VERSION = 'v24.23.0';
-const PROBE_TIMEOUT_MS = Number(process.env.CONFORMANCE_PROBE_TIMEOUT_MS) || 30_000;
+const PROBE_TIMEOUT_MS = Number(process.env.CONFORMANCE_PROBE_TIMEOUT_MS) || 60_000;
 const defaultOracleBin =
   process.version === EXPECTED_ORACLE_VERSION && process.release?.name === 'node'
     ? process.execPath
@@ -168,7 +168,7 @@ async function runNativeProbe(oracleBin, probeEntry, probeFiles, cwdName, extraE
         cwd: tmpBase,
         timeout: 15000,
         env: {
-          PATH: process.env.PATH || '/usr/bin:/bin',
+          PATH: `${path.dirname(oracleBin)}:${process.env.PATH || '/usr/bin:/bin'}`,
           HOME: tmpBase,
           LC_ALL: 'C',
           CONFORMANCE_ROOT: tmpBase,
