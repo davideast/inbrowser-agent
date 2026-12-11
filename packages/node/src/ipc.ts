@@ -18,6 +18,8 @@ export interface IpcOutputOrder {
   relayed?: () => number;
 }
 
+const textEncoder = new TextEncoder();
+
 /**
  * A bounded serialization channel between two independent guest Workers.
  *
@@ -44,7 +46,9 @@ export function attachIpc(
 ) {
   const LIMIT = resourceLimits().child.ipcMessageBytes;
   const MESSAGES = resourceLimits().child.ipcQueuedMessages;
-  const QUEUED = resourceLimits().child.ipcQueuedBytes;
+  // A misconfigured partial override with queued < message would otherwise make
+  // room() permanently false and strand send callbacks even on an empty channel.
+  const QUEUED = Math.max(resourceLimits().child.ipcQueuedBytes, LIMIT);
   let connected = true;
   let closed = false;
   let held = false;
@@ -59,13 +63,17 @@ export function attachIpc(
   let queuedBytes = 0;
   let outgoingBytes = 0;
   // `acked` once the sender has been told it may reuse the message's share of the bound.
-  const incoming: Array<{ id: number; text: string; outputs: number; acked: boolean }> = [];
+  const incoming: Array<{
+    id: number;
+    text: string;
+    bytes: number;
+    outputs: number;
+    acked: boolean;
+  }> = [];
   let remoteOutputs = 0;
   const stamp = (value: unknown) =>
     typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : 0;
-  // Ordering is best effort within the queue bound: a full queue delivers anyway.
-  let overflowing = false;
-  const settled = (outputs: number) => overflowing || !order.relayed || order.relayed() >= outputs;
+  const settled = (outputs: number) => !order.relayed || order.relayed() >= outputs;
   // Sent but not yet delivered by the peer: message id to its encoded size.
   const pending = new Map<number, number>();
   // Send callbacks waiting for room, as Node's wait when the pipe is full.
@@ -78,6 +86,30 @@ export function attachIpc(
       queueMicrotask(() => {
         complete?.(null);
       });
+    }
+  };
+  const drainWaiters: Array<{ minReceived: number; callback: () => void }> = [];
+  let activeDrains = 0;
+  const fireDrainWaiters = () => {
+    if (activeDrains > 0 || incoming.length > 0 || drainWaiters.length === 0) return;
+    const fired: Array<() => void> = [];
+    for (let i = 0; i < drainWaiters.length; ) {
+      const waiter = drainWaiters[i]!;
+      if (closed || announced || remoteClosing || lastReceived >= waiter.minReceived) {
+        drainWaiters.splice(i, 1);
+        fired.push(waiter.callback);
+      } else {
+        i++;
+      }
+    }
+    for (const cb of fired) {
+      try {
+        cb();
+      } catch (err) {
+        queueMicrotask(() => {
+          throw err;
+        });
+      }
     }
   };
   // channel.ref()/unref() replace the counted reference, as in Node. Accepted
@@ -124,7 +156,12 @@ export function attachIpc(
     connected = false;
     Object.assign(target, { channel: null });
     // Tell a live peer, so it does not wait on deliveries that will never come.
-    port.postMessage({ version: VERSION, type: 'disconnected' });
+    try {
+      port.postMessage({ version: VERSION, type: 'disconnected' });
+    } catch {
+      // Port may already be closed during teardown.
+    }
+    port.onmessage = null;
     port.close();
     target.removeListener('newListener', changed);
     target.removeListener('removeListener', changed);
@@ -137,6 +174,7 @@ export function attachIpc(
       announce(false);
     } finally {
       sync();
+      fireDrainWaiters();
     }
   };
   const progressClose = () => {
@@ -155,25 +193,57 @@ export function attachIpc(
       sentDisconnect = true;
       port.postMessage({ version: VERSION, type: 'disconnect', outputs: order.emitted?.() });
     }
+    fireDrainWaiters();
+  };
+  let drainScheduled = false;
+  const scheduleDrain = () => {
+    if (drainScheduled) return;
+    drainScheduled = true;
+    queueMicrotask(() => {
+      drainScheduled = false;
+      drain();
+      progressClose();
+      fireDrainWaiters();
+    });
   };
   // Delivery belongs to the channel, which the attaching context created; it
   // must not pick up the context of whichever listener registration drained it.
   const drain = captured(() => {
-    while (!closed && ready && incoming.length) {
-      if (!settled(incoming[0]?.outputs ?? 0)) break;
-      const next = incoming.shift();
-      if (next === undefined) break;
-      const { id, text, acked } = next;
-      queuedBytes -= new TextEncoder().encode(text).length;
-      if (!acked) port.postMessage({ version: VERSION, type: 'ack', id });
-      const message: unknown =
-        serialization === 'advanced' ? decodeAdvanced(text) : JSON.parse(text);
-      const reserved =
-        record(message) &&
-        typeof message.cmd === 'string' &&
-        message.cmd.startsWith('NODE_') &&
-        message.cmd.length > 5;
-      target.emit(reserved ? 'internalMessage' : 'message', message, undefined);
+    if (closed || !ready) return;
+    activeDrains++;
+    let clean = false;
+    try {
+      while (!closed && ready && incoming.length) {
+        if (!settled(incoming[0]!.outputs)) break;
+        const next = incoming.shift()!;
+        queuedBytes -= next.bytes;
+        if (!next.acked) port.postMessage({ version: VERSION, type: 'ack', id: next.id });
+        let message: unknown;
+        try {
+          message =
+            serialization === 'advanced' ? decodeAdvanced(next.text) : JSON.parse(next.text);
+        } catch (decodeErr) {
+          stop();
+          if (target.listenerCount('error') > 0)
+            notifyError(
+              decodeErr instanceof Error ? decodeErr : fault('EPROTO', 'Invalid IPC message'),
+            );
+          clean = true;
+          return;
+        }
+        const reserved =
+          record(message) &&
+          typeof message.cmd === 'string' &&
+          message.cmd.startsWith('NODE_') &&
+          message.cmd.length > 5;
+        target.emit(reserved ? 'internalMessage' : 'message', message, undefined);
+      }
+      clean = true;
+    } finally {
+      activeDrains--;
+      // A throwing listener whose uncaught exception is intercepted must not
+      // stall remaining queued messages or pending close/exit finalization.
+      if (activeDrains === 0 && (!clean || (closed && drainWaiters.length > 0))) scheduleDrain();
     }
   });
   function changed(name: string | symbol) {
@@ -188,11 +258,12 @@ export function attachIpc(
       sync();
       drain();
       progressClose();
+      fireDrainWaiters();
     });
   }
   target.on('newListener', changed);
   target.on('removeListener', changed);
-  Object.defineProperty(target, 'connected', { get: () => connected });
+  Object.defineProperty(target, 'connected', { get: () => connected, configurable: true });
   Object.assign(target, {
     // Node's control object; null once either side disconnects.
     channel: {
@@ -226,7 +297,7 @@ export function attachIpc(
         );
       const text = serialization === 'advanced' ? encodeAdvanced(message) : JSON.stringify(message);
       if (text === undefined) throw fault('ERR_INVALID_ARG_TYPE', 'Invalid IPC message');
-      const bytes = new TextEncoder().encode(text).length;
+      const bytes = textEncoder.encode(text).length;
       if (bytes > LIMIT || pending.size >= MESSAGES || outgoingBytes + bytes > QUEUED)
         throw fault('E2BIG', 'IPC message or delivery queue exceeds limit');
       const id = ++nextId;
@@ -257,12 +328,14 @@ export function attachIpc(
       connected = false;
       Object.assign(target, { channel: null });
       closing = true;
+      for (const queued of incoming) queued.outputs = 0;
       emitDisconnect = captured(() => {
         target.emit('disconnect');
       });
       sync();
       drain();
       progressClose();
+      fireDrainWaiters();
     },
   });
   port.onmessage = captured((event: MessageEvent<unknown>) => {
@@ -270,34 +343,39 @@ export function attachIpc(
     if (closed || !record(message) || message.version !== VERSION) return;
     if (message.type === 'message') {
       if (
+        remoteClosing ||
         typeof message.id !== 'number' ||
         !Number.isSafeInteger(message.id) ||
         message.id <= lastReceived ||
-        typeof message.text !== 'string'
+        typeof message.text !== 'string' ||
+        message.text.length > LIMIT
       ) {
         stop();
         return;
       }
-      if (announced) {
+      if (announced || closing) {
         // Node stops reading once it has disconnected; acknowledge and drop.
         lastReceived = message.id;
         port.postMessage({ version: VERSION, type: 'ack', id: message.id });
+        fireDrainWaiters();
         return;
       }
-      const bytes = new TextEncoder().encode(message.text).length;
-      if (order.relayed && (incoming.length >= MESSAGES || queuedBytes + bytes > QUEUED)) {
-        // The backlog is waiting on relayed output, not on the guest. Losing the
-        // channel would be worse than delivering ahead of that output.
-        overflowing = true;
-        try {
-          drain();
-        } finally {
-          overflowing = false;
-        }
-      }
-      if (bytes > LIMIT || incoming.length >= MESSAGES || queuedBytes + bytes > QUEUED) {
+      const bytes = textEncoder.encode(message.text).length;
+      if (bytes > LIMIT) {
         stop();
         return;
+      }
+      if (incoming.length >= MESSAGES || queuedBytes + bytes > QUEUED) {
+        if (!order.relayed || !ready) {
+          stop();
+          return;
+        }
+        // The backlog is waiting on relayed output, not on the guest. Losing the
+        // channel would be worse than delivering ahead of that output. Force old
+        // stamps settled before pushing so a listener disconnect() or throw in
+        // drain cannot strand or post-announce-deliver the current message; the
+        // transient +1 overage drains before yielding to I/O.
+        for (const queued of incoming) queued.outputs = 0;
       }
       lastReceived = message.id;
       // Before guest listeners are ready, a message counts against the sender's
@@ -307,6 +385,7 @@ export function attachIpc(
       incoming.push({
         id: message.id,
         text: message.text,
+        bytes,
         outputs: stamp(message.outputs),
         acked: ready,
       });
@@ -314,6 +393,7 @@ export function attachIpc(
       queuedBytes += bytes;
       drain();
       progressClose();
+      fireDrainWaiters();
     } else if (message.type === 'ack' && typeof message.id === 'number') {
       const bytes = pending.get(message.id);
       if (bytes === undefined) return;
@@ -330,6 +410,7 @@ export function attachIpc(
       sync();
       drain();
       progressClose();
+      fireDrainWaiters();
     } else if (message.type === 'disconnected') {
       stop();
     }
@@ -341,11 +422,33 @@ export function attachIpc(
       ready = true;
       drain();
       progressClose();
+      fireDrainWaiters();
     },
     /** The receiver's relayed-output count moved; deliver what was waiting on it. */
     advance() {
       drain();
       progressClose();
+      fireDrainWaiters();
+    },
+    sentCount() {
+      return nextId;
+    },
+    /** Runs callback once in-flight peer sends through minReceived are processed. Returns true if invoked inline. */
+    whenDrained(minReceived: number, callback: () => void): boolean {
+      const min = stamp(minReceived);
+      if (
+        activeDrains === 0 &&
+        incoming.length === 0 &&
+        (closed || announced || remoteClosing || lastReceived >= min)
+      ) {
+        callback();
+        return true;
+      }
+      drainWaiters.push({ minReceived: min, callback });
+      return false;
+    },
+    isOpen() {
+      return !closed && !announced;
     },
   };
 }

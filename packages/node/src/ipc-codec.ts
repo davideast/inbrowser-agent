@@ -145,7 +145,12 @@ export function decodeAdvanced(text: string): unknown {
     ipcArraySlots: MAX_ARRAY,
   } = resourceLimits().child;
   const invalid = () => fault('EPROTO', 'Invalid advanced IPC graph');
-  const wire: unknown = JSON.parse(text);
+  let wire: unknown;
+  try {
+    wire = JSON.parse(text);
+  } catch {
+    throw invalid();
+  }
   if (!record(wire) || !Array.isArray(wire.nodes) || wire.nodes.length > MAX_NODES) throw invalid();
   const nodes = wire.nodes;
   const objects: unknown[] = [];
@@ -224,9 +229,13 @@ export function decodeAdvanced(text: string): unknown {
       node.length === 3 &&
       typeof data === 'string' &&
       typeof extra === 'string'
-    )
-      objects.push(new RegExp(data, extra));
-    else if (
+    ) {
+      try {
+        objects.push(new RegExp(data, extra));
+      } catch {
+        throw invalid();
+      }
+    } else if (
       kind === 'error' &&
       node.length === 6 &&
       typeof data === 'string' &&
@@ -273,11 +282,19 @@ export function decodeAdvanced(text: string): unknown {
           !Array.isArray(entry) ||
           entry.length !== 2 ||
           typeof entry[0] !== 'string' ||
-          (Array.isArray(target) && entry[0] === 'length')
+          (Array.isArray(target) &&
+            (entry[0] === 'length' ||
+              (/^(?:0|[1-9]\d{0,9})$/.test(entry[0]) &&
+                Number(entry[0]) <= 0xfffffffe &&
+                Number(entry[0]) >= target.length)))
         )
           throw invalid();
+        // Decode `atom` before defining so a malformed trailing ref or limit hit
+        // is surfaced cleanly; edge budget bounds total entries including dupes.
+        const decoded = atom(entry[1]);
+        if (Object.hasOwn(target, entry[0])) throw invalid();
         Object.defineProperty(target, entry[0], {
-          value: atom(entry[1]),
+          value: decoded,
           enumerable: true,
           writable: true,
           configurable: true,

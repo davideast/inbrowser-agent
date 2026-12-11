@@ -55,6 +55,11 @@ const SYNC_ERR_NONE = 0;
 const SYNC_ERR_TIMEOUT = 1;
 const SYNC_ERR_MAXBUFFER = 2;
 const SYNC_ERR_FAULT = 3;
+const SYNC_ERR_OUTPUT_LIMIT = 4;
+
+const MAX_SPAWN_TIMEOUT = 0x7fffffff;
+const clampTimeout = (value: number): number =>
+  value > MAX_SPAWN_TIMEOUT ? MAX_SPAWN_TIMEOUT : value;
 
 const SIGNAL_FROM_CODE: Record<number, ExitSignal> = {
   0: null,
@@ -184,6 +189,7 @@ export function installSyncWaitHelper(): void {
       Atomics.store(control, SYNC_CTRL_OP, SYNC_OP_DONE);
       Atomics.notify(control, SYNC_CTRL_OP, 1);
       try {
+        port.onmessage = null;
         port.close();
       } catch {
         // Port already closed.
@@ -233,7 +239,7 @@ export function installSyncWaitHelper(): void {
         timeoutTimer = hostSetTimeout(() => {
           timeoutTimer = null;
           triggerKill(SYNC_ERR_TIMEOUT);
-        }, cfg.timeout);
+        }, clampTimeout(cfg.timeout));
       }
 
       const inputSource = cfg.inputBytes instanceof Uint8Array ? cfg.inputBytes : null;
@@ -242,22 +248,36 @@ export function installSyncWaitHelper(): void {
       let inFlightInputs = 0;
       let inputEofSent = false;
       let inputClosed = false;
-      const inputChunkSize = 65536;
+      const inputChunkSize = Math.min(
+        65536,
+        typeof cfg.inputQueueBytes === 'number' && cfg.inputQueueBytes > 0
+          ? cfg.inputQueueBytes
+          : 65536,
+      );
+      const maxInflight =
+        typeof cfg.maxInflight === 'number' && cfg.maxInflight >= 1
+          ? Math.min(4, cfg.maxInflight)
+          : 4;
+      const limitErrKind =
+        cfg.limitIsOutputBytes === true ? SYNC_ERR_OUTPUT_LIMIT : SYNC_ERR_MAXBUFFER;
 
       const pumpStdin = () => {
         if (!inputSource || done || inputClosed || inputEofSent) return;
-        while (inFlightInputs < 4 && inputOffset < inputSource.byteLength) {
+        while (inFlightInputs < maxInflight && inputOffset < inputSource.byteLength) {
           const end = Math.min(inputOffset + inputChunkSize, inputSource.byteLength);
-          const slice = inputSource.subarray(inputOffset, end);
+          const slice = new Uint8Array(inputSource.subarray(inputOffset, end));
           inputOffset = end;
           inFlightInputs++;
           try {
-            port.postMessage({
-              type: 'stdin',
-              version,
-              id: nextInputId++,
-              bytes: slice,
-            });
+            port.postMessage(
+              {
+                type: 'stdin',
+                version,
+                id: nextInputId++,
+                bytes: slice,
+              },
+              [slice.buffer],
+            );
           } catch {
             inputClosed = true;
             return;
@@ -280,6 +300,20 @@ export function installSyncWaitHelper(): void {
           if (msg.type === 'stdin-ack') {
             if (typeof msg.error === 'string') {
               inputClosed = true;
+              // EPIPE/ESRCH with un-fully-consumed input is the child exiting
+              // or closing fd 0 of its own accord (exit follows). Any other
+              // failure (e.g. a real queue/protocol fault) must abort cleanly
+              // rather than leaving the child unterminated/un-EOFed hanging
+              // `Atomics.wait` in spawnSync.
+              if (msg.code !== 'EPIPE' && msg.code !== 'ESRCH') {
+                abortWithFault(
+                  Object.assign(new Error(msg.error), {
+                    code: typeof msg.code === 'string' ? msg.code : 'EIO',
+                  }),
+                );
+              }
+            } else if (msg.ignored === true) {
+              inputClosed = true;
             } else {
               if (inFlightInputs > 0) inFlightInputs--;
               pumpStdin();
@@ -295,21 +329,41 @@ export function installSyncWaitHelper(): void {
             msg.bytes instanceof Uint8Array
           ) {
             const isOut = msg.stream === 'stdout';
-            if (isOut ? ignoredStdout : ignoredStderr) return;
+            const outBytes = msg.bytes;
+            const ackOut = () => {
+              if (done || killedByLimit || outBytes.byteLength === 0) return;
+              try {
+                port.postMessage({ type: 'output-ack', version, bytes: outBytes.byteLength });
+              } catch {
+                // Ignore closed port.
+              }
+            };
+            if (isOut ? ignoredStdout : ignoredStderr) {
+              ackOut();
+              return;
+            }
             const route = isOut ? routeStdout : routeStderr;
             if (route === 'stdout') {
-              sendPacket(SYNC_OP_INHERIT_STDOUT, msg.bytes);
+              sendPacket(SYNC_OP_INHERIT_STDOUT, outBytes);
             } else if (route === 'stderr') {
-              sendPacket(SYNC_OP_INHERIT_STDERR, msg.bytes);
+              sendPacket(SYNC_OP_INHERIT_STDERR, outBytes);
             } else if (isOut ? pipeStdout : pipeStderr) {
               if (!killedByLimit) {
-                capturedBytes += msg.bytes.byteLength;
-                sendPacket(isOut ? SYNC_OP_PIPE_STDOUT : SYNC_OP_PIPE_STDERR, msg.bytes);
+                const remain = Math.max(0, Math.floor(maxBuffer) - capturedBytes);
+                capturedBytes += outBytes.byteLength;
                 if (capturedBytes > maxBuffer) {
-                  triggerKill(SYNC_ERR_MAXBUFFER);
+                  if (remain > 0)
+                    sendPacket(
+                      isOut ? SYNC_OP_PIPE_STDOUT : SYNC_OP_PIPE_STDERR,
+                      outBytes.subarray(0, Math.min(remain, outBytes.byteLength)),
+                    );
+                  triggerKill(limitErrKind);
+                } else {
+                  sendPacket(isOut ? SYNC_OP_PIPE_STDOUT : SYNC_OP_PIPE_STDERR, outBytes);
                 }
               }
             }
+            ackOut();
           } else if (msg.type === 'exit' && typeof msg.code === 'number') {
             const sig = typeof msg.signal === 'string' ? (CODE_FROM_SIGNAL[msg.signal] ?? 0) : 0;
             finish(sig ? 0 : 1, msg.code, sig);
@@ -901,22 +955,71 @@ export function createChildProcess(
     const ipcPorts = wantsIpc ? new MessageChannel() : undefined;
     const channel = new MessageChannel();
     let settled = false;
+    let finished = false;
+    let exitPending = false;
     let nextWrite = 0;
-    const writes = new Map<number, (error?: Error | null) => void>();
-    const sendInput = (bytes: Uint8Array | null, complete: (error?: Error | null) => void) => {
-      const callback = captured(complete);
+    const writes = new Map<number, (error?: Error | null, ignored?: boolean) => void>();
+    const stdinStep = Math.min(65536, resourceLimits().child.inputQueueBytes);
+    let stdinRef: Writable | null = null;
+    const hasStdinErrorListener = () => (stdinRef?.listenerCount('error') ?? 0) > 0;
+    const sendOne = (
+      bytes: Uint8Array | null,
+      cb: (error?: Error | null, ignored?: boolean) => void,
+    ) => {
       if (settled) {
-        callback(fault('EPIPE', 'Child exited'));
+        cb(fault('EPIPE', 'Child exited'), !finished);
         return;
       }
       const id = ++nextWrite;
-      writes.set(id, callback);
+      writes.set(id, cb);
+      if (exitPending) return;
       try {
-        channel.port1.postMessage({ type: 'stdin', version: VERSION, id, bytes });
+        if (bytes === null) {
+          channel.port1.postMessage({ type: 'stdin', version: VERSION, id, bytes: null });
+        } else {
+          const copy = new Uint8Array(bytes);
+          channel.port1.postMessage({ type: 'stdin', version: VERSION, id, bytes: copy }, [
+            copy.buffer,
+          ]);
+        }
       } catch (error) {
         writes.delete(id);
-        callback(error instanceof Error ? error : fault('EIO', String(error)));
+        cb(error instanceof Error ? error : fault('EIO', String(error)));
       }
+    };
+    const sendInput = (bytes: Uint8Array | null, complete: (error?: Error | null) => void) => {
+      const callback = captured(complete);
+      if ((settled || exitPending) && !finished && !hasStdinErrorListener()) {
+        callback();
+        return;
+      }
+      const parts: Array<Uint8Array | null> = [];
+      if (bytes === null) parts.push(null);
+      else if (bytes.byteLength === 0) parts.push(bytes);
+      else
+        for (let off = 0; off < bytes.byteLength; off += stdinStep)
+          parts.push(bytes.subarray(off, Math.min(off + stdinStep, bytes.byteLength)));
+      let idx = 0;
+      const step = (err?: Error | null, ignoredFlag?: boolean) => {
+        if (ignoredFlag) {
+          if (!hasStdinErrorListener()) {
+            callback();
+            return;
+          }
+          callback(err ?? fault('EPIPE', 'Child exited'));
+          return;
+        }
+        if (err) {
+          callback(err);
+          return;
+        }
+        if (idx >= parts.length) {
+          callback();
+          return;
+        }
+        sendOne(parts[idx++]!, step);
+      };
+      step();
     };
     const stdin =
       slots[0] === 'pipe'
@@ -935,20 +1038,44 @@ export function createChildProcess(
             }),
           )
         : null;
+    stdinRef = stdin;
     const outputPipes: OutputPipes = {
       stdout: routes.stdout ? inheritedPipes[routes.stdout] : new SharedArrayBuffer(4),
       stderr: routes.stderr ? inheritedPipes[routes.stderr] : new SharedArrayBuffer(4),
     };
-    const reader = (name: 'stdout' | 'stderr') =>
-      markHandleStream(
+    const outInfo = {
+      stdout: { wants: false, touched: false, unacked: 0 },
+      stderr: { wants: false, touched: false, unacked: 0 },
+    };
+    let untouchedTimer: ReturnType<typeof setTimeout> | undefined;
+    const markTouched = (name: 'stdout' | 'stderr') => {
+      outInfo[name].touched = true;
+      flushOutputAcks();
+    };
+    const reader = (name: 'stdout' | 'stderr') => {
+      const stream = markHandleStream(
         new Readable({
-          read() {},
+          highWaterMark: Math.min(16384, resourceLimits().child.outputBytes),
+          read() {
+            outInfo[name].wants = true;
+            flushOutputAcks();
+          },
           destroy(error, callback) {
             closeOutputPipe(outputPipes[name]);
             callback(error);
+            flushOutputAcks();
           },
         }),
       );
+      stream.on('newListener', (ev: string | symbol) => {
+        if (ev === 'data' || ev === 'readable') hostQueueMicrotask(() => markTouched(name));
+      });
+      stream.on('resume', () => {
+        outInfo[name].wants = true;
+        markTouched(name);
+      });
+      return stream;
+    };
     const initialState: {
       pid: number | undefined;
       exitCode: number | null;
@@ -964,7 +1091,7 @@ export function createChildProcess(
       kill(signal: unknown = 'SIGTERM') {
         if (signal !== 'SIGTERM' && signal !== 'SIGINT' && signal !== 'SIGKILL')
           throw fault('ENOSYS', 'Only SIGTERM, SIGINT and SIGKILL are supported');
-        if (settled) return false;
+        if (settled || exitPending) return false;
         channel.port1.postMessage({ type: 'kill', version: VERSION, signal });
         child.killed = true;
         return true;
@@ -974,6 +1101,78 @@ export function createChildProcess(
       stdin,
       connected: false,
     });
+    const isTouched = (name: 'stdout' | 'stderr', stream: Readable): boolean => {
+      if (outInfo[name].touched) return true;
+      if (stream.readableFlowing !== null || stream.listenerCount('readable') > 0) {
+        outInfo[name].touched = true;
+        return true;
+      }
+      return false;
+    };
+    function flushOutputAcks() {
+      if (settled) return;
+      if (
+        untouchedTimer === undefined &&
+        outInfo.stdout.unacked <= 0 &&
+        outInfo.stderr.unacked <= 0
+      )
+        return;
+      const limit = resourceLimits().child.outputBytes;
+      let totalAck = 0;
+      for (const name of ['stdout', 'stderr'] as const) {
+        const info = outInfo[name];
+        if (info.unacked <= 0) continue;
+        const stream = child[name];
+        const canAck =
+          !stream ||
+          stream.destroyed ||
+          (stream.readableLength <= limit &&
+            (!isTouched(name, stream) ||
+              info.wants ||
+              stream.readableFlowing === true ||
+              stream.readableLength === 0));
+        if (canAck) {
+          totalAck += info.unacked;
+          info.unacked = 0;
+        }
+      }
+      if (totalAck > 0) {
+        try {
+          channel.port1.postMessage({ type: 'output-ack', version: VERSION, bytes: totalAck });
+        } catch {
+          // Port closed concurrently.
+        }
+      }
+      const isDeadlocked = (lim: number) =>
+        (['stdout', 'stderr'] as const).some((name) => {
+          const stream = child[name];
+          if (!stream || stream.destroyed || outInfo[name].unacked <= 0) return false;
+          if (stream.readableLength <= lim) return false;
+          return !isTouched(name, stream) || outInfo[name].wants;
+        });
+      if (isDeadlocked(limit)) {
+        if (untouchedTimer === undefined) {
+          untouchedTimer = hostSetTimeout(
+            captured(() => {
+              untouchedTimer = undefined;
+              if (settled || exitPending) return;
+              if (isDeadlocked(resourceLimits().child.outputBytes)) {
+                try {
+                  channel.port1.postMessage({ type: 'kill', version: VERSION });
+                } catch {
+                  // Already gone.
+                }
+                finish(1, fault('E2BIG', 'Child output exceeds limit'));
+              }
+            }),
+            500,
+          );
+        }
+      } else if (untouchedTimer !== undefined) {
+        hostClearTimeout(untouchedTimer);
+        untouchedTimer = undefined;
+      }
+    }
     Object.assign(child, {
       stdio: [
         child.stdin,
@@ -988,8 +1187,6 @@ export function createChildProcess(
           relayed: () => relayed,
         })
       : undefined;
-    let size = 0;
-    let finished = false;
     let held = false;
     const references = new Set([
       'process',
@@ -1039,22 +1236,43 @@ export function createChildProcess(
     }
     syncReferences();
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let ipcExitTimer: ReturnType<typeof setTimeout> | undefined;
     const dispose = () => {
       settled = true;
+      exitPending = false;
       if (timeoutHandle !== undefined) {
         hostClearTimeout(timeoutHandle);
         timeoutHandle = undefined;
       }
+      if (untouchedTimer !== undefined) {
+        hostClearTimeout(untouchedTimer);
+        untouchedTimer = undefined;
+      }
+      if (ipcExitTimer !== undefined) {
+        hostClearTimeout(ipcExitTimer);
+        ipcExitTimer = undefined;
+      }
       prepared.release();
       ipc?.stop();
+      channel.port1.onmessage = null;
       channel.port1.close();
-      for (const callback of writes.values()) callback(fault('EPIPE', 'Child exited'));
+      const pendingWrites = [...writes.values()];
       writes.clear();
+      for (const callback of pendingWrites) callback(fault('EPIPE', 'Child exited'), true);
     };
     const finish = (code: number, error?: Error, signal: ExitSignal = null) => {
       if (settled) return;
       relayed = Number.POSITIVE_INFINITY;
-      ipc?.advance();
+      try {
+        ipc?.advance();
+      } catch (advanceErr) {
+        // Defer exit/close behind any remaining microtask-scheduled ipc drain
+        // so unhandled-exception propagation doesn't skip finish entirely.
+        exitPending = true;
+        ipc!.whenDrained(0, () => finish(code, error, signal));
+        throw advanceErr;
+      }
+      if (settled) return;
       child.exitCode = signal ? null : code;
       child.signalCode = signal;
       dispose();
@@ -1087,8 +1305,9 @@ export function createChildProcess(
         }
         output.once('end', onOutputDone);
         output.once('close', onOutputDone);
+        const autoResume = !isTouched(output === child.stdout ? 'stdout' : 'stderr', output);
         output.push(null);
-        output.resume();
+        if (autoResume) output.resume();
       }
       if (outputs.length === 0) hostQueueMicrotask(ended);
       if (error) child.emit('error', error);
@@ -1117,7 +1336,7 @@ export function createChildProcess(
 
     channel.port1.onmessage = captured((event: MessageEvent<unknown>) => {
       const message = event.data;
-      if (!record(message) || message.version !== VERSION || settled) return;
+      if (!record(message) || message.version !== VERSION || settled || exitPending) return;
       if (message.type === 'stdin-error' && typeof message.error === 'string') {
         stdin?.destroy(
           fault(typeof message.code === 'string' ? message.code : 'EIO', message.error),
@@ -1126,11 +1345,13 @@ export function createChildProcess(
         const callback = writes.get(message.id);
         if (!callback) return;
         writes.delete(message.id);
-        callback(
-          typeof message.error === 'string'
-            ? fault(typeof message.code === 'string' ? message.code : 'EIO', message.error)
-            : undefined,
-        );
+        if (message.ignored === true) callback(fault('EPIPE', 'Child exited'), true);
+        else
+          callback(
+            typeof message.error === 'string'
+              ? fault(typeof message.code === 'string' ? message.code : 'EIO', message.error)
+              : undefined,
+          );
       } else if (message.type === 'spawned' && typeof message.pid === 'number') {
         prepared.release();
         child.pid = message.pid;
@@ -1140,21 +1361,24 @@ export function createChildProcess(
         (message.stream === 'stdout' || message.stream === 'stderr') &&
         message.bytes instanceof Uint8Array
       ) {
+        if (message.bytes.byteLength === 0) return;
         relayed++;
-        const route = routes[message.stream];
-        if (!ignored[message.stream]) {
-          if (route) inheritedOutput(route, message.bytes);
-          else {
-            size += message.bytes.byteLength;
-            if (size > resourceLimits().child.outputBytes) {
-              channel.port1.postMessage({ type: 'kill', version: VERSION });
-              finish(1, fault('E2BIG', 'Child output exceeds limit'));
-              return;
+        outInfo[message.stream].unacked += message.bytes.byteLength;
+        try {
+          const route = routes[message.stream];
+          if (!ignored[message.stream]) {
+            if (route) inheritedOutput(route, message.bytes);
+            else {
+              const stream = child[message.stream];
+              if (stream && !stream.destroyed)
+                outInfo[message.stream].wants = stream.push(Buffer.from(message.bytes));
             }
-            child[message.stream]?.push(Buffer.from(message.bytes));
           }
+          flushOutputAcks();
+          ipc?.advance();
+        } finally {
+          flushOutputAcks();
         }
-        ipc?.advance();
       } else if (message.type === 'exit' && typeof message.code === 'number') {
         if (
           message.signal === undefined ||
@@ -1163,8 +1387,50 @@ export function createChildProcess(
           message.signal === 'SIGPIPE' ||
           message.signal === 'SIGKILL' ||
           message.signal === 'SIGABRT'
-        )
-          finish(message.code, undefined, message.signal ?? null);
+        ) {
+          const sig: ExitSignal = message.signal ?? null;
+          const code = message.code;
+          if (ipc && ipc.isOpen()) {
+            relayed = Number.POSITIVE_INFINITY;
+            exitPending = true;
+            if (typeof message.ipcSent === 'number' && Number.isSafeInteger(message.ipcSent)) {
+              const target = message.ipcSent;
+              const doExit = () => finish(code, undefined, sig);
+              const armFallback = () => {
+                if (!settled && ipcExitTimer === undefined)
+                  ipcExitTimer = hostSetTimeout(
+                    captured(() => {
+                      ipcExitTimer = undefined;
+                      doExit();
+                    }),
+                    1000,
+                  );
+              };
+              let inline = false;
+              try {
+                ipc.advance();
+                if (!settled) inline = ipc.whenDrained(target, doExit);
+              } catch (advanceErr) {
+                if (!settled) ipc.whenDrained(target, doExit);
+                armFallback();
+                throw advanceErr;
+              }
+              if (!inline) armFallback();
+            } else {
+              // Ungraceful force-kill or worker failure carries no send count;
+              // yield briefly so direct B->A IPC posted before termination wins.
+              ipcExitTimer = hostSetTimeout(
+                captured(() => {
+                  ipcExitTimer = undefined;
+                  finish(code, undefined, sig);
+                }),
+                4,
+              );
+            }
+          } else {
+            finish(code, undefined, sig);
+          }
+        }
       } else if (message.type === 'error' && typeof message.message === 'string') {
         finish(1, fault(typeof message.code === 'string' ? message.code : 'EIO', message.message));
       }
@@ -1207,7 +1473,7 @@ export function createChildProcess(
             child.kill(spec.killSignal);
           }
         }),
-        spec.timeout,
+        clampTimeout(spec.timeout),
       );
     }
     return child;
@@ -1289,7 +1555,10 @@ export function createChildProcess(
     validateTimeout(opts.timeout);
     validateMaxBuffer(opts.maxBuffer);
     const killSignal = sanitizeKillSignal(opts.killSignal);
-    const maxBuffer = typeof opts.maxBuffer === 'number' ? opts.maxBuffer : MAX_BUFFER;
+    const maxBuffer = Math.min(
+      typeof opts.maxBuffer === 'number' ? opts.maxBuffer : MAX_BUFFER,
+      resourceLimits().child.outputBytes,
+    );
     const timeout = typeof opts.timeout === 'number' ? opts.timeout : 0;
 
     for (const key of Object.keys(normalized.options)) {
@@ -1396,12 +1665,13 @@ export function createChildProcess(
       timeoutId = hostSetTimeout(() => {
         timeoutId = null;
         killChild();
-      }, timeout);
+      }, clampTimeout(timeout));
     }
 
     if (child.stdout) {
       if (strEncoding) child.stdout.setEncoding(strEncoding);
       child.stdout.on('data', (chunk: string | Uint8Array) => {
+        if (killed || exited) return;
         if (maxBuffer === Number.POSITIVE_INFINITY) {
           stdoutChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
           return;
@@ -1437,6 +1707,7 @@ export function createChildProcess(
     if (child.stderr) {
       if (strEncoding) child.stderr.setEncoding(strEncoding);
       child.stderr.on('data', (chunk: string | Uint8Array) => {
+        if (killed || exited) return;
         if (maxBuffer === Number.POSITIVE_INFINITY) {
           stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
           return;
@@ -1618,19 +1889,29 @@ export function createChildProcess(
     );
     const maxBufferRaw = rawOptions.maxBuffer === undefined ? MAX_BUFFER : rawOptions.maxBuffer;
     validateMaxBuffer(maxBufferRaw);
-    const maxBuffer = typeof maxBufferRaw === 'number' ? maxBufferRaw : MAX_BUFFER;
+    const userMaxBuffer = typeof maxBufferRaw === 'number' ? maxBufferRaw : MAX_BUFFER;
+    const outputCap = resourceLimits().child.outputBytes;
+    const limitIsOutputBytes = outputCap < userMaxBuffer;
+    const maxBuffer = limitIsOutputBytes ? outputCap : userMaxBuffer;
 
     const { slots, stdioInput } = normalizeSyncStdio(spec.stdio || 'pipe');
 
+    const childLimits = resourceLimits().child;
+    const inputCap = Math.max(
+      childLimits.pipeBytes,
+      childLimits.stdinChunkBytes,
+      childLimits.inputQueueBytes,
+    );
     let inputBytes: Uint8Array | null = null;
+    let inputTooLarge = 0;
     const rawInput = rawOptions.input ? rawOptions.input : stdioInput;
     if (rawInput != null) {
       if (ArrayBuffer.isView(rawInput)) {
-        inputBytes = new Uint8Array(
-          rawInput.buffer,
-          rawInput.byteOffset,
-          rawInput.byteLength,
-        ).slice();
+        if (rawInput.byteLength > inputCap) inputTooLarge = rawInput.byteLength;
+        else
+          inputBytes = new Uint8Array(
+            new Uint8Array(rawInput.buffer, rawInput.byteOffset, rawInput.byteLength),
+          );
       } else if (typeof rawInput === 'string') {
         const enc =
           typeof rawOptions.encoding === 'string' &&
@@ -1638,7 +1919,9 @@ export function createChildProcess(
           Buffer.isEncoding(rawOptions.encoding)
             ? rawOptions.encoding
             : 'utf8';
-        inputBytes = new Uint8Array(Buffer.from(rawInput, enc));
+        const bl = Buffer.byteLength(rawInput, enc);
+        if (bl > inputCap) inputTooLarge = bl;
+        else inputBytes = new Uint8Array(Buffer.from(rawInput, enc));
       } else {
         throw invalidArgType(
           'options.stdio[0]',
@@ -1664,6 +1947,21 @@ export function createChildProcess(
           spec.originalFile,
           spec.spawnargs,
         ),
+        status: null,
+        signal: null,
+        output: null,
+        pid: 0,
+        stdout: undefined,
+        stderr: undefined,
+      };
+    }
+
+    if (inputTooLarge > 0 && slots[0] === 'pipe') {
+      return {
+        error: fault('E2BIG', `spawnSync input exceeds ${inputCap} byte limit`, {
+          limit: inputCap,
+          actual: inputTooLarge,
+        }),
         status: null,
         signal: null,
         output: null,
@@ -1729,6 +2027,7 @@ export function createChildProcess(
           timeout: spec.timeout,
           killSignal: spec.killSignal,
           maxBuffer,
+          limitIsOutputBytes,
           ignoredStdout: slots[1] === 'ignore',
           ignoredStderr: slots[2] === 'ignore',
           routeStdout: routes.stdout ?? null,
@@ -1736,6 +2035,15 @@ export function createChildProcess(
           pipeStdout: slots[1] === 'pipe',
           pipeStderr: slots[2] === 'pipe',
           inputBytes: hasInputBytes ? inputBytes : null,
+          inputQueueBytes: childLimits.inputQueueBytes,
+          maxInflight: Math.max(
+            1,
+            Math.min(
+              4,
+              childLimits.inputQueueDeliveries,
+              Math.floor(childLimits.inputQueueBytes / 65536),
+            ),
+          ),
         },
         transferList,
       );
@@ -1797,6 +2105,8 @@ export function createChildProcess(
           spec.originalFile,
           spec.spawnargs,
         );
+      } else if (errorKind === SYNC_ERR_OUTPUT_LIMIT) {
+        syncError = fault('E2BIG', 'Child output exceeds limit', { limit: outputCap });
       } else if (errorKind === SYNC_ERR_FAULT) {
         const errLen = Atomics.load(control, SYNC_CTRL_ERR_LEN);
         if (errLen < 0 || errLen > payload.byteLength) {
@@ -1875,7 +2185,9 @@ export function createChildProcess(
     const bytes = typeof stderrVal === 'string' ? Buffer.from(stderrVal) : stderrVal;
     if (bytes.byteLength === 0) return;
     if (fs.writeSync) {
-      fs.writeSync(2, bytes);
+      const wl = Math.max(1, resourceLimits().filesystem.descriptorWriteBytes);
+      for (let off = 0; off < bytes.byteLength; off += wl)
+        fs.writeSync(2, bytes, off, Math.min(wl, bytes.byteLength - off), null);
     } else {
       inheritedOutput('stderr', bytes);
     }

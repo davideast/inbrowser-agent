@@ -12,7 +12,12 @@ import { installCapture } from './context-hook';
 import { markGuestRealm } from './errors';
 import { attachIpc } from './ipc';
 import { CAPACITY, SYSCALL_FRAMING_SLACK, Syscalls, VERSION, decoder } from './protocol';
-import { installResourcePolicy, policyOrDefault, resourceLimits } from './resource-policy';
+import {
+  installResourcePolicy,
+  isResourcePolicy,
+  requireResourcePolicy,
+  resourceLimits,
+} from './resource-policy';
 import { fault, record, unwrap } from './value-guards';
 // This module is the process Worker entry: every error it builds may reach guest
 // code, which expects Node's plain Error shape. See errors.ts.
@@ -62,7 +67,14 @@ import { runInteractiveShell } from './interactive-shell';
 import { createLoader, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
 import { setGuestProcess } from './node-internal/process-ref';
-import { checkOutputPipe, isOutputPipes } from './output-pipe';
+import {
+  acquireOutput,
+  checkOutputPipe,
+  isFlowBuffer,
+  isOutputPipes,
+  outputChunkSize,
+  outputWindow,
+} from './output-pipe';
 import { requestPageHeap } from './page-memory';
 import { createFinalization } from './process-finalization';
 import { type ExceptionOrigin, createLifecycle, printable } from './process-lifecycle';
@@ -121,224 +133,11 @@ const hrtimeTuple = (nanoseconds: bigint): [number, number] => {
   return [Number(seconds), Number(remainder)];
 };
 
-const WASM_STDIN_CTRL_EPOCH = 0;
-const WASM_STDIN_CTRL_PKT_STATE = 1;
-const WASM_STDIN_CTRL_PKT_LEN = 2;
-const WASM_STDIN_CTRL_KERNEL_READY = 3;
-
-const WASM_STDIN_PKT_EMPTY = 0;
-const WASM_STDIN_PKT_DATA = 1;
-const WASM_STDIN_PKT_EOF = 2;
-
 self.onmessage = async (event: MessageEvent<unknown>) => {
   const boot = event.data;
   if (record(boot) && boot.type === 'sync-wait-helper' && boot.version === VERSION) {
     installSyncWaitHelper();
     self.postMessage({ type: 'sync-wait-ready', version: VERSION });
-    return;
-  }
-  if (record(boot) && boot.type === 'wasm-stdin-runner') {
-    const closeTransferredPorts = () => {
-      for (const p of event.ports) {
-        try {
-          p.close();
-        } catch {
-          // Port may already be closed.
-        }
-      }
-      if (boot.port instanceof MessagePort) {
-        try {
-          boot.port.close();
-        } catch {
-          // Port may already be closed.
-        }
-      }
-    };
-    if (
-      boot.version !== VERSION ||
-      !(boot.port instanceof MessagePort) ||
-      !(boot.shared instanceof SharedArrayBuffer) ||
-      !(boot.stdinSab instanceof SharedArrayBuffer) ||
-      boot.stdinSab.byteLength < 64 + 1024 ||
-      !(boot.wasmBuffer instanceof ArrayBuffer) ||
-      !Array.isArray(boot.argv) ||
-      Array.from(boot.argv).some((arg) => typeof arg !== 'string' || arg.includes('\0')) ||
-      !record(boot.env) ||
-      typeof boot.cwd !== 'string' ||
-      !isOutputPipes(boot.outputPipes) ||
-      !Array.isArray(boot.fileStdio) ||
-      boot.fileStdio.length > 3 ||
-      Array.from(boot.fileStdio).some((fd) => fd !== 0 && fd !== 1 && fd !== 2)
-    ) {
-      closeTransferredPorts();
-      self.close();
-      return;
-    }
-    installResourcePolicy(policyOrDefault(boot.resources));
-    const runnerLimits = resourceLimits();
-    const runnerMaxSyscallBytes =
-      Math.max(
-        CAPACITY,
-        runnerLimits.filesystem.descriptorReadBytes,
-        runnerLimits.filesystem.descriptorWriteBytes,
-        runnerLimits.filesystem.fileReadBytes,
-      ) + SYSCALL_FRAMING_SLACK;
-    const runnerSys = new Syscalls(
-      boot.port,
-      boot.shared,
-      runnerLimits.syscall.callTimeoutMs,
-      runnerMaxSyscallBytes,
-    );
-    const runnerCwd = boot.cwd;
-    const runnerOutputPipes = boot.outputPipes;
-    const runnerFileStdio = boot.fileStdio;
-    const runnerClosedStdio = new Set<number>();
-    const runnerFs = createFs(
-      runnerSys,
-      () => runnerCwd,
-      runnerLimits.filesystem.descriptorReadBytes,
-      () => {},
-      {
-        writeOutput: (stream, bytes) => {
-          checkOutputPipe(runnerOutputPipes[stream]);
-          if (bytes.byteLength > 0) {
-            self.postMessage({
-              type: 'wasm-output',
-              version: VERSION,
-              stream,
-              bytes: bytes.slice(),
-            });
-          }
-        },
-        onCloseFd: (fd) => {
-          if (fd === 0 || fd === 1 || fd === 2) runnerClosedStdio.add(fd);
-        },
-      },
-    );
-    const stdinCtrl = new Int32Array(boot.stdinSab, 0, 16);
-    const stdinPayload = new Uint8Array(boot.stdinSab, 64);
-    let pendingChunk: Uint8Array | null = null;
-    let pendingOffset = 0;
-    let stdinAtEof = false;
-    let kernelEof = false;
-    const takeFromChunk = (target: Uint8Array, chunk: Uint8Array): number => {
-      const take = Math.min(target.byteLength, chunk.byteLength);
-      target.set(chunk.subarray(0, take), 0);
-      if (take < chunk.byteLength) {
-        pendingChunk = chunk;
-        pendingOffset = take;
-      }
-      return take;
-    };
-    const readStdin = (target: Uint8Array, allowBlock: boolean): number => {
-      if (runnerClosedStdio.has(0)) {
-        throw Object.assign(new Error('EBADF: bad file descriptor, read'), { code: 'EBADF' });
-      }
-      if (target.byteLength === 0) return 0;
-      if (pendingChunk !== null && pendingOffset < pendingChunk.byteLength) {
-        const take = Math.min(target.byteLength, pendingChunk.byteLength - pendingOffset);
-        target.set(pendingChunk.subarray(pendingOffset, pendingOffset + take), 0);
-        pendingOffset += take;
-        if (pendingOffset >= pendingChunk.byteLength) {
-          pendingChunk = null;
-          pendingOffset = 0;
-        }
-        return take;
-      }
-      if (stdinAtEof) return 0;
-      for (;;) {
-        const seenEpoch = Atomics.load(stdinCtrl, WASM_STDIN_CTRL_EPOCH);
-        if (!kernelEof && Atomics.exchange(stdinCtrl, WASM_STDIN_CTRL_KERNEL_READY, 0) === 1) {
-          const kbytes = runnerSys.call('stdin.read', [Math.min(target.byteLength, 65536)]);
-          if (kbytes === null) {
-            kernelEof = true;
-          } else if (kbytes instanceof Uint8Array) {
-            if (kbytes.byteLength > 0) {
-              Atomics.store(stdinCtrl, WASM_STDIN_CTRL_KERNEL_READY, 1);
-              return takeFromChunk(target, kbytes);
-            }
-          } else if (kbytes !== false) {
-            throw fault('EPROTO', 'Invalid input read reply');
-          }
-        }
-        const pktState = Atomics.load(stdinCtrl, WASM_STDIN_CTRL_PKT_STATE);
-        if (pktState === WASM_STDIN_PKT_DATA) {
-          const len = Atomics.load(stdinCtrl, WASM_STDIN_CTRL_PKT_LEN);
-          if (len < 0 || len > stdinPayload.byteLength) {
-            throw fault('EPROTO', 'Invalid wasm stdin packet length');
-          }
-          const chunk = stdinPayload.slice(0, len);
-          Atomics.store(stdinCtrl, WASM_STDIN_CTRL_PKT_STATE, WASM_STDIN_PKT_EMPTY);
-          self.postMessage({ type: 'wasm-stdin-consumed', version: VERSION });
-          if (len === 0) continue;
-          return takeFromChunk(target, chunk);
-        }
-        if (pktState === WASM_STDIN_PKT_EOF) {
-          stdinAtEof = true;
-          return 0;
-        }
-        if (pktState !== WASM_STDIN_PKT_EMPTY) {
-          throw fault('EPROTO', 'Invalid wasm stdin packet state');
-        }
-        if (kernelEof) {
-          stdinAtEof = true;
-          return 0;
-        }
-        if (!allowBlock) return 0;
-        Atomics.wait(stdinCtrl, WASM_STDIN_CTRL_EPOCH, seenEpoch);
-      }
-    };
-    try {
-      const wasiEnv: Record<string, string | undefined> = {};
-      for (const [key, value] of Object.entries(boot.env)) {
-        if (value !== undefined) wasiEnv[key] = String(value);
-      }
-      const WASI = createWasiClass({
-        fs: runnerFs,
-        sys: runnerSys,
-        cwd: () => runnerCwd,
-        hrtimeNs,
-        readStdin,
-        exit: (code) => {
-          self.postMessage({ type: 'wasm-exit', version: VERSION, code });
-          const parked = new Int32Array(new SharedArrayBuffer(4));
-          for (;;) Atomics.wait(parked, 0, 0);
-        },
-      });
-      const wasi = new WASI({
-        version: 'preview1',
-        args: Array.from(boot.argv, (arg) => String(arg)),
-        env: wasiEnv,
-        preopens: { '/': '/', '.': runnerCwd },
-        stdin: 0,
-        stdout: 1,
-        stderr: 2,
-        returnOnExit: true,
-      });
-      const wasmModule = new WebAssembly.Module(boot.wasmBuffer);
-      const wasmInstance = new WebAssembly.Instance(wasmModule, wasi.getImportObject());
-      const code = wasi.start(wasmInstance);
-      self.postMessage({ type: 'wasm-exit', version: VERSION, code });
-    } catch (error) {
-      const text = error instanceof Error ? (error.stack ?? error.message) : printable(error);
-      const errBytes = Buffer.from(text.endsWith('\n') ? text : `${text}\n`);
-      try {
-        if (runnerFileStdio.includes(2)) {
-          runnerFs.writeSync?.(2, errBytes);
-        } else if (!runnerClosedStdio.has(2)) {
-          checkOutputPipe(runnerOutputPipes.stderr);
-          self.postMessage({
-            type: 'wasm-output',
-            version: VERSION,
-            stream: 'stderr',
-            bytes: errBytes,
-          });
-        }
-      } catch {
-        // Ignore closed or broken diagnostic stream during failure reporting.
-      }
-      self.postMessage({ type: 'wasm-exit', version: VERSION, code: 1 });
-    }
     return;
   }
   if (record(boot) && boot.type === 'boot' && boot.version !== VERSION) {
@@ -376,6 +175,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       boot.ipcSerialization !== 'json' &&
       boot.ipcSerialization !== 'advanced') ||
     !(boot.shared instanceof SharedArrayBuffer) ||
+    !isFlowBuffer(boot.flow) ||
+    !isResourcePolicy(boot.resources) ||
     !Array.isArray(boot.argv) ||
     typeof boot.argv[0] !== 'string' ||
     Array.from(boot.argv).some((arg) => typeof arg !== 'string' || arg.includes('\0')) ||
@@ -385,15 +186,37 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     !Array.isArray(boot.fileStdio) ||
     boot.fileStdio.length > 3 ||
     Array.from(boot.fileStdio).some((fd) => fd !== 0 && fd !== 1 && fd !== 2)
-  )
+  ) {
+    if (record(boot) && boot.type === 'boot') {
+      self.postMessage({ type: 'exit', code: 1 });
+      self.close();
+    }
     return;
-  if (boot.asyncContext !== undefined && boot.asyncContext !== 'experimental') return;
-  if (boot.contextCompilerWasmURL !== undefined && typeof boot.contextCompilerWasmURL !== 'string')
+  }
+  if (boot.asyncContext !== undefined && boot.asyncContext !== 'experimental') {
+    self.postMessage({ type: 'exit', code: 1 });
+    self.close();
     return;
+  }
+  if (
+    boot.contextCompilerWasmURL !== undefined &&
+    typeof boot.contextCompilerWasmURL !== 'string'
+  ) {
+    self.postMessage({ type: 'exit', code: 1 });
+    self.close();
+    return;
+  }
   // The host's resolved policy arrives with the boot message, before the guest
   // realm exists, so every bound in this Worker reads from it.
-  installResourcePolicy(policyOrDefault(boot.resources));
+  installResourcePolicy(requireResourcePolicy(boot.resources));
   const limits = resourceLimits();
+  const flow = new Int32Array(boot.flow);
+  const outWindow = outputWindow(limits.child.outputObserverBytes, limits.child.outputBytes);
+  const outChunk = outputChunkSize(outWindow);
+  let handledSigterm = 0;
+  let handledSigint = 0;
+  let getIpcSent: (() => number) | undefined = undefined;
+  let getListenerCount: ((sig: 'SIGTERM' | 'SIGINT') => number) | undefined = undefined;
   const asyncContext = boot.asyncContext === 'experimental' ? createAsyncContext() : undefined;
   if (asyncContext) installCapture(asyncContext.capture);
   const maxSyscallBytes =
@@ -407,6 +230,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   let fsVersion = 0;
   const rawSysCall = sys.call.bind(sys);
   sys.call = (op: string, args: unknown[] = []) => {
+    if (Atomics.load(flow, 1) !== 0) terminate(137);
+    if (allowImmediateSignalExit) onBlocked(false);
     try {
       return rawSysCall(op, args);
     } finally {
@@ -419,10 +244,57 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const closedStdio = new Set<number>();
   // Counted so a forked child's IPC messages can be ordered after its output.
   let emittedOutputs = 0;
-  const emitOutput = (name: 'stdout' | 'stderr', value: unknown) => {
+  let blockedSignalSince = 0;
+  let blockedSignalKey = '';
+  let allowImmediateSignalExit = false;
+  let fatalOutput = false;
+  const onBlocked = (isOutput: boolean): 'wait' | 'drop' => {
+    const termVal = Atomics.load(flow, 3);
+    const intVal = Atomics.load(flow, 4);
+    const termPending = termVal > handledSigterm;
+    const intPending = intVal > handledSigint;
+    const fatal = isOutput && fatalOutput;
+    if (!termPending && !intPending && !fatal) {
+      blockedSignalSince = 0;
+      blockedSignalKey = '';
+      return 'wait';
+    }
+    const key = `${handledSigterm}:${handledSigint}:${fatal ? 1 : 0}`;
+    if (blockedSignalSince === 0 || blockedSignalKey !== key) {
+      blockedSignalSince = Date.now();
+      blockedSignalKey = key;
+    }
+    if (termPending || intPending) {
+      const sig: 'SIGTERM' | 'SIGINT' = termPending ? 'SIGTERM' : 'SIGINT';
+      // A default-handled signal can terminate inline so unconsumed backpressure
+      // or blocked sync stdin does not wedge shutdown. The short non-wasm grace
+      // lets a racing stdin/ack unblock setup that installs a handler afterwards.
+      const noHandler = !getListenerCount || getListenerCount(sig) === 0;
+      if (noHandler && (allowImmediateSignalExit || Date.now() - blockedSignalSince > 250))
+        terminate(sig === 'SIGINT' ? 130 : 143, sig);
+    }
+    if (!isOutput) return 'wait';
+    return Date.now() - blockedSignalSince > (fatalOutput ? 500 : 1500) ? 'drop' : 'wait';
+  };
+  const onOutputBlocked = () => onBlocked(true);
+  const emitOutput = (
+    name: 'stdout' | 'stderr',
+    value: unknown,
+    pipe?: SharedArrayBuffer,
+  ): boolean => {
     const bytes = value instanceof Uint8Array ? value : Buffer.from(String(value));
-    emittedOutputs++;
-    self.postMessage({ type: 'output', stream: name, bytes });
+    if (bytes.byteLength === 0) return true;
+    for (let off = 0; off < bytes.byteLength; off += outChunk) {
+      const end = Math.min(off + outChunk, bytes.byteLength);
+      const len = end - off;
+      if (!acquireOutput(flow, len, outWindow, pipe, onOutputBlocked)) {
+        if (Atomics.load(flow, 1) !== 0) terminate(137);
+        return true;
+      }
+      const chunk = new Uint8Array(bytes.subarray(off, end));
+      emittedOutputs++;
+      self.postMessage({ type: 'output', stream: name, bytes: chunk }, [chunk.buffer]);
+    }
     return true;
   };
   const fs = createFs(
@@ -434,12 +306,21 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     {
       writeOutput: (stream, bytes) => {
         checkOutputPipe(outputPipes[stream]);
-        if (bytes.byteLength > 0) emitOutput(stream, bytes);
+        if (bytes.byteLength > 0) emitOutput(stream, bytes, outputPipes[stream]);
       },
       onCloseFd: (fd) => {
         if (fd === 0 || fd === 1 || fd === 2) closedStdio.add(fd);
         if (fd === 0) input.closeDescriptor();
       },
+      loadStdinEpoch: () => Atomics.load(flow, 2),
+      waitStdin: (epoch) => {
+        if (Atomics.load(flow, 1) !== 0) terminate(137);
+        const res = Atomics.wait(flow, 2, epoch, 50);
+        if (Atomics.load(flow, 1) !== 0) terminate(137);
+        if (res === 'timed-out') onBlocked(false);
+      },
+      isAsyncStdin: (fd) => fd === 0 && !fileStdio.includes(0) && !closedStdio.has(0),
+      asyncRead: (buf, off, len, cb) => input.read(buf, off, len, null, cb),
     },
   );
   const output = (name: 'stdout' | 'stderr', value: unknown) => {
@@ -447,7 +328,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     if (fileStdio.includes(fd)) {
       const bytes = value instanceof Uint8Array ? value : Buffer.from(String(value));
       if (!fs.writeSync) throw fault('EPROTO', 'Missing filesystem write');
-      fs.writeSync(fd, bytes);
+      const wl = Math.max(1, limits.filesystem.descriptorWriteBytes);
+      if (bytes.byteLength === 0) fs.writeSync(fd, bytes);
+      for (let off = 0; off < bytes.byteLength; off += wl)
+        fs.writeSync(fd, bytes, off, Math.min(wl, bytes.byteLength - off), null);
       return true;
     }
     if (closedStdio.has(fd))
@@ -457,14 +341,30 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         syscall: 'write',
       });
     checkOutputPipe(outputPipes[name]);
-    return emitOutput(name, value);
+    return emitOutput(name, value, outputPipes[name]);
   };
   let prepareSyncChild: PrepareSyncChild | undefined;
+  let exitPosted = false;
+  const postExit = (
+    rawCode: number,
+    signal?: 'SIGABRT' | 'SIGTERM' | 'SIGINT' | 'SIGPIPE',
+  ): void => {
+    if (exitPosted) return;
+    exitPosted = true;
+    const code = Number.isFinite(rawCode) ? Math.trunc(rawCode) | 0 : 1;
+    const ipcSent = getIpcSent?.();
+    self.postMessage({
+      type: 'exit',
+      code,
+      ...(signal ? { signal } : {}),
+      ...(ipcSent !== undefined ? { ipcSent } : {}),
+    });
+  };
   // Reports the status and stops this thread where it stands. Node runs nothing
   // after an exit, not even a pending reaction or a `finally` around
   // process.exit(); the host terminates the Worker when it receives the message.
-  const terminate = (code: number, signal?: 'SIGABRT'): never => {
-    self.postMessage(signal ? { type: 'exit', code, signal } : { type: 'exit', code });
+  const terminate = (code: number, signal?: 'SIGABRT' | 'SIGTERM' | 'SIGINT'): never => {
+    postExit(code, signal);
     const parked = new Int32Array(new SharedArrayBuffer(4));
     for (;;) Atomics.wait(parked, 0, 0);
   };
@@ -477,19 +377,22 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         message: error instanceof Error ? error.message : printable(error),
       });
     else {
+      fatalOutput = true;
       try {
         output('stderr', error instanceof Error ? error.stack : printable(error));
       } catch (writeError) {
         // Node failure termination must complete even when stderr has closed,
         // is unwritable (e.g. read-only inherited fd), or hits quota on redirect.
         void writeError;
+      } finally {
+        fatalOutput = false;
       }
     }
   };
   // A failure before the guest `process` exists has no listeners to consult.
   const fail = (error: unknown) => {
     report(error);
-    self.postMessage({ type: 'exit', code: 1 });
+    postExit(1);
     self.close();
   };
   let uncaught: (error: unknown, origin: ExceptionOrigin) => void = fail;
@@ -580,7 +483,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     boot.command === 'sh' && boot.argv.length === 1 && boot.argv[0] === '-i',
     () => closedStdio.add(0),
   );
-  const fileRead = fs.read;
   input.stream.isTTY = terminalFds[0] === true;
   if (input.stream.isTTY) {
     Object.assign(input.stream, {
@@ -595,11 +497,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       },
     });
   }
-  if (typeof fileRead !== 'function') throw fault('EPROTO', 'Missing filesystem read operation');
-  fs.read = (fd, ...args) =>
-    fd === 0 && !fileStdio.includes(0) && !closedStdio.has(0)
-      ? input.read(args[0], args[1], args[2], args[3], args[4])
-      : fileRead(fd, ...args);
   let startup: ReturnType<typeof parseExecArgv>;
   try {
     startup = parseExecArgv(boot.execArgv);
@@ -1033,6 +930,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           { emitted: () => emittedOutputs },
         )
       : undefined;
+  if (ipc) getIpcSent = () => ipc.sentCount();
+  getListenerCount = (sig) => process.listenerCount(sig);
   // One handle type for timeouts and intervals, as in Node. A handle is in
   // `timers` exactly while a host timer is armed for it, which is what keeps the
   // process alive; an unreferenced timer whose host delay elapses during drain is
@@ -1317,10 +1216,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       clearInterval: guestTimers.clearInterval,
     }),
   );
-  let stdinChunksReceived = 0;
-  let stdinEnded = !boot.stdinPipe;
-  let wasmStdinReceive: ((id: number, bytes: Uint8Array | null) => void) | null = null;
-  let activeWasmCleanup: (() => void) | null = null;
   self.onmessage = (event: MessageEvent<unknown>) => {
     fsVersion++;
     const message = event.data;
@@ -1337,7 +1232,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         }
         terminal = size;
       } catch (error) {
-        fail(error);
+        uncaught(error, 'uncaughtException');
       }
       return;
     }
@@ -1354,46 +1249,22 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           Number.isSafeInteger(message.id) &&
           message.id > 0))
     ) {
+      if (message.signal === 'SIGTERM') handledSigterm++;
+      else handledSigint++;
       if (process.listenerCount(message.signal) > 0) {
-        process.emit(message.signal, message.signal, message.signal === 'SIGINT' ? 2 : 15);
+        try {
+          process.emit(message.signal, message.signal, message.signal === 'SIGINT' ? 2 : 15);
+        } catch (error) {
+          if (message.id !== undefined)
+            self.postMessage({ type: 'signal-ack', version: VERSION, id: message.id });
+          uncaught(error, 'uncaughtException');
+          return;
+        }
         if (message.id !== undefined)
           self.postMessage({ type: 'signal-ack', version: VERSION, id: message.id });
       } else {
-        activeWasmCleanup?.();
-        activeWasmCleanup = null;
-        self.postMessage({
-          type: 'exit',
-          code: message.signal === 'SIGINT' ? 130 : 143,
-          signal: message.signal,
-        });
+        postExit(message.signal === 'SIGINT' ? 130 : 143, message.signal);
         self.close();
-      }
-      return;
-    }
-    if (
-      record(message) &&
-      message.type === 'stdin' &&
-      message.version === VERSION &&
-      typeof message.id === 'number' &&
-      (message.bytes === null || message.bytes instanceof Uint8Array)
-    ) {
-      if (message.bytes === null) stdinEnded = true;
-      else stdinChunksReceived++;
-      if (wasmStdinReceive !== null) {
-        wasmStdinReceive(message.id, message.bytes);
-        return;
-      }
-      try {
-        input.receive(message.bytes);
-        self.postMessage({ type: 'stdin-ack', version: VERSION, id: message.id });
-      } catch (error) {
-        self.postMessage({
-          type: 'stdin-ack',
-          version: VERSION,
-          id: message.id,
-          error: error instanceof Error ? error.message : String(error),
-          code: record(error) ? error.code : 'EIO',
-        });
       }
       return;
     }
@@ -1729,7 +1600,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     const environment = nodeOptionsRejectionMode(process.env.NODE_OPTIONS);
     if (environment.problem) {
       diagnostic(`/bin/node: ${environment.problem}\n`);
-      self.postMessage({ type: 'exit', code: 9 });
+      postExit(9);
       self.close();
       return;
     }
@@ -1758,11 +1629,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     const syncHelperReady = !wasmEntry
       ? prepareSyncChild?.(resolvedEntry, startup.preloads, cwd, evalSource)
       : undefined;
-    if (!wasmEntry && boot.stdinPipe && !terminal && !fileStdio.includes(0) && !stdinEnded) {
-      await new Promise<void>((resolve) => hostSetTimeout(resolve, 0));
-      if (stdinChunksReceived > 0 && !stdinEnded)
-        await new Promise<void>((resolve) => hostSetTimeout(resolve, 0));
-    }
     if (wasmEntry) {
       if (!fs.readFileSync) throw fault('EPROTO', 'Missing filesystem read');
       const rawBytes = fs.readFileSync(resolvedEntry);
@@ -1774,145 +1640,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       for (const [key, value] of Object.entries(process.env)) {
         if (value !== undefined) wasiEnv[key] = String(value);
       }
-      if (!fileStdio.includes(0) && typeof HostWorker === 'function') {
-        const stdinSab = new SharedArrayBuffer(64 + 65536);
-        const stdinCtrl = new Int32Array(stdinSab, 0, 16);
-        const stdinPayload = new Uint8Array(stdinSab, 64);
-        const wasmStdinQueue: Array<Uint8Array | null> = [];
-        let wasmBufferedBytes = 0;
-        const wasmDeferredAcks: number[] = [];
-
-        Atomics.store(stdinCtrl, WASM_STDIN_CTRL_KERNEL_READY, 1);
-
-        const wakeWasmStdin = () => {
-          Atomics.add(stdinCtrl, WASM_STDIN_CTRL_EPOCH, 1);
-          Atomics.notify(stdinCtrl, WASM_STDIN_CTRL_EPOCH, 1);
-        };
-
-        const pumpWasmStdin = () => {
-          if (Atomics.load(stdinCtrl, WASM_STDIN_CTRL_PKT_STATE) !== WASM_STDIN_PKT_EMPTY) return;
-          const next = wasmStdinQueue.shift();
-          if (next === undefined) return;
-          if (next === null) {
-            Atomics.store(stdinCtrl, WASM_STDIN_CTRL_PKT_LEN, 0);
-            Atomics.store(stdinCtrl, WASM_STDIN_CTRL_PKT_STATE, WASM_STDIN_PKT_EOF);
-            wakeWasmStdin();
-            return;
-          }
-          wasmBufferedBytes -= next.byteLength;
-          stdinPayload.set(next, 0);
-          Atomics.store(stdinCtrl, WASM_STDIN_CTRL_PKT_LEN, next.byteLength);
-          Atomics.store(stdinCtrl, WASM_STDIN_CTRL_PKT_STATE, WASM_STDIN_PKT_DATA);
-          wakeWasmStdin();
-          while (wasmDeferredAcks.length > 0 && wasmBufferedBytes <= limits.child.pipeBytes) {
-            const ackId = wasmDeferredAcks.shift();
-            if (ackId !== undefined) {
-              self.postMessage({ type: 'stdin-ack', version: VERSION, id: ackId });
-            }
-          }
-        };
-
-        wasmStdinReceive = (id: number, bytes: Uint8Array | null) => {
-          if (bytes === null) {
-            wasmStdinQueue.push(null);
-            self.postMessage({ type: 'stdin-ack', version: VERSION, id });
-            pumpWasmStdin();
-            return;
-          }
-          if (bytes.byteLength === 0) {
-            self.postMessage({ type: 'stdin-ack', version: VERSION, id });
-            return;
-          }
-          for (let off = 0; off < bytes.byteLength; off += 65536) {
-            const part = bytes.subarray(off, Math.min(off + 65536, bytes.byteLength)).slice();
-            wasmStdinQueue.push(part);
-            wasmBufferedBytes += part.byteLength;
-          }
-          if (wasmBufferedBytes <= limits.child.pipeBytes) {
-            self.postMessage({ type: 'stdin-ack', version: VERSION, id });
-          } else {
-            wasmDeferredAcks.push(id);
-          }
-          pumpWasmStdin();
-        };
-
-        pumpWasmStdin();
-
-        const bootPort = boot.port;
-        if (!(bootPort instanceof MessagePort)) throw fault('EPROTO', 'Missing boot syscall port');
-        const syscallProxy = new MessageChannel();
-        syscallProxy.port1.onmessage = (ev: MessageEvent<unknown>) => {
-          bootPort.postMessage(ev.data);
-        };
-        const onBootPortMessage = (ev: MessageEvent<unknown>) => {
-          if (record(ev.data) && ev.data.version === VERSION && ev.data.type === 'stdin-ready') {
-            Atomics.store(stdinCtrl, WASM_STDIN_CTRL_KERNEL_READY, 1);
-            wakeWasmStdin();
-          }
-        };
-        bootPort.addEventListener('message', onBootPortMessage);
-
-        let cleanedUp = false;
-        const cleanupWasmRunner = () => {
-          if (cleanedUp) return;
-          cleanedUp = true;
-          wasmStdinReceive = null;
-          bootPort.removeEventListener('message', onBootPortMessage);
-          syscallProxy.port1.onmessage = null;
-          syscallProxy.port1.close();
-        };
-        activeWasmCleanup = cleanupWasmRunner;
-
-        const runner = new HostWorker(new URL('process.js', import.meta.url), { type: 'module' });
-        let exitCode = 1;
-        try {
-          exitCode = await new Promise<number>((resolve) => {
-            runner.onmessage = (ev: MessageEvent<unknown>) => {
-              const msg = ev.data;
-              if (!record(msg) || msg.version !== VERSION) return;
-              if (msg.type === 'wasm-stdin-consumed') {
-                pumpWasmStdin();
-              } else if (
-                msg.type === 'wasm-output' &&
-                (msg.stream === 'stdout' || msg.stream === 'stderr') &&
-                msg.bytes instanceof Uint8Array
-              ) {
-                emitOutput(msg.stream, msg.bytes);
-              } else if (msg.type === 'wasm-exit' && typeof msg.code === 'number') {
-                resolve(msg.code);
-              }
-            };
-            runner.onerror = (ev) => {
-              if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-              resolve(1);
-            };
-            runner.postMessage(
-              {
-                type: 'wasm-stdin-runner',
-                version: VERSION,
-                port: syscallProxy.port2,
-                shared: boot.shared,
-                stdinSab,
-                wasmBuffer: wasmBytes.buffer,
-                argv,
-                env: wasiEnv,
-                cwd,
-                resources: boot.resources,
-                outputPipes,
-                fileStdio,
-              },
-              [syscallProxy.port2, wasmBytes.buffer],
-            );
-          });
-        } finally {
-          activeWasmCleanup = null;
-          cleanupWasmRunner();
-        }
-        self.postMessage({ type: 'exit', code: exitCode });
-        self.close();
-        return;
-      }
-
       const WASI = createWasiClass({
         fs,
         sys,
@@ -1930,9 +1657,16 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         stderr: 2,
         returnOnExit: true,
       });
+      allowImmediateSignalExit = true;
+      onBlocked(false);
       const wasmModule = new WebAssembly.Module(wasmBytes);
       const wasmInstance = new WebAssembly.Instance(wasmModule, wasi.getImportObject());
-      process.exitCode = wasi.start(wasmInstance);
+      try {
+        process.exitCode = wasi.start(wasmInstance);
+      } finally {
+        allowImmediateSignalExit = false;
+      }
+      onBlocked(false);
       evaluating = false;
       ipc?.ready();
       threads.ready();
@@ -2137,8 +1871,16 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     evaluating = false;
     // Node reports a failed ESM entry as a rejection.
     if (failure) uncaught(failure.error, 'unhandledRejection');
-    ipc?.ready();
-    threads.ready();
+    try {
+      ipc?.ready();
+    } catch (error) {
+      uncaught(error, 'uncaughtException');
+    }
+    try {
+      threads.ready();
+    } catch (error) {
+      uncaught(error, 'uncaughtException');
+    }
     idle();
   } catch (error) {
     if (error instanceof ShellError) {
@@ -2148,11 +1890,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       } catch (writeError) {
         if (record(writeError) && writeError.code === 'EPIPE') sigpipe = true;
       }
-      self.postMessage(
-        sigpipe
-          ? { type: 'exit', code: 141, signal: 'SIGPIPE' }
-          : { type: 'exit', code: error.status },
-      );
+      if (sigpipe) postExit(141, 'SIGPIPE');
+      else postExit(error.status);
       self.close();
     } else fail(error);
   }

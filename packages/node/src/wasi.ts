@@ -11,7 +11,6 @@ export interface WasiHostDeps {
   cwd: () => string;
   hrtimeNs: () => bigint;
   exit: (code: number) => never;
-  readStdin?: (target: Uint8Array, allowBlock: boolean) => number;
 }
 
 /**
@@ -1523,31 +1522,33 @@ export function createWasiClass(deps: WasiHostDeps) {
           const parsed = parseIovs(m, iovsPtrRaw, iovsLenRaw, nreadPtrRaw);
           if (!parsed.ok) return parsed.errno;
 
-          const useReadStdin = desc.kind === 'stdio' && desc.hostFd === 0 && deps.readStdin;
+          const nonblockFn = Reflect.get(deps.fs, 'withNonblockStdin') as
+            | (<T>(fn: () => T, skipEof?: boolean) => T)
+            | undefined;
+          const fdNonblock = (desc.fdflags & FDFLAGS_NONBLOCK) !== 0;
           const chunkMax = Math.max(1, resourceLimits().filesystem.descriptorReadBytes);
           let total = 0;
           try {
             outer: for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
               if (bufLen === 0) continue;
-              if (useReadStdin) {
-                const target = m.bytes.subarray(bufPtr, bufPtr + bufLen);
-                const count = deps.readStdin!(target, total === 0);
-                if (!Number.isSafeInteger(count) || count < 0 || count > bufLen) return EIO;
-                total += count;
-                if (count < bufLen) break;
-                continue;
-              }
               let off = 0;
               while (off < bufLen) {
                 const want = Math.min(chunkMax, bufLen - off);
                 const target = m.bytes.subarray(bufPtr + off, bufPtr + off + want);
-                const count = Number(deps.fs.readSync?.(desc.hostFd, target, 0, want, null));
+                const raw =
+                  nonblockFn && (total > 0 || fdNonblock)
+                    ? nonblockFn(
+                        () => deps.fs.readSync?.(desc.hostFd, target, 0, want, null),
+                        total > 0,
+                      )
+                    : deps.fs.readSync?.(desc.hostFd, target, 0, want, null);
+                const count = Number(raw);
                 if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
                 total += count;
                 off += count;
                 if (
                   count < want ||
-                  (desc.kind === 'stdio' && (desc.rightsBase & RIGHT_FD_SEEK) === 0n)
+                  (!nonblockFn && desc.kind === 'stdio' && (desc.rightsBase & RIGHT_FD_SEEK) === 0n)
                 )
                   break outer;
               }

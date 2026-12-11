@@ -1,4 +1,4 @@
-import { fault, record } from './protocol';
+import { fault, isUnsharedUint8Array, record, tightBytes } from './protocol';
 
 export type SnapshotEntry =
   | { path: string; type: 'directory'; mode: number }
@@ -20,6 +20,7 @@ export function parseSnapshot(
 ): FilesystemSnapshot {
   if (
     !record(value) ||
+    Array.isArray(value) ||
     value.version !== 1 ||
     !Array.isArray(value.entries) ||
     Object.keys(value).some((key) => key !== 'version' && key !== 'entries')
@@ -36,6 +37,7 @@ export function parseSnapshot(
   for (const entry of value.entries) {
     if (
       !record(entry) ||
+      Array.isArray(entry) ||
       typeof entry.path !== 'string' ||
       !entry.path.startsWith('/') ||
       entry.path.length > 4096 ||
@@ -84,13 +86,21 @@ export function parseSnapshot(
       )
         throw fault('EINVAL', 'Invalid snapshot entry');
       if (entry.type === 'file') {
-        if (!(entry.data instanceof Uint8Array))
-          throw fault('EINVAL', 'Invalid snapshot file bytes');
+        if (!isUnsharedUint8Array(entry.data)) throw fault('EINVAL', 'Invalid snapshot file bytes');
         bytes += entry.data.byteLength;
-        result = { path: entry.path, type: 'file', mode: entry.mode, data: entry.data };
+        if (bytes > maxBytes)
+          throw fault('E2BIG', `Snapshot exceeds ${maxBytes} byte limit`, {
+            limit: maxBytes,
+            actual: bytes,
+          });
+        result = { path: entry.path, type: 'file', mode: entry.mode, data: tightBytes(entry.data) };
       } else result = { path: entry.path, type: 'directory', mode: entry.mode };
     }
-    if (bytes > maxBytes) throw fault('E2BIG', 'Snapshot exceeds 128 MiB');
+    if (bytes > maxBytes)
+      throw fault('E2BIG', `Snapshot exceeds ${maxBytes} byte limit`, {
+        limit: maxBytes,
+        actual: bytes,
+      });
     entries.push(result);
     paths.set(result.path, result);
   }

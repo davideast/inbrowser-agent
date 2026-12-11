@@ -91,8 +91,12 @@ export function timingSafeEqual(a: unknown, b: unknown): boolean {
     throw Object.assign(new RangeError('Input buffers must have the same byte length'), {
       code: 'ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH',
     });
-  if (left.length > resourceLimits().child.comparisonBytes)
-    throw fault('E2BIG', 'Comparison exceeds 32 MiB');
+  const limit = resourceLimits().child.comparisonBytes;
+  if (left.length > limit)
+    throw fault('E2BIG', `Comparison exceeds ${limit} byte limit`, {
+      limit,
+      actual: left.length,
+    });
   const { scratch, verify32 } = getVerifier();
   let difference = 0;
   try {

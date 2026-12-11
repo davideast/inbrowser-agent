@@ -40,12 +40,14 @@ export function snapshotThreadValue(value: unknown, transfer: readonly unknown[]
     threadGraphNodes: NODES,
     threadGraphEdges: EDGES,
     threadGraphDepth: DEPTH,
+    threadMessageBytes: LIMIT,
   } = resourceLimits().child;
   assertTransferableAllowed(transfer);
   const transferred = new Set(transfer);
   const seen = new Map<object, unknown>();
   let visits = 0;
   let slots = 0;
+  let clonedBytes = 0;
   const clone = (value: unknown, depth: number): unknown => {
     if (++visits > EDGES || depth > DEPTH || seen.size > NODES)
       throw fault('E2BIG', 'Thread graph exceeds limits');
@@ -64,10 +66,14 @@ export function snapshotThreadValue(value: unknown, transfer: readonly unknown[]
       return value;
     }
     if (value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) {
-      const result =
-        value instanceof SharedArrayBuffer || transferred.has(value)
-          ? value
-          : structuredClone(value);
+      let result: ArrayBuffer | SharedArrayBuffer;
+      if (value instanceof SharedArrayBuffer || transferred.has(value)) {
+        result = value;
+      } else {
+        clonedBytes += value.byteLength;
+        if (clonedBytes > LIMIT) throw fault('E2BIG', 'Thread message exceeds limit');
+        result = structuredClone(value);
+      }
       seen.set(value, result);
       return result;
     }

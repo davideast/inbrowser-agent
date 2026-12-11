@@ -50,6 +50,7 @@ function stubSandboxGlobals(
             origin: 'https://sandbox.example',
             stdinChunkBytes: 4096,
             captureBytes: 4096,
+            outputObserverBytes: 4096,
             snapshotEntries: 10,
             snapshotBytes: 4096,
             hasPreview: true,

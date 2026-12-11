@@ -477,18 +477,34 @@ export function createMisc(
   // ends it, as the kernel's single readv would.
   const vectored = (syscall: 'read' | 'write') => {
     const base = fs[syscall === 'read' ? 'readSync' : 'writeSync'];
+    const nonblock = Reflect.get(fs, 'withNonblockStdin') as
+      | (<T>(fn: () => T, skipEof?: boolean) => T)
+      | undefined;
     const run = (fd: number, buffers: ArrayBufferView[], position: unknown): number => {
       if (syscall === 'read' && buffers.length === 0) throw nodeError('EINVAL', 'read');
       let total = 0;
+      let invoked = false;
       try {
         for (const view of buffers) {
+          if (view.byteLength === 0 && invoked) continue;
+          invoked = true;
           const bytes = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
           // Only a non-negative integer is a position; anything else means the cursor.
           const at =
             typeof position === 'number' && Number.isSafeInteger(position) && position >= 0
               ? position + total
               : null;
-          const count = Number(base(fd, bytes, 0, bytes.byteLength, at));
+          let raw: unknown;
+          try {
+            raw =
+              syscall === 'read' && total > 0 && nonblock
+                ? nonblock(() => base(fd, bytes, 0, bytes.byteLength, at))
+                : base(fd, bytes, 0, bytes.byteLength, at);
+          } catch (error) {
+            if (syscall === 'read' && total > 0 && record(error) && error.code === 'EAGAIN') break;
+            throw error;
+          }
+          const count = Number(raw);
           total += count;
           if (count < bytes.byteLength) break;
         }
@@ -514,8 +530,31 @@ export function createMisc(
       queueMicrotask(() => {
         let count: number;
         try {
-          count = run(descriptor, views, position);
+          count =
+            syscall === 'read' && nonblock
+              ? nonblock(() => run(descriptor, views, position), false)
+              : run(descriptor, views, position);
         } catch (error) {
+          const first =
+            syscall === 'read' &&
+            descriptor === 0 &&
+            record(error) &&
+            error.code === 'EAGAIN' &&
+            typeof fs.read === 'function'
+              ? views.find((v) => v.byteLength > 0)
+              : undefined;
+          if (first) {
+            try {
+              fs.read(descriptor, first, 0, first.byteLength, null, (err: unknown, n: unknown) => {
+                if (err) finish(err, 0, buffers);
+                else finish(null, typeof n === 'number' ? n : 0, buffers);
+              });
+              return;
+            } catch (readErr) {
+              finish(readErr, 0, buffers);
+              return;
+            }
+          }
           finish(error, 0, buffers);
           return;
         }

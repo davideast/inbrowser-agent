@@ -18,6 +18,17 @@ import { resourceLimits } from './resource-policy';
 export interface FsStdioHooks {
   writeOutput?: (stream: 'stdout' | 'stderr', bytes: Uint8Array) => void;
   onCloseFd?: (fd: number) => void;
+  /** Returns current stdin epoch before a non-blocking attempt; waitStdin then blocks on EAGAIN. */
+  loadStdinEpoch?: () => number;
+  waitStdin?: (epoch: number) => void;
+  /** Async fd-0 routing for callback-form read/readFile and readv/promises when unredirected. */
+  isAsyncStdin?: (fd: unknown) => boolean;
+  asyncRead?: (
+    buffer: ArrayBufferView,
+    offset: number,
+    length: number,
+    callback: (error: Error | null, bytesRead: number, buffer: ArrayBufferView) => void,
+  ) => void;
 }
 
 export function createFs(
@@ -28,6 +39,8 @@ export function createFs(
   worked: () => void = () => {},
   stdioHooks?: FsStdioHooks,
 ) {
+  let suppressStdinBlock = 0;
+  let suppressStdinEof = 0;
   const nullByteError = (label: string) =>
     Object.assign(
       new TypeError(
@@ -458,13 +471,33 @@ export function createFs(
         limit: descriptorReadLimit,
         actual: length,
       });
-    const result = call('readSync', [
-      fd,
-      null,
-      0,
-      length,
-      typeof position === 'number' ? position : null,
-    ]);
+    const noBlock = fd === 0 && suppressStdinBlock > 0;
+    let result: unknown;
+    for (;;) {
+      const epoch = !noBlock && fd === 0 ? stdioHooks?.loadStdinEpoch?.() : undefined;
+      try {
+        result = call('readSync', [
+          fd,
+          null,
+          0,
+          length,
+          typeof position === 'number' ? position : null,
+          ...(noBlock && suppressStdinEof > 0 ? ['noEof'] : []),
+        ]);
+        break;
+      } catch (error) {
+        if (
+          epoch !== undefined &&
+          stdioHooks?.waitStdin &&
+          record(error) &&
+          error.code === 'EAGAIN'
+        ) {
+          stdioHooks.waitStdin(epoch);
+          continue;
+        }
+        throw error;
+      }
+    }
     if (
       !record(result) ||
       !(result.buffer instanceof Uint8Array) ||
@@ -515,7 +548,13 @@ export function createFs(
           ),
         );
         const chunk = Buffer.alloc(step);
-        const count = methods.readSync(fd, chunk, 0, chunk.length, null);
+        let count: unknown;
+        try {
+          count = methods.readSync(fd, chunk, 0, chunk.length, null);
+        } catch (error) {
+          if (total > 0 && record(error) && error.code === 'EAGAIN') break;
+          throw error;
+        }
         if (
           typeof count !== 'number' ||
           !Number.isInteger(count) ||
@@ -530,7 +569,7 @@ export function createFs(
             limit,
             actual: total,
           });
-        chunks.push(count === chunk.length ? chunk : chunk.subarray(0, count));
+        chunks.push(count === chunk.length ? chunk : Buffer.from(chunk.subarray(0, count)));
       }
       const bytes =
         chunks.length === 1 && chunks[0]!.byteLength === total
@@ -561,6 +600,135 @@ export function createFs(
       });
     };
   }
+  const baseRead = methods.read!;
+  methods.read = (...args) => {
+    const callback = args.pop();
+    if (typeof callback !== 'function') throw fault('EINVAL', 'Callback required');
+    const cb = callback as (err: unknown, count?: number, buf?: unknown) => void;
+    if (stdioHooks?.asyncRead && stdioHooks.isAsyncStdin?.(args[0])) {
+      const target = args[1];
+      const offset = args[2] ?? 0;
+      let length = args[3];
+      let position = args[4];
+      if (length === undefined && ArrayBuffer.isView(target) && typeof offset === 'number')
+        length = target.byteLength - offset;
+      if (position === -1) position = null;
+      if (
+        !ArrayBuffer.isView(target) ||
+        typeof offset !== 'number' ||
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        typeof length !== 'number' ||
+        !Number.isSafeInteger(length) ||
+        length < 0 ||
+        offset + length > target.byteLength ||
+        (position != null &&
+          (typeof position !== 'number' || !Number.isSafeInteger(position) || position < 0))
+      )
+        throw fault('EINVAL', 'Invalid descriptor read arguments');
+      worked();
+      if (position != null) {
+        queueMicrotask(() => cb(nodeError('ESPIPE', 'read'), 0, target));
+        return;
+      }
+      stdioHooks.asyncRead(target, offset, length, (err, count, buf) => cb(err, count, buf));
+      return;
+    }
+    baseRead(...args, callback);
+  };
+  const baseReadFile = methods.readFile!;
+  methods.readFile = (...args) => {
+    const callback = args.pop();
+    if (typeof callback !== 'function') throw fault('EINVAL', 'Callback required');
+    const cb = callback as (err: unknown, data?: unknown) => void;
+    if (stdioHooks?.asyncRead && stdioHooks.isAsyncStdin?.(args[0])) {
+      const options = args[1];
+      let earlyErr: unknown;
+      if (options != null && typeof options !== 'string' && !record(options))
+        earlyErr = Object.assign(new TypeError('Invalid readFile options'), {
+          code: 'ERR_INVALID_ARG_TYPE',
+        });
+      const encoding =
+        typeof options === 'string' ? options : record(options) ? options.encoding : null;
+      if (
+        !earlyErr &&
+        encoding != null &&
+        (typeof encoding !== 'string' || !Buffer.isEncoding(encoding))
+      )
+        earlyErr = Object.assign(new TypeError('Unknown encoding'), {
+          code: 'ERR_INVALID_ARG_VALUE',
+        });
+      const asyncRead = stdioHooks.asyncRead;
+      worked();
+      if (earlyErr) {
+        queueMicrotask(() => cb(earlyErr));
+        return;
+      }
+      const limit = resourceLimits().filesystem.fileReadBytes;
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      const pump = () => {
+        const step = Math.max(1, Math.min(64 * 1024, descriptorReadLimit, limit - total + 1));
+        const chunk = Buffer.alloc(step);
+        try {
+          asyncRead(chunk, 0, step, (err, count) => {
+            if (err) {
+              cb(err);
+              return;
+            }
+            if (!count) {
+              const bytes = Buffer.concat(chunks, total);
+              let out: unknown;
+              try {
+                out =
+                  typeof encoding === 'string' && Buffer.isEncoding(encoding)
+                    ? bytes.toString(encoding)
+                    : bytes;
+              } catch (decodeErr) {
+                cb(decodeErr);
+                return;
+              }
+              cb(null, out);
+              return;
+            }
+            total += count;
+            if (total > limit) {
+              cb(
+                fault('E2BIG', `File exceeds ${limit} byte read limit`, {
+                  limit,
+                  actual: total,
+                }),
+              );
+              return;
+            }
+            chunks.push(count === step ? chunk : Buffer.from(chunk.subarray(0, count)));
+            pump();
+          });
+        } catch (err) {
+          queueMicrotask(() => cb(err));
+        }
+      };
+      pump();
+      return;
+    }
+    baseReadFile(...args, callback);
+  };
+  Object.defineProperty(methods, 'withNonblockStdin', {
+    value: <T>(fn: () => T, skipEof = true): T => {
+      suppressStdinBlock++;
+      if (skipEof) suppressStdinEof++;
+      try {
+        return fn();
+      } finally {
+        if (skipEof) suppressStdinEof--;
+        suppressStdinBlock--;
+      }
+    },
+  });
+  Object.defineProperty(methods, 'isAsyncStdin', {
+    value: (fd: unknown): boolean =>
+      Boolean(stdioHooks?.asyncRead && stdioHooks.isAsyncStdin?.(fd)),
+  });
   Object.assign(methods.realpath, { native: methods.realpath });
 
   const parseChmodMode = (mode: unknown): number => {

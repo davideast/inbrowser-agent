@@ -16,6 +16,7 @@ export function filesystemWatch(
     ended = true;
     lifetime.removeEventListener('abort', abort);
     port.onmessage = null;
+    port.onmessageerror = null;
     port.close();
   };
   const abort = () => {
@@ -26,6 +27,12 @@ export function filesystemWatch(
   return new ReadableStream<FilesystemChange>({
     start(value) {
       controller = value;
+      port.onmessageerror = () => {
+        if (ended) return;
+        detach();
+        controller.error(fault('EPROTO', 'Filesystem watch message deserialization failed'));
+        void close().catch(() => undefined);
+      };
       port.onmessage = (message: MessageEvent<unknown>) => {
         if (ended) return;
         const data = message.data;

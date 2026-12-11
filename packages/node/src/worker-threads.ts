@@ -23,6 +23,9 @@ import {
   receiveMessageOnPort,
 } from './worker-threads-marks';
 
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
+const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
+
 const SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
 
 const DEFAULT_WORKER_RESOURCE_LIMITS = {
@@ -222,8 +225,109 @@ export function createWorkerThreads(
       const messages = new NativeMessageChannel();
       this.#messaging = createThreadPort(messages.port1, retain, release, true);
       this.#messaging.api.on('message', (value) => this.emit('message', value));
-      this.#stdout = options.stdout ? new Readable({ read() {} }) : null;
-      this.#stderr = options.stderr ? new Readable({ read() {} }) : null;
+      const outInfo = {
+        stdout: { wants: false, touched: false, unacked: 0 },
+        stderr: { wants: false, touched: false, unacked: 0 },
+      };
+      let untouchedTimer: ReturnType<typeof setTimeout> | undefined;
+      const isTouched = (name: 'stdout' | 'stderr', s: Readable) => {
+        if (outInfo[name].touched) return true;
+        if (s.readableFlowing !== null || s.listenerCount('readable') > 0) {
+          outInfo[name].touched = true;
+          return true;
+        }
+        return false;
+      };
+      const flushAcks = () => {
+        if (this.#settled) return;
+        if (
+          untouchedTimer === undefined &&
+          outInfo.stdout.unacked <= 0 &&
+          outInfo.stderr.unacked <= 0
+        )
+          return;
+        const limit = runtimePolicyLimits().child.outputBytes;
+        let ack = 0;
+        for (const name of ['stdout', 'stderr'] as const) {
+          const info = outInfo[name];
+          if (info.unacked <= 0) continue;
+          const s = name === 'stdout' ? this.#stdout : this.#stderr;
+          if (
+            !s ||
+            s.destroyed ||
+            (s.readableLength <= limit &&
+              (!isTouched(name, s) ||
+                info.wants ||
+                s.readableFlowing === true ||
+                s.readableLength === 0))
+          ) {
+            ack += info.unacked;
+            info.unacked = 0;
+          }
+        }
+        if (ack > 0) {
+          try {
+            control.port1.postMessage({ type: 'output-ack', version: VERSION, bytes: ack });
+          } catch {
+            // Closed.
+          }
+        }
+        const deadlocked = (lim: number) =>
+          (['stdout', 'stderr'] as const).some((name) => {
+            const s = name === 'stdout' ? this.#stdout : this.#stderr;
+            if (!s || s.destroyed || outInfo[name].unacked <= 0 || s.readableLength <= lim)
+              return false;
+            return !isTouched(name, s) || outInfo[name].wants;
+          });
+        if (deadlocked(limit)) {
+          if (untouchedTimer === undefined) {
+            untouchedTimer = hostSetTimeout(
+              captured(() => {
+                untouchedTimer = undefined;
+                if (this.#settled || !deadlocked(runtimePolicyLimits().child.outputBytes)) return;
+                try {
+                  control.port1.postMessage({ type: 'kill', version: VERSION });
+                } catch {
+                  // Closed.
+                }
+                finish(1, fault('E2BIG', 'Thread output exceeds limit'));
+              }),
+              500,
+            );
+          }
+        } else if (untouchedTimer !== undefined) {
+          hostClearTimeout(untouchedTimer);
+          untouchedTimer = undefined;
+        }
+      };
+      const mkPipe = (name: 'stdout' | 'stderr') => {
+        const s = new Readable({
+          highWaterMark: Math.min(16384, runtimePolicyLimits().child.outputBytes),
+          read() {
+            outInfo[name].wants = true;
+            flushAcks();
+          },
+          destroy(err, cb) {
+            cb(err);
+            flushAcks();
+          },
+        });
+        s.on('newListener', (ev: string | symbol) => {
+          if (ev === 'data' || ev === 'readable')
+            queueMicrotask(() => {
+              outInfo[name].touched = true;
+              flushAcks();
+            });
+        });
+        s.on('resume', () => {
+          outInfo[name].wants = true;
+          outInfo[name].touched = true;
+          flushAcks();
+        });
+        return s;
+      };
+      this.#stdout = options.stdout ? mkPipe('stdout') : null;
+      this.#stderr = options.stderr ? mkPipe('stderr') : null;
       this.#performance = {
         eventLoopUtilization: (u1?: unknown, u2?: unknown) =>
           this.#settled
@@ -239,18 +343,22 @@ export function createWorkerThreads(
         control.port1.postMessage({ type: 'kill', version: VERSION });
         return exit;
       };
-      let size = 0;
       this.#holding = true;
       retain();
       const finish = (code: number, error?: Error) => {
         if (this.#settled) return;
         this.#settled = true;
+        if (untouchedTimer !== undefined) {
+          hostClearTimeout(untouchedTimer);
+          untouchedTimer = undefined;
+        }
+        control.port1.onmessage = null;
         control.port1.close();
         this.#messaging.stop();
         this.#threadId = -1;
         this.#threadName = null;
-        this.#stdout?.push(null);
-        this.#stderr?.push(null);
+        if (this.#stdout && !this.#stdout.destroyed) this.#stdout.push(null);
+        if (this.#stderr && !this.#stderr.destroyed) this.#stderr.push(null);
         try {
           if (error) this.emit('error', error);
           this.emit('exit', code);
@@ -282,16 +390,17 @@ export function createWorkerThreads(
           (message.stream === 'stdout' || message.stream === 'stderr') &&
           message.bytes instanceof Uint8Array
         ) {
-          // Only bytes retained in a Readable count; unpiped output continues to the
-          // parent's own stream, whose destination owns its bounds.
-          const pipe = message.stream === 'stdout' ? this.#stdout : this.#stderr;
-          if (!pipe) output(message.stream, message.bytes);
-          else {
-            size += message.bytes.byteLength;
-            if (size > runtimePolicyLimits().child.outputBytes) {
-              control.port1.postMessage({ type: 'kill', version: VERSION });
-              finish(1, fault('E2BIG', 'Thread output exceeds limit'));
-            } else pipe.push(Buffer.from(message.bytes));
+          if (message.bytes.byteLength === 0) return;
+          outInfo[message.stream].unacked += message.bytes.byteLength;
+          try {
+            // Only bytes retained in a Readable count; unpiped output continues to the
+            // parent's own stream, whose destination owns its bounds.
+            const pipe = message.stream === 'stdout' ? this.#stdout : this.#stderr;
+            if (!pipe) output(message.stream, message.bytes);
+            else if (!pipe.destroyed)
+              outInfo[message.stream].wants = pipe.push(Buffer.from(message.bytes));
+          } finally {
+            flushAcks();
           }
         } else if (message.type === 'exit' && typeof message.code === 'number')
           finish(message.code);
