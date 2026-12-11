@@ -24,8 +24,30 @@ export function createWatch(
       typeof message.id !== 'number'
     )
       return;
-    deliveries.get(message.id)?.(message);
+    const handler = deliveries.get(message.id);
+    if (!handler) return;
+    pendingAcks.set(message.id, (pendingAcks.get(message.id) ?? 0) + 1);
+    if (!ackScheduled) {
+      ackScheduled = true;
+      queueMicrotask(flushAcks);
+    }
+    handler(message);
   });
+  const pendingAcks = new Map<number, number>();
+  let ackScheduled = false;
+  const flushAcks = () => {
+    ackScheduled = false;
+    if (pendingAcks.size === 0) return;
+    const payload: number[] = [];
+    for (const [wid, cnt] of pendingAcks) if (deliveries.has(wid)) payload.push(wid, cnt);
+    pendingAcks.clear();
+    if (payload.length === 0) return;
+    try {
+      sys.call('watch.ack', payload);
+    } catch {
+      // Channel closed/poisoned or process exiting.
+    }
+  };
   port.start();
   return (filename: unknown, options: unknown = {}, listener?: unknown) => {
     if (typeof options === 'function') {
@@ -34,12 +56,26 @@ export function createWatch(
     }
     if (typeof options === 'string') options = { encoding: options };
     if (filename instanceof URL) filename = fileURLToPath(filename);
+    else if (filename instanceof Uint8Array)
+      filename = Buffer.from(filename.buffer, filename.byteOffset, filename.byteLength).toString(
+        'utf8',
+      );
     if (
       typeof filename !== 'string' ||
       !record(options) ||
       (listener !== undefined && typeof listener !== 'function')
     )
       throw fault('EINVAL', 'Invalid watcher arguments');
+    if (filename.includes('\0'))
+      throw Object.assign(new TypeError("The argument 'filename' must not contain null bytes"), {
+        code: 'ERR_INVALID_ARG_VALUE',
+      });
+    if (filename.length === 0)
+      throw Object.assign(fault('ENOENT', "ENOENT: no such file or directory, watch ''"), {
+        errno: -2,
+        syscall: 'watch',
+        path: '',
+      });
     if (
       Object.keys(options).some(
         (key) => !['persistent', 'recursive', 'encoding', 'signal'].includes(key),
@@ -79,6 +115,7 @@ export function createWatch(
           signal.removeEventListener('abort', onAbort);
           onAbort = undefined;
         }
+        pendingAcks.delete(id);
         deliveries.delete(id);
         try {
           sys.call('unwatch', [id]);
@@ -107,7 +144,13 @@ export function createWatch(
     });
     if (typeof listener === 'function')
       watcher.on('change', (event, name) => listener.call(watcher, event, name));
-    sys.call('watch', [id, path.resolve(cwd(), filename), options.recursive ?? false, encoding]);
+    const base = cwd();
+    const abs = path.isAbsolute(filename)
+      ? filename
+      : base === '/'
+        ? '/' + filename
+        : base + '/' + filename;
+    sys.call('watch', [id, abs, options.recursive ?? false, encoding]);
     const deliver = (message: unknown) => {
       if (!record(message)) return;
       if (message.event === 'error' && record(message.error)) {

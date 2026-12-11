@@ -312,6 +312,7 @@ export function createWorkerThreads(
             options: { cwd: inherited.cwd, env },
             stdinPipe: false,
             stdinInherit: false,
+            stdio: [null, this.#stdout ? null : 'inherit', this.#stderr ? null : 'inherit'],
             port: control.port2,
             thread: {
               port: messages.port2,

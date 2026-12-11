@@ -328,9 +328,14 @@ export function createLifecycle(host: LifecycleHost) {
 
   function emitWarning(name: string, message: string) {
     const warning = Object.assign(new Error(message), { name });
-    host.tick(() => {
+    const run = () => {
       guarded(() => process.emit('warning', warning));
-    });
+    };
+    // `process.nextTick` drops work once `exit` has fired; browser rejection
+    // reporting is a queued task that can arrive in drain's late window or
+    // after a `process.exit()` throw was absorbed by uncaughtException.
+    if (exiting || process._exiting) host.microtask(run);
+    else host.tick(run);
   }
 
   function warnUnhandled(id: number, reason: unknown) {

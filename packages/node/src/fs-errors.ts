@@ -7,14 +7,18 @@
 export const ERRNO: Record<string, [number, string]> = {
   EPERM: [-1, 'operation not permitted'],
   ENOENT: [-2, 'no such file or directory'],
+  EIO: [-5, 'i/o error'],
   EBADF: [-9, 'bad file descriptor'],
   EAGAIN: [-11, 'resource temporarily unavailable'],
   EACCES: [-13, 'permission denied'],
+  EBUSY: [-16, 'resource busy or locked'],
   EEXIST: [-17, 'file already exists'],
   ENOTDIR: [-20, 'not a directory'],
   EISDIR: [-21, 'illegal operation on a directory'],
   EINVAL: [-22, 'invalid argument'],
   ESPIPE: [-29, 'invalid seek'],
+  EMLINK: [-31, 'too many links'],
+  ENAMETOOLONG: [-36, 'name too long'],
   ENOTEMPTY: [-39, 'directory not empty'],
   ELOOP: [-40, 'too many symbolic links encountered'],
 };

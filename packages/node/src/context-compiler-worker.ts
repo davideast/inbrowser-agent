@@ -77,16 +77,19 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     status = REPLY_FAILED;
     text = error instanceof Error ? error.message : String(error);
   }
-  const output = encoder.encode(text);
-  if (output.length > message.outputLimit) {
-    // The process reports the bound; only the size travels back.
-    status = REPLY_TOO_LARGE;
-    Atomics.store(header, 1, Math.min(output.length, 0x7fffffff));
-  } else {
-    reserveReply(shared, output.length);
-    // A view made after growth covers the grown length.
-    new Uint8Array(shared, HEADER_BYTES, output.length).set(output);
-    Atomics.store(header, 1, output.length);
+  try {
+    const output = encoder.encode(text);
+    if (output.length > message.outputLimit) {
+      status = REPLY_TOO_LARGE;
+      Atomics.store(header, 1, Math.min(output.length, 0x7fffffff));
+    } else {
+      reserveReply(shared, output.length);
+      new Uint8Array(shared, HEADER_BYTES, output.length).set(output);
+      Atomics.store(header, 1, output.length);
+    }
+  } catch {
+    status = REPLY_FAILED;
+    Atomics.store(header, 1, 0);
   }
   Atomics.store(header, 0, status);
   Atomics.notify(header, 0);

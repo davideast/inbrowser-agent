@@ -1,6 +1,5 @@
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
-import path from 'path-browserify';
 import { invalidArgType, received, validateInteger, validatedPath } from './arg-errors';
 import { ERRNO, nodeError } from './fs-errors';
 import { fault, record } from './protocol';
@@ -301,8 +300,7 @@ export function createOpen(
     } catch (error) {
       const code = record(error) ? error.code : undefined;
       if (typeof code === 'string' && code in ERRNO) {
-        const effective =
-          code === 'ENOENT' && throughFile(path.resolve(cwd(), given)) ? 'ENOTDIR' : code;
+        const effective = code === 'ENOENT' && throughFile(given) ? 'ENOTDIR' : code;
         throw nodeError(effective, 'open', given);
       }
       throw error;

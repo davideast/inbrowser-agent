@@ -42,27 +42,33 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
   const worker = new Worker(new URL('context-compiler-worker.js', import.meta.url), {
     type: 'module',
   });
+  let failed = false;
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
+      failed = true;
       worker.terminate();
       reject(fault('ETIMEDOUT', 'Context compiler initialization timed out'));
     }, resourceLimits().timers.contextCompilerMs);
     worker.onmessage = (event) => {
       clearTimeout(timer);
+      worker.onmessage = null;
       if (event.data === 'ready') resolve();
       else {
+        failed = true;
         worker.terminate();
         reject(fault('EIO', String(event.data)));
       }
     };
-    worker.onerror = () => {
+    worker.onerror = (event) => {
+      // Prevent the failed sub-worker event from bubbling to the process Worker's global handler.
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
       clearTimeout(timer);
+      failed = true;
       worker.terminate();
       reject(fault('EIO', 'Context compiler Worker failed'));
     };
     worker.postMessage({ type: 'init', wasmURL });
   });
-  let failed = false;
   const { contextSourceBytes: sourceLimit, contextOutputBytes: outputLimit } =
     resourceLimits().modules;
   // Starts at 1 MiB of reply capacity; the compiler Worker grows it on demand.
@@ -163,9 +169,13 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
     const status = Atomics.load(header, 0);
     const length = Atomics.load(header, 1);
     if (status === REPLY_TOO_LARGE) throw replyTooLarge(outputLimit, length);
-    // A view made now covers whatever length the Worker grew the buffer to.
+    if (length < 0 || HEADER_BYTES + length > shared.byteLength) {
+      failed = true;
+      worker.terminate();
+      throw fault('EPROTO', 'Invalid context compiler reply');
+    }
     const result = decoder.decode(new Uint8Array(shared, HEADER_BYTES, length).slice());
-    if (status !== REPLY_OK) throw fault('ENOSYS', result);
+    if (status !== REPLY_OK) throw fault('ENOSYS', result || 'Context compilation failed');
     return markLowered(result, source, helper, module);
   }
   function checkSource(source: string) {

@@ -271,7 +271,7 @@ export function createCp(
       fs[follow ? 'statSync' : 'lstatSync'](target, { throwIfNoEntry: false }),
     );
     if (stat) return stat as Stat;
-    const code = throughFile(absolute(target)) ? 'ENOTDIR' : 'ENOENT';
+    const code = throughFile(target) ? 'ENOTDIR' : 'ENOENT';
     if (quiet && (code === 'ENOENT' || follow)) return undefined;
     throw nodeError(code, syscall, target);
   };

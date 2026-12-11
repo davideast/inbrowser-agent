@@ -67,15 +67,30 @@ export function errorRecord(error: unknown): ErrorRecord {
   if (typeof actual === 'number') serialized.actual = actual;
   return serialized;
 }
+const REVIVABLE_ERRORS: Record<string, ErrorConstructor> = {
+  Error,
+  TypeError,
+  RangeError,
+  SyntaxError,
+  ReferenceError,
+  URIError,
+  EvalError,
+};
+
 // Rebuilds a serialized error on the receiving side. A record without a usable
-// `kind` - an older peer, or an error outside the taxonomy - becomes a plain
-// Error carrying the same fields, exactly as before.
+// `kind` - an older peer, or an error outside the taxonomy - reconstructs the
+// standard Error subclass named in `name` so instanceof checks survive RPC.
 export function reviveError(error: Record<string, unknown>): Error {
   const message = typeof error.message === 'string' ? error.message : 'Remote error';
   const kind = isRuntimeErrorKind(error.kind) ? error.kind : undefined;
+  const Ctor =
+    typeof error.name === 'string' &&
+    Object.prototype.hasOwnProperty.call(REVIVABLE_ERRORS, error.name)
+      ? REVIVABLE_ERRORS[error.name]!
+      : Error;
   const revived =
     kind === undefined
-      ? new Error(message)
+      ? new Ctor(message)
       : runtimeError(typeof error.code === 'string' ? error.code : 'EIO', message, {
           kind,
           ...(typeof error.limit === 'number' ? { limit: error.limit } : {}),

@@ -1,16 +1,7 @@
-import path from 'path-browserify';
 import * as util from 'util/';
 import type { createFs } from './fs';
-import {
-  SEEK_CUR,
-  SEEK_END,
-  SEEK_SET,
-  type Syscalls,
-  decoder,
-  encoder,
-  fault,
-  record,
-} from './protocol';
+import { SEEK_CUR, SEEK_END, SEEK_SET, type Syscalls, encoder, fault, record } from './protocol';
+import { resourceLimits } from './resource-policy';
 
 type Fs = ReturnType<typeof createFs>;
 
@@ -38,7 +29,13 @@ export function isWasmBinary(fs: Fs, filename: string): boolean {
   if (typeof fd !== 'number') return false;
   try {
     const header = new Uint8Array(4);
-    const bytesRead = fs.readSync(fd, header, 0, 4, 0);
+    const step = Math.max(1, Math.min(4, resourceLimits().filesystem.descriptorReadBytes));
+    let bytesRead = 0;
+    while (bytesRead < 4) {
+      const n = fs.readSync(fd, header, bytesRead, Math.min(step, 4 - bytesRead), bytesRead);
+      if (typeof n !== 'number' || n <= 0) break;
+      bytesRead += n;
+    }
     return (
       bytesRead === 4 &&
       header[0] === 0x00 &&
@@ -78,6 +75,7 @@ const EBUSY = 10;
 const EEXIST = 20;
 const EFAULT = 21;
 const EFBIG = 22;
+const EILSEQ = 25;
 const EINTR = 27;
 const EINVAL = 28;
 const EIO = 29;
@@ -257,6 +255,9 @@ const PIPE_RIGHTS_BASE =
   RIGHT_POLL_FD_READWRITE;
 
 const MAX_SYMLINK_HOPS = 32;
+const MAX_WASI_FDS = 4096;
+const MAX_WASI_PATH_BYTES = 4096;
+const fatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
 type WasiDescriptor =
   | {
@@ -269,8 +270,14 @@ type WasiDescriptor =
   | {
       kind: 'dir';
       preopenName?: string;
-      rootPath: string;
-      dirPath: string;
+      // Immutable canonical `..`-free preopen and per-component inode pins.
+      // Every path and fd-dir op re-walks via lstat, so opened-subdir rename/
+      // rmdir + symlink TOCTOU and concurrent un-sandboxed rebasing fail closed.
+      preopenRoot: string;
+      preopenAncestorInos: bigint[];
+      subSegs: string[];
+      subInos: bigint[];
+      invalidated: boolean;
       fdflags: number;
       rightsBase: bigint;
       rightsInheriting: bigint;
@@ -278,11 +285,19 @@ type WasiDescriptor =
   | {
       kind: 'file';
       hostFd: number;
-      filePath: string;
       fdflags: number;
       rightsBase: bigint;
       rightsInheriting: bigint;
     };
+
+type DirDescriptor = Extract<WasiDescriptor, { kind: 'dir' }>;
+
+function statIno(stat: unknown): bigint | undefined {
+  if (!record(stat)) return undefined;
+  if (typeof stat.ino === 'bigint') return stat.ino;
+  if (typeof stat.ino === 'number' && Number.isSafeInteger(stat.ino)) return BigInt(stat.ino);
+  return undefined;
+}
 
 function receivedType(value: unknown): string {
   if (value === null || value === undefined) return String(value);
@@ -427,6 +442,7 @@ export function createWasiClass(deps: WasiHostDeps) {
     #memory: WebAssembly.Memory | undefined;
     #fds = new Map<number, WasiDescriptor>();
     #nextFd = 3;
+    #closeOpenedFiles: () => void;
 
     constructor(options: unknown = {}) {
       validatePlainObject(options, 'options', 'argument');
@@ -506,9 +522,30 @@ export function createWasiClass(deps: WasiHostDeps) {
         });
       }
 
+      const tryDirIno = (abs: string): bigint | undefined => {
+        try {
+          const st = deps.fs.lstatSync?.(abs);
+          if (statFiletype(st) !== FILETYPE_DIRECTORY) return undefined;
+          return statIno(st);
+        } catch {
+          return undefined;
+        }
+      };
+
+      if (3 + preopenEntries.length > MAX_WASI_FDS)
+        throw Object.assign(new Error('UVWASI_EMFILE, uvwasi_init'), { code: 'UVWASI_EMFILE' });
+
       for (const [guestName, hostTarget] of preopenEntries) {
-        const resolved = path.posix.resolve(deps.cwd(), hostTarget);
+        if (guestName.includes('\0') || hostTarget.includes('\0') || hostTarget.length === 0)
+          throw Object.assign(new Error('UVWASI_EINVAL, uvwasi_init'), { code: 'UVWASI_EINVAL' });
+        const cwdBase = deps.cwd();
+        const resolved = hostTarget.startsWith('/')
+          ? hostTarget
+          : cwdBase === '/'
+            ? '/' + hostTarget
+            : cwdBase + '/' + hostTarget;
         let canonical: string;
+        const ancestorInos: bigint[] = [];
         try {
           const st = deps.fs.statSync?.(resolved);
           if (!record(st) || typeof st.isDirectory !== 'function' || !st.isDirectory()) {
@@ -517,6 +554,29 @@ export function createWasiClass(deps: WasiHostDeps) {
             });
           }
           canonical = String(deps.fs.realpathSync?.(resolved) ?? resolved);
+          while (canonical.length > 1 && canonical.endsWith('/'))
+            canonical = canonical.slice(0, -1);
+          const segs = canonical === '/' ? [] : canonical.slice(1).split('/');
+          if (
+            !canonical.startsWith('/') ||
+            canonical.includes('\0') ||
+            segs.some((sg) => !sg || sg === '.' || sg === '..')
+          )
+            throw Object.assign(new Error('UVWASI_EINVAL, uvwasi_init'), { code: 'UVWASI_EINVAL' });
+          const rootIno = tryDirIno('/');
+          if (rootIno === undefined)
+            throw Object.assign(new Error('UVWASI_ENOENT, uvwasi_init'), { code: 'UVWASI_ENOENT' });
+          ancestorInos.push(rootIno);
+          let cur = '/';
+          for (const sg of segs) {
+            cur = cur === '/' ? '/' + sg : cur + '/' + sg;
+            const ino = tryDirIno(cur);
+            if (ino === undefined)
+              throw Object.assign(new Error('UVWASI_ENOENT, uvwasi_init'), {
+                code: 'UVWASI_ENOENT',
+              });
+            ancestorInos.push(ino);
+          }
         } catch (error) {
           if (record(error) && typeof error.code === 'string' && error.code.startsWith('UVWASI_'))
             throw error;
@@ -529,8 +589,11 @@ export function createWasiClass(deps: WasiHostDeps) {
         this.#fds.set(fd, {
           kind: 'dir',
           preopenName: guestName,
-          rootPath: canonical,
-          dirPath: canonical,
+          preopenRoot: canonical,
+          preopenAncestorInos: ancestorInos,
+          subSegs: [],
+          subInos: [],
+          invalidated: false,
           fdflags: 0,
           rightsBase: DIRECTORY_RIGHTS_BASE,
           rightsInheriting: DIRECTORY_RIGHTS_INHERITING,
@@ -556,6 +619,41 @@ export function createWasiClass(deps: WasiHostDeps) {
           }
         }
         return false;
+      };
+
+      const allocWasiFd = (): number | undefined => {
+        if (this.#fds.size >= MAX_WASI_FDS) return undefined;
+        let fd = this.#nextFd;
+        if (fd < 3 || fd > 0x7ffffff0) fd = 3;
+        const start = fd;
+        while (this.#fds.has(fd)) {
+          fd++;
+          if (fd > 0x7ffffff0) fd = 3;
+          if (fd === start) return undefined;
+        }
+        this.#nextFd = fd + 1;
+        return fd;
+      };
+
+      this.#closeOpenedFiles = () => {
+        const toClose = new Set<number>();
+        for (const [fd, entry] of [...this.#fds]) {
+          if (entry.kind === 'file') {
+            toClose.add(entry.hostFd);
+            this.#fds.delete(fd);
+          } else if (entry.kind === 'dir' && entry.preopenName === undefined) {
+            this.#fds.delete(fd);
+          }
+        }
+        for (const hfd of toClose) {
+          if (!isHostFdReferenced(hfd)) {
+            try {
+              deps.fs.closeSync?.(hfd);
+            } catch {
+              // Best-effort post-run cleanup.
+            }
+          }
+        }
       };
 
       const checkedLseek = (hostFd: number, offset: number | bigint, whence: number): bigint => {
@@ -616,9 +714,9 @@ export function createWasiClass(deps: WasiHostDeps) {
         const ino = typeof stat.ino === 'bigint' ? stat.ino : BigInt(Number(stat.ino ?? 0));
         const nlink = typeof stat.nlink === 'bigint' ? stat.nlink : BigInt(Number(stat.nlink ?? 1));
         const size = typeof stat.size === 'bigint' ? stat.size : BigInt(Number(stat.size ?? 0));
-        const atim = BigInt(Math.round(Number(stat.atimeMs ?? 0) * 1_000_000));
-        const mtim = BigInt(Math.round(Number(stat.mtimeMs ?? 0) * 1_000_000));
-        const ctim = BigInt(Math.round(Number(stat.ctimeMs ?? 0) * 1_000_000));
+        const atim = BigInt(Math.trunc(Number(stat.atimeMs ?? 0))) * 1_000_000n;
+        const mtim = BigInt(Math.trunc(Number(stat.mtimeMs ?? 0))) * 1_000_000n;
+        const ctim = BigInt(Math.trunc(Number(stat.ctimeMs ?? 0))) * 1_000_000n;
         view.setBigUint64(ptr, BigInt.asUintN(64, dev), true);
         view.setBigUint64(ptr + 8, BigInt.asUintN(64, ino), true);
         view.setUint8(ptr + 16, statFiletype(stat));
@@ -635,7 +733,7 @@ export function createWasiClass(deps: WasiHostDeps) {
         mtimRaw: unknown,
         fstflagsRaw: unknown,
       ):
-        | { ok: true; atime: number | null; mtime: number | null }
+        | { ok: true; atime: number | Date; mtime: number | Date; noop: boolean }
         | { ok: false; errno: number } => {
         const flags = toU32(fstflagsRaw);
         if ((flags & ~0x0f) !== 0) return { ok: false, errno: EINVAL };
@@ -645,10 +743,204 @@ export function createWasiClass(deps: WasiHostDeps) {
         const hasMtimNow = (flags & FSTFLAGS_MTIM_NOW) !== 0;
         if ((hasAtim && hasAtimNow) || (hasMtim && hasMtimNow)) return { ok: false, errno: EINVAL };
         const nowSec = Date.now() / 1000;
-        const atime = hasAtimNow ? nowSec : hasAtim ? Number(toU64(atimRaw)) / 1_000_000_000 : null;
-        const mtime = hasMtimNow ? nowSec : hasMtim ? Number(toU64(mtimRaw)) / 1_000_000_000 : null;
-        return { ok: true, atime, mtime };
+        // Guest fs utimes rejects null (null is the syscall wire omit); an invalid
+        // Date triggers omit through toUnixTimestamp instead.
+        const atime = hasAtimNow
+          ? nowSec
+          : hasAtim
+            ? Number(toU64(atimRaw) / 1_000_000n) / 1000
+            : new Date(Number.NaN);
+        const mtime = hasMtimNow
+          ? nowSec
+          : hasMtim
+            ? Number(toU64(mtimRaw) / 1_000_000n) / 1000
+            : new Date(Number.NaN);
+        return { ok: true, atime, mtime, noop: flags === 0 };
       };
+
+      const validateDir = (
+        desc: DirDescriptor,
+      ): { ok: true; dirPath: string } | { ok: false; errno: number } => {
+        if (desc.invalidated) return { ok: false, errno: ENOENT };
+        const rootIno = tryDirIno('/');
+        if (rootIno === undefined || rootIno !== desc.preopenAncestorInos[0])
+          return { ok: false, errno: ENOTCAPABLE };
+        const preSegs = desc.preopenRoot === '/' ? [] : desc.preopenRoot.slice(1).split('/');
+        if (
+          preSegs.length + 1 !== desc.preopenAncestorInos.length ||
+          desc.subSegs.length !== desc.subInos.length
+        )
+          return { ok: false, errno: ENOTCAPABLE };
+        let cur = '/';
+        for (let i = 0; i < preSegs.length; i++) {
+          cur = cur === '/' ? '/' + preSegs[i]! : cur + '/' + preSegs[i]!;
+          const ino = tryDirIno(cur);
+          if (ino === undefined || ino !== desc.preopenAncestorInos[i + 1])
+            return { ok: false, errno: ENOTCAPABLE };
+        }
+        for (let i = 0; i < desc.subSegs.length; i++) {
+          cur = cur === '/' ? '/' + desc.subSegs[i]! : cur + '/' + desc.subSegs[i]!;
+          let st: unknown;
+          try {
+            st = deps.fs.lstatSync?.(cur);
+          } catch (error) {
+            return { ok: false, errno: mapErrno(error) === ENOENT ? ENOENT : ENOTCAPABLE };
+          }
+          if (statFiletype(st) !== FILETYPE_DIRECTORY || statIno(st) !== desc.subInos[i])
+            return { ok: false, errno: ENOTCAPABLE };
+        }
+        return { ok: true, dirPath: cur };
+      };
+
+      const descAbsPath = (d: DirDescriptor): string =>
+        d.subSegs.length === 0
+          ? d.preopenRoot
+          : d.preopenRoot === '/'
+            ? '/' + d.subSegs.join('/')
+            : d.preopenRoot + '/' + d.subSegs.join('/');
+
+      const touchesPreopen = (hp: string): boolean => {
+        for (const d of this.#fds.values()) {
+          if (d.kind === 'dir' && !d.invalidated && isInsideRoot(hp, d.preopenRoot)) return true;
+        }
+        return false;
+      };
+
+      const invalidateRemoved = (hp: string): void => {
+        for (const d of this.#fds.values()) {
+          if (d.kind === 'dir' && !d.invalidated && isInsideRoot(hp, descAbsPath(d)))
+            d.invalidated = true;
+        }
+      };
+
+      const updateRenamed = (oldHp: string, newHp: string): void => {
+        for (const d of this.#fds.values()) {
+          if (d.kind !== 'dir' || d.invalidated) continue;
+          const ap = descAbsPath(d);
+          if (!isInsideRoot(oldHp, ap)) continue;
+          const suffix = ap === oldHp ? '' : oldHp === '/' ? ap : ap.slice(oldHp.length);
+          const nextAp = suffix.length === 0 ? newHp : newHp === '/' ? suffix : newHp + suffix;
+          if (
+            d.subSegs.length === 0 ||
+            nextAp === d.preopenRoot ||
+            !isInsideRoot(d.preopenRoot, nextAp)
+          ) {
+            d.invalidated = true;
+            continue;
+          }
+          const rel =
+            d.preopenRoot === '/' ? nextAp.slice(1) : nextAp.slice(d.preopenRoot.length + 1);
+          const segs = rel.split('/');
+          if (segs.some((sg) => !sg || sg === '.' || sg === '..')) {
+            d.invalidated = true;
+            continue;
+          }
+          const inos: bigint[] = [];
+          let cur = d.preopenRoot;
+          let ok = true;
+          for (const sg of segs) {
+            cur = cur === '/' ? '/' + sg : cur + '/' + sg;
+            const ino = tryDirIno(cur);
+            if (ino === undefined) {
+              ok = false;
+              break;
+            }
+            inos.push(ino);
+          }
+          if (!ok || inos[inos.length - 1] !== d.subInos[d.subInos.length - 1]) {
+            d.invalidated = true;
+            continue;
+          }
+          d.subSegs = segs;
+          d.subInos = inos;
+        }
+      };
+
+      const hasRootPreopen = (): boolean => {
+        for (const d of this.#fds.values()) {
+          if (d.kind === 'dir' && !d.invalidated && d.preopenRoot === '/') return true;
+        }
+        return false;
+      };
+
+      // `..` segments must be leading for compositional soundness when several
+      // symlinks chain on host-side dereference.
+      const symlinkTargetAllowed = (
+        target: string,
+        depthBelowPreopen: number,
+        unjailed: boolean,
+      ): boolean => {
+        if (target.startsWith('/')) return false;
+        if (unjailed) return true;
+        let ups = 0;
+        let seenNormal = false;
+        for (const sg of target.split('/').filter(Boolean)) {
+          if (sg === '.') continue;
+          if (sg === '..') {
+            if (seenNormal) return false;
+            ups++;
+          } else {
+            seenNormal = true;
+          }
+        }
+        return ups <= depthBelowPreopen;
+      };
+
+      const validateMovedSymlinks = (
+        srcHp: string,
+        isSym: boolean,
+        isDir: boolean,
+        newDepth: number,
+      ): number => {
+        if (hasRootPreopen()) return ESUCCESS;
+        try {
+          if (isSym) {
+            const tgt = String(deps.fs.readlinkSync?.(srcHp));
+            return symlinkTargetAllowed(tgt, newDepth, false) ? ESUCCESS : ENOTCAPABLE;
+          }
+          if (!isDir) return ESUCCESS;
+          const stack: Array<{ hp: string; depth: number }> = [{ hp: srcHp, depth: newDepth + 1 }];
+          let ops = 0;
+          while (stack.length > 0) {
+            if (++ops > 200000) return ELOOP;
+            const cur = stack.pop()!;
+            const raw = deps.fs.readdirSync?.(cur.hp);
+            if (!Array.isArray(raw)) continue;
+            for (const item of raw) {
+              if (++ops > 200000) return ELOOP;
+              const nm = String(item);
+              if (!nm || nm === '.' || nm === '..' || nm.includes('/') || nm.includes('\0'))
+                return ENOTCAPABLE;
+              const chp = cur.hp === '/' ? '/' + nm : cur.hp + '/' + nm;
+              const ft = statFiletype(deps.fs.lstatSync?.(chp));
+              if (ft === FILETYPE_SYMBOLIC_LINK) {
+                const tgt = String(deps.fs.readlinkSync?.(chp));
+                if (!symlinkTargetAllowed(tgt, cur.depth, false)) return ENOTCAPABLE;
+              } else if (ft === FILETYPE_DIRECTORY) {
+                stack.push({ hp: chp, depth: cur.depth + 1 });
+              }
+            }
+          }
+          return ESUCCESS;
+        } catch (error) {
+          return mapErrno(error);
+        }
+      };
+
+      type ResolvedPath =
+        | {
+            ok: true;
+            dir: DirDescriptor;
+            basePath: string;
+            relSegs: string[];
+            hostPath: string;
+            exists: boolean;
+            trailingSlash: boolean;
+            isSymlink: boolean;
+            isDot: boolean;
+            stat?: unknown;
+          }
+        | { ok: false; errno: number };
 
       const resolveSandboxedPath = (
         fdRaw: unknown,
@@ -656,17 +948,9 @@ export function createWasiClass(deps: WasiHostDeps) {
         pathLenRaw: unknown,
         requiredRight: bigint,
         followFinalSymlink: boolean,
+        slashForcesFollow: boolean,
         allowMissingFinal: boolean,
-      ):
-        | {
-            ok: true;
-            dir: Extract<WasiDescriptor, { kind: 'dir' }>;
-            hostPath: string;
-            exists: boolean;
-            trailingSlash: boolean;
-            isSymlink: boolean;
-          }
-        | { ok: false; errno: number } => {
+      ): ResolvedPath => {
         const m = mem();
         if (!m) return { ok: false, errno: EINVAL };
         const fd = toU32(fdRaw);
@@ -679,115 +963,155 @@ export function createWasiClass(deps: WasiHostDeps) {
         const pathPtr = toU32(pathPtrRaw);
         const pathLen = toU32(pathLenRaw);
         if (!checkBounds(m.bytes, pathPtr, pathLen)) return { ok: false, errno: EOVERFLOW };
+        if (pathLen === 0) return { ok: false, errno: ENOENT };
+        if (pathLen > 8192) return { ok: false, errno: ENAMETOOLONG };
         const rawSlice = m.bytes.subarray(pathPtr, pathPtr + pathLen);
         if (rawSlice.includes(0)) return { ok: false, errno: EINVAL };
-        const rawPath = decoder.decode(rawSlice);
+        let rawPath: string;
+        try {
+          rawPath = fatalDecoder.decode(rawSlice.slice());
+        } catch {
+          return { ok: false, errno: EILSEQ };
+        }
         if (rawPath.length === 0) return { ok: false, errno: ENOENT };
         if (rawPath.startsWith('/')) return { ok: false, errno: ENOTCAPABLE };
 
-        const trailingSlash = rawPath.length > 1 && rawPath.endsWith('/');
-        const queue = rawPath.split('/').filter((seg) => seg.length > 0 && seg !== '.');
-        let current = desc.dirPath;
+        const vd = validateDir(desc);
+        if (!vd.ok) return vd;
+        const basePath = vd.dirPath;
+        let trailingSlash = rawPath.endsWith('/');
+        const effFollow = followFinalSymlink || (slashForcesFollow && trailingSlash);
+        // Keep `.` segments in the work queue so `file/.` or dangling `missing/.`
+        // still validate the preceding component as a directory.
+        const parts = rawPath.split('/').filter(Boolean);
+        if (parts.length === 0) return { ok: false, errno: ENOENT };
+        const work: string[] = [];
+        for (let i = parts.length - 1; i >= 0; i--) work.push(parts[i]!);
+        const relSegs: string[] = [];
         let hops = 0;
-
-        if (queue.length === 0) {
+        let ops = 0;
+        const joinHost = (extra?: string): string => {
+          let p = basePath;
+          for (const sg of relSegs) p = p === '/' ? '/' + sg : p + '/' + sg;
+          if (extra !== undefined) p = p === '/' ? '/' + extra : p + '/' + extra;
+          return p;
+        };
+        const dotLast = (): ResolvedPath => {
+          const hp = joinHost();
+          if (hp.length > MAX_WASI_PATH_BYTES) return { ok: false, errno: ENAMETOOLONG };
+          if (!isInsideRoot(basePath, hp)) return { ok: false, errno: ENOTCAPABLE };
+          let st: unknown;
+          try {
+            st = deps.fs.lstatSync?.(hp);
+          } catch (error) {
+            return { ok: false, errno: mapErrno(error) };
+          }
+          if (statFiletype(st) !== FILETYPE_DIRECTORY) return { ok: false, errno: ENOTDIR };
           return {
             ok: true,
             dir: desc,
-            hostPath: current,
+            basePath,
+            relSegs,
+            hostPath: hp,
             exists: true,
-            trailingSlash,
+            trailingSlash: true,
             isSymlink: false,
+            isDot: true,
+            stat: st,
           };
-        }
+        };
 
-        while (queue.length > 0) {
-          const segment = queue.shift();
-          if (segment === undefined) break;
-          if (segment === '..') {
-            if (current === desc.rootPath) return { ok: false, errno: ENOTCAPABLE };
-            const parent = path.posix.dirname(current);
-            if (!isInsideRoot(desc.rootPath, parent)) return { ok: false, errno: ENOTCAPABLE };
-            current = parent;
+        while (work.length > 0) {
+          if (++ops > 16384) return { ok: false, errno: ELOOP };
+          const seg = work.pop()!;
+          const isLast = work.length === 0;
+          if (seg === '.') {
+            if (isLast) return dotLast();
             continue;
           }
-
-          const candidate = path.posix.join(current, segment);
-          if (!isInsideRoot(desc.rootPath, candidate)) return { ok: false, errno: ENOTCAPABLE };
-          const isLast = queue.length === 0;
-
-          let lstat: unknown;
+          if (seg === '..') {
+            if (relSegs.length === 0) return { ok: false, errno: ENOTCAPABLE };
+            relSegs.pop();
+            if (isLast) return dotLast();
+            continue;
+          }
+          if (relSegs.length > 512) return { ok: false, errno: ENAMETOOLONG };
+          const hp = joinHost(seg);
+          if (hp.length > MAX_WASI_PATH_BYTES) return { ok: false, errno: ENAMETOOLONG };
+          if (!isInsideRoot(basePath, hp)) return { ok: false, errno: ENOTCAPABLE };
+          let st: unknown;
           try {
-            lstat = deps.fs.lstatSync?.(candidate);
+            st = deps.fs.lstatSync?.(hp);
           } catch (error) {
             const err = mapErrno(error);
             if (err === ENOENT && isLast && allowMissingFinal) {
+              relSegs.push(seg);
               return {
                 ok: true,
                 dir: desc,
-                hostPath: candidate,
+                basePath,
+                relSegs,
+                hostPath: hp,
                 exists: false,
                 trailingSlash,
                 isSymlink: false,
+                isDot: false,
               };
             }
             return { ok: false, errno: err };
           }
-
-          const isSymlink = statFiletype(lstat) === FILETYPE_SYMBOLIC_LINK;
-          if (isSymlink) {
-            if (!isLast || followFinalSymlink || trailingSlash) {
-              if (++hops > MAX_SYMLINK_HOPS) return { ok: false, errno: ELOOP };
-              let linkTarget: string;
-              try {
-                linkTarget = String(deps.fs.readlinkSync?.(candidate));
-              } catch (error) {
-                return { ok: false, errno: mapErrno(error) };
+          const ft = statFiletype(st);
+          if (ft === FILETYPE_SYMBOLIC_LINK && (!isLast || effFollow)) {
+            if (++hops > MAX_SYMLINK_HOPS) return { ok: false, errno: ELOOP };
+            let linkTarget: string;
+            try {
+              linkTarget = String(deps.fs.readlinkSync?.(hp));
+            } catch (error) {
+              return { ok: false, errno: mapErrno(error) };
+            }
+            if (linkTarget.length === 0 || linkTarget.includes('\0'))
+              return { ok: false, errno: ENOENT };
+            if (linkTarget.startsWith('/')) {
+              if (basePath !== '/') return { ok: false, errno: ENOTCAPABLE };
+              relSegs.length = 0;
+              if (isLast && linkTarget.endsWith('/')) trailingSlash = true;
+              const tp = linkTarget.split('/').filter(Boolean);
+              if (tp.length === 0) {
+                if (isLast) return dotLast();
+                continue;
               }
-              if (linkTarget.startsWith('/')) {
-                return { ok: false, errno: ENOTCAPABLE };
-              }
-              const targetParts = linkTarget
-                .split('/')
-                .filter((seg) => seg.length > 0 && seg !== '.');
-              queue.unshift(...targetParts);
+              if (work.length + tp.length > 8192) return { ok: false, errno: ENAMETOOLONG };
+              for (let i = tp.length - 1; i >= 0; i--) work.push(tp[i]!);
               continue;
             }
+            if (isLast && linkTarget.endsWith('/')) trailingSlash = true;
+            const tp = linkTarget.split('/').filter(Boolean);
+            if (tp.length === 0) return { ok: false, errno: ENOTCAPABLE };
+            if (work.length + tp.length > 8192) return { ok: false, errno: ENAMETOOLONG };
+            for (let i = tp.length - 1; i >= 0; i--) work.push(tp[i]!);
+            continue;
+          }
+          if (isLast) {
+            if (trailingSlash && slashForcesFollow && ft !== FILETYPE_DIRECTORY)
+              return { ok: false, errno: ENOTDIR };
+            relSegs.push(seg);
             return {
               ok: true,
               dir: desc,
-              hostPath: candidate,
+              basePath,
+              relSegs,
+              hostPath: hp,
               exists: true,
-              trailingSlash: false,
-              isSymlink: true,
+              trailingSlash,
+              isSymlink: ft === FILETYPE_SYMBOLIC_LINK,
+              isDot: false,
+              stat: st,
             };
           }
-
-          if (!isLast || trailingSlash) {
-            if (statFiletype(lstat) !== FILETYPE_DIRECTORY) return { ok: false, errno: ENOTDIR };
-          }
-          current = candidate;
+          if (ft !== FILETYPE_DIRECTORY) return { ok: false, errno: ENOTDIR };
+          relSegs.push(seg);
         }
-
-        let exists = true;
-        try {
-          const st = deps.fs.lstatSync?.(current);
-          if (trailingSlash && statFiletype(st) !== FILETYPE_DIRECTORY)
-            return { ok: false, errno: ENOTDIR };
-        } catch (error) {
-          const err = mapErrno(error);
-          if (err === ENOENT && allowMissingFinal) exists = false;
-          else return { ok: false, errno: err };
-        }
-
-        return {
-          ok: true,
-          dir: desc,
-          hostPath: current,
-          exists,
-          trailingSlash,
-          isSymlink: false,
-        };
+        return { ok: false, errno: ENOENT };
       };
 
       const readTableSizes = (
@@ -868,7 +1192,7 @@ export function createWasiClass(deps: WasiHostDeps) {
           const ptr = toU32(timePtrRaw);
           if (!checkBounds(m.bytes, ptr, 8)) return EOVERFLOW;
           if (clockId === 0) {
-            const nowNs = BigInt(Math.round(Date.now() * 1_000_000));
+            const nowNs = BigInt(Date.now()) * 1_000_000n;
             m.view.setBigUint64(ptr, BigInt.asUintN(64, nowNs), true);
             return ESUCCESS;
           }
@@ -901,12 +1225,15 @@ export function createWasiClass(deps: WasiHostDeps) {
           const offset = toI64(offsetRaw);
           const len = toI64(lenRaw);
           if (offset < 0n || len <= 0n) return EINVAL;
-          const targetSize = Number(offset + len);
-          if (!Number.isSafeInteger(targetSize)) return EOVERFLOW;
+          const targetBig = offset + len;
+          if (targetBig > BigInt(Number.MAX_SAFE_INTEGER)) return EOVERFLOW;
+          const targetSize = Number(targetBig);
           try {
             const st = deps.fs.fstatSync?.(desc.hostFd);
-            const curSize = record(st) ? Number(st.size ?? 0) : 0;
-            if (targetSize > curSize) deps.fs.ftruncateSync?.(desc.hostFd, targetSize);
+            const rawCur = record(st) ? st.size : 0;
+            const curSize =
+              typeof rawCur === 'bigint' ? rawCur : BigInt(Math.trunc(Number(rawCur ?? 0)));
+            if (targetBig > curSize) deps.fs.ftruncateSync?.(desc.hostFd, targetSize);
             return ESUCCESS;
           } catch (error) {
             return mapErrno(error);
@@ -999,10 +1326,14 @@ export function createWasiClass(deps: WasiHostDeps) {
           if (!desc) return EBADF;
           if ((desc.rightsBase & RIGHT_FD_FILESTAT_GET) === 0n) return ENOTCAPABLE;
           try {
-            const st =
-              desc.kind === 'dir'
-                ? deps.fs.statSync?.(desc.dirPath)
-                : deps.fs.fstatSync?.(desc.hostFd);
+            let st: unknown;
+            if (desc.kind === 'dir') {
+              const vd = validateDir(desc);
+              if (!vd.ok) return vd.errno;
+              st = deps.fs.lstatSync?.(vd.dirPath);
+            } else {
+              st = deps.fs.fstatSync?.(desc.hostFd);
+            }
             return writeFilestat(m.view, m.bytes, ptr, st);
           } catch (error) {
             return mapErrno(error);
@@ -1016,8 +1347,8 @@ export function createWasiClass(deps: WasiHostDeps) {
           if ((desc.rightsBase & RIGHT_FD_FILESTAT_SET_SIZE) === 0n) return ENOTCAPABLE;
           const sizeBig = toI64(sizeRaw);
           if (sizeBig < 0n) return EINVAL;
+          if (sizeBig > BigInt(Number.MAX_SAFE_INTEGER)) return EOVERFLOW;
           const size = Number(sizeBig);
-          if (!Number.isSafeInteger(size)) return EOVERFLOW;
           try {
             deps.fs.ftruncateSync?.(desc.hostFd, size);
             return ESUCCESS;
@@ -1039,7 +1370,12 @@ export function createWasiClass(deps: WasiHostDeps) {
           if (!parsed.ok) return parsed.errno;
           try {
             if (desc.kind === 'dir') {
-              deps.fs.utimesSync?.(desc.dirPath, parsed.atime, parsed.mtime);
+              const vd = validateDir(desc);
+              if (!vd.ok) return vd.errno;
+              if (parsed.noop) return ESUCCESS;
+              deps.fs.lutimesSync?.(vd.dirPath, parsed.atime, parsed.mtime);
+            } else if (parsed.noop) {
+              deps.fs.fstatSync?.(desc.hostFd);
             } else {
               deps.fs.futimesSync?.(desc.hostFd, parsed.atime, parsed.mtime);
             }
@@ -1068,20 +1404,26 @@ export function createWasiClass(deps: WasiHostDeps) {
             return ENOTCAPABLE;
           const offsetBig = toI64(offsetRaw);
           if (offsetBig < 0n) return EINVAL;
+          if (offsetBig > BigInt(Number.MAX_SAFE_INTEGER)) return EOVERFLOW;
           let position = Number(offsetBig);
-          if (!Number.isSafeInteger(position)) return EOVERFLOW;
           const parsed = parseIovs(m, iovsPtrRaw, iovsLenRaw, nreadPtrRaw, position);
           if (!parsed.ok) return parsed.errno;
 
+          const chunkMax = Math.max(1, resourceLimits().filesystem.descriptorReadBytes);
           let total = 0;
           try {
-            for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
-              if (bufLen === 0) continue;
-              const target = m.bytes.subarray(bufPtr, bufPtr + bufLen);
-              const count = Number(deps.fs.readSync?.(desc.hostFd, target, 0, bufLen, position));
-              total += count;
-              position += count;
-              if (count < bufLen) break;
+            outer: for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
+              let off = 0;
+              while (off < bufLen) {
+                const want = Math.min(chunkMax, bufLen - off);
+                const target = m.bytes.subarray(bufPtr + off, bufPtr + off + want);
+                const count = Number(deps.fs.readSync?.(desc.hostFd, target, 0, want, position));
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                total += count;
+                position += count;
+                off += count;
+                if (count < want) break outer;
+              }
             }
             m.view.setUint32(parsed.resultPtr, total, true);
             return ESUCCESS;
@@ -1138,20 +1480,26 @@ export function createWasiClass(deps: WasiHostDeps) {
             return ENOTCAPABLE;
           const offsetBig = toI64(offsetRaw);
           if (offsetBig < 0n) return EINVAL;
+          if (offsetBig > BigInt(Number.MAX_SAFE_INTEGER)) return EOVERFLOW;
           let position = Number(offsetBig);
-          if (!Number.isSafeInteger(position)) return EOVERFLOW;
           const parsed = parseIovs(m, iovsPtrRaw, iovsLenRaw, nwrittenPtrRaw, position);
           if (!parsed.ok) return parsed.errno;
 
+          const chunkMax = Math.max(1, resourceLimits().filesystem.descriptorWriteBytes);
           let total = 0;
           try {
-            for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
-              if (bufLen === 0) continue;
-              const chunk = m.bytes.slice(bufPtr, bufPtr + bufLen);
-              const count = Number(deps.fs.writeSync?.(desc.hostFd, chunk, 0, bufLen, position));
-              total += count;
-              position += count;
-              if (count < bufLen) break;
+            outer: for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
+              let off = 0;
+              while (off < bufLen) {
+                const want = Math.min(chunkMax, bufLen - off);
+                const chunk = m.bytes.slice(bufPtr + off, bufPtr + off + want);
+                const count = Number(deps.fs.writeSync?.(desc.hostFd, chunk, 0, want, position));
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                total += count;
+                position += count;
+                off += count;
+                if (count < want) break outer;
+              }
             }
             m.view.setUint32(parsed.resultPtr, total, true);
             return ESUCCESS;
@@ -1175,21 +1523,42 @@ export function createWasiClass(deps: WasiHostDeps) {
           const parsed = parseIovs(m, iovsPtrRaw, iovsLenRaw, nreadPtrRaw);
           if (!parsed.ok) return parsed.errno;
 
+          const useReadStdin = desc.kind === 'stdio' && desc.hostFd === 0 && deps.readStdin;
+          const chunkMax = Math.max(1, resourceLimits().filesystem.descriptorReadBytes);
           let total = 0;
           try {
-            for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
+            outer: for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
               if (bufLen === 0) continue;
-              const target = m.bytes.subarray(bufPtr, bufPtr + bufLen);
-              const count =
-                desc.kind === 'stdio' && desc.hostFd === 0 && deps.readStdin
-                  ? deps.readStdin(target, total === 0)
-                  : Number(deps.fs.readSync?.(desc.hostFd, target, 0, bufLen, null));
-              total += count;
-              if (count < bufLen) break;
+              if (useReadStdin) {
+                const target = m.bytes.subarray(bufPtr, bufPtr + bufLen);
+                const count = deps.readStdin!(target, total === 0);
+                if (!Number.isSafeInteger(count) || count < 0 || count > bufLen) return EIO;
+                total += count;
+                if (count < bufLen) break;
+                continue;
+              }
+              let off = 0;
+              while (off < bufLen) {
+                const want = Math.min(chunkMax, bufLen - off);
+                const target = m.bytes.subarray(bufPtr + off, bufPtr + off + want);
+                const count = Number(deps.fs.readSync?.(desc.hostFd, target, 0, want, null));
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                total += count;
+                off += count;
+                if (
+                  count < want ||
+                  (desc.kind === 'stdio' && (desc.rightsBase & RIGHT_FD_SEEK) === 0n)
+                )
+                  break outer;
+              }
             }
             m.view.setUint32(parsed.resultPtr, total, true);
             return ESUCCESS;
           } catch (error) {
+            if (total > 0) {
+              m.view.setUint32(parsed.resultPtr, total, true);
+              return ESUCCESS;
+            }
             return mapErrno(error);
           }
         },
@@ -1213,25 +1582,35 @@ export function createWasiClass(deps: WasiHostDeps) {
           if (!checkBounds(m.bytes, bufPtr, bufLen) || !checkBounds(m.bytes, bufusedPtr, 4))
             return EOVERFLOW;
 
+          const vd = validateDir(desc);
+          if (!vd.ok) return vd.errno;
+
           let names: string[];
           try {
-            const raw = deps.fs.readdirSync?.(desc.dirPath);
+            const raw = deps.fs.readdirSync?.(vd.dirPath);
             names = Array.isArray(raw) ? raw.map((item) => String(item)) : [];
           } catch (error) {
             return mapErrno(error);
           }
 
-          const startIndex = Number(toU64(cookieRaw));
+          const cookie = toU64(cookieRaw);
+          if (cookie > BigInt(names.length)) {
+            m.view.setUint32(bufusedPtr, 0, true);
+            return ESUCCESS;
+          }
+          const startIndex = Number(cookie);
           let used = 0;
           for (let index = startIndex; index < names.length; index++) {
             if (used >= bufLen) break;
             const name = names[index];
-            if (name === undefined) continue;
+            if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\0'))
+              continue;
             const nameBytes = encoder.encode(name);
             let ino = 0n;
             let dtype = FILETYPE_UNKNOWN;
             try {
-              const st = deps.fs.lstatSync?.(path.posix.join(desc.dirPath, name));
+              const chp = vd.dirPath === '/' ? '/' + name : vd.dirPath + '/' + name;
+              const st = deps.fs.lstatSync?.(chp);
               if (record(st)) {
                 ino = typeof st.ino === 'bigint' ? st.ino : BigInt(Number(st.ino ?? 0));
                 dtype = statFiletype(st);
@@ -1354,18 +1733,29 @@ export function createWasiClass(deps: WasiHostDeps) {
           const parsed = parseIovs(m, iovsPtrRaw, iovsLenRaw, nwrittenPtrRaw);
           if (!parsed.ok) return parsed.errno;
 
+          const chunkMax = Math.max(1, resourceLimits().filesystem.descriptorWriteBytes);
           let total = 0;
           try {
             const append = (desc.fdflags & FDFLAGS_APPEND) !== 0;
-            for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
+            outer: for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
               if (bufLen === 0) continue;
-              if (append && desc.kind === 'file') {
-                checkedLseek(desc.hostFd, 0, SEEK_END);
+              if (append) {
+                try {
+                  checkedLseek(desc.hostFd, 0, SEEK_END);
+                } catch (error) {
+                  if (desc.kind === 'file' || mapErrno(error) !== ESPIPE) throw error;
+                }
               }
-              const chunk = m.bytes.slice(bufPtr, bufPtr + bufLen);
-              const count = Number(deps.fs.writeSync?.(desc.hostFd, chunk, 0, bufLen, null));
-              total += count;
-              if (count < bufLen) break;
+              let off = 0;
+              while (off < bufLen) {
+                const want = Math.min(chunkMax, bufLen - off);
+                const chunk = m.bytes.slice(bufPtr + off, bufPtr + off + want);
+                const count = Number(deps.fs.writeSync?.(desc.hostFd, chunk, 0, want, null));
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                total += count;
+                off += count;
+                if (count < want) break outer;
+              }
             }
             if (parsed.slices.length === 0 || total === 0) {
               // Validate underlying host descriptor even on a 0-byte write.
@@ -1389,10 +1779,11 @@ export function createWasiClass(deps: WasiHostDeps) {
             pathLenRaw,
             RIGHT_PATH_CREATE_DIRECTORY,
             false,
+            false,
             true,
           );
           if (!resolved.ok) return resolved.errno;
-          if (resolved.exists) return EEXIST;
+          if (resolved.isDot || resolved.exists) return EEXIST;
           try {
             deps.fs.mkdirSync?.(resolved.hostPath);
             return ESUCCESS;
@@ -1410,6 +1801,8 @@ export function createWasiClass(deps: WasiHostDeps) {
         ): number => {
           const m = mem();
           if (!m) return EINVAL;
+          const bufPtr = toU32(bufPtrRaw);
+          if (!checkBounds(m.bytes, bufPtr, 64)) return EOVERFLOW;
           const follow = (toU32(flagsRaw) & LOOKUP_SYMLINK_FOLLOW) !== 0;
           const resolved = resolveSandboxedPath(
             fdRaw,
@@ -1417,14 +1810,13 @@ export function createWasiClass(deps: WasiHostDeps) {
             pathLenRaw,
             RIGHT_PATH_FILESTAT_GET,
             follow,
+            true,
             false,
           );
           if (!resolved.ok) return resolved.errno;
           try {
-            const st = follow
-              ? deps.fs.statSync?.(resolved.hostPath)
-              : deps.fs.lstatSync?.(resolved.hostPath);
-            return writeFilestat(m.view, m.bytes, toU32(bufPtrRaw), st);
+            const st = resolved.stat ?? deps.fs.lstatSync?.(resolved.hostPath);
+            return writeFilestat(m.view, m.bytes, bufPtr, st);
           } catch (error) {
             return mapErrno(error);
           }
@@ -1448,15 +1840,13 @@ export function createWasiClass(deps: WasiHostDeps) {
             pathLenRaw,
             RIGHT_PATH_FILESTAT_SET_TIMES,
             follow,
+            true,
             false,
           );
           if (!resolved.ok) return resolved.errno;
+          if (parsed.noop) return ESUCCESS;
           try {
-            if (follow) {
-              deps.fs.utimesSync?.(resolved.hostPath, parsed.atime, parsed.mtime);
-            } else {
-              deps.fs.lutimesSync?.(resolved.hostPath, parsed.atime, parsed.mtime);
-            }
+            deps.fs.lutimesSync?.(resolved.hostPath, parsed.atime, parsed.mtime);
             return ESUCCESS;
           } catch (error) {
             return mapErrno(error);
@@ -1479,20 +1869,32 @@ export function createWasiClass(deps: WasiHostDeps) {
             oldPathLenRaw,
             RIGHT_PATH_LINK_SOURCE,
             follow,
+            true,
             false,
           );
           if (!oldRes.ok) return oldRes.errno;
+          if (statFiletype(oldRes.stat) === FILETYPE_DIRECTORY) return EPERM;
           const newRes = resolveSandboxedPath(
             newFdRaw,
             newPathPtrRaw,
             newPathLenRaw,
             RIGHT_PATH_LINK_TARGET,
             false,
+            false,
             true,
           );
           if (!newRes.ok) return newRes.errno;
-          if (newRes.trailingSlash) return EINVAL;
-          if (newRes.exists) return EEXIST;
+          if (newRes.isDot || newRes.exists) return EEXIST;
+          if (newRes.trailingSlash) return ENOENT;
+          if (oldRes.isSymlink) {
+            const se = validateMovedSymlinks(
+              oldRes.hostPath,
+              true,
+              false,
+              newRes.dir.subSegs.length + newRes.relSegs.length - 1,
+            );
+            if (se !== ESUCCESS) return se;
+          }
           try {
             deps.fs.linkSync?.(oldRes.hostPath, newRes.hostPath);
             return ESUCCESS;
@@ -1532,8 +1934,10 @@ export function createWasiClass(deps: WasiHostDeps) {
 
           const rightsBase = toU64(fsRightsBaseRaw);
           const rightsInheriting = toU64(fsRightsInheritingRaw);
+          const creat = (oflags & OFLAGS_CREAT) !== 0;
+          const excl = creat && (oflags & OFLAGS_EXCL) !== 0;
           let neededDirRights = RIGHT_PATH_OPEN;
-          if ((oflags & OFLAGS_CREAT) !== 0) neededDirRights |= RIGHT_PATH_CREATE_FILE;
+          if (creat) neededDirRights |= RIGHT_PATH_CREATE_FILE;
           if ((oflags & OFLAGS_TRUNC) !== 0) neededDirRights |= RIGHT_PATH_FILESTAT_SET_SIZE;
 
           if ((dirDesc.rightsBase & neededDirRights) !== neededDirRights) return ENOTCAPABLE;
@@ -1550,42 +1954,55 @@ export function createWasiClass(deps: WasiHostDeps) {
             pathLenRaw,
             neededDirRights,
             follow,
-            (oflags & OFLAGS_CREAT) !== 0,
+            !creat,
+            creat,
           );
           if (!resolved.ok) return resolved.errno;
-          if (resolved.isSymlink && !follow) return ELOOP;
+          if (resolved.exists && excl) return EEXIST;
+          if (creat && resolved.trailingSlash) {
+            if (resolved.exists && statFiletype(resolved.stat) === FILETYPE_REGULAR_FILE)
+              return ENOTDIR;
+            return EISDIR;
+          }
+          if (resolved.isSymlink) return ELOOP;
+          if (this.#fds.size >= MAX_WASI_FDS) return EMFILE;
 
           if (resolved.exists) {
-            if ((oflags & (OFLAGS_CREAT | OFLAGS_EXCL)) === (OFLAGS_CREAT | OFLAGS_EXCL))
-              return EEXIST;
-            try {
-              const st = deps.fs.statSync?.(resolved.hostPath);
-              const ftype = statFiletype(st);
-              if (ftype === FILETYPE_DIRECTORY) {
-                if (
-                  (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0 ||
-                  (rightsBase &
-                    (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !==
-                    0n
-                )
-                  return EISDIR;
-                const newFd = this.#nextFd++;
-                this.#fds.set(newFd, {
-                  kind: 'dir',
-                  rootPath: resolved.hostPath,
-                  dirPath: resolved.hostPath,
-                  fdflags,
-                  rightsBase: rightsBase & DIRECTORY_RIGHTS_BASE,
-                  rightsInheriting,
-                });
-                m.view.setUint32(openedFdPtr, newFd, true);
-                return ESUCCESS;
+            const ftype = statFiletype(resolved.stat);
+            if (ftype === FILETYPE_DIRECTORY) {
+              if (
+                (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0 ||
+                (rightsBase & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !==
+                  0n
+              )
+                return EISDIR;
+              const newSubSegs = [...resolved.dir.subSegs, ...resolved.relSegs];
+              const newSubInos = [...resolved.dir.subInos];
+              let cur = resolved.basePath;
+              for (const sg of resolved.relSegs) {
+                cur = cur === '/' ? '/' + sg : cur + '/' + sg;
+                const ino = tryDirIno(cur);
+                if (ino === undefined) return ENOTCAPABLE;
+                newSubInos.push(ino);
               }
-              if ((oflags & OFLAGS_DIRECTORY) !== 0 || resolved.trailingSlash) return ENOTDIR;
-            } catch (error) {
-              return mapErrno(error);
+              const newFd = allocWasiFd();
+              if (newFd === undefined) return EMFILE;
+              this.#fds.set(newFd, {
+                kind: 'dir',
+                preopenRoot: resolved.dir.preopenRoot,
+                preopenAncestorInos: [...resolved.dir.preopenAncestorInos],
+                subSegs: newSubSegs,
+                subInos: newSubInos,
+                invalidated: false,
+                fdflags,
+                rightsBase: rightsBase & DIRECTORY_RIGHTS_BASE,
+                rightsInheriting,
+              });
+              m.view.setUint32(openedFdPtr, newFd, true);
+              return ESUCCESS;
             }
-          } else if ((oflags & OFLAGS_DIRECTORY) !== 0 || resolved.trailingSlash) {
+            if ((oflags & OFLAGS_DIRECTORY) !== 0 || resolved.trailingSlash) return ENOTDIR;
+          } else if ((oflags & OFLAGS_DIRECTORY) !== 0) {
             return ENOENT;
           }
 
@@ -1596,27 +2013,36 @@ export function createWasiClass(deps: WasiHostDeps) {
           const oCreat = typeof c.O_CREAT === 'number' ? c.O_CREAT : 64;
           const oExcl = typeof c.O_EXCL === 'number' ? c.O_EXCL : 128;
           const oTrunc = typeof c.O_TRUNC === 'number' ? c.O_TRUNC : 512;
-          const oAppend = typeof c.O_APPEND === 'number' ? c.O_APPEND : 1024;
+          const oNoFollow = typeof c.O_NOFOLLOW === 'number' ? c.O_NOFOLLOW : 131072;
 
           const wantsRead = (rightsBase & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n;
           const wantsWrite =
             (rightsBase & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !==
               0n || (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0;
 
-          let hostFlags = wantsRead && wantsWrite ? oRdwr : wantsWrite ? oWronly : oRdonly;
-          if ((oflags & OFLAGS_CREAT) !== 0) hostFlags |= oCreat;
-          if ((oflags & OFLAGS_EXCL) !== 0) hostFlags |= oExcl;
+          // FDFLAGS_APPEND is handled by fd_write via lseek so fdstat_set_flags
+          // toggling append off and fd_pwrite semantics stay consistent.
+          let hostFlags =
+            (wantsRead && wantsWrite ? oRdwr : wantsWrite ? oWronly : oRdonly) | oNoFollow;
+          if (creat) hostFlags |= oCreat;
+          if (excl || (creat && !resolved.exists)) hostFlags |= oExcl;
           if ((oflags & OFLAGS_TRUNC) !== 0) hostFlags |= oTrunc;
-          if ((fdflags & FDFLAGS_APPEND) !== 0) hostFlags |= oAppend;
 
           try {
             const rawHostFd = deps.fs.openSync?.(resolved.hostPath, hostFlags, 0o666);
             if (typeof rawHostFd !== 'number') return EIO;
-            const newFd = this.#nextFd++;
+            const newFd = allocWasiFd();
+            if (newFd === undefined) {
+              try {
+                deps.fs.closeSync?.(rawHostFd);
+              } catch {
+                // ignore
+              }
+              return EMFILE;
+            }
             this.#fds.set(newFd, {
               kind: 'file',
               hostFd: rawHostFd,
-              filePath: resolved.hostPath,
               fdflags,
               rightsBase,
               rightsInheriting,
@@ -1649,9 +2075,11 @@ export function createWasiClass(deps: WasiHostDeps) {
             pathLenRaw,
             RIGHT_PATH_READLINK,
             false,
+            true,
             false,
           );
           if (!resolved.ok) return resolved.errno;
+          if (!resolved.isSymlink) return EINVAL;
           try {
             const target = String(deps.fs.readlinkSync?.(resolved.hostPath));
             const targetBytes = encoder.encode(target);
@@ -1676,13 +2104,15 @@ export function createWasiClass(deps: WasiHostDeps) {
             RIGHT_PATH_REMOVE_DIRECTORY,
             false,
             false,
+            false,
           );
           if (!resolved.ok) return resolved.errno;
-          if (resolved.hostPath === resolved.dir.rootPath) return EBUSY;
+          if (statFiletype(resolved.stat) !== FILETYPE_DIRECTORY) return ENOTDIR;
+          if (resolved.relSegs.length === 0 || touchesPreopen(resolved.hostPath)) return EBUSY;
+          if (resolved.isDot) return EINVAL;
           try {
-            const st = deps.fs.lstatSync?.(resolved.hostPath);
-            if (statFiletype(st) !== FILETYPE_DIRECTORY) return ENOTDIR;
             deps.fs.rmdirSync?.(resolved.hostPath);
+            invalidateRemoved(resolved.hostPath);
             return ESUCCESS;
           } catch (error) {
             return mapErrno(error);
@@ -1704,19 +2134,41 @@ export function createWasiClass(deps: WasiHostDeps) {
             RIGHT_PATH_RENAME_SOURCE,
             false,
             false,
+            false,
           );
           if (!oldRes.ok) return oldRes.errno;
+          if (oldRes.isDot || oldRes.relSegs.length === 0 || touchesPreopen(oldRes.hostPath))
+            return EBUSY;
+          const oldIsDir = statFiletype(oldRes.stat) === FILETYPE_DIRECTORY;
+          if (oldRes.trailingSlash && !oldIsDir) return ENOTDIR;
           const newRes = resolveSandboxedPath(
             newFdRaw,
             newPathPtrRaw,
             newPathLenRaw,
             RIGHT_PATH_RENAME_TARGET,
             false,
+            false,
             true,
           );
           if (!newRes.ok) return newRes.errno;
+          if (newRes.isDot || newRes.relSegs.length === 0) return EBUSY;
+          if (newRes.hostPath === oldRes.hostPath) {
+            if (newRes.trailingSlash && !oldIsDir) return ENOTDIR;
+            return ESUCCESS;
+          }
+          if (newRes.trailingSlash && !oldIsDir) return ENOTDIR;
+          if (newRes.exists && touchesPreopen(newRes.hostPath)) return EBUSY;
+          const newIsDir = newRes.exists && statFiletype(newRes.stat) === FILETYPE_DIRECTORY;
+          const oldDepth = oldRes.dir.subSegs.length + oldRes.relSegs.length - 1;
+          const newDepth = newRes.dir.subSegs.length + newRes.relSegs.length - 1;
+          if (!(oldRes.dir.preopenRoot === newRes.dir.preopenRoot && newDepth >= oldDepth)) {
+            const se = validateMovedSymlinks(oldRes.hostPath, oldRes.isSymlink, oldIsDir, newDepth);
+            if (se !== ESUCCESS) return se;
+          }
           try {
             deps.fs.renameSync?.(oldRes.hostPath, newRes.hostPath);
+            if (newIsDir) invalidateRemoved(newRes.hostPath);
+            if (oldIsDir) updateRenamed(oldRes.hostPath, newRes.hostPath);
             return ESUCCESS;
           } catch (error) {
             return mapErrno(error);
@@ -1735,10 +2187,17 @@ export function createWasiClass(deps: WasiHostDeps) {
           const oldPtr = toU32(oldPathPtrRaw);
           const oldLen = toU32(oldPathLenRaw);
           if (!checkBounds(m.bytes, oldPtr, oldLen)) return EOVERFLOW;
+          if (oldLen === 0) return EINVAL;
+          if (oldLen > 8192) return ENAMETOOLONG;
           const oldSlice = m.bytes.subarray(oldPtr, oldPtr + oldLen);
           if (oldSlice.includes(0)) return EINVAL;
-          const oldTarget = decoder.decode(oldSlice);
-          if (oldTarget.length === 0) return EINVAL;
+          let oldTarget: string;
+          try {
+            oldTarget = fatalDecoder.decode(oldSlice.slice());
+          } catch {
+            return EILSEQ;
+          }
+          if (oldTarget.length === 0 || oldTarget.includes('\0')) return EINVAL;
 
           const newRes = resolveSandboxedPath(
             fdRaw,
@@ -1746,10 +2205,21 @@ export function createWasiClass(deps: WasiHostDeps) {
             newPathLenRaw,
             RIGHT_PATH_SYMLINK,
             false,
+            false,
             true,
           );
           if (!newRes.ok) return newRes.errno;
-          if (newRes.exists) return EEXIST;
+          if (oldTarget.startsWith('/')) return EPERM;
+          if (newRes.isDot || newRes.exists) return EEXIST;
+          if (newRes.trailingSlash) return ENOENT;
+          if (
+            !symlinkTargetAllowed(
+              oldTarget,
+              newRes.dir.subSegs.length + newRes.relSegs.length - 1,
+              hasRootPreopen(),
+            )
+          )
+            return ENOTCAPABLE;
           try {
             deps.fs.symlinkSync?.(oldTarget, newRes.hostPath);
             return ESUCCESS;
@@ -1766,12 +2236,12 @@ export function createWasiClass(deps: WasiHostDeps) {
             RIGHT_PATH_UNLINK_FILE,
             false,
             false,
+            false,
           );
           if (!resolved.ok) return resolved.errno;
-          if (resolved.trailingSlash) return EISDIR;
+          if (resolved.isDot || statFiletype(resolved.stat) === FILETYPE_DIRECTORY) return EISDIR;
+          if (resolved.trailingSlash) return ENOTDIR;
           try {
-            const st = deps.fs.lstatSync?.(resolved.hostPath);
-            if (statFiletype(st) === FILETYPE_DIRECTORY) return EISDIR;
             deps.fs.unlinkSync?.(resolved.hostPath);
             return ESUCCESS;
           } catch (error) {
@@ -1823,13 +2293,13 @@ export function createWasiClass(deps: WasiHostDeps) {
               }
               let waitNs = timeoutNs;
               if ((subFlags & 1) !== 0) {
-                const nowNs =
-                  clockId === 0 ? BigInt(Math.round(Date.now() * 1_000_000)) : deps.hrtimeNs();
+                const nowNs = clockId === 0 ? BigInt(Date.now()) * 1_000_000n : deps.hrtimeNs();
                 waitNs = timeoutNs > nowNs ? timeoutNs - nowNs : 0n;
               }
+              const waitMsBig = waitNs / 1_000_000n;
               clocks.push({
                 userdata,
-                waitMs: Number(waitNs / 1_000_000n),
+                waitMs: waitMsBig > 2147483647n ? 2147483647 : Number(waitMsBig),
                 errno: ESUCCESS,
               });
             } else if (subType === 1 || subType === 2) {
@@ -1904,6 +2374,9 @@ export function createWasiClass(deps: WasiHostDeps) {
 
         proc_exit: (rvalRaw: unknown): never => {
           const code = toU32(rvalRaw);
+          this.#closeOpenedFiles();
+          this.#fds.clear();
+          this.#memory = undefined;
           if (returnOnExit) {
             this[kExitCode] = code;
             throw kExitCode;
@@ -1987,6 +2460,10 @@ export function createWasiClass(deps: WasiHostDeps) {
         Reflect.apply(startFn, undefined, []);
       } catch (error) {
         if (error !== kExitCode) throw error;
+      } finally {
+        this.#closeOpenedFiles();
+        this.#fds.clear();
+        this.#memory = undefined;
       }
       return this[kExitCode];
     }

@@ -146,17 +146,23 @@ export function createWarnings(host: WarningHost) {
       );
     else if (warning instanceof Error) emitted = warning;
     else throw invalidArgType('warning', 'of type string or an instance of Error', warning);
+    const schedule = (fn: () => void) => {
+      // `nextTick` no-ops once `_exiting` is set; fall back to a microtask so
+      // warnings on the way out of drain or after a caught `exit` throw surface.
+      if (Reflect.get(process, '_exiting') === true) queueMicrotask(fn);
+      else process.nextTick(fn);
+    };
     if (emitted.name === 'DeprecationWarning') {
       if (process.noDeprecation) return;
       // Thrown on a later tick, after the warnings emitted before it were printed.
       if (process.throwDeprecation) {
-        process.nextTick(() => {
+        schedule(() => {
           throw emitted;
         });
         return;
       }
     }
-    process.nextTick(() => {
+    schedule(() => {
       process.emit('warning', emitted);
     });
   }

@@ -9,10 +9,13 @@ export function createStdin(
   retain: () => void,
   release: () => void,
   promptInput = false,
+  onDestroyed?: () => void,
 ) {
   let held = false;
   let demand = false;
   let paused = false;
+  let sawEof = false;
+  let descriptorClosed = false;
   const readBytes = (length: number) => {
     const value = sys.call('stdin.read', [length]);
     if (value !== null && value !== false && !(value instanceof Uint8Array))
@@ -29,6 +32,23 @@ export function createStdin(
           retain();
         }
         pumpStream();
+      },
+      destroy(err, cb) {
+        done();
+        // Auto-destroy after EOF leaves fd 0 open for fstat/spawn-inherit as in
+        // Node; explicit destroy tears fd 0 down via stdin.close so writers get
+        // EPIPE and subsequent fs reads on 0 fail EBADF instead of hanging.
+        if (!sawEof && !input.readableEnded && !descriptorClosed) {
+          descriptorClosed = true;
+          try {
+            sys.call('stdin.close');
+          } catch {
+            // Channel may be gone during teardown.
+          }
+          onDestroyed?.();
+          pump();
+        }
+        cb(err);
       },
     }),
     { fd: 0, isTTY: false },
@@ -49,6 +69,7 @@ export function createStdin(
       const bytes = readBytes(promptInput ? 1 : 65536);
       if (bytes === false) return;
       demand = false;
+      if (bytes === null) sawEof = true;
       input.push(bytes === null ? null : Buffer.from(bytes));
     } catch (error) {
       input.destroy(error instanceof Error ? error : fault('EIO', String(error)));
@@ -74,10 +95,7 @@ export function createStdin(
     demand = true;
     pumpStream();
   });
-  input.on('close', () => {
-    done();
-    sys.call('stdin.close');
-  });
+  input.on('close', done);
   const pending: Array<{
     view: ArrayBufferView;
     bytes: Uint8Array;
@@ -120,6 +138,8 @@ export function createStdin(
   return {
     stream: input,
     closeDescriptor() {
+      descriptorClosed = true;
+      if (demand && !input.destroyed && !input.readableEnded) pumpStream();
       done();
       pump();
     },

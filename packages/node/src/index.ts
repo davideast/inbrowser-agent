@@ -403,7 +403,19 @@ export class BrowserContainer {
       typeof message.pid === 'number' &&
       typeof message.url === 'string'
     ) {
-      port.postMessage({ source: this.processes.get(message.pid)?.modules.get(message.url) });
+      const owner = this.processes.get(message.pid);
+      const source = owner?.modules.get(message.url);
+      if (owner && source !== undefined) {
+        // The Worker realm's module map deduplicates and caches each URL after
+        // one fetch; drop host-side text so later dynamic imports and wrappers
+        // reclaim graph and count quota instead of monotonically exhausting it.
+        owner.modules.delete(message.url);
+        owner.moduleBytes = Math.max(
+          0,
+          owner.moduleBytes - new TextEncoder().encode(source).length,
+        );
+      }
+      port.postMessage({ source });
       port.close();
       return;
     }
@@ -1507,7 +1519,20 @@ export class BrowserContainer {
     try {
       if ((await this.resources()).processes)
         throw fault('EBUSY', 'Stop processes before saving their download cache');
-      const cache = await capturePackageCache(this.fs, root, this.installation.signal);
+      const pkgFs = {
+        ...this.fs,
+        readFile: async (p: string): Promise<string | Uint8Array> => {
+          const value = await this.rpc({
+            op: 'fs',
+            method: 'readFileSync',
+            args: [p, undefined, this.policy.snapshot.packageCacheBytes],
+          });
+          if (typeof value !== 'string' && !(value instanceof Uint8Array))
+            throw fault('EPROTO', 'Invalid read result');
+          return value;
+        },
+      };
+      const cache = await capturePackageCache(pkgFs, root, this.installation.signal);
       await writePackageCache(key, cache, this.installation.signal);
     } finally {
       this.caching = false;
@@ -1583,7 +1608,7 @@ export class BrowserContainer {
             await this.rpc({
               op: 'fs',
               method: 'mkdirSync',
-              args: [filename.slice(0, filename.lastIndexOf('/')), { recursive: true }],
+              args: [filename.slice(0, filename.lastIndexOf('/')) || '/', { recursive: true }],
             });
             await this.rpc({ op: 'fs', method: 'symlinkSync', args: [target, filename] });
           },
@@ -1640,12 +1665,20 @@ export class BrowserContainer {
       }
     },
     readFile: async (path: string, encoding?: 'utf8'): Promise<string | Uint8Array> => {
+      if (typeof path !== 'string' || (encoding !== undefined && encoding !== 'utf8'))
+        throw fault('EINVAL', 'Invalid readFile arguments');
       const value = await this.rpc({ op: 'fs', method: 'readFileSync', args: [path, encoding] });
       if (typeof value !== 'string' && !(value instanceof Uint8Array))
         throw fault('EPROTO', 'Invalid read result');
+      const limit = this.policy.filesystem.fileReadBytes;
+      const actual = typeof value === 'string' ? value.length : value.byteLength;
+      if (actual > limit)
+        throw fault('E2BIG', `File exceeds ${limit} byte read limit`, { limit, actual });
       return value;
     },
     writeFile: async (path: string, data: string | Uint8Array): Promise<void> => {
+      if (typeof path !== 'string' || (typeof data !== 'string' && !(data instanceof Uint8Array)))
+        throw fault('EINVAL', 'Invalid writeFile arguments');
       this.requireCacheIdle();
       await this.rpc({ op: 'fs', method: 'writeFileSync', args: [path, data] });
     },
@@ -2087,6 +2120,24 @@ export class BrowserContainer {
           port.postMessage({ type: 'error', version: VERSION, ...errorRecord(error) });
           port.close();
         });
+      }
+      if (
+        message.type === 'unpublish-modules' &&
+        message.version === VERSION &&
+        Array.isArray(message.paths)
+      ) {
+        const prefix = `/__modules__/${this.id}/${pid}/`;
+        for (const p of message.paths) {
+          if (typeof p !== 'string' || !p.startsWith(prefix)) continue;
+          const src = process.modules.get(p);
+          if (src !== undefined) {
+            process.modules.delete(p);
+            process.moduleBytes = Math.max(
+              0,
+              process.moduleBytes - new TextEncoder().encode(src).length,
+            );
+          }
+        }
       }
       if (message.type === 'publish-modules') {
         const reply = event.ports[0];
