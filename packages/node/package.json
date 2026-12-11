@@ -44,11 +44,19 @@
     "bench:install": "node benchmarks/bench-install.mjs",
     "bench:size": "node benchmarks/bench-size.mjs"
   },
+  "peerDependencies": {
+    "esbuild-wasm": "0.28.2"
+  },
+  "peerDependenciesMeta": {
+    "esbuild-wasm": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@oneidentity/zstd-js": "1.0.3",
     "@playwright/test": "1.58.2",
     "@types/events": "3.0.3",
-    "@types/node": "22.20.2",
+    "@types/node": "24.19.5",
     "@types/path-browserify": "1.0.3",
     "@types/sha.js": "2.4.4",
     "@vitest/coverage-v8": "5.0.0",
@@ -56,14 +64,13 @@
     "buffer": "6.0.3",
     "cjs-module-lexer": "2.1.0",
     "es-module-lexer": "1.7.0",
-    "esbuild": "^0.25.12",
-    "esbuild-wasm": "^0.25.0",
+    "esbuild": "0.28.2",
+    "esbuild-wasm": "0.28.2",
     "events": "3.3.0",
     "memfs": "4.17.0",
     "node-sqlite3-wasm": "0.8.61",
     "pako": "3.0.1",
     "path-browserify": "1.0.1",
-    "path-browserify-win32": "2.0.1",
     "process": "0.11.10",
     "readable-stream": "4.7.0",
     "resolve.exports": "2.0.3",

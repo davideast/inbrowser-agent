@@ -52,7 +52,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "esbuild-wasm": "^0.25.0",
+    "esbuild-wasm": "^0.28.2",
     "just-bash": "^3.0.1"
   },
   "devDependencies": {

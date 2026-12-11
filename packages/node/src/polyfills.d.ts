@@ -44,7 +44,3 @@ declare module 'string_decoder/' {
 declare module 'statuses' {
   export const message: Record<string, string>;
 }
-declare module 'path-browserify-win32' {
-  import path from 'node:path';
-  export default path;
-}

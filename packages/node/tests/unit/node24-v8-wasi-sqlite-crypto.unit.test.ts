@@ -5,7 +5,7 @@ import { Deserializer, Serializer, deserialize, serialize } from '../../src/v8-s
 import { type WasiHostDeps, createWasiClass } from '../../src/wasi';
 
 const Float16Ctor = (
-  globalThis as {
+  globalThis as unknown as {
     Float16Array?: new (
       input: number[] | ArrayBuffer,
       offset?: number,

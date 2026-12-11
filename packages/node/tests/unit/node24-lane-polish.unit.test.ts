@@ -105,7 +105,6 @@ describe('Node v24.23.0 lane census parity (crypto, zlib, stream, v8)', () => {
     const zlib = createZlibBuiltin({
       retain: noopRetain,
       setImmediate: schedule,
-      unzipBytes: 1024 * 1024,
     });
     const constants = zlib.constants as Record<string, number>;
     expect(Object.keys(constants).length).toBe(172);
@@ -113,13 +112,40 @@ describe('Node v24.23.0 lane census parity (crypto, zlib, stream, v8)', () => {
     expect(constants.BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH).toBe(-17);
     expect(constants.BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY).toBe(-18);
 
-    const bounded = new zlib.Unzip();
-    const createUnzip = zlib.createUnzip as () => { close(): void };
+    type UnzipLike = {
+      _handle: { close(): void } | null;
+      _processChunk(chunk: Uint8Array, flush: number): Uint8Array;
+      close(): void;
+      removeAllListeners(event: string): void;
+    };
+    const UnzipCtor = zlib.Unzip as new (opts?: unknown) => UnzipLike;
+    const bounded = new UnzipCtor({
+      flush: constants.Z_NO_FLUSH,
+      finishFlush: constants.Z_FINISH,
+      fullFlushFlag: constants.Z_FULL_FLUSH,
+      chunkSize: 1024,
+    });
+    const createUnzip = zlib.createUnzip as () => UnzipLike;
     const streamed = createUnzip();
-    expect(bounded instanceof zlib.Unzip).toBe(true);
-    expect(streamed instanceof zlib.Unzip).toBe(true);
-    expect({} instanceof zlib.Unzip).toBe(false);
-    expect(typeof bounded._handle.close).toBe('function');
+    expect(bounded instanceof UnzipCtor).toBe(true);
+    expect(streamed instanceof UnzipCtor).toBe(true);
+    expect({} instanceof UnzipCtor).toBe(false);
+    const nativeHandle = bounded._handle;
+    expect(nativeHandle).not.toBeNull();
+    expect(typeof nativeHandle!.close).toBe('function');
+
+    const gzipSync = zlib.gzipSync as (input: string) => Uint8Array;
+    const gz = gzipSync('hello from seam');
+    const origClose = nativeHandle!.close;
+    nativeHandle!.close = () => {};
+    const first = Buffer.from(bounded._processChunk(gz.subarray(0, 6), 0));
+    bounded._handle = nativeHandle;
+    bounded.removeAllListeners('error');
+    const second = Buffer.from(bounded._processChunk(gz.subarray(6), 4));
+    bounded._handle = nativeHandle;
+    nativeHandle!.close = origClose;
+    expect(Buffer.concat([first, second]).toString()).toBe('hello from seam');
+
     bounded.close();
     streamed.close();
   });

@@ -1,0 +1,13 @@
+{
+  "id": "async-context#als-default-value",
+  "surface": "async-context",
+  "title": "v24 AsyncLocalStorage defaultValue/name/validation and exit/withScope (experimental)",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/async-context-als-default-value.mjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Covers unpropagated/post-disable defaultValue fallback, run(undefined) and exit() producing undefined over a non-undefined default, nested run(defaultValue) + exit, and Symbol.dispose via withScope."
+}

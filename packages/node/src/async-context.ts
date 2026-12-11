@@ -1,7 +1,11 @@
+import { parseAlsOptions } from './async-local-storage';
 import { installContextPromise } from './context-promise';
 import { fault, record } from './protocol';
 
 type Callback = (...args: unknown[]) => unknown;
+
+const disposeSymbol: symbol =
+  typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('Symbol.dispose');
 
 function invalidArgument(message: string): TypeError {
   return Object.assign(new TypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
@@ -20,8 +24,9 @@ function invalidArgument(message: string): TypeError {
  */
 export function createAsyncContext() {
   const NativePromise = globalThis.Promise;
+  type Slot = { active: { disabled: boolean }; value: unknown };
   type Frame = {
-    stores: ReadonlyMap<AsyncLocalStorage, unknown>;
+    stores: ReadonlyMap<AsyncLocalStorage, Slot>;
     id: number;
     trigger: number;
     /** What `executionAsyncResource()` returns while this frame is current. */
@@ -46,9 +51,9 @@ export function createAsyncContext() {
   // microtask is the first thing that runs after that and puts `base` back.
   let unscoped = false;
   let nextId = 2;
-  // Storages that were activated and then disabled. Node stops propagating a
-  // disabled storage, so new resources must not copy its slot.
-  const disabled = new Set<AsyncLocalStorage>();
+  // Set once any storage is disabled in v24's AsyncContextFrame.disable style,
+  // after which new resources strip stale `{ disabled: true }` slots on propagation.
+  let stalePossible = false;
   const hostQueue = globalThis.queueMicrotask.bind(globalThis);
   // Captured before the loader installs guest timers in this realm.
   const hostTimeout = globalThis.setTimeout.bind(globalThis);
@@ -94,17 +99,29 @@ export function createAsyncContext() {
     current = frame;
     if (scopes === 0 && !unscoped) base = frame;
   }
-  function withSlot(frame: Frame, storage: AsyncLocalStorage, present: boolean, store?: unknown) {
+  function withSlot(frame: Frame, storage: AsyncLocalStorage, slot: Slot | undefined) {
+    if (!slot && !frame.stores.has(storage)) return frame;
     const stores = new Map(frame.stores);
-    if (present) stores.set(storage, store);
+    if (slot) stores.set(storage, slot);
     else stores.delete(storage);
     return { ...frame, stores };
   }
   /** The stores a new resource inherits from the current frame. */
-  function propagated(): ReadonlyMap<AsyncLocalStorage, unknown> {
-    if (!disabled.size) return current.stores;
-    const stores = new Map(current.stores);
-    for (const storage of disabled) stores.delete(storage);
+  function propagated(): ReadonlyMap<AsyncLocalStorage, Slot> {
+    if (!stalePossible || current.stores.size === 0) return current.stores;
+    let hasStale = false;
+    for (const slot of current.stores.values()) {
+      if (slot.active.disabled) {
+        hasStale = true;
+        break;
+      }
+    }
+    if (!hasStale) return current.stores;
+    const stores = new Map<AsyncLocalStorage, Slot>();
+    for (const [storage, slot] of current.stores) {
+      if (!slot.active.disabled) stores.set(storage, slot);
+    }
+    setCurrent({ ...current, stores });
     return stores;
   }
   // Node enters a timer, tick or host callback from native code, which does not
@@ -164,47 +181,64 @@ export function createAsyncContext() {
     };
   }
   class AsyncLocalStorage {
-    #enabled = false;
-    // Node 22.18 ignores constructor arguments.
-    #enable() {
-      this.#enabled = true;
-      disabled.delete(this);
+    #defaultValue: unknown;
+    #name: string;
+    #active = { disabled: false };
+    #everEntered = false;
+    constructor(options: unknown = undefined) {
+      const parsed = parseAlsOptions(options);
+      this.#defaultValue = parsed.defaultValue;
+      this.#name = parsed.name;
+    }
+    get name() {
+      return this.#name;
     }
     getStore() {
-      return this.#enabled ? current.stores.get(this) : undefined;
+      const fallback = this.#defaultValue;
+      const slot = current.stores.get(this);
+      return slot && !slot.active.disabled ? slot.value : fallback;
     }
     disable() {
-      if (!this.#enabled) return;
-      this.#enabled = false;
-      disabled.add(this);
+      if (!(#active in this) || !this.#everEntered) return;
+      this.#active.disabled = true;
+      this.#active = { disabled: false };
+      this.#everEntered = false;
+      stalePossible = true;
+      if (current.stores.has(this)) current = withSlot(current, this, undefined);
+      if (base.stores.has(this)) base = withSlot(base, this, undefined);
     }
     run(store: unknown, fn: unknown, ...args: unknown[]) {
-      // Like Node, an identical active store is not re-entered and the callback
-      // is not validated here: a non-callable throws the engine's own TypeError.
-      if (Object.is(store, this.getStore())) return Reflect.apply(fn as Callback, null, args);
-      this.#enable();
-      const had = current.stores.has(this);
-      const previous = current.stores.get(this);
-      setCurrent(withSlot(current, this, true, store));
+      // Like Node v24, `prior` is `getStore()` (which resolves absent/disabled to
+      // defaultValue), identical values short-circuit, `finally` re-enters prior
+      // even across an inner disable(), and fn is left to throw natively if non-callable.
+      const prior = this.getStore();
+      if (Object.is(prior, store)) return Reflect.apply(fn as Callback, null, args);
+      this.enterWith(store);
       try {
         return Reflect.apply(fn as Callback, null, args);
       } finally {
-        setCurrent(withSlot(current, this, had, previous));
+        this.enterWith(prior);
       }
     }
     enterWith(store: unknown) {
-      this.#enable();
-      setCurrent(withSlot(current, this, true, store));
+      // Canonicalize defaultValue to no slot: defaultValue is immutable per
+      // storage and disable() also falls back to it, so `has default` vs no-has
+      // are unobservable for `getStore()` and propagation and this avoids
+      // leaking slots into base/resources when run() unwinds at top level.
+      if (Object.is(store, this.#defaultValue)) {
+        if (current.stores.has(this)) setCurrent(withSlot(current, this, undefined));
+        return;
+      }
+      this.#everEntered = true;
+      setCurrent(withSlot(current, this, { active: this.#active, value: store }));
     }
     exit(fn: unknown, ...args: unknown[]) {
-      if (!this.#enabled) return Reflect.apply(fn as Callback, null, args);
-      // Node hides the storage for the call rather than removing its slot.
-      this.disable();
-      try {
-        return Reflect.apply(fn as Callback, null, args);
-      } finally {
-        this.#enable();
-      }
+      // v24 `exit` is `run(undefined, ...)`: if defaultValue is non-undefined,
+      // getStore() inside exit is undefined, not the default.
+      return this.run(undefined, fn, ...args);
+    }
+    withScope(store: unknown) {
+      return new RunScope(this, store);
     }
     static bind(fn: unknown) {
       return AsyncResource.bind(fn);
@@ -219,6 +253,25 @@ export function createAsyncContext() {
     configurable: true,
     value: 'AsyncLocalStorage',
   });
+  class RunScope {
+    #storage: AsyncLocalStorage;
+    #previousStore: unknown;
+    #disposed = false;
+    constructor(storage: AsyncLocalStorage, store: unknown) {
+      this.#storage = storage;
+      this.#previousStore = storage.getStore();
+      storage.enterWith(store);
+    }
+    dispose() {
+      if (this.#disposed) return;
+      this.#disposed = true;
+      this.#storage.enterWith(this.#previousStore);
+    }
+    [disposeSymbol]() {
+      this.dispose();
+    }
+  }
+  Object.defineProperty(RunScope, 'name', { configurable: true, value: 'RunScope' });
   class AsyncResource {
     #resource: Resource;
     constructor(type: unknown, options: unknown = {}) {

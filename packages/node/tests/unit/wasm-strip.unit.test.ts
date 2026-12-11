@@ -126,7 +126,7 @@ describe('stripWasmCustomSections', () => {
     ).toThrow(/validation/i);
   });
 
-  it('strips name/producers from wasm-brotli and preserves exports/imports and esbuild go:buildid', async () => {
+  it('strips name/producers from wasm-brotli and esbuild while preserving exports/imports', async () => {
     const brotliRaw = readFileSync(req.resolve('wasm-brotli/wasm_brotli_browser_bg.wasm'));
     const brotliStripped: Uint8Array<ArrayBuffer> = stripWasmCustomSections(brotliRaw);
     expect(brotliRaw.byteLength - brotliStripped.byteLength).toBe(141_023);
@@ -142,16 +142,15 @@ describe('stripWasmCustomSections', () => {
 
     const esbuildRaw = readFileSync(req.resolve('esbuild-wasm/esbuild.wasm'));
     const esbuildStripped: Uint8Array<ArrayBuffer> = stripWasmCustomSections(esbuildRaw);
-    expect(esbuildRaw.byteLength - esbuildStripped.byteLength).toBe(79);
+    expect(esbuildRaw.byteLength - esbuildStripped.byteLength).toBe(77);
     const [esOrig, esStripped] = await Promise.all([
       WebAssembly.compile(esbuildRaw),
       WebAssembly.compile(esbuildStripped),
     ]);
+    expect(WebAssembly.Module.customSections(esOrig, 'producers')).toHaveLength(1);
     expect(WebAssembly.Module.customSections(esStripped, 'producers')).toHaveLength(0);
-    const origBuildId = WebAssembly.Module.customSections(esOrig, 'go:buildid');
-    const keptBuildId = WebAssembly.Module.customSections(esStripped, 'go:buildid');
-    expect(keptBuildId).toHaveLength(origBuildId.length);
-    expect(new Uint8Array(keptBuildId[0])).toEqual(new Uint8Array(origBuildId[0]));
+    expect(WebAssembly.Module.exports(esStripped)).toEqual(WebAssembly.Module.exports(esOrig));
+    expect(WebAssembly.Module.imports(esStripped)).toEqual(WebAssembly.Module.imports(esOrig));
 
     const sqliteRaw = readFileSync(req.resolve('node-sqlite3-wasm/dist/node-sqlite3-wasm.wasm'));
     expect(stripWasmCustomSections(sqliteRaw)).toBe(sqliteRaw);

@@ -172,7 +172,9 @@ test('surfaces an actionable error when context-esbuild.wasm cannot be loaded', 
   await page.goto('/');
   const result = await page.evaluate(async () => {
     const runtimeUrl = '/runtime.js';
-    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const { BrowserContainer, CONTEXT_ESBUILD_WASM_VERSION } = (await import(
+      runtimeUrl
+    )) as typeof RuntimeModule;
     const container = await BrowserContainer.boot({
       asyncContext: 'experimental',
       contextCompilerWasmURL: '/__test__/missing-context-esbuild.wasm',
@@ -180,13 +182,50 @@ test('surfaces an actionable error when context-esbuild.wasm cannot be loaded', 
     try {
       const proc = await container.spawn('node', ['-e', 'console.log("ok")']);
       const exitCode = await proc.exit;
-      return { exitCode, stderr: proc.stderrText };
+      return { exitCode, stderr: proc.stderrText, version: CONTEXT_ESBUILD_WASM_VERSION };
+    } finally {
+      await container.teardown();
+    }
+  });
+
+  expect(result.version).toMatch(/^\d+\.\d+\.\d+$/);
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stderr).toContain('contextCompilerWasmURL');
+  expect(result.stderr).toContain('--include-context-wasm');
+  expect(result.stderr).toContain(`esbuild-wasm@${result.version}`);
+});
+
+test('fails fast in init when contextCompilerWasmURL is not the paired esbuild binary', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer, CONTEXT_ESBUILD_WASM_VERSION } = (await import(
+      runtimeUrl
+    )) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      contextCompilerWasmURL: '/zlib-brotli.wasm',
+      resources: { timers: { contextCompilerMs: 8000 } },
+    });
+    const started = performance.now();
+    try {
+      const proc = await container.spawn('node', ['-e', 'console.log("ok")']);
+      const exitCode = await proc.exit;
+      return {
+        exitCode,
+        stderr: proc.stderrText,
+        elapsed: performance.now() - started,
+        version: CONTEXT_ESBUILD_WASM_VERSION,
+      };
     } finally {
       await container.teardown();
     }
   });
 
   expect(result.exitCode).not.toBe(0);
-  expect(result.stderr).toContain('contextCompilerWasmURL');
-  expect(result.stderr).toContain('--include-context-wasm');
+  expect(result.elapsed).toBeLessThan(6000);
+  expect(result.stderr).toContain(`esbuild-wasm@${result.version}`);
+  expect(result.stderr).not.toContain('timed out');
 });

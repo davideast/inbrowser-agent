@@ -117,6 +117,91 @@ const brotliLgwinBad = catchCode(() =>
   }),
 );
 
+// 5. Async gzip options + new Unzip parity and multi-member unzip
+const gzipAsyncInfo = await new Promise((resolve, reject) => {
+  zlib.gzip(Buffer.from('hello'), { level: 1, info: true }, (err, res) => {
+    if (err) reject(err);
+    else
+      resolve({ hasEngine: !!res.engine, ok: zlib.gunzipSync(res.buffer).toString() === 'hello' });
+  });
+});
+const multiGz = Buffer.concat([zlib.gzipSync('aa'), zlib.gzipSync('bb')]);
+const newUnzipOut = await consumeBuffer(
+  Readable.from([multiGz]).pipe(new zlib.Unzip({ chunkSize: 128 })),
+);
+
+// 6. reset() preserves constructor params; mid-write reset rejected
+const resetStream = zlib.createZstdDecompress({
+  params: { [zlib.constants.ZSTD_d_windowLogMax]: 10 },
+});
+resetStream.reset();
+const defaultWlFrame = await consumeBuffer(
+  Readable.from([Buffer.from('hello')]).pipe(zlib.createZstdCompress()),
+);
+const resetKeepsWindow = await catchStreamErr(resetStream, defaultWlFrame);
+const midWrite = zlib.createGzip();
+midWrite.resume();
+midWrite.write('hello');
+const midWriteReset = catchCode(() => midWrite.reset());
+
+// 7. rejectGarbageAfterEnd and zstd junk ignoring, sync and async
+const junk = Buffer.from('garbage');
+const rejectSync = {
+  inflate: catchCode(() =>
+    zlib.inflateSync(Buffer.concat([dfFull, junk]), { rejectGarbageAfterEnd: true }),
+  ),
+  brotli: catchCode(() =>
+    zlib.brotliDecompressSync(Buffer.concat([brFull, junk]), { rejectGarbageAfterEnd: true }),
+  ),
+  zstd: catchCode(() =>
+    zlib.zstdDecompressSync(Buffer.concat([zsFull, junk]), { rejectGarbageAfterEnd: true }),
+  ),
+  zstdIgnored: zlib.zstdDecompressSync(Buffer.concat([zsFull, junk])).equals(payload),
+};
+const rejectAsyncZstd = await new Promise((resolve) => {
+  zlib.zstdDecompress(Buffer.concat([zsFull, junk]), { rejectGarbageAfterEnd: true }, (err) => {
+    resolve({ name: err?.name ?? null, code: err?.code ?? null });
+  });
+});
+
+// 8. pledgedSrcSize validation + mismatch on sync e_end and fcs in flushed stream header
+const pledgeBad = {
+  str: catchCode(() => zlib.createZstdCompress({ pledgedSrcSize: '5' })),
+  nan: catchCode(() => zlib.createZstdCompress({ pledgedSrcSize: Number.NaN })),
+  neg: catchCode(() => zlib.createZstdDecompress({ pledgedSrcSize: -1 })),
+  mismatch: catchCode(() => zlib.zstdCompressSync('hello', { pledgedSrcSize: 99 })),
+  zeroMismatch: catchCode(() => zlib.zstdCompressSync('hello', { pledgedSrcSize: 0 })),
+};
+const pledgeFlushed = await new Promise((resolve, reject) => {
+  const c = zlib.createZstdCompress({ pledgedSrcSize: 5 });
+  const ch = [];
+  c.on('data', (d) => ch.push(d));
+  c.on('error', reject);
+  c.write('hel');
+  c.flush(() => c.end('lo'));
+  c.on('end', () => {
+    const out = Buffer.concat(ch);
+    resolve({
+      header: out.subarray(0, 6).toString('hex'),
+      decoded: zlib.zstdDecompressSync(out).toString(),
+    });
+  });
+});
+
+// 9. bad zstd write callback not invoked as success before error; flush out-of-range
+const badOrder = await new Promise((resolve) => {
+  const events = [];
+  const d = zlib.createZstdDecompress();
+  d.on('error', (e) => events.push('err:' + e.code));
+  d.on('close', () => {
+    events.push('close');
+    resolve(events);
+  });
+  d.write(Buffer.from('bad-not-zstd'), (e) => events.push('wcb:' + (e ? e.code : 'ok')));
+  d.end();
+});
+const badFlush = catchCode(() => zlib.createZstdCompress().flush(3, () => {}));
+
 console.log(
   JSON.stringify({
     streams: {
@@ -147,6 +232,16 @@ console.log(
       zlibVernum: zlib.constants.ZLIB_VERNUM,
       brotliBlockSwitch: zlib.constants.BROTLI_DECODER_ERROR_FORMAT_BLOCK_SWITCH,
       brotliCompoundDict: zlib.constants.BROTLI_DECODER_ERROR_COMPOUND_DICTIONARY,
+      gzipAsyncInfo,
+      newUnzipOut: newUnzipOut.toString(),
+      resetKeepsWindow,
+      midWriteReset,
+      rejectSync,
+      rejectAsyncZstd,
+      pledgeBad,
+      pledgeFlushed,
+      badOrder,
+      badFlush,
     },
   }),
 );

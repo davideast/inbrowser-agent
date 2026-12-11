@@ -39,7 +39,8 @@ test('serves per-origin preview with root-relative routes, cookies, and clientSc
                 return;
               }
               if (req.url === '/gzip-page') {
-                const gz = zlib.gzipSync(Buffer.from(html('gzip-second', '')));
+                const navCookie = req.headers.cookie || 'none';
+                const gz = zlib.gzipSync(Buffer.from(html('gzip-second:' + navCookie, '')));
                 res.writeHead(200, {
                   'content-type': 'text/html; charset=utf-8',
                   'content-encoding': 'gzip',
@@ -75,21 +76,40 @@ test('serves per-origin preview with root-relative routes, cookies, and clientSc
                   type: 'pong',
                   pathname: location.pathname,
                   title: document.getElementById('title')?.textContent ?? null,
+                  apiCookie: document.body?.dataset?.api ?? null,
+                  docCookie: document.cookie,
                 });
               }
             };
-            port.postMessage({ type: 'ready', pathname: location.pathname });
+            const sendReady = () => {
+              if (document.body?.dataset?.api !== undefined) {
+                port.postMessage({ type: 'ready', pathname: location.pathname });
+              } else {
+                setTimeout(sendReady, 5);
+              }
+            };
+            sendReady();
           })();
         `;
 
-        const handshakes: Array<{ pathname: string; title: string | null }> = [];
+        const handshakes: Array<{
+          pathname: string;
+          title: string | null;
+          apiCookie: string | null;
+          docCookie: string;
+        }> = [];
         let notifyNext: (() => void) | null = null;
         const unsubscribe = container.onPreviewClient(3000, (port) => {
           port.onmessage = (ev) => {
             if (ev.data?.type === 'ready') {
               port.postMessage({ type: 'ping' });
             } else if (ev.data?.type === 'pong') {
-              handshakes.push({ pathname: ev.data.pathname, title: ev.data.title });
+              handshakes.push({
+                pathname: ev.data.pathname,
+                title: ev.data.title,
+                apiCookie: ev.data.apiCookie,
+                docCookie: ev.data.docCookie,
+              });
               notifyNext?.();
             }
           };
@@ -140,7 +160,12 @@ test('serves per-origin preview with root-relative routes, cookies, and clientSc
 
   expect(result.previewOrigin).not.toBe(result.hostOrigin);
   expect(result.handshakes).toEqual([
-    { pathname: '/', title: 'home' },
-    { pathname: '/gzip-page', title: 'gzip-second' },
+    { pathname: '/', title: 'home', apiCookie: 'sid=origin-cookie-ok', docCookie: '' },
+    {
+      pathname: '/gzip-page',
+      title: 'gzip-second:sid=origin-cookie-ok',
+      apiCookie: 'sid=origin-cookie-ok',
+      docCookie: '',
+    },
   ]);
 });

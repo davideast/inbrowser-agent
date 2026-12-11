@@ -1,17 +1,14 @@
-import { validateDescriptorReadLimit } from './descriptor-read-limit';
 import {
   DEFAULT_RESOURCE_POLICY,
   type HttpEgressPolicy,
   type ResolvedHttpEgressPolicy,
   type ResourcePolicy,
   type ResourcePolicyOverrides,
-  aliasResourceOverrides,
   attachHttpEgressPolicy,
   installResourcePolicy,
   resolveResourcePolicy,
   validateHttpEgressPolicy,
 } from './resource-policy';
-import { validateUnzipLimit } from './unzip-limit';
 export type {
   HttpEgressPolicy,
   ResourcePolicy,
@@ -44,9 +41,8 @@ import { commitWorkspace, loadWorkspace } from './workspace-store';
 export type { StartupConfiguration, CheckpointReceipt } from './workspace-checkpoint';
 import { SEEK_CUR, SEEK_END, SEEK_SET, type StdioBindings, isStdioBindings } from './protocol';
 export { SEEK_CUR, SEEK_END, SEEK_SET };
-export { loadFixture } from './fixture';
+export { CONTEXT_ESBUILD_WASM_VERSION } from './context-esbuild-version';
 import { assetLocation, contextCompilerWasmLocation } from './asset-location';
-import { validateHttpResponseLimit } from './http-response-limit';
 import { TailCapture } from './output-capture';
 import { OutputChannel } from './output-channel';
 import { type TerminalDimensions, terminalDimensions } from './terminal';
@@ -86,6 +82,7 @@ import { capturePackageCache, packageCachePath, validatePackageCache } from './p
 import {
   type PackageCacheBackend,
   type PackageCacheStore,
+  clearPackageCache,
   isPackageCacheBackend,
   packageCacheKey,
   readPackageCache,
@@ -116,6 +113,9 @@ export interface BootOptions {
   asyncContext?: 'experimental';
   /**
    * Optional URL to `esbuild.wasm` used by `asyncContext: 'experimental'`.
+   * The binary must be from `esbuild-wasm` at exactly `CONTEXT_ESBUILD_WASM_VERSION`
+   * (also declared as an optional peer dependency); the bundled worker host enforces
+   * exact `--service` pairing and init runs a trivial probe transform to fail fast.
    * Accepts an `https:` URL or a same-origin `http:` / relative URL.
    * Defaults to `context-esbuild.wasm` adjacent to `context-compiler-worker.js`.
    */
@@ -138,21 +138,6 @@ export interface BootOptions {
    * documented defaults. See docs/reference/resource-policy.md.
    */
   resources?: ResourcePolicyOverrides;
-  /**
-   * @deprecated Use `resources.http.responseBytes`. Kept as an alias.
-   * Maximum decoded bytes per outbound Fetch response; defaults to 8 MiB, at most 64 MiB.
-   */
-  httpResponseLimit?: number;
-  /**
-   * @deprecated Use `resources.install.unzipBytes`. Kept as an alias.
-   * Per-decoder input and output byte bounds; defaults to 32 MiB, at most 256 MiB.
-   */
-  unzipLimit?: number;
-  /**
-   * @deprecated Use `resources.filesystem.descriptorReadBytes`. Kept as an alias.
-   * Maximum bytes requested per descriptor read; defaults to 32 MiB, at most 64 MiB.
-   */
-  descriptorReadLimit?: number;
   /**
    * Per-origin preview (opt-in). With it, `preview(port)` returns the origin
    * `origin` names for this container and port instead of a
@@ -686,9 +671,6 @@ export class BrowserContainer {
             'httpEgress',
             'packageCacheBackend',
             'resources',
-            'httpResponseLimit',
-            'unzipLimit',
-            'descriptorReadLimit',
             'assetBaseURL',
             'serviceWorker',
             'preview',
@@ -718,25 +700,11 @@ export class BrowserContainer {
       options.httpBlockedHosts,
     );
     // The policy is resolved, and an invalid override rejected, before any
-    // Worker or service-worker registration exists. The three deprecated
-    // per-limit options keep their own EINVAL validation and map into it.
+    // Worker or service-worker registration exists. The key check above
+    // accepted only known BootOptions names; resolveResourcePolicy still
+    // validates `resources` groups, names and ranges.
     const policy = attachHttpEgressPolicy(
-      resolveResourcePolicy(
-        // The key check above accepted only known BootOptions names, so a present
-        // `resources` is the declared overrides type; resolveResourcePolicy still
-        // validates its groups, names and ranges.
-        aliasResourceOverrides(options.resources as ResourcePolicyOverrides | undefined, {
-          ...(options.httpResponseLimit !== undefined
-            ? { httpResponseLimit: validateHttpResponseLimit(options.httpResponseLimit) }
-            : {}),
-          ...(options.unzipLimit !== undefined
-            ? { unzipLimit: validateUnzipLimit(options.unzipLimit) }
-            : {}),
-          ...(options.descriptorReadLimit !== undefined
-            ? { descriptorReadLimit: validateDescriptorReadLimit(options.descriptorReadLimit) }
-            : {}),
-        }),
-      ),
+      resolveResourcePolicy(options.resources as ResourcePolicyOverrides | undefined),
       egressPolicy,
     );
     if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined')
@@ -1606,6 +1574,20 @@ export class BrowserContainer {
       if ((await this.resources()).processes)
         throw fault('EBUSY', 'Stop processes before evicting their download cache');
       await removePackageCache(key, this.installation.signal);
+    } finally {
+      this.caching = false;
+    }
+  }
+  async clearPackageCache(backend?: PackageCacheBackend): Promise<void> {
+    if (backend !== undefined && !isPackageCacheBackend(backend))
+      throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
+    this.requireCacheIdle();
+    if (this.closed) throw fault('EPIPE', 'Container closed');
+    if (this.installing) throw fault('EBUSY', 'Wait for installation before clearing the cache');
+    installResourcePolicy(this.policy);
+    this.caching = true;
+    try {
+      await clearPackageCache(backend, this.installation.signal);
     } finally {
       this.caching = false;
     }

@@ -8,7 +8,6 @@ import {
   RESOURCE_POLICY_MAXIMA,
   UNBOUNDED,
   UNBOUNDED_LIMITS,
-  aliasResourceOverrides,
   attachHttpEgressPolicy,
   httpEgressPolicy,
   installResourcePolicy,
@@ -109,13 +108,10 @@ describe('default resource policy', () => {
       install: {
         packageBytes: 256 * MiB,
         archiveBytes: 64 * MiB,
-        gzipBytes: 32 * MiB,
-        unzipBytes: 32 * MiB,
         lockedPackages: 2048,
       },
       timers: {
         interruptGraceMs: 250,
-        gzipMs: 7000,
         storeMs: 7000,
         downloadMs: 20000,
         contextCompilerMs: 20000,
@@ -242,7 +238,6 @@ describe('resolveResourcePolicy', () => {
   it('rejects values above a hard maximum the runtime already enforces', () => {
     expect(RESOURCE_POLICY_MAXIMA.http.responseBytes).toBe(64 * MiB);
     expect(RESOURCE_POLICY_MAXIMA.filesystem.descriptorReadBytes).toBe(64 * MiB);
-    expect(RESOURCE_POLICY_MAXIMA.install.unzipBytes).toBe(256 * MiB);
     expect(() => resolveResourcePolicy({ http: { responseBytes: 64 * MiB } })).not.toThrow();
     expect(() => resolveResourcePolicy({ http: { responseBytes: 64 * MiB + 1 } })).toThrow(
       RangeError,
@@ -250,9 +245,6 @@ describe('resolveResourcePolicy', () => {
     expect(() =>
       resolveResourcePolicy({ filesystem: { descriptorReadBytes: 64 * MiB + 1 } }),
     ).toThrow(RangeError);
-    expect(() => resolveResourcePolicy({ install: { unzipBytes: 256 * MiB + 1 } })).toThrow(
-      RangeError,
-    );
   });
 
   it('rejects non-number values and non-object groups with ERR_INVALID_ARG_TYPE', () => {
@@ -293,11 +285,18 @@ describe('resolveResourcePolicy', () => {
     }
   });
 
-  it('rejects fully removed dead timer keys as unknown', () => {
+  it('rejects fully removed dead install/timer keys as unknown', () => {
     expect(() => resolveResourcePolicy({ timers: { channelAckMs: 30000 } } as never)).toThrow(
       /resources\.timers\.channelAckMs/,
     );
     expect(() => resolveResourcePolicy({ timers: { cryptoInitMs: 5000 } } as never)).toThrow(
+      TypeError,
+    );
+    expect(() => resolveResourcePolicy({ timers: { gzipMs: 7000 } } as never)).toThrow(TypeError);
+    expect(() => resolveResourcePolicy({ install: { gzipBytes: 1024 } } as never)).toThrow(
+      TypeError,
+    );
+    expect(() => resolveResourcePolicy({ install: { unzipBytes: 1024 } } as never)).toThrow(
       TypeError,
     );
   });
@@ -393,49 +392,12 @@ describe('unbounded stream budgets', () => {
     expect(
       isResourcePolicy({
         ...policy,
-        timers: { ...policy.timers, gzipMs: Number.POSITIVE_INFINITY },
+        timers: { ...policy.timers, storeMs: Number.POSITIVE_INFINITY },
       }),
     ).toBe(false);
     const timers: Record<string, number> = { ...policy.timers };
     delete timers.previewStreamIdleMs;
     expect(isResourcePolicy({ ...policy, timers })).toBe(false);
-  });
-});
-
-describe('aliasResourceOverrides', () => {
-  it('maps the three deprecated boot aliases onto policy paths', () => {
-    expect(
-      aliasResourceOverrides(undefined, {
-        httpResponseLimit: 4096,
-        unzipLimit: 8192,
-        descriptorReadLimit: 16384,
-      }),
-    ).toEqual({
-      http: { responseBytes: 4096 },
-      install: { unzipBytes: 8192 },
-      filesystem: { descriptorReadBytes: 16384 },
-    });
-  });
-
-  it('is a no-op when no alias is present', () => {
-    expect(aliasResourceOverrides(undefined, {})).toBeUndefined();
-    expect(aliasResourceOverrides({ http: { responseBytes: 4096 } }, {})).toEqual({
-      http: { responseBytes: 4096 },
-    });
-  });
-
-  it('lets an explicit resources override win over an alias', () => {
-    const merged = aliasResourceOverrides(
-      { http: { responseBytes: 2048, clientBodyBytes: 1024 } },
-      { httpResponseLimit: 4096 },
-    );
-    expect(merged).toEqual({ http: { responseBytes: 2048, clientBodyBytes: 1024 } });
-  });
-
-  it('resolves an aliased override to the same policy as the modern spelling', () => {
-    expect(resolveResourcePolicy(aliasResourceOverrides(undefined, { unzipLimit: 8192 }))).toEqual(
-      resolveResourcePolicy({ install: { unzipBytes: 8192 } }),
-    );
   });
 });
 

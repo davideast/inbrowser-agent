@@ -563,7 +563,20 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       },
     },
     version: 'v24.23.0',
-    versions: { node: '24.23.0' },
+    // v8/openssl/uv/modules/napi and similar native-build or unimplemented wire
+    // components are omitted (no addon ABI, real v8/openssl, or libuv loop);
+    // codec and embedded-db gates report the v24.23 census versions whose
+    // node: surface and constants this runtime ships via pako/wasm shims
+    // (bundled node-sqlite3-wasm is also exactly SQLite 3.54.1).
+    versions: {
+      node: '24.23.0',
+      acorn: '8.18.0',
+      brotli: '1.2.1',
+      sqlite: '3.54.1',
+      uvwasi: '0.0.23',
+      zlib: '1.3.2.1-motley-9f9f52c',
+      zstd: '1.5.7',
+    } as Record<string, string>,
     // process.md "process.memoryUsage()" (2807-2862) requires five integers and
     // defines no unavailable value. No browser API reports a process resident set
     // size, so these are ADVISORY page-wide figures built only from the host
@@ -1540,7 +1553,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         createZlibBuiltin({
           retain: holdHandle,
           setImmediate: (callback) => guestTimers.setImmediate(callback),
-          unzipBytes: limits.install.unzipBytes,
         }),
       tty: getTtyBuiltin,
       tls: getTlsBuiltin,

@@ -98,15 +98,28 @@ const sandboxHtml = `<!doctype html>
 <meta charset="utf-8" />
 <script type="module">
   import { installSandboxHost } from '/runtime.js';
-  installSandboxHost({
-    allowedParentOrigins: ${JSON.stringify(sandboxAllowedParents)},
-    bootOptions: {
-      preview: {
-        origin: 'http://{container}-{port}.localhost:${previewPort}',
-        embedderPolicy: 'require-corp',
-      },
+  const qp = new URLSearchParams(location.search);
+  const bootOptions = {
+    preview: {
+      origin: 'http://{container}-{port}.localhost:${previewPort}',
+      embedderPolicy: 'require-corp',
     },
-  });
+  };
+  if (qp.get('fetch') === '1') bootOptions.httpAgentMode = 'fetch';
+  const hostAllowed = qp.getAll('hostAllowed');
+  if (hostAllowed.length > 0) bootOptions.httpAllowedHosts = hostAllowed;
+  const hostMaxBytes = qp.get('hostMaxBytes');
+  const hostMaxProcs = qp.get('hostMaxProcs');
+  if (hostMaxBytes || hostMaxProcs) {
+    bootOptions.resources = {
+      ...(hostMaxBytes ? { filesystem: { maxTotalBytes: Number(hostMaxBytes) } } : {}),
+      ...(hostMaxProcs ? { child: { maxProcesses: Number(hostMaxProcs) } } : {}),
+    };
+  }
+  const parents = qp.get('rejectParent') === '1'
+    ? ['http://denied.invalid']
+    : ${JSON.stringify(sandboxAllowedParents)};
+  installSandboxHost({ allowedParentOrigins: parents, bootOptions });
 </script>
 `;
 const sandbox = http.createServer(async (req, res) => {

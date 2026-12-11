@@ -1,0 +1,10 @@
+{
+  "id": "async-context#als-inactive-default",
+  "surface": "async-context",
+  "title": "v24 AsyncLocalStorage constructor/getStore/disable/name without asyncContext opt-in",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/async-context-als-inactive-default.mjs",
+  "notes": "Default boot's unpropagated stub still validates options and reports name and unactivated defaultValue correctly."
+}

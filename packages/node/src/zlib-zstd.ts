@@ -75,7 +75,6 @@ const ZSTD_e_end = 2;
 
 const MAX_ZSTD_CPARAM = 402;
 const MAX_ZSTD_DPARAM = 100;
-const MAX_BUFFERED_PLEDGED_BYTES = 4 * 1024 * 1024;
 
 const ZSTD_MAGIC_NUMBER = 0xfd2fb528;
 const ZSTD_MAGIC_SKIPPABLE_START = 0x184d2a50;
@@ -155,16 +154,44 @@ interface ZstdStateCleanup {
   ctx: number;
 }
 
+const MAX_WASM_BUFFER = 0x3fffffff;
+// zstd-js is compiled as 32-bit WebAssembly without ZSTD_DCtx_setParameter, so
+// streaming decode is fixed at the 128 MiB default (windowLog 27). Cap cparam
+// and dparam validation symmetrically at construction so shim-produced frames
+// always round-trip and raised decode limits are never silently ignored.
+const MAX_WASM_WINDOWLOG = 27;
+
 let sharedExports: ZstdWasmExports | undefined;
+let liveContexts = 0;
+const faultedExports = new WeakSet<ZstdWasmExports>();
+
+function invalidateZstdExports(wasm: ZstdWasmExports): void {
+  faultedExports.add(wasm);
+  if (sharedExports === wasm) {
+    sharedExports = undefined;
+    liveContexts = 0;
+  }
+}
+
+function maybeReleaseZstd(wasm: ZstdWasmExports): void {
+  if (sharedExports !== wasm) return;
+  if (liveContexts > 0) liveContexts--;
+  if (liveContexts === 0 && wasm.memory.buffer.byteLength > 16 * 1024 * 1024) {
+    faultedExports.add(wasm);
+    sharedExports = undefined;
+  }
+}
 
 const ctxRegistry =
   typeof FinalizationRegistry === 'function'
     ? new FinalizationRegistry<ZstdStateCleanup>(({ wasm, mode, ctx }) => {
+        if (faultedExports.has(wasm)) return;
         try {
           if (mode === ZSTD_COMPRESS) wasm.ZSTD_freeCStream(ctx);
           else wasm.ZSTD_freeDStream(ctx);
+          maybeReleaseZstd(wasm);
         } catch {
-          // Ignore teardown errors if the WASM instance was invalidated.
+          invalidateZstdExports(wasm);
         }
       })
     : undefined;
@@ -191,7 +218,8 @@ function instantiateZstdModule(mod: WebAssembly.Module): ZstdWasmExports {
       emscripten_memcpy_big: (dest: number, src: number, num: number): void => {
         const mem = holder.memory;
         if (!mem) return;
-        new Uint8Array(mem.buffer).copyWithin(dest >>> 0, src >>> 0, (src + num) >>> 0);
+        const uSrc = src >>> 0;
+        new Uint8Array(mem.buffer).copyWithin(dest >>> 0, uSrc, uSrc + (num >>> 0));
       },
       setTempRet0: (): void => {},
     },
@@ -201,6 +229,7 @@ function instantiateZstdModule(mod: WebAssembly.Module): ZstdWasmExports {
   holder.memory = exports.memory;
   exports.__wasm_call_ctors();
   sharedExports = exports;
+  liveContexts = 0;
   return exports;
 }
 
@@ -238,53 +267,73 @@ function zstdInitFailed(message = 'Could not initialize zstd instance'): Error &
   });
 }
 
-function isValidZstdCParamValue(key: number, signedVal: number): boolean {
+function zstdWasmLimit(name: string, max: number, received: number): Error & { code: string } {
+  return Object.assign(
+    new RangeError(`32-bit WebAssembly zstd supports ${name} up to ${max} (received ${received})`),
+    { code: 'ENOSYS' },
+  );
+}
+
+// Returns 'ok', 'invalid', or the wasm-narrower maximum when signedVal would be
+// accepted by 64-bit Node but exceeds the bundled 32-bit WASM build's support.
+function checkZstdCParamValue(key: number, signedVal: number): 'ok' | 'invalid' | number {
   switch (key) {
     case 100: // ZSTD_c_compressionLevel
-      return true;
-    case 101: // ZSTD_c_windowLog (64-bit Node allows 0 or [10, 31])
-      return signedVal === 0 || (signedVal >= 10 && signedVal <= 31);
+      return 'ok';
+    case 101: // ZSTD_c_windowLog
+      if (signedVal === 0 || (signedVal >= 10 && signedVal <= MAX_WASM_WINDOWLOG)) return 'ok';
+      if (signedVal > MAX_WASM_WINDOWLOG && signedVal <= 31) return MAX_WASM_WINDOWLOG;
+      return 'invalid';
     case 102: // ZSTD_c_hashLog
-    case 103: // ZSTD_c_chainLog
     case 161: // ZSTD_c_ldmHashLog
-      return signedVal === 0 || (signedVal >= 6 && signedVal <= 30);
+      return signedVal === 0 || (signedVal >= 6 && signedVal <= 30) ? 'ok' : 'invalid';
+    case 103: // ZSTD_c_chainLog
+      if (signedVal === 0 || (signedVal >= 6 && signedVal <= 29)) return 'ok';
+      if (signedVal === 30) return 29;
+      return 'invalid';
     case 104: // ZSTD_c_searchLog
-      return signedVal >= 0 && signedVal <= 30;
+      if (signedVal >= 0 && signedVal <= 29) return 'ok';
+      if (signedVal === 30) return 29;
+      return 'invalid';
     case 105: // ZSTD_c_minMatch
-      return signedVal === 0 || (signedVal >= 3 && signedVal <= 7);
+      return signedVal === 0 || (signedVal >= 3 && signedVal <= 7) ? 'ok' : 'invalid';
     case 106: // ZSTD_c_targetLength
-      return signedVal >= 0 && signedVal <= 131072;
+      return signedVal >= 0 && signedVal <= 131072 ? 'ok' : 'invalid';
     case 107: // ZSTD_c_strategy
-      return signedVal >= 0 && signedVal <= 9;
+      return signedVal >= 0 && signedVal <= 9 ? 'ok' : 'invalid';
     case 160: // ZSTD_c_enableLongDistanceMatching
-      return signedVal >= 0 && signedVal <= 2;
+      return signedVal >= 0 && signedVal <= 2 ? 'ok' : 'invalid';
     case 162: // ZSTD_c_ldmMinMatch
-      return signedVal === 0 || (signedVal >= 4 && signedVal <= 4096);
+      return signedVal === 0 || (signedVal >= 4 && signedVal <= 4096) ? 'ok' : 'invalid';
     case 163: // ZSTD_c_ldmBucketSizeLog
-      return signedVal >= 0 && signedVal <= 8;
+      return signedVal >= 0 && signedVal <= 8 ? 'ok' : 'invalid';
     case 164: // ZSTD_c_ldmHashRateLog
-      return signedVal >= 0 && signedVal <= 25;
+      if (signedVal >= 0 && signedVal <= 24) return 'ok';
+      if (signedVal === 25) return 24;
+      return 'invalid';
     case 200: // ZSTD_c_contentSizeFlag
     case 201: // ZSTD_c_checksumFlag
     case 202: // ZSTD_c_dictIDFlag
     case 400: // ZSTD_c_nbWorkers
     case 401: // ZSTD_c_jobSize
     case 402: // ZSTD_c_overlapLog
-      return true;
+      return 'ok';
     default:
-      return false;
+      return 'invalid';
   }
 }
 
-function isValidZstdDParamValue(key: number, signedVal: number): boolean {
-  if (key !== 100) return false; // ZSTD_d_windowLogMax
-  return signedVal === 0 || (signedVal >= 10 && signedVal <= 31);
+function checkZstdDParamValue(key: number, signedVal: number): 'ok' | 'invalid' | number {
+  if (key !== 100) return 'invalid'; // ZSTD_d_windowLogMax
+  if (signedVal === 0 || (signedVal >= 10 && signedVal <= MAX_WASM_WINDOWLOG)) return 'ok';
+  if (signedVal > MAX_WASM_WINDOWLOG && signedVal <= 31) return MAX_WASM_WINDOWLOG;
+  return 'invalid';
 }
 
 /**
- * Walks Zstd RFC 8878 §3.1.1 3-byte block headers to verify whether a complete
- * compressed frame is already present in `buf[off .. off + len]` (matching
- * `libzstd`'s `ZSTD_findFrameCompressedSize` single-pass shortcut check).
+ * Walks Zstd RFC 8878 section 3.1.1 3-byte block headers to verify whether a
+ * complete compressed frame is already present in `buf[off .. off + len]`
+ * (matching `libzstd`'s `ZSTD_findFrameCompressedSize` single-pass shortcut check).
  */
 function findCompleteZstdFrameSize(
   buf: Uint8Array,
@@ -300,7 +349,7 @@ function findCompleteZstdFrameSize(
     const lastBlock = bh & 1;
     const blockType = (bh >>> 1) & 3;
     const blockSize = bh >>> 3;
-    if (blockType === 3) return 'corrupt';
+    if (blockType === 3 || blockSize > 131072) return 'corrupt';
     pos += 3 + (blockType === 1 ? 1 : blockSize);
     if (pos > len) return null;
     if (lastBlock === 1) {
@@ -309,6 +358,12 @@ function findCompleteZstdFrameSize(
     }
   }
 }
+
+const WINDOW_TOO_LARGE_ERR: CodecStepError = {
+  message: 'Frame requires too much memory for decoding',
+  code: 'ZSTD_error_frameParameter_windowTooLarge',
+  errno: 16,
+};
 
 function checkWindowLogMax(
   header: Uint8Array,
@@ -327,7 +382,7 @@ function checkWindowLogMax(
     return 'ok';
   }
   if (magic !== ZSTD_MAGIC_NUMBER) {
-    // Let libzstd report ZSTD_error_prefix_unknown on corrupt magic.
+    // Let libzstd report ZSTD_error_prefix_unknown on corrupt magic for the first frame.
     return 'ok';
   }
   if (headerLen < 5) return 'need_more';
@@ -342,64 +397,149 @@ function checkWindowLogMax(
   const needed = 5 + (singleSegment ? 0 : 1) + dictBytes + fcsBytes;
   if (headerLen < needed) return 'need_more';
 
-  const maxWin = 2 ** windowLogMax;
-  if (!singleSegment) {
+  // Reserved bit 3 fails header parsing before streaming window allocation or shortcut.
+  if ((fhd & 0x08) !== 0) {
+    return {
+      message: 'Unsupported frame parameter',
+      code: 'ZSTD_error_frameParameter_unsupported',
+      errno: 14,
+    };
+  }
+
+  let fcs: number | undefined;
+  if (fcsBytes > 0) {
+    const fcsOff = 5 + (singleSegment ? 0 : 1) + dictBytes;
+    const dv = new DataView(header.buffer, header.byteOffset, header.byteLength);
+    if (fcsBytes === 1) fcs = header[fcsOff];
+    else if (fcsBytes === 2) fcs = dv.getUint16(fcsOff, true) + 256;
+    else if (fcsBytes === 4) fcs = dv.getUint32(fcsOff, true);
+    else if (fcsBytes === 8) {
+      const big = dv.getBigUint64(fcsOff, true);
+      fcs = big <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(big) : Number.POSITIVE_INFINITY;
+    }
+  }
+
+  let windowSize: number;
+  if (singleSegment) {
+    windowSize = fcs ?? 0;
+  } else {
     const wd = header[5];
     const exp = wd >>> 3;
     const mant = wd & 7;
     const base = 2 ** (10 + exp);
-    const windowSize = base + (base / 8) * mant;
-    if (windowSize > maxWin) {
-      return {
-        message: 'Frame requires too much memory for decoding',
-        code: 'ZSTD_error_frameParameter_windowTooLarge',
-        errno: 16,
-      };
-    }
-    return 'ok';
+    windowSize = base + (base / 8) * mant;
   }
 
-  const fcsOff = 5 + dictBytes;
-  const dv = new DataView(header.buffer, header.byteOffset, header.byteLength);
-  let fcs = 0;
-  if (fcsBytes === 1) fcs = header[fcsOff];
-  else if (fcsBytes === 2) fcs = dv.getUint16(fcsOff, true) + 256;
-  else if (fcsBytes === 4) fcs = dv.getUint32(fcsOff, true);
-  else if (fcsBytes === 8) fcs = Number(dv.getBigUint64(fcsOff, true));
+  const maxWin = 2 ** windowLogMax;
+  if (windowSize <= maxWin) return 'ok';
 
-  if (fcs <= maxWin) {
-    return 'ok';
-  }
-
-  // Matching libzstd ZSTD_decompressStream: single-segment frames only bypass
+  // Matching libzstd ZSTD_decompressStream: frames with a known content size bypass
   // window-buffer allocation when the entire compressed frame is present at frame
-  // start and fits into the caller's output slice (`fcs <= outLen`).
-  const completeFrame =
-    freshFrameStart && fcs <= outLen
-      ? findCompleteZstdFrameSize(input, inOff, inLen, needed, hasChecksum)
-      : null;
-  if (completeFrame === null) {
-    return {
-      message: 'Frame requires too much memory for decoding',
-      code: 'ZSTD_error_frameParameter_windowTooLarge',
-      errno: 16,
-    };
+  // start and `fcs <= outLen`. A corrupt/reserved block also rejects the shortcut
+  // and must not fall through to default-window streaming under a tighter cap.
+  if (
+    freshFrameStart &&
+    fcs !== undefined &&
+    fcs <= outLen &&
+    typeof findCompleteZstdFrameSize(input, inOff, inLen, needed, hasChecksum) === 'number'
+  ) {
+    return 'ok';
   }
-  return 'ok';
+  return { ...WINDOW_TOO_LARGE_ERR };
 }
 
-function concatUint8Arrays(chunks: Uint8Array[], tail: Uint8Array): Uint8Array {
-  let total = tail.byteLength;
-  for (const ch of chunks) total += ch.byteLength;
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const ch of chunks) {
-    out.set(ch, pos);
-    pos += ch.byteLength;
+function isValidMagicPrefix(buf: Uint8Array, len: number): boolean {
+  if (len <= 0) return true;
+  const b0 = buf[0];
+  if (b0 === 0x28) {
+    if (len >= 2 && buf[1] !== 0xb5) return false;
+    if (len >= 3 && buf[2] !== 0x2f) return false;
+    if (len >= 4 && buf[3] !== 0xfd) return false;
+    return true;
   }
-  if (tail.byteLength > 0) out.set(tail, pos);
+  if ((b0 & 0xf0) === 0x50) {
+    if (len >= 2 && buf[1] !== 0x2a) return false;
+    if (len >= 3 && buf[2] !== 0x4d) return false;
+    if (len >= 4 && buf[3] !== 0x18) return false;
+    return true;
+  }
+  return false;
+}
+
+function pledgedWindowLog(pledge: number): number {
+  if (pledge <= 1024) return 10;
+  let wl = 10;
+  let cap = 1024;
+  while (cap < pledge && wl < 53) {
+    wl++;
+    cap *= 2;
+  }
+  return wl;
+}
+
+/**
+ * wasm-zstd does not export ZSTD_CCtx_setPledgedSrcSize. For frames opened via
+ * continue/flush (unbuffered `e_end`-at-start already embeds fcs from srcSize),
+ * patch content size (and single-segment when pledge fits the window) into the
+ * frame header; checksum/block validity are unaffected since body matches pledge.
+ */
+function rewritePledgedHeader(raw: Uint8Array, pledge: number): Uint8Array | null {
+  if (raw.byteLength < 5) return null;
+  if (raw[0] !== 0x28 || raw[1] !== 0xb5 || raw[2] !== 0x2f || raw[3] !== 0xfd) return null;
+  const oldFhd = raw[4];
+  if ((oldFhd & 3) !== 0) return null;
+  const oldSs = (oldFhd & 0x20) !== 0;
+  const oldFcsFlag = oldFhd >>> 6;
+  const oldFcsBytes = oldFcsFlag === 0 ? (oldSs ? 1 : 0) : 1 << oldFcsFlag;
+  if (oldFcsBytes > 0) return null;
+  if (raw.byteLength < 6) return null;
+  const wd = raw[5];
+  const base = 2 ** (10 + (wd >>> 3));
+  const actualWindow = base + (base / 8) * (wd & 7);
+  const singleSeg = pledge <= actualWindow;
+
+  let fcsFlag: number;
+  let fcsBytes: number[];
+  if (singleSeg && pledge <= 255) {
+    fcsFlag = 0;
+    fcsBytes = [pledge];
+  } else if (pledge >= 256 && pledge <= 65791) {
+    const v = pledge - 256;
+    fcsFlag = 1;
+    fcsBytes = [v & 0xff, (v >>> 8) & 0xff];
+  } else if (pledge <= 0xffffffff) {
+    const u = pledge >>> 0;
+    fcsFlag = 2;
+    fcsBytes = [u & 0xff, (u >>> 8) & 0xff, (u >>> 16) & 0xff, (u >>> 24) & 0xff];
+  } else {
+    fcsFlag = 3;
+    fcsBytes = [];
+    let b = BigInt(pledge);
+    for (let i = 0; i < 8; i++) {
+      fcsBytes.push(Number(b & 0xffn));
+      b >>= 8n;
+    }
+  }
+
+  const newHeaderLen = 5 + (singleSeg ? 0 : 1) + fcsBytes.length;
+  const out = new Uint8Array(newHeaderLen + raw.byteLength - 6);
+  out[0] = 0x28;
+  out[1] = 0xb5;
+  out[2] = 0x2f;
+  out[3] = 0xfd;
+  out[4] = (oldFhd & 0x04) | (singleSeg ? 0x20 : 0) | (fcsFlag << 6);
+  let off = 5;
+  if (!singleSeg) out[off++] = wd;
+  for (const byte of fcsBytes) out[off++] = byte;
+  out.set(raw.subarray(6), off);
   return out;
 }
+
+const SRC_SIZE_WRONG_ERR: CodecStepError = {
+  message: 'Src size is incorrect',
+  code: 'ZSTD_error_srcSize_wrong',
+  errno: 72,
+};
 
 const ZSTD_DEFAULT_FLUSH: ZlibDefaultFlush = {
   flush: ZSTD_e_continue,
@@ -432,23 +572,25 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     #paramValues: Uint32Array;
     #paramPresent: Uint8Array;
     #pledgedSrcSize: number | undefined;
+    #activePledge: number | undefined;
     #windowLogMax = 0;
+    #rejectGarbageAfterEnd = false;
     #writeState: Uint32Array = new Uint32Array(2);
     #wasm: ZstdWasmExports | null = null;
     #ctx = 0;
-    #paramsApplied = false;
     #frameStarted = false;
-    #enforcePledged = false;
-    #bufferPledged = false;
-    #pledgedChunks: Uint8Array[] = [];
-    #pendingBuf: Uint8Array | null = null;
-    #pendingOff = 0;
+    #awaitingHeader = false;
+    #wlOverridden = false;
+    #outQueue: Uint8Array | null = null;
+    #outQueueOff = 0;
+    #wasmHasMore = false;
     #consumedBytes = 0;
     #headerBuf = new Uint8Array(18);
     #headerLen = 0;
     #headerChecked = false;
     #decompressSawFrameEnd = false;
     #decompressInFrame = false;
+    #trailingJunk = false;
     #poisoned = false;
 
     constructor(mode: number, maxParam: number) {
@@ -461,6 +603,7 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     init(
       parsed: ParsedNumericParams,
       pledgedSrcSize: unknown,
+      rejectGarbageAfterEnd: boolean,
       writeState: Uint32Array,
       onWriteComplete: (handle: CompressionHandle) => void,
     ): void {
@@ -468,27 +611,41 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
       this.bindProcessCallback(onWriteComplete);
       this.#paramValues.set(parsed.values);
       this.#paramPresent.set(parsed.present);
+      this.#rejectGarbageAfterEnd = rejectGarbageAfterEnd;
 
-      if (typeof pledgedSrcSize === 'number') {
-        const truncated = Number.isNaN(pledgedSrcSize) ? 0 : Math.trunc(pledgedSrcSize);
-        if (truncated < 0) {
-          throw Object.assign(new TypeError('pledgedSrcSize may not be negative'), {
-            code: 'ERR_INVALID_ARG_VALUE',
+      if (pledgedSrcSize !== undefined) {
+        if (typeof pledgedSrcSize !== 'number') {
+          throw Object.assign(new TypeError('pledgedSrcSize must be a number'), {
+            code: 'ERR_INVALID_ARG_TYPE',
           });
         }
-        this.#pledgedSrcSize = truncated;
+        if (!Number.isSafeInteger(pledgedSrcSize)) {
+          throw Object.assign(new RangeError('pledgedSrcSize must be a safe integer'), {
+            code: 'ERR_OUT_OF_RANGE',
+          });
+        }
+        if (pledgedSrcSize < 0) {
+          throw Object.assign(new RangeError('pledgedSrcSize must be non-negative'), {
+            code: 'ERR_OUT_OF_RANGE',
+          });
+        }
+        // Normalize -0.
+        this.#pledgedSrcSize = pledgedSrcSize + 0;
+        this.#activePledge = this.#pledgedSrcSize;
       }
 
       for (let i = 0; i < parsed.present.length; i++) {
         if (parsed.present[i] === 0) continue;
         const signed = parsed.values[i] | 0;
         if (this.#mode === ZSTD_COMPRESS) {
-          if (!isValidZstdCParamValue(i, signed)) {
-            throw zstdParamSetFailed();
-          }
+          const verdict = checkZstdCParamValue(i, signed);
+          if (verdict === 'invalid') throw zstdParamSetFailed();
+          if (typeof verdict === 'number') throw zstdWasmLimit(`cparam ${i}`, verdict, signed);
         } else {
-          if (!isValidZstdDParamValue(i, signed)) {
-            throw zstdParamSetFailed();
+          const verdict = checkZstdDParamValue(i, signed);
+          if (verdict === 'invalid') throw zstdParamSetFailed();
+          if (typeof verdict === 'number') {
+            throw zstdWasmLimit('ZSTD_d_windowLogMax', verdict, signed);
           }
           this.#windowLogMax = signed;
         }
@@ -508,8 +665,9 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     }
 
     #ensureCtx(wasm: ZstdWasmExports): number {
-      if (this.#poisoned) {
-        throw zstdInitFailed();
+      if (this.#poisoned || faultedExports.has(wasm)) {
+        this.#poisoned = true;
+        throw zstdInitFailed('Zstd stream state was invalidated by a WebAssembly fault');
       }
       if (this.#ctx !== 0) {
         if (this.#wasm === wasm) return this.#ctx;
@@ -520,27 +678,25 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
         throw zstdInitFailed('Zstd stream state was invalidated by a WebAssembly fault');
       }
 
-      this.#wasm = wasm;
       if (this.#mode === ZSTD_COMPRESS) {
         const cctx = wasm.ZSTD_createCStream() >>> 0;
         if (!cctx) throw zstdInitFailed();
+        this.#wasm = wasm;
         this.#ctx = cctx;
+        if (sharedExports === wasm) liveContexts++;
         ctxRegistry?.register(this, { wasm, mode: this.#mode, ctx: cctx }, this);
-        if (!this.#paramsApplied) {
-          this.#paramsApplied = true;
-          for (let i = 0; i < this.#paramPresent.length; i++) {
-            if (this.#paramPresent[i] === 0) continue;
-            // Multithreading worker hints (400..402) are valid in Node's multithreaded build
-            // and run single-threaded inside the browser Worker.
-            if (i >= 400 && i <= 402) continue;
-            let signed = this.#paramValues[i] | 0;
-            // 32-bit WASM caps ZSTD_WINDOWLOG_MAX at 30 whereas 64-bit Node accepts 31.
-            if (i === 101 && signed === 31) signed = 30;
-            const res = wasm.ZSTD_CCtx_setParameter(cctx, i, signed);
-            if (wasm.ZSTD_isError(res)) {
-              this.destroyNativeState();
-              throw zstdParamSetFailed();
-            }
+        for (let i = 0; i < this.#paramPresent.length; i++) {
+          if (this.#paramPresent[i] === 0) continue;
+          // Multithreading worker hints (400..402) are valid in Node's multithreaded build
+          // and run single-threaded inside the browser Worker.
+          if (i >= 400 && i <= 402) continue;
+          let signed = this.#paramValues[i] | 0;
+          // libzstd 1.5 added ZSTD_ps_disable=2; bundled 1.4 treats any non-zero as enabled.
+          if (i === 160 && signed === 2) signed = 0;
+          const res = wasm.ZSTD_CCtx_setParameter(cctx, i, signed);
+          if (wasm.ZSTD_isError(res)) {
+            this.destroyNativeState();
+            throw zstdParamSetFailed();
           }
         }
         return cctx;
@@ -548,43 +704,60 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
 
       const dctx = wasm.ZSTD_createDStream() >>> 0;
       if (!dctx) throw zstdInitFailed();
-      const initRes = wasm.ZSTD_initDStream(dctx);
-      if (wasm.ZSTD_isError(initRes)) {
+      let initErr = false;
+      try {
+        initErr = wasm.ZSTD_isError(wasm.ZSTD_initDStream(dctx)) !== 0;
+      } catch (err) {
+        try {
+          wasm.ZSTD_freeDStream(dctx);
+        } catch {
+          // Outer runStep catch invalidates the trapped module.
+        }
+        throw err;
+      }
+      if (initErr) {
         wasm.ZSTD_freeDStream(dctx);
         throw zstdInitFailed();
       }
+      this.#wasm = wasm;
       this.#ctx = dctx;
+      if (sharedExports === wasm) liveContexts++;
       ctxRegistry?.register(this, { wasm, mode: this.#mode, ctx: dctx }, this);
-      this.#paramsApplied = true;
       return dctx;
     }
 
     protected override destroyNativeState(): void {
-      if (this.#ctx !== 0 && this.#wasm) {
+      const wasm = this.#wasm;
+      const ctx = this.#ctx;
+      this.#ctx = 0;
+      this.#wasm = null;
+      if (ctx !== 0 && wasm) {
         ctxRegistry?.unregister(this);
-        try {
-          if (this.#mode === ZSTD_COMPRESS) {
-            this.#wasm.ZSTD_freeCStream(this.#ctx);
-          } else {
-            this.#wasm.ZSTD_freeDStream(this.#ctx);
+        if (!faultedExports.has(wasm)) {
+          try {
+            if (this.#mode === ZSTD_COMPRESS) {
+              wasm.ZSTD_freeCStream(ctx);
+            } else {
+              wasm.ZSTD_freeDStream(ctx);
+            }
+            maybeReleaseZstd(wasm);
+          } catch {
+            invalidateZstdExports(wasm);
           }
-        } catch {
-          sharedExports = undefined;
         }
-        this.#ctx = 0;
-        this.#wasm = null;
       }
       this.#frameStarted = false;
-      this.#enforcePledged = false;
-      this.#bufferPledged = false;
-      this.#pledgedChunks = [];
-      this.#pendingBuf = null;
-      this.#pendingOff = 0;
+      this.#awaitingHeader = false;
+      this.#wlOverridden = false;
+      this.#outQueue = null;
+      this.#outQueueOff = 0;
+      this.#wasmHasMore = false;
       this.#consumedBytes = 0;
       this.#headerLen = 0;
       this.#headerChecked = false;
       this.#decompressSawFrameEnd = false;
       this.#decompressInFrame = false;
+      this.#trailingJunk = false;
     }
 
     #errorFromReturn(wasm: ZstdWasmExports, ret: number): CodecStepError {
@@ -598,6 +771,21 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
       return { message, code, errno: errCode };
     }
 
+    #contentSizeEnabled(): boolean {
+      return this.#paramPresent[200] === 0 || (this.#paramValues[200] | 0) !== 0;
+    }
+
+    #restoreWindowLog(wasm: ZstdWasmExports, ctx: number): void {
+      if (!this.#wlOverridden) return;
+      this.#wlOverridden = false;
+      const orig = this.#paramPresent[101] !== 0 ? this.#paramValues[101] | 0 : 0;
+      const res = wasm.ZSTD_CCtx_setParameter(ctx, 101, orig);
+      if (wasm.ZSTD_isError(res)) {
+        this.destroyNativeState();
+        throw zstdParamSetFailed();
+      }
+    }
+
     protected override runStep(
       wasm: ZstdWasmExports,
       flush: number,
@@ -608,110 +796,188 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
       outOff: number,
       outLen: number,
     ): CodecStepError | undefined {
-      const ctx = this.#ensureCtx(wasm);
-
-      let activeInput = input;
-      let activeOff = inOff;
-      let activeLen = inLen;
-      let usingPendingBuf = false;
-
-      if (this.#mode === ZSTD_COMPRESS) {
-        if (!this.#frameStarted) {
-          this.#frameStarted = true;
-          this.#consumedBytes = 0;
-          // In libzstd ZSTD_compressStream2, calling with ZSTD_e_end at frame init
-          // overrides pledgedSrcSize with input.size; streaming steps enforce it.
-          this.#enforcePledged = flush !== ZSTD_e_end && this.#pledgedSrcSize !== undefined;
-          this.#bufferPledged =
-            flush === ZSTD_e_continue &&
-            this.#pledgedSrcSize !== undefined &&
-            Number.isFinite(this.#pledgedSrcSize) &&
-            this.#pledgedSrcSize <= MAX_BUFFERED_PLEDGED_BYTES;
-        }
-
-        if (this.#pendingBuf !== null) {
-          usingPendingBuf = true;
-          activeInput = this.#pendingBuf;
-          activeOff = this.#pendingOff;
-          activeLen = this.#pendingBuf.byteLength - this.#pendingOff;
-        } else {
-          if (
-            this.#enforcePledged &&
-            this.#pledgedSrcSize !== undefined &&
-            this.#consumedBytes + inLen > this.#pledgedSrcSize
-          ) {
-            return {
-              message: 'Src size is incorrect',
-              code: 'ZSTD_error_srcSize_wrong',
-              errno: 72,
-            };
-          }
-
-          if (this.#bufferPledged) {
-            if (flush === ZSTD_e_continue) {
-              if (inLen > 0) {
-                this.#pledgedChunks.push(input.slice(inOff, inOff + inLen));
-                this.#consumedBytes += inLen;
-              }
-              this.#writeState[0] = outLen;
-              this.#writeState[1] = 0;
-              return undefined;
-            }
-            // Transitioning out of ZSTD_e_continue (ZSTD_e_end or ZSTD_e_flush):
-            const totalBytes = this.#consumedBytes + inLen;
-            if (flush === ZSTD_e_end && totalBytes !== this.#pledgedSrcSize) {
-              return {
-                message: 'Src size is incorrect',
-                code: 'ZSTD_error_srcSize_wrong',
-                errno: 72,
-              };
-            }
-            this.#pendingBuf = concatUint8Arrays(
-              this.#pledgedChunks,
-              input.subarray(inOff, inOff + inLen),
-            );
-            this.#pledgedChunks = [];
-            this.#bufferPledged = false;
-            this.#pendingOff = 0;
-            this.#consumedBytes = totalBytes;
-            usingPendingBuf = true;
-            activeInput = this.#pendingBuf;
-            activeOff = 0;
-            activeLen = this.#pendingBuf.byteLength;
-          }
-        }
-      } else if (this.#windowLogMax > 0 && !this.#headerChecked && inLen > 0) {
-        const freshFrameStart = this.#headerLen === 0;
-        const toCopy = Math.min(inLen, this.#headerBuf.length - this.#headerLen);
-        if (toCopy > 0) {
-          this.#headerBuf.set(input.subarray(inOff, inOff + toCopy), this.#headerLen);
-          this.#headerLen += toCopy;
-        }
-        const winCheck = checkWindowLogMax(
-          this.#headerBuf,
-          this.#headerLen,
-          this.#windowLogMax,
-          outLen,
-          freshFrameStart,
-          input,
-          inOff,
-          inLen,
-        );
-        if (winCheck === 'ok') {
-          this.#headerChecked = true;
-        } else if (winCheck !== 'need_more') {
-          return winCheck;
-        }
+      if (
+        !Number.isSafeInteger(inLen) ||
+        !Number.isSafeInteger(outLen) ||
+        inLen < 0 ||
+        outLen < 0 ||
+        inLen > MAX_WASM_BUFFER ||
+        outLen > MAX_WASM_BUFFER
+      ) {
+        return {
+          message: 'Allocation error : not enough memory',
+          code: 'ZSTD_error_memory_allocation',
+          errno: 64,
+        };
       }
 
-      const allocIn = Math.max(activeLen, 1);
-      const allocOut = Math.max(outLen, 1);
+      if (
+        (faultedExports.has(wasm) || sharedExports !== wasm) &&
+        !this.#poisoned &&
+        this.#ctx === 0
+      ) {
+        wasm = ensureZstdExportsSync();
+      }
+
       let posPtr = 0;
       let inPtr = 0;
       let outPtr = 0;
       let trapped = false;
 
       try {
+        const ctx = this.#ensureCtx(wasm);
+
+        if (this.#mode === ZSTD_COMPRESS) {
+          let baseOutOff = outOff;
+          let baseOutLen = outLen;
+          if (this.#outQueue !== null) {
+            const rem = this.#outQueue.byteLength - this.#outQueueOff;
+            const take = Math.min(rem, baseOutLen);
+            if (take > 0) {
+              out.set(
+                this.#outQueue.subarray(this.#outQueueOff, this.#outQueueOff + take),
+                baseOutOff,
+              );
+              this.#outQueueOff += take;
+              baseOutOff += take;
+              baseOutLen -= take;
+            }
+            if (this.#outQueueOff >= this.#outQueue.byteLength) {
+              this.#outQueue = null;
+              this.#outQueueOff = 0;
+            }
+            if (baseOutLen === 0 || (inLen === 0 && !this.#wasmHasMore)) {
+              this.#writeState[0] = baseOutLen;
+              this.#writeState[1] = inLen;
+              return undefined;
+            }
+          }
+
+          if (this.#activePledge !== undefined) {
+            if (this.#consumedBytes + inLen > this.#activePledge) {
+              return { ...SRC_SIZE_WRONG_ERR };
+            }
+            if (flush === ZSTD_e_end && this.#consumedBytes + inLen !== this.#activePledge) {
+              return { ...SRC_SIZE_WRONG_ERR };
+            }
+          }
+
+          if (!this.#frameStarted) {
+            // An empty non-end op on a fresh frame is a no-op for compressStream2 and
+            // must not force #awaitingHeader for a later e_end-at-start.
+            if (inLen === 0 && flush !== ZSTD_e_end) {
+              this.#writeState[0] = baseOutLen;
+              this.#writeState[1] = 0;
+              return undefined;
+            }
+            this.#frameStarted = true;
+            this.#consumedBytes = 0;
+            if (this.#activePledge !== undefined && flush !== ZSTD_e_end) {
+              this.#awaitingHeader = this.#contentSizeEnabled();
+              const pwl = pledgedWindowLog(this.#activePledge);
+              const userWl = this.#paramPresent[101] !== 0 ? this.#paramValues[101] | 0 : 0;
+              const shouldShrink = userWl !== 0 ? pwl < userWl : pwl <= 19;
+              if (shouldShrink && pwl <= MAX_WASM_WINDOWLOG) {
+                const res = wasm.ZSTD_CCtx_setParameter(ctx, 101, pwl);
+                if (wasm.ZSTD_isError(res)) {
+                  this.destroyNativeState();
+                  throw zstdParamSetFailed();
+                }
+                this.#wlOverridden = true;
+              }
+            }
+          }
+
+          const pledgeForHeader = this.#awaitingHeader ? this.#activePledge : undefined;
+          const wasmOutLen = pledgeForHeader !== undefined ? Math.max(baseOutLen, 64) : baseOutLen;
+          const allocIn = Math.max(inLen, 1);
+          const allocOut = Math.max(wasmOutLen, 1);
+
+          posPtr = wasm.malloc(8) >>> 0;
+          inPtr = wasm.malloc(allocIn) >>> 0;
+          outPtr = wasm.malloc(allocOut) >>> 0;
+          if (!posPtr || !inPtr || !outPtr) {
+            return {
+              message: 'Allocation error : not enough memory',
+              code: 'ZSTD_error_memory_allocation',
+              errno: 64,
+            };
+          }
+
+          if (inLen > 0) {
+            new Uint8Array(wasm.memory.buffer).set(input.subarray(inOff, inOff + inLen), inPtr);
+          }
+          const dvBefore = new DataView(wasm.memory.buffer);
+          dvBefore.setUint32(posPtr, 0, true);
+          dvBefore.setUint32((posPtr + 4) >>> 0, 0, true);
+
+          const ret = wasm.ZSTD_compressStream2_simpleArgs(
+            ctx,
+            outPtr,
+            wasmOutLen,
+            posPtr,
+            inPtr,
+            inLen,
+            (posPtr + 4) >>> 0,
+            flush,
+          );
+          if (wasm.ZSTD_isError(ret)) {
+            return this.#errorFromReturn(wasm, ret);
+          }
+
+          const dvAfter = new DataView(wasm.memory.buffer);
+          const dstPos = dvAfter.getUint32(posPtr, true);
+          const srcPos = dvAfter.getUint32((posPtr + 4) >>> 0, true);
+          this.#wasmHasMore =
+            srcPos < inLen || (ret > 0 && (flush !== ZSTD_e_continue || dstPos === wasmOutLen));
+          this.#consumedBytes += srcPos;
+
+          let availOutAfter = baseOutLen;
+          if (dstPos > 0) {
+            const rawView = new Uint8Array(wasm.memory.buffer).subarray(
+              outPtr,
+              (outPtr + dstPos) >>> 0,
+            );
+            let produced: Uint8Array = rawView;
+            if (pledgeForHeader !== undefined) {
+              this.#awaitingHeader = false;
+              const rewritten = rewritePledgedHeader(rawView, pledgeForHeader);
+              if (rewritten) produced = rewritten;
+            }
+            if (produced.byteLength > baseOutLen) {
+              out.set(produced.subarray(0, baseOutLen), baseOutOff);
+              availOutAfter = 0;
+              // Copy since rawView aliases linear memory freed in finally.
+              this.#outQueue = Uint8Array.from(produced.subarray(baseOutLen));
+              this.#outQueueOff = 0;
+            } else {
+              out.set(produced, baseOutOff);
+              availOutAfter = baseOutLen - produced.byteLength;
+            }
+          }
+
+          const availInAfter = inLen - srcPos;
+          this.#writeState[0] = availOutAfter;
+          this.#writeState[1] = availInAfter;
+
+          if (flush === ZSTD_e_end && ret === 0 && availInAfter === 0) {
+            if (this.#activePledge !== undefined && this.#consumedBytes !== this.#activePledge) {
+              return { ...SRC_SIZE_WRONG_ERR };
+            }
+            this.#frameStarted = false;
+            this.#awaitingHeader = false;
+            this.#consumedBytes = 0;
+            // Like ZSTD_compressStream2, pledge reverts to unknown after frame end until reset().
+            this.#activePledge = undefined;
+            this.#restoreWindowLog(wasm, ctx);
+          }
+
+          return undefined;
+        }
+
+        // --- Decompress -------------------------------------------------------
+        const allocIn = Math.max(inLen, 1);
+        const allocOut = Math.max(outLen, 1);
         posPtr = wasm.malloc(8) >>> 0;
         inPtr = wasm.malloc(allocIn) >>> 0;
         outPtr = wasm.malloc(allocOut) >>> 0;
@@ -723,149 +989,139 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
           };
         }
 
-        if (activeLen > 0) {
-          new Uint8Array(wasm.memory.buffer).set(
-            activeInput.subarray(activeOff, activeOff + activeLen),
-            inPtr,
-          );
+        if (inLen > 0) {
+          new Uint8Array(wasm.memory.buffer).set(input.subarray(inOff, inOff + inLen), inPtr);
         }
         const dvBefore = new DataView(wasm.memory.buffer);
-        dvBefore.setUint32(posPtr, 0, true); // dstPos
-        dvBefore.setUint32((posPtr + 4) >>> 0, 0, true); // srcPos
+        dvBefore.setUint32(posPtr, 0, true);
+        dvBefore.setUint32((posPtr + 4) >>> 0, 0, true);
 
-        let ret = 0;
-        if (this.#mode === ZSTD_COMPRESS) {
-          ret = wasm.ZSTD_compressStream2_simpleArgs(
+        let hitJunk = this.#trailingJunk;
+        let curSrc = 0;
+        let curDst = 0;
+        const peek = new Uint8Array(4);
+
+        while (!hitJunk && curDst < outLen) {
+          if (curSrc < inLen && !this.#decompressInFrame && this.#decompressSawFrameEnd) {
+            const take = Math.min(4 - this.#headerLen, inLen - curSrc);
+            if (this.#headerLen > 0) peek.set(this.#headerBuf.subarray(0, this.#headerLen), 0);
+            peek.set(input.subarray(inOff + curSrc, inOff + curSrc + take), this.#headerLen);
+            const total = this.#headerLen + take;
+            if (!isValidMagicPrefix(peek, total) || (total < 4 && flush === ZSTD_e_end)) {
+              hitJunk = true;
+              this.#trailingJunk = true;
+              break;
+            }
+          }
+          if (curSrc >= inLen && !this.#decompressInFrame) break;
+
+          if (curSrc < inLen && !this.#headerChecked) {
+            const freshFrameStart = this.#headerLen === 0;
+            const toCopy = Math.min(inLen - curSrc, this.#headerBuf.length - this.#headerLen);
+            if (toCopy > 0) {
+              this.#headerBuf.set(
+                input.subarray(inOff + curSrc, inOff + curSrc + toCopy),
+                this.#headerLen,
+              );
+              this.#headerLen += toCopy;
+            }
+            if (this.#windowLogMax > 0) {
+              const winCheck = checkWindowLogMax(
+                this.#headerBuf,
+                this.#headerLen,
+                this.#windowLogMax,
+                outLen - curDst,
+                freshFrameStart,
+                input,
+                inOff + curSrc,
+                inLen - curSrc,
+              );
+              if (winCheck === 'ok') {
+                this.#headerChecked = true;
+              } else if (winCheck !== 'need_more') {
+                return winCheck;
+              }
+            } else if (this.#headerLen >= 4) {
+              this.#headerChecked = true;
+            }
+          }
+
+          const ret = wasm.ZSTD_decompressStream_simpleArgs(
             ctx,
             outPtr,
             outLen,
             posPtr,
             inPtr,
-            activeLen,
+            inLen,
             (posPtr + 4) >>> 0,
-            flush,
           );
           if (wasm.ZSTD_isError(ret)) {
             return this.#errorFromReturn(wasm, ret);
           }
-        } else {
-          for (;;) {
-            const dvCur = new DataView(wasm.memory.buffer);
-            const prevDstPos = dvCur.getUint32(posPtr, true);
-            const prevSrcPos = dvCur.getUint32((posPtr + 4) >>> 0, true);
-            ret = wasm.ZSTD_decompressStream_simpleArgs(
-              ctx,
-              outPtr,
-              outLen,
-              posPtr,
-              inPtr,
-              activeLen,
-              (posPtr + 4) >>> 0,
-            );
-            if (wasm.ZSTD_isError(ret)) {
-              return this.#errorFromReturn(wasm, ret);
-            }
-            const dvNext = new DataView(wasm.memory.buffer);
-            const curDstPos = dvNext.getUint32(posPtr, true);
-            const curSrcPos = dvNext.getUint32((posPtr + 4) >>> 0, true);
-            if (ret === 0) {
-              // End of frame (regular Zstd frame or skippable frame): reset header
-              // tracking so any subsequent concatenated frame is checked against windowLogMax.
-              this.#headerLen = 0;
-              this.#headerChecked = false;
-              this.#decompressSawFrameEnd = true;
-              this.#decompressInFrame = false;
-              const remIn = activeLen - curSrcPos;
-              if (
-                remIn > 0 &&
-                curDstPos < outLen &&
-                (curSrcPos > prevSrcPos || curDstPos > prevDstPos)
-              ) {
-                if (this.#windowLogMax > 0) {
-                  const nextOff = activeOff + curSrcPos;
-                  const toCopy = Math.min(remIn, this.#headerBuf.length);
-                  this.#headerBuf.set(activeInput.subarray(nextOff, nextOff + toCopy), 0);
-                  this.#headerLen = toCopy;
-                  const winCheck = checkWindowLogMax(
-                    this.#headerBuf,
-                    this.#headerLen,
-                    this.#windowLogMax,
-                    outLen - curDstPos,
-                    true,
-                    activeInput,
-                    nextOff,
-                    remIn,
-                  );
-                  if (winCheck === 'ok') {
-                    this.#headerChecked = true;
-                  } else if (winCheck !== 'need_more') {
-                    return winCheck;
-                  }
-                }
-                continue;
-              }
-              break;
-            }
-            if (curSrcPos > prevSrcPos || (prevSrcPos === 0 && activeLen > 0)) {
-              this.#decompressInFrame = true;
-            }
-            break;
+          const dvNext = new DataView(wasm.memory.buffer);
+          const nextDst = dvNext.getUint32(posPtr, true);
+          const nextSrc = dvNext.getUint32((posPtr + 4) >>> 0, true);
+          const progressed = nextDst > curDst || nextSrc > curSrc;
+          const srcAdvanced = nextSrc > curSrc;
+          curDst = nextDst;
+          curSrc = nextSrc;
+          if (ret === 0) {
+            // End of frame (regular or skippable): reset header tracking for concatenated frames.
+            this.#headerLen = 0;
+            this.#headerChecked = false;
+            this.#decompressSawFrameEnd = true;
+            this.#decompressInFrame = false;
+            if (!progressed) break;
+            continue;
           }
-        }
-
-        const dvAfter = new DataView(wasm.memory.buffer);
-        const dstPos = dvAfter.getUint32(posPtr, true);
-        const srcPos = dvAfter.getUint32((posPtr + 4) >>> 0, true);
-        if (dstPos > 0) {
-          const memAfter = new Uint8Array(wasm.memory.buffer);
-          out.set(memAfter.subarray(outPtr, (outPtr + dstPos) >>> 0), outOff);
-        }
-
-        if (usingPendingBuf && this.#pendingBuf !== null) {
-          this.#pendingOff += srcPos;
-          const morePending = this.#pendingOff < this.#pendingBuf.byteLength || ret > 0;
-          if (!morePending) {
-            this.#pendingBuf = null;
-            this.#pendingOff = 0;
-            if (flush === ZSTD_e_end) {
-              this.#frameStarted = false;
-              this.#enforcePledged = false;
-              this.#consumedBytes = 0;
-            }
+          if (
+            srcAdvanced &&
+            (this.#headerChecked || this.#headerLen >= 4 || !this.#decompressSawFrameEnd)
+          ) {
+            this.#decompressInFrame = true;
           }
-          // Signal availOutAfter = 0 whenever morePending so processCallback /
-          // processChunkSync allocates a fresh output buffer and drains the rest;
-          // caller's inLen was already folded into #pendingBuf on entry (availInAfter = 0).
-          this.#writeState[0] = morePending ? 0 : outLen - dstPos;
-          this.#writeState[1] = 0;
-          return undefined;
+          if (!progressed || curSrc >= inLen) break;
         }
 
-        const availOutAfter = outLen - dstPos;
-        const availInAfter = inLen - srcPos;
+        if (
+          flush === ZSTD_e_end &&
+          !hitJunk &&
+          curSrc >= inLen &&
+          !this.#decompressInFrame &&
+          this.#decompressSawFrameEnd &&
+          this.#headerLen > 0
+        ) {
+          hitJunk = true;
+          this.#trailingJunk = true;
+        }
+
+        if (hitJunk && this.#rejectGarbageAfterEnd) {
+          const te = Object.assign(
+            new TypeError('Trailing junk found after the end of the compressed stream'),
+            { code: 'ERR_TRAILING_JUNK_AFTER_STREAM_END' },
+          );
+          return {
+            message: te.message,
+            code: 'ERR_TRAILING_JUNK_AFTER_STREAM_END',
+            errno: -1,
+            original: te,
+          };
+        }
+
+        if (curDst > 0) {
+          out.set(
+            new Uint8Array(wasm.memory.buffer).subarray(outPtr, (outPtr + curDst) >>> 0),
+            outOff,
+          );
+        }
+
+        const availOutAfter = outLen - curDst;
+        const availInAfter = inLen - curSrc;
         this.#writeState[0] = availOutAfter;
         this.#writeState[1] = availInAfter;
 
-        if (this.#mode === ZSTD_COMPRESS) {
-          this.#consumedBytes += srcPos;
-          if (flush === ZSTD_e_end && ret === 0 && availInAfter === 0) {
-            if (
-              this.#enforcePledged &&
-              this.#pledgedSrcSize !== undefined &&
-              this.#consumedBytes !== this.#pledgedSrcSize
-            ) {
-              return {
-                message: 'Src size is incorrect',
-                code: 'ZSTD_error_srcSize_wrong',
-                errno: 72,
-              };
-            }
-            this.#frameStarted = false;
-            this.#enforcePledged = false;
-            this.#consumedBytes = 0;
-          }
-        } else if (
-          ret > 0 &&
+        if (
+          !hitJunk &&
           flush === ZSTD_e_end &&
           availInAfter === 0 &&
           availOutAfter > 0 &&
@@ -880,42 +1136,59 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
 
         return undefined;
       } catch (err) {
-        trapped = true;
-        sharedExports = undefined;
-        ctxRegistry?.unregister(this);
-        this.#ctx = 0;
-        this.#wasm = null;
+        const coded =
+          err instanceof Error &&
+          'code' in err &&
+          typeof (err as Error & { code?: unknown }).code === 'string';
+        if (!coded) {
+          trapped = true;
+          invalidateZstdExports(wasm);
+          ctxRegistry?.unregister(this);
+          this.#ctx = 0;
+          this.#wasm = null;
+        }
+        this.destroyNativeState();
         this.#poisoned = true;
-        throw err;
+        throw coded ? err : zstdInitFailed(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!trapped) {
-          if (outPtr) wasm.free(outPtr);
-          if (inPtr) wasm.free(inPtr);
-          if (posPtr) wasm.free(posPtr);
+        if (!trapped && !faultedExports.has(wasm)) {
+          try {
+            if (outPtr) wasm.free(outPtr);
+            if (inPtr) wasm.free(inPtr);
+            if (posPtr) wasm.free(posPtr);
+          } catch {
+            invalidateZstdExports(wasm);
+            ctxRegistry?.unregister(this);
+            this.#ctx = 0;
+            this.#wasm = null;
+            this.#poisoned = true;
+          }
         }
       }
     }
 
     override reset(): void {
+      this.guardReset();
       if (this.#poisoned) throw zstdInitFailed();
+      // Constructor params, windowLogMax and pledgedSrcSize persist on reset per Node v24.
       this.destroyNativeState();
-      // Node's ZstdCompressContext::ResetStream / ZstdDecompressContext::ResetStream
-      // recreates a fresh CCtx (preserving pledgedSrcSize) / DCtx without re-running SetParameter.
-      this.#paramsApplied = true;
-      this.#windowLogMax = 0;
-      if (sharedExports) {
-        this.#ensureCtx(sharedExports);
-      }
+      this.#activePledge = this.#pledgedSrcSize;
     }
   }
 
   class Zstd extends ZlibBaseParent {
     constructor(opts: unknown, mode: number, maxParam: number) {
       const options = asZlibOptions(opts);
-      const parsed = parseNumericParams(options, maxParam, zstdInvalidParam);
+      const parsed = parseNumericParams(options, maxParam, zstdInvalidParam, true);
       const handle = new ZstdHandle(mode, maxParam);
       const writeState = new Uint32Array(2);
-      handle.init(parsed, options?.pledgedSrcSize, writeState, processCallback);
+      handle.init(
+        parsed,
+        options?.pledgedSrcSize,
+        options?.rejectGarbageAfterEnd === true,
+        writeState,
+        processCallback,
+      );
       super(options, mode, handle, ZSTD_DEFAULT_FLUSH, writeState);
     }
   }

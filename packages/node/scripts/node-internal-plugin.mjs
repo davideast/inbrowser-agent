@@ -8,19 +8,10 @@ const defaultPkgRoot = fileURLToPath(new URL('..', import.meta.url));
 const req = createRequire(import.meta.url);
 const cjsModuleLexerJsPath = req.resolve('cjs-module-lexer');
 
-export const HOST_BUNDLE_ALIAS = {
-  buffer: 'buffer/',
-  stream: 'readable-stream/lib/stream.js',
-  events: 'events/',
-  path: 'path-browserify',
-  assert: 'assert/',
-};
-
 export const PROCESS_BUNDLE_ALIAS = {
   buffer: 'buffer/',
   stream: 'readable-stream/lib/stream.js',
   path: 'path-browserify',
-  assert: 'assert/',
 };
 
 export function createNodeInternalPlugin(projectRoot = defaultPkgRoot) {
