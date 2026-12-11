@@ -727,6 +727,13 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
               e.mode = (e.mode & 0o170000) | (mode & 0o7777);
               return undefined;
             }
+            case 'fs.fchmodSync': {
+              const p = fds.get(Number(args[0]));
+              const e = p ? files.get(p) : undefined;
+              if (!e) throw Object.assign(new Error('EBADF'), { code: 'EBADF' });
+              e.mode = (e.mode & 0o170000) | (Number(args[1]) & 0o7777);
+              return undefined;
+            }
             case 'fs.readdirSync': {
               const p = String(args[0]);
               const opts = args[1] as { withFileTypes?: boolean } | undefined;

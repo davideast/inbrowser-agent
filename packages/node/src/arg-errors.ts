@@ -77,5 +77,12 @@ export function validatedPath(value: unknown, name: string): string | Uint8Array
       ),
       { code: 'ERR_INVALID_ARG_VALUE' },
     );
+  if (converted instanceof Uint8Array && converted.includes(0))
+    throw Object.assign(
+      new TypeError(
+        `The argument '${name}' must be a string, Uint8Array, or URL without null bytes. Received an instance of Uint8Array`,
+      ),
+      { code: 'ERR_INVALID_ARG_VALUE' },
+    );
   return converted;
 }

@@ -650,6 +650,7 @@ export type PrepareSyncChild = (
   entryPath: string,
   preloads: string[],
   cwd: string,
+  evalSource?: string,
 ) => Promise<void>;
 
 export function createChildProcess(
@@ -665,7 +666,12 @@ export function createChildProcess(
   let syncHelper: Worker | null = null;
   let syncHelperReady: Promise<void> | null = null;
 
-  const mayUseSyncChild = (entryPath: string, preloads: string[], cwd: string): boolean => {
+  const mayUseSyncChild = (
+    entryPath: string,
+    preloads: string[],
+    cwd: string,
+    evalSource?: string,
+  ): boolean => {
     if (preloads.some((preload) => !preload.startsWith('.') && !preload.startsWith('/'))) {
       return true;
     }
@@ -727,9 +733,13 @@ export function createChildProcess(
       if (!resolvedPreload) return true;
       queue.push(resolvedPreload);
     }
-    const rootFile = resolveLocalFile(cwd, entryPath);
-    if (!rootFile) return true;
-    queue.push(rootFile);
+    if (evalSource !== undefined) {
+      queue.push('\0eval');
+    } else {
+      const rootFile = resolveLocalFile(cwd, entryPath);
+      if (!rootFile) return true;
+      queue.push(rootFile);
+    }
 
     const visited = new Set<string>();
     const dynamicCallPattern =
@@ -747,10 +757,14 @@ export function createChildProcess(
       if (current.endsWith('.json') || current.endsWith('.node')) continue;
 
       let source: unknown;
-      try {
-        source = fs.readFileSync(current, 'utf8');
-      } catch {
-        return true;
+      if (current === '\0eval') {
+        source = evalSource;
+      } else {
+        try {
+          source = fs.readFileSync(current, 'utf8');
+        } catch {
+          return true;
+        }
       }
       if (typeof source !== 'string') return true;
 
@@ -772,7 +786,7 @@ export function createChildProcess(
         const spec = match[2] ?? match[4];
         if (!spec) continue;
         if (spec.startsWith('./') || spec.startsWith('../') || spec.startsWith('/')) {
-          const next = resolveLocalFile(path.dirname(current), spec);
+          const next = resolveLocalFile(current === '\0eval' ? cwd : path.dirname(current), spec);
           if (!next) return true;
           if (!visited.has(next)) queue.push(next);
         } else if (spec.startsWith('#') || !isBuiltin(spec)) {
@@ -789,10 +803,10 @@ export function createChildProcess(
   // right before Atomics.wait. Pre-booting asynchronously when mayUseSyncChild holds—and
   // never calling worker.terminate() before Atomics.wait / self.close on process exit so
   // Blink's ContextDestroyed() tears it down synchronously—avoids both deadlocks and leaks.
-  const prepareSyncHelper: PrepareSyncChild = (entryPath, preloads, cwd) => {
+  const prepareSyncHelper: PrepareSyncChild = (entryPath, preloads, cwd, evalSource) => {
     if (syncHelperReady !== null) return syncHelperReady;
     if (typeof HostWorker !== 'function') return Promise.resolve();
-    if (!mayUseSyncChild(entryPath, preloads, cwd)) return Promise.resolve();
+    if (!mayUseSyncChild(entryPath, preloads, cwd, evalSource)) return Promise.resolve();
     syncHelperReady = new Promise<void>((resolve, reject) => {
       let settled = false;
       const worker = new HostWorker(new URL('process.js', import.meta.url), { type: 'module' });
@@ -812,7 +826,12 @@ export function createChildProcess(
         }
       };
       worker.onerror = (ev) => {
-        if (settled) return;
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+        if (syncHelper === worker) syncHelper = null;
+        if (settled) {
+          worker.terminate();
+          return;
+        }
         settled = true;
         hostClearTimeout(timer);
         worker.terminate();

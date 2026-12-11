@@ -82,9 +82,9 @@ describe('Node 24 fs defect fixes and FileHandle methods', () => {
   it('maps recursive mkdirSync first-created path back to relative caller prefixes', () => {
     const returns: Record<string, string | undefined> = {
       '/work/r1/r2/r3': '/work/r1',
-      '/work/d1/d2': '/work/d1',
-      '/work/dd1/dd2': '/work/dd1',
-      '/work/abs/sub': '/work/abs',
+      '/work/./d1/./d2': '/work/./d1',
+      '/work/r1/../dd1/dd2': '/work/r1/../dd1',
+      '/work/abs/sub/': '/work/abs',
       '/work/existing': undefined,
     };
     const sys = mockSyscalls((op, args) => {

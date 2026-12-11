@@ -78,7 +78,9 @@ export function createReadStreamClass(
       const customFs = options.fs !== undefined ? validateCustomFs(options.fs) : undefined;
       const start = options.start ?? 0;
       const end = options.end ?? Number.POSITIVE_INFINITY;
-      const highWaterMark = options.highWaterMark ?? 64 * 1024;
+      const highWaterMark =
+        options.highWaterMark ??
+        Math.min(64 * 1024, resourceLimits().filesystem.readStreamHighWaterMarkBytes);
       const encoding = options.encoding;
       if (
         typeof start !== 'number' ||
@@ -175,7 +177,12 @@ export function createReadStreamClass(
         this.scheduled = false;
         if (this.destroyed) return;
         try {
-          const length = Math.min(size, 64 * 1024, this.end - this.position + 1);
+          const length = Math.min(
+            size,
+            64 * 1024,
+            resourceLimits().filesystem.descriptorReadBytes,
+            this.end - this.position + 1,
+          );
           if (length <= 0) {
             this.push(null);
             return;

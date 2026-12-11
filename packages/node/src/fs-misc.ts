@@ -5,8 +5,7 @@ import { Buffer } from 'buffer';
 import path from 'path-browserify';
 import { invalidArgType, validateInteger, validateObject, validatedPath } from './arg-errors';
 import { ERRNO, nodeError } from './fs-errors';
-import { fault, record } from './protocol';
-import { resourceLimits } from './resource-policy';
+import { record } from './protocol';
 
 type Fs = Record<string, (...args: unknown[]) => unknown>;
 
@@ -59,7 +58,7 @@ export function createMisc(
         if (code === 'EEXIST') continue;
         if (typeof code === 'string' && code in ERRNO)
           throw nodeError(
-            code === 'ENOENT' && throughFile(path.resolve(cwd(), name)) ? 'ENOTDIR' : code,
+            code === 'ENOENT' && throughFile(name) ? 'ENOTDIR' : code,
             'mkdtemp',
             reveal ? name : template,
           );
@@ -98,7 +97,10 @@ export function createMisc(
     const { base, encoding } = prepareDisposable(prefix, options);
     const rawName = createTemporaryRaw(base, false);
     const created = encodeTemporaryName(rawName, encoding) as string;
-    const resolved = path.resolve(cwd(), rawName);
+    const resolved =
+      typeof fs.realpathSync === 'function'
+        ? (fs.realpathSync(rawName) as string)
+        : path.resolve(cwd(), rawName);
     const cleanup = () => {
       fs.rmSync(resolved, { recursive: true, force: true });
     };
@@ -118,7 +120,10 @@ export function createMisc(
     worked();
     const rawName = createTemporaryRaw(base, true);
     const created = encodeTemporaryName(rawName, encoding) as string;
-    const resolved = path.resolve(cwd(), rawName);
+    const resolved =
+      typeof fs.realpathSync === 'function'
+        ? (fs.realpathSync(rawName) as string)
+        : path.resolve(cwd(), rawName);
     const cleanup = () => {
       worked();
       fs.rmSync(resolved, { recursive: true, force: true });
@@ -178,13 +183,8 @@ export function createMisc(
     return Math.max(0, len as number);
   };
   const truncateDescriptor = (fd: number, len: number) => {
-    // A resident file is as large as its bytes: bound extension as writes are bounded.
-    const writeLimit = resourceLimits().filesystem.descriptorWriteBytes;
-    if (len > writeLimit)
-      throw fault('E2BIG', `Truncation exceeds ${writeLimit} byte limit`, {
-        limit: writeLimit,
-        actual: len,
-      });
+    // The kernel enforces descriptorWriteBytes against growth delta and maxTotalBytes
+    // against absolute size, so shrinking or no-op truncates on large files succeed.
     try {
       rawFtruncate(fd, len);
     } catch (error) {
@@ -230,11 +230,7 @@ export function createMisc(
     } catch (error) {
       const code = record(error) ? error.code : undefined;
       if (typeof code === 'string' && code in ERRNO)
-        throw nodeError(
-          code === 'ENOENT' && throughFile(path.resolve(cwd(), given)) ? 'ENOTDIR' : code,
-          'open',
-          given,
-        );
+        throw nodeError(code === 'ENOENT' && throughFile(given) ? 'ENOTDIR' : code, 'open', given);
       throw error;
     }
     try {
@@ -354,11 +350,7 @@ export function createMisc(
     } catch (error) {
       const code = record(error) ? error.code : undefined;
       if (typeof code === 'string' && code in ERRNO)
-        throw nodeError(
-          code === 'ENOENT' && throughFile(path.resolve(cwd(), given)) ? 'ENOTDIR' : code,
-          syscall,
-          given,
-        );
+        throw nodeError(code === 'ENOENT' && throughFile(given) ? 'ENOTDIR' : code, syscall, given);
       throw error;
     }
   };

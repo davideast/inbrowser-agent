@@ -38,9 +38,13 @@ export function parseSnapshot(
       !record(entry) ||
       typeof entry.path !== 'string' ||
       !entry.path.startsWith('/') ||
+      entry.path.length > 4096 ||
       entry.path.includes('\0')
-    )
+    ) {
+      if (record(entry) && typeof entry.path === 'string' && entry.path.length > 4096)
+        throw fault('E2BIG', 'Snapshot path exceeds limit');
       throw fault('EINVAL', 'Invalid snapshot path');
+    }
     const components = entry.path === '/' ? [] : entry.path.slice(1).split('/');
     if (components.some((name) => !name || name === '.' || name === '..'))
       throw fault('EINVAL', 'Snapshot paths must be canonical');
@@ -54,10 +58,14 @@ export function parseSnapshot(
       if (
         typeof entry.target !== 'string' ||
         !entry.target ||
+        entry.target.length > 8192 ||
         entry.target.includes('\0') ||
         Object.keys(entry).some((key) => !['path', 'type', 'target'].includes(key))
-      )
+      ) {
+        if (typeof entry.target === 'string' && entry.target.length > 8192)
+          throw fault('E2BIG', 'Snapshot symlink target exceeds limit');
         throw fault('EINVAL', 'Invalid snapshot symlink');
+      }
       const length = new TextEncoder().encode(entry.target).length;
       if (length > 8192) throw fault('E2BIG', 'Snapshot symlink target exceeds limit');
       bytes += length;

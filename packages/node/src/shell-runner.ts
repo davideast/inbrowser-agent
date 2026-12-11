@@ -19,10 +19,9 @@ export async function runShell(
       write(`sh: ${error.code}: ${error.message}\n`);
       return error.status;
     } catch (writeError) {
-      if (!record(writeError) || writeError.code !== 'EPIPE') throw writeError;
-      // A failed diagnostic is this stage's SIGPIPE status. The surrounding
-      // command list still owns conditional evaluation and the final status.
-      return 141;
+      if (record(writeError) && writeError.code === 'EPIPE') return 141;
+      if (record(writeError) && typeof writeError.code === 'string') return error.status;
+      throw writeError;
     }
   };
   let code = 0;

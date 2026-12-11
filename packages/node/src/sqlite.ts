@@ -31,6 +31,7 @@
 import { version as nodeSqlite3WasmVersion } from 'node-sqlite3-wasm/package.json';
 import path from 'path-browserify';
 import { fileURLToPath } from './file-url';
+import { resourceLimits } from './resource-policy';
 import {
   SQL_VAL_NULL,
   type SessionHandle,
@@ -3396,7 +3397,11 @@ class SqliteWasmRuntime {
           let remaining = bytes >>> 0;
           let ptr = bufPtr >>> 0;
           while (remaining > 0) {
-            const chunk = Math.min(remaining, MAX_IO_CHUNK);
+            const chunk = Math.min(
+              remaining,
+              MAX_IO_CHUNK,
+              resourceLimits().filesystem.descriptorWriteBytes,
+            );
             const sub = this.u8().subarray(ptr, ptr + chunk);
             const written = callFs(this.fs, 'writeSync', fd, sub, 0, chunk, pos);
             if (typeof written !== 'number' || written !== chunk) return SQLITE_IOERR_WRITE;
@@ -3417,7 +3422,11 @@ class SqliteWasmRuntime {
           const totalTarget = bytes >>> 0;
           let totalRead = 0;
           while (totalRead < totalTarget) {
-            const chunk = Math.min(totalTarget - totalRead, MAX_IO_CHUNK);
+            const chunk = Math.min(
+              totalTarget - totalRead,
+              MAX_IO_CHUNK,
+              resourceLimits().filesystem.descriptorReadBytes,
+            );
             const dest = this.u8().subarray(
               (outPtr >>> 0) + totalRead,
               (outPtr >>> 0) + totalRead + chunk,

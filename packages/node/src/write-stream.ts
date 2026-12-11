@@ -2,6 +2,7 @@ import { Buffer } from 'buffer';
 import { Writable } from 'readable-stream/lib/stream.js';
 import type { createFs } from './fs';
 import { fault, record } from './protocol';
+import { resourceLimits } from './resource-policy';
 
 const supportedOptions = [
   'flags',
@@ -268,7 +269,7 @@ export function createWriteStreamClass(
               stream.fd,
               bytes,
               offset,
-              bytes.length - offset,
+              Math.min(bytes.length - offset, resourceLimits().filesystem.descriptorWriteBytes),
               state.position === undefined ? null : state.position + offset,
             );
             if (typeof count !== 'number' || !Number.isInteger(count) || count < 0)

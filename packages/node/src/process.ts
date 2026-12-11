@@ -480,14 +480,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       try {
         output('stderr', error instanceof Error ? error.stack : printable(error));
       } catch (writeError) {
-        // Node failure termination must complete even when its diagnostic
-        // stream no longer has a reader.
-        if (
-          !record(writeError) ||
-          (writeError.code !== 'EPIPE' &&
-            !(writeError.code === 'EBADF' && (fileStdio.includes(2) || closedStdio.has(2))))
-        )
-          throw writeError;
+        // Node failure termination must complete even when stderr has closed,
+        // is unwritable (e.g. read-only inherited fd), or hits quota on redirect.
+        void writeError;
       }
     }
   };
@@ -583,6 +578,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     () => retainHandle(),
     () => releaseHandle(),
     boot.command === 'sh' && boot.argv.length === 1 && boot.argv[0] === '-i',
+    () => closedStdio.add(0),
   );
   const fileRead = fs.read;
   input.stream.isTTY = terminalFds[0] === true;
@@ -593,7 +589,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         if (typeof mode !== 'boolean') throw fault('EINVAL', 'Raw mode requires a boolean');
         // Native TTY streams update their flag without an ioctl once the
         // destroyed stream no longer owns an input handle.
-        if (!input.stream.destroyed) sys.call('stdin.rawMode', [mode]);
+        if (!input.stream.destroyed && !closedStdio.has(0)) sys.call('stdin.rawMode', [mode]);
         Object.assign(input.stream, { isRaw: mode });
         return input.stream;
       },
@@ -788,7 +784,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     try {
       output(name, text);
     } catch (error) {
-      if (!record(error) || error.code !== 'EPIPE') throw error;
+      if (!record(error) || (error.code !== 'EPIPE' && error.code !== 'EBADF')) throw error;
     }
   };
   const consoleMethods = new GuestConsole(process.stdout, process.stderr);
@@ -877,13 +873,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const diagnostic = (text: string) => {
     try {
       output('stderr', text);
-    } catch (writeError) {
-      if (
-        !record(writeError) ||
-        (writeError.code !== 'EPIPE' &&
-          !(writeError.code === 'EBADF' && (fileStdio.includes(2) || closedStdio.has(2))))
-      )
-        throw writeError;
+    } catch {
+      // Diagnostic output is best-effort.
     }
   };
   // Node sets each of these only when its flag is given; guests may assign them.
@@ -979,7 +970,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     report,
     diagnostic,
     unsettled: () => {
-      output('stderr', 'Warning: Detected unsettled top-level await\n');
+      diagnostic('Warning: Detected unsettled top-level await\n');
     },
     alive: isAlive,
     evaluating: () => evaluating,
@@ -1244,11 +1235,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   if (asyncContext) {
     // A throwing hook is fatal in Node: its stack is printed and the process exits 1.
     asyncContext.setFatal((error) => {
-      try {
-        output('stderr', (error instanceof Error ? error.stack : String(error)) + '\n');
-      } catch (writeError) {
-        if (!record(writeError) || writeError.code !== 'EPIPE') throw writeError;
-      }
+      diagnostic((error instanceof Error ? error.stack : String(error)) + '\n');
       // No guest frame may run again, not even a catch block around the code
       // that created the resource. The host terminates this Worker on exit.
       terminate(1);
@@ -1713,7 +1700,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
             builtins.child_process.spawn,
             (text) => output('stderr', text),
           ),
-        (text) => output('stderr', text),
+        diagnostic,
         () => self.postMessage({ type: 'terminal-prompt', version: VERSION }),
       );
       evaluating = false;
@@ -1741,7 +1728,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // Node validates NODE_OPTIONS even when a command-line flag takes precedence.
     const environment = nodeOptionsRejectionMode(process.env.NODE_OPTIONS);
     if (environment.problem) {
-      output('stderr', `/bin/node: ${environment.problem}\n`);
+      diagnostic(`/bin/node: ${environment.problem}\n`);
       self.postMessage({ type: 'exit', code: 9 });
       self.close();
       return;
@@ -1768,10 +1755,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         ? path.resolve(cwd, isEvalEsm(evalSource) ? '[eval1].mjs' : '[worker eval]')
         : path.resolve(cwd, entry);
     const wasmEntry = evalSource === undefined && isWasmBinary(fs, resolvedEntry);
-    const syncHelperReady =
-      !wasmEntry && evalSource === undefined
-        ? prepareSyncChild?.(resolvedEntry, startup.preloads, cwd)
-        : undefined;
+    const syncHelperReady = !wasmEntry
+      ? prepareSyncChild?.(resolvedEntry, startup.preloads, cwd, evalSource)
+      : undefined;
     if (!wasmEntry && boot.stdinPipe && !terminal && !fileStdio.includes(0) && !stdinEnded) {
       await new Promise<void>((resolve) => hostSetTimeout(resolve, 0));
       if (stdinChunksReceived > 0 && !stdinEnded)
@@ -1896,7 +1882,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
                 resolve(msg.code);
               }
             };
-            runner.onerror = () => {
+            runner.onerror = (ev) => {
+              if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
               resolve(1);
             };
             runner.postMessage(
@@ -2068,6 +2055,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
               reject(error);
             }
           }),
+        unpublish: (paths) => {
+          try {
+            self.postMessage({ type: 'unpublish-modules', version: VERSION, paths });
+          } catch {
+            // Best-effort wrapper cleanup.
+          }
+        },
       },
       startup,
     );
@@ -2148,13 +2142,17 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     idle();
   } catch (error) {
     if (error instanceof ShellError) {
+      let sigpipe = false;
       try {
         output('stderr', `sh: ${error.code}: ${error.message}\n`);
-        self.postMessage({ type: 'exit', code: error.status });
       } catch (writeError) {
-        if (!record(writeError) || writeError.code !== 'EPIPE') throw writeError;
-        self.postMessage({ type: 'exit', code: 141, signal: 'SIGPIPE' });
+        if (record(writeError) && writeError.code === 'EPIPE') sigpipe = true;
       }
+      self.postMessage(
+        sigpipe
+          ? { type: 'exit', code: 141, signal: 'SIGPIPE' }
+          : { type: 'exit', code: error.status },
+      );
       self.close();
     } else fail(error);
   }

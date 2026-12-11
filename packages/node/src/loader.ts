@@ -52,6 +52,7 @@ const READ_ONLY_FS_OPS = new Set([
   'fs.readvSync',
   'fs.closeSync',
   'fs.opendirSync',
+  'fs.lseekSync',
 ]);
 
 /**
@@ -60,6 +61,14 @@ const READ_ONLY_FS_OPS = new Set([
  */
 export function isMutatingFsSyscall(op: string, args?: readonly unknown[]): boolean {
   if (!op.startsWith('fs.')) return false;
+  if (op === 'fs.readFileSync') {
+    const opts = args?.[1];
+    if (record(opts) && opts.flag !== undefined) {
+      const f = opts.flag;
+      return !(f === 0 || f === 'r' || f === 'rs' || f === 'sr');
+    }
+    return false;
+  }
   if (READ_ONLY_FS_OPS.has(op)) return false;
   if (op === 'fs.openSync') {
     const flags = args?.[1];
@@ -102,6 +111,7 @@ export function createLoader(
     /** Schedules an unretained next-turn reset so async host/sibling writes become visible. */
     scheduleCacheReset?: (reset: () => void) => void;
     publish: (modules: [string, string][]) => Promise<void>;
+    unpublish?: (paths: string[]) => void;
     retain: () => () => void;
   },
   startup: ReturnType<typeof parseExecArgv>,
@@ -1061,10 +1071,21 @@ export function createLoader(
     identity: string,
     initialFormat?: string,
     initialAttrs: ImportAttributes = {},
-  ): Promise<string> {
+  ): Promise<{ url: string; pending: Map<string, string>; rollback: () => void }> {
     await initCjs();
     const pending = new Map<string, string>();
     const added: string[] = [];
+    const rollback = () => {
+      for (const id of added) {
+        modules.delete(id);
+        preloadedCjs.delete(id);
+        moduleFormats.delete(id);
+        moduleIds.delete(id);
+        metadata.delete(id);
+      }
+      added.length = 0;
+      pending.clear();
+    };
     async function visit(
       identity: string,
       hintFormat?: string,
@@ -1299,17 +1320,9 @@ export function createLoader(
     }
     try {
       const url = await visit(identity, initialFormat, initialAttrs);
-      if (pending.size)
-        await transport.publish(
-          [...pending].map(([url, source]) => [new URL(url).pathname, source]),
-        );
-      return url;
+      return { url, pending, rollback };
     } catch (error) {
-      for (const identity of added) {
-        modules.delete(identity);
-        preloadedCjs.delete(identity);
-        moduleFormats.delete(identity);
-      }
+      rollback();
       throw error;
     }
   }
@@ -1344,40 +1357,50 @@ export function createLoader(
     // Synchronous with the guest's import() call, so this is the importer's frame.
     transport.moduleContext?.open(evaluation);
     loading.set(evaluation, transport.retain());
-    const task = preparation.then(() =>
-      prepare(identity, resolved.format, resolved.importAttributes),
-    );
-    // Serialize preparation, not evaluation: a graph may itself await a dynamic import.
+    const start = new URL(`@start/${evaluation}`, transport.base);
+    const wrapper = new URL(`@load/${evaluation}`, transport.base);
+    const task = preparation.then(async () => {
+      const prep = await prepare(identity, resolved.format, resolved.importAttributes);
+      const batch: [string, string][] = [...prep.pending].map(([u, s]) => [new URL(u).pathname, s]);
+      // Bundling start/wrapper with pending makes host admission all-or-nothing,
+      // so wrapper E2BIG cannot strand unlinked dependency URLs and quota.
+      batch.push(
+        [start.pathname, `${bridge}.begin(${evaluation});`],
+        [
+          wrapper.pathname,
+          `import ${JSON.stringify(start.href)}; import * as namespace from ${JSON.stringify(prep.url)}; export { namespace };`,
+        ],
+      );
+      try {
+        await transport.publish(batch);
+      } catch (error) {
+        prep.rollback();
+        throw error;
+      }
+      return wrapper.href;
+    });
+    // Serialize preparation and publication, not evaluation: a graph may itself await a dynamic import.
     preparation = task.then(
       () => undefined,
       () => undefined,
     );
     const entry: { promise?: Promise<unknown> } = {};
     const result = (async () => {
+      let published = false;
       try {
-        let url: string;
-        try {
-          url = await task;
-        } catch (error) {
-          if (evaluations.get(identity) === entry.promise) evaluations.delete(identity);
-          throw error;
-        }
-        const start = new URL(`@start/${evaluation}`, transport.base);
-        const wrapper = new URL(`@load/${evaluation}`, transport.base);
+        const href = await task;
+        published = true;
         // The first dependency runs only after the browser has linked the whole
-        // graph. Release import I/O ownership there; pending guest promises alone
-        // must not act like live handles. The real namespace retains its identity.
-        await transport.publish([
-          [start.pathname, `${bridge}.begin(${evaluation});`],
-          [
-            wrapper.pathname,
-            `import ${JSON.stringify(start.href)}; import * as namespace from ${JSON.stringify(url)}; export { namespace };`,
-          ],
-        ]);
-        const namespace: unknown = await import(wrapper.href);
+        // graph. begin() releases import I/O ownership there; pending guest promises
+        // alone must not act like live handles. The real namespace retains its identity.
+        const namespace: unknown = await import(href);
         if (!record(namespace)) throw fault('EPROTO', 'Invalid module namespace');
         return namespace.namespace;
+      } catch (error) {
+        if (!published && evaluations.get(identity) === entry.promise) evaluations.delete(identity);
+        throw error;
       } finally {
+        if (published) transport.unpublish?.([start.pathname, wrapper.pathname]);
         transport.moduleContext?.close(evaluation);
         release(evaluation);
       }
