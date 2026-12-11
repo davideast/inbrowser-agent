@@ -52,10 +52,12 @@ export interface ThreadPortOptions {
 
 export interface PreparedThreadTransfer {
   readonly size: number;
+  readonly transferSize: number;
   commit(): {
     wireValue: unknown;
     nativeTransfer: Transferable[];
     threadPorts: MessagePort[];
+    transferBuffers: ArrayBuffer[];
   };
   commitLocal(
     retain: () => void,
@@ -151,6 +153,8 @@ export function prepareThreadTransfer(
     throw new DOMException('Found invalid value in transferList.', 'DataCloneError');
   }
   assertTransferableAllowed(list);
+  const transferLimit = resourceLimits().child.threadTransferBytes;
+  let transferBytesTotal = 0;
   const seen = new Set<object>();
   for (const item of list) {
     if (item === null || typeof item !== 'object') {
@@ -167,6 +171,12 @@ export function prepareThreadTransfer(
           'DataCloneError',
         );
       }
+      transferBytesTotal += item.byteLength;
+      if (item.byteLength > transferLimit || transferBytesTotal > transferLimit)
+        throw fault('E2BIG', `Thread transfer exceeds ${transferLimit} byte limit`, {
+          limit: transferLimit,
+          actual: transferBytesTotal,
+        });
     } else if (isThreadPort(item)) {
       const control = threadPortControls.get(item);
       if (!control || !control.transferable) {
@@ -190,16 +200,19 @@ export function prepareThreadTransfer(
     }
   }
   const snapshot = snapshotThreadValue(value, list);
-  const size = threadValueSize([snapshot, list]);
+  const measured = measureThreadValue(snapshot, seen, list);
   return {
-    size,
+    size: measured.bytes,
+    transferSize: measured.transferBytes,
     commit() {
       const portMap = new Map<object, MessagePort>();
       const nativeTransfer: Transferable[] = [];
       const threadPorts: MessagePort[] = [];
+      const transferBuffers: ArrayBuffer[] = [];
       for (const item of list) {
         if (item instanceof ArrayBuffer) {
           nativeTransfer.push(item);
+          transferBuffers.push(item);
         } else if (isThreadPort(item)) {
           const control = threadPortControls.get(item)!;
           const nativePort = control.detachForTransfer();
@@ -212,7 +225,7 @@ export function prepareThreadTransfer(
       }
       const wireValue =
         portMap.size > 0 ? rewriteGraph(snapshot, (node) => portMap.get(node)) : snapshot;
-      return { wireValue, nativeTransfer, threadPorts };
+      return { wireValue, nativeTransfer, threadPorts, transferBuffers };
     },
     commitLocal(retain, release) {
       const arrayBuffers: ArrayBuffer[] = [];
@@ -319,16 +332,30 @@ export function wrapReceivedThreadPorts(
 }
 
 /** Bound supported structured-clone graphs before handing ownership to the browser. */
-export function threadValueSize(value: unknown): number {
+export function threadValueSize(value: unknown, transferred?: ReadonlySet<object>): number {
+  return measureThreadValue(value, transferred).bytes;
+}
+
+function measureThreadValue(
+  value: unknown,
+  transferred?: ReadonlySet<object>,
+  extraRoots: readonly unknown[] = [],
+): { bytes: number; transferBytes: number } {
   const {
     threadMessageBytes: LIMIT,
+    threadTransferBytes: TRANSFER,
     threadGraphNodes: NODES,
     threadGraphEdges: EDGES,
     threadGraphDepth: DEPTH,
   } = resourceLimits().child;
+  // Shared memory is referenced, not deep-copied, so accept it under whichever
+  // bound is larger. Non-transferred ArrayBuffers are capped by message bytes;
+  // transferred ArrayBuffers are capped by transfer bytes exclusively.
+  const sabInTransfer = TRANSFER > LIMIT;
   const seen = new Set<object>();
   const buffers = new Set<ArrayBufferLike>();
   let bytes = 0;
+  let transferBytes = 0;
   let visits = 0;
   let slots = 0;
   const visit = (value: unknown, depth: number) => {
@@ -349,7 +376,19 @@ export function threadValueSize(value: unknown): number {
       const buffer = ArrayBuffer.isView(value) ? value.buffer : value;
       if (!buffers.has(buffer)) {
         buffers.add(buffer);
-        bytes += buffer.byteLength;
+        const isXfer =
+          (buffer instanceof ArrayBuffer && transferred?.has(buffer) === true) ||
+          (sabInTransfer && buffer instanceof SharedArrayBuffer);
+        if (isXfer) {
+          transferBytes += buffer.byteLength;
+          if (transferBytes > TRANSFER)
+            throw fault('E2BIG', `Thread transfer exceeds ${TRANSFER} byte limit`, {
+              limit: TRANSFER,
+              actual: transferBytes,
+            });
+        } else {
+          bytes += buffer.byteLength;
+        }
       }
     } else if (value instanceof Date || value instanceof RegExp) bytes += String(value).length * 2;
     else if (value instanceof Map)
@@ -375,7 +414,9 @@ export function threadValueSize(value: unknown): number {
     if (bytes > LIMIT) throw fault('E2BIG', 'Thread message exceeds limit');
   };
   visit(value, 0);
-  return bytes;
+  // Transfer-list entries also add per-item overhead; unwrapping avoids the extra depth.
+  for (const extra of extraRoots) visit(extra, 0);
+  return { bytes, transferBytes };
 }
 
 type EventListenerInput = ((event: unknown) => void) | { handleEvent(event: unknown): void };
@@ -401,7 +442,8 @@ export function createThreadPort(
 ) {
   const LIMIT = resourceLimits().child.threadMessageBytes;
   const MESSAGES = resourceLimits().child.threadQueuedMessages;
-  const QUEUED = resourceLimits().child.threadQueuedBytes;
+  const QUEUED = Math.max(resourceLimits().child.threadQueuedBytes, LIMIT);
+  const TRANSFER_QUEUED = Math.max(QUEUED, resourceLimits().child.threadTransferBytes * 2);
   const lazy = options.lazy === true;
   const transferable = options.transferable === true;
   const target = new EventEmitter();
@@ -417,14 +459,21 @@ export function createThreadPort(
   let localPeer: ThreadPortControl | undefined;
   let id = options.initialId ?? 0;
   let lastId = options.initialLastId ?? 0;
-  let bytes = 0;
-  let incomingBytes = 0;
   // Received via MessagePort.onmessage, not yet emitted or drained.
-  const incoming: Array<{ id: number; value: unknown; size: number }> = [];
+  const incoming: Array<{ id: number; value: unknown; size: number; transferSize: number }> = [];
   // Staged FIFO queue for untransferred local MessageChannel peers.
   const localStaged: StagedLocalMessage[] = [];
-  // Sent but not yet read by the peer: message id to its counted size.
-  const pending = new Map<number, number>();
+  // Sent but not yet read by the peer: message id to its counted sizes.
+  const pending = new Map<number, { size: number; transferSize: number }>();
+  const totals = (iterable: Iterable<{ size: number; transferSize: number }>) => {
+    let tb = 0;
+    let tx = 0;
+    for (const entry of iterable) {
+      tb += entry.size;
+      tx += entry.transferSize;
+    }
+    return { bytes: tb, transferBytes: tx };
+  };
   const domListeners = new WeakMap<
     object,
     Array<{ type: string; wrapper: (...args: unknown[]) => void }>
@@ -467,10 +516,7 @@ export function createThreadPort(
   };
 
   const ackSent = (msgId: number) => {
-    const size = pending.get(msgId);
-    if (size === undefined) return;
-    pending.delete(msgId);
-    bytes -= size;
+    if (!pending.delete(msgId)) return;
     finishClose();
     sync();
   };
@@ -486,8 +532,6 @@ export function createThreadPort(
     port.close();
     pending.clear();
     incoming.length = 0;
-    bytes = 0;
-    incomingBytes = 0;
     target.removeListener('newListener', changed);
     target.removeListener('removeListener', changed);
     sync();
@@ -512,7 +556,6 @@ export function createThreadPort(
       if (incoming.length > 0) {
         const next = incoming.shift();
         if (!next) break;
-        incomingBytes -= next.size;
         port.postMessage({ version: VERSION, type: 'ack', id: next.id });
         target.emit('message', next.value);
       } else {
@@ -554,6 +597,7 @@ export function createThreadPort(
           id: entry.id,
           value: wireValue,
           ...(threadPorts.length ? { threadPorts } : {}),
+          ...(entry.movedBuffers.length ? { transferBuffers: entry.movedBuffers } : {}),
         },
         nativeTransfer,
       );
@@ -581,22 +625,43 @@ export function createThreadPort(
         return;
       }
       lastId = message.id;
-      let size: number;
+      let measured: { bytes: number; transferBytes: number };
       try {
-        size = threadValueSize(message.value);
+        const rawXfer = message.transferBuffers;
+        let xferSet: Set<object> | undefined;
+        if (rawXfer !== undefined) {
+          if (!Array.isArray(rawXfer) || rawXfer.length > 65536)
+            throw fault('EPROTO', 'Invalid transferBuffers');
+          xferSet = new Set<object>();
+          for (const item of rawXfer) {
+            if (!(item instanceof ArrayBuffer) || xferSet.has(item))
+              throw fault('EPROTO', 'Invalid transferBuffers');
+            xferSet.add(item);
+          }
+        }
+        measured = measureThreadValue(message.value, xferSet, xferSet ? [...xferSet] : []);
       } catch {
         closeRawPorts();
         stop();
         return;
       }
-      if (incoming.length >= MESSAGES || incomingBytes + size > QUEUED) {
+      const inc = totals(incoming);
+      if (
+        incoming.length >= MESSAGES ||
+        inc.bytes + measured.bytes > QUEUED ||
+        inc.transferBytes + measured.transferBytes > TRANSFER_QUEUED
+      ) {
         closeRawPorts();
         stop();
         return;
       }
       const value = wrapReceivedThreadPorts(message.value, rawThreadPorts, retain, release);
-      incomingBytes += size;
-      incoming.push({ id: message.id, value, size });
+      incoming.push({
+        id: message.id,
+        value,
+        size: measured.bytes,
+        transferSize: measured.transferBytes,
+      });
       drain();
     } else if (message.type === 'ack' && typeof message.id === 'number') {
       ackSent(message.id);
@@ -638,15 +703,20 @@ export function createThreadPort(
     postMessage(value: unknown, transfer: unknown = []) {
       if (closed || closing) return;
       const prepared = prepareThreadTransfer(value, transfer, port);
-      if (prepared.size > LIMIT || pending.size >= MESSAGES || bytes + prepared.size > QUEUED)
+      const out = totals(pending.values());
+      if (
+        prepared.size > LIMIT ||
+        pending.size >= MESSAGES ||
+        out.bytes + prepared.size > QUEUED ||
+        out.transferBytes + prepared.transferSize > TRANSFER_QUEUED
+      )
         throw fault('E2BIG', 'Thread delivery queue exceeds limit');
       const next = id + 1;
       if (localPeer) {
         const peer = localPeer;
         const staged = prepared.commitLocal(retain, release);
         id = next;
-        pending.set(next, prepared.size);
-        bytes += prepared.size;
+        pending.set(next, { size: prepared.size, transferSize: prepared.transferSize });
         peer.enqueueStaged({
           id: next,
           value: staged.value,
@@ -658,7 +728,7 @@ export function createThreadPort(
         sync();
         return;
       }
-      const { wireValue, nativeTransfer, threadPorts } = prepared.commit();
+      const { wireValue, nativeTransfer, threadPorts, transferBuffers } = prepared.commit();
       attach();
       try {
         port.postMessage(
@@ -668,6 +738,7 @@ export function createThreadPort(
             id: next,
             value: wireValue,
             ...(threadPorts.length ? { threadPorts } : {}),
+            ...(transferBuffers.length ? { transferBuffers } : {}),
           },
           nativeTransfer,
         );
@@ -678,8 +749,7 @@ export function createThreadPort(
         throw error;
       }
       id = next;
-      pending.set(next, prepared.size);
-      bytes += prepared.size;
+      pending.set(next, { size: prepared.size, transferSize: prepared.transferSize });
       sync();
     },
     start() {
@@ -804,8 +874,6 @@ export function createThreadPort(
       attached = false;
       pending.clear();
       incoming.length = 0;
-      bytes = 0;
-      incomingBytes = 0;
       target.removeListener('newListener', changed);
       target.removeListener('removeListener', changed);
       sync();
@@ -827,8 +895,6 @@ export function createThreadPort(
       attached = false;
       pending.clear();
       incoming.length = 0;
-      bytes = 0;
-      incomingBytes = 0;
       target.removeListener('newListener', changed);
       target.removeListener('removeListener', changed);
       sync();
@@ -890,7 +956,6 @@ export function createThreadPort(
     if (incoming.length > 0) {
       const next = incoming.shift();
       if (!next) return undefined;
-      incomingBytes -= next.size;
       port.postMessage({ version: VERSION, type: 'ack', id: next.id });
       return { message: next.value };
     }

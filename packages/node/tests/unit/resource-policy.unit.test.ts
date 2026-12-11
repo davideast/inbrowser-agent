@@ -5,7 +5,6 @@ import { CALL_TIMEOUT, CAPACITY, HEADER_BYTES } from '../../src/protocol';
 import {
   DEFAULT_RESOURCE_POLICY,
   FIXED_LIMITS,
-  REMOVED_LIMITS,
   RESOURCE_POLICY_MAXIMA,
   UNBOUNDED,
   UNBOUNDED_LIMITS,
@@ -121,7 +120,6 @@ describe('default resource policy', () => {
         downloadMs: 20000,
         contextCompilerMs: 20000,
         httpRequestMs: 20000,
-        cryptoInitMs: 5000,
         previewLookupMs: 30000,
         previewHostRequestMs: 120000,
         previewGuestRequestMs: 125000,
@@ -295,24 +293,30 @@ describe('resolveResourcePolicy', () => {
     }
   });
 
-  it('accepts a removed key, validated as before, and ignores it', () => {
-    expect(REMOVED_LIMITS).toEqual({ timers: ['channelAckMs'] });
-    const policy = resolveResourcePolicy({ timers: { channelAckMs: 30000 } });
-    expect(policy).toEqual(DEFAULT_RESOURCE_POLICY);
-    expect(Object.keys(policy.timers)).not.toContain('channelAckMs');
-    expect(resolveResourcePolicy({ timers: { channelAckMs: undefined } })).toEqual(
-      DEFAULT_RESOURCE_POLICY,
-    );
-    expect(() => resolveResourcePolicy({ timers: { channelAckMs: 0 } })).toThrow(RangeError);
-    expect(() => resolveResourcePolicy({ timers: { channelAckMs: 0 } })).toThrow(
+  it('rejects fully removed dead timer keys as unknown', () => {
+    expect(() => resolveResourcePolicy({ timers: { channelAckMs: 30000 } } as never)).toThrow(
       /resources\.timers\.channelAckMs/,
     );
-    expect(() => resolveResourcePolicy({ timers: { channelAckMs: '5000' } } as never)).toThrow(
+    expect(() => resolveResourcePolicy({ timers: { cryptoInitMs: 5000 } } as never)).toThrow(
       TypeError,
     );
-    // Removed from one group only: the name is unknown elsewhere.
-    expect(() => resolveResourcePolicy({ child: { channelAckMs: 5000 } } as never)).toThrow(
-      TypeError,
+  });
+
+  it('caps byte and count overrides at safe maxima and rejects sparse egress arrays', () => {
+    expect(() =>
+      resolveResourcePolicy({ filesystem: { descriptorWriteBytes: 3 * 1024 * MiB } }),
+    ).toThrow(RangeError);
+    expect(
+      isResourcePolicy({
+        ...DEFAULT_RESOURCE_POLICY,
+        child: { ...DEFAULT_RESOURCE_POLICY.child, ipcGraphDepth: 1_000_000 },
+      }),
+    ).toBe(false);
+    const sparse: string[] = new Array(2);
+    sparse[1] = 'example.com';
+    expect(() => validateHttpEgressPolicy(undefined, sparse)).toThrow(/host pattern/);
+    expect(() => validateHttpEgressPolicy({ blocked: new Array(1) as unknown as never[] })).toThrow(
+      /Unknown HTTP egress|Invalid HTTP/,
     );
   });
 

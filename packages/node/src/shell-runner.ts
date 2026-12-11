@@ -1,10 +1,7 @@
-import { Buffer } from 'buffer';
 import type { createChildProcess } from './child-process';
 import type { createFs } from './fs';
 import { record } from './protocol';
-import { resourceLimits } from './resource-policy';
 import { type ShellCommand, ShellError, shellEntry } from './shell';
-import { isWasmBinary } from './wasi';
 
 export async function runShell(
   program: ShellCommand[],
@@ -39,9 +36,8 @@ export async function runShell(
     type StageSlot = {
       child: SpawnedChild | null;
       exited: Promise<number>;
+      closed: Promise<void>;
       cleanup: () => void;
-      abort?: (error: Error) => void;
-      deferredStart?: (inputBytes: Buffer, onSpawned: (child: SpawnedChild) => void) => void;
     };
     const children: StageSlot[] = [];
     try {
@@ -50,7 +46,7 @@ export async function runShell(
         env: Record<string, unknown>,
         stdio: Array<string | number>,
         closeFiles: () => void,
-      ): { child: SpawnedChild; exited: Promise<number>; cleanup: () => void } => {
+      ): StageSlot => {
         let child: SpawnedChild;
         try {
           child = spawn('node', argv, { cwd, env, stdio });
@@ -62,24 +58,41 @@ export async function runShell(
         // The host's spawn acknowledgement follows kernel attachment. The
         // child now owns its aliases, so the shell can close its originals.
         child.once('spawn', closeFiles);
+        let markClosed!: () => void;
+        const closed = new Promise<void>((resolve) => {
+          markClosed = resolve;
+        });
         const exited = new Promise<number>((resolve, reject) => {
           child.once('error', (error) => {
             finished = true;
             closeFiles();
             reject(error);
           });
-          child.stdin?.once('error', (error) => {
+          child.stdin?.on('error', (error) => {
             // A reader may exit before the producer finishes. Its exit status
             // still belongs to this stage; closure is propagated to the writer.
             if (!record(error) || error.code !== 'EPIPE') reject(error);
           });
-          child.stdout?.once('error', reject);
+          child.stdout?.on('error', reject);
           child.once('close', (status: number | null, signal: string | null) => {
             finished = true;
             closeFiles();
-            resolve(status ?? (signal === 'SIGINT' ? 130 : signal === 'SIGKILL' ? 137 : 143));
+            markClosed();
+            resolve(
+              status ??
+                (signal === 'SIGINT'
+                  ? 130
+                  : signal === 'SIGKILL'
+                    ? 137
+                    : signal === 'SIGPIPE'
+                      ? 141
+                      : 143),
+            );
           });
         });
+        // Prevent unhandled rejections if a sibling rejection or sync throw
+        // aborts before Promise.all or before this child's own exit arrives.
+        exited.catch(() => undefined);
         let cleaned = false;
         const cleanup = () => {
           if (cleaned) return;
@@ -92,8 +105,18 @@ export async function runShell(
               // Child may already have exited.
             }
           }
+          try {
+            child.stdout?.destroy();
+          } catch {
+            // Ignore.
+          }
+          try {
+            child.stdin?.destroy();
+          } catch {
+            // Ignore.
+          }
         };
-        return { child, exited, cleanup };
+        return { child, exited, closed, cleanup };
       };
       for (let stage = 0; stage < pipeline.length; stage++) {
         const command = pipeline[stage]!;
@@ -145,6 +168,7 @@ export async function runShell(
             children.push({
               child: null,
               exited: Promise.resolve(diagnostic(error, writeDiagnostic)),
+              closed: Promise.resolve(),
               cleanup: closeFiles,
             });
             continue;
@@ -152,137 +176,27 @@ export async function runShell(
             closeFiles();
           }
         }
-        // A downstream WASI binary runs `_start` synchronously once its Worker
-        // boots, so buffer upstream pipe output (up to pipeBytes) before launching it.
-        if (stage > 0 && stdio[0] === 'pipe' && argv[0] && isWasmBinary(fs, argv[0])) {
-          let settled = false;
-          let resolveExited!: (status: number) => void;
-          let rejectExited!: (error: unknown) => void;
-          const exited = new Promise<number>((resolve, reject) => {
-            resolveExited = resolve;
-            rejectExited = reject;
-          });
-          let launchedSlot: StageSlot | null = null;
-          let cleaned = false;
-          const slot: StageSlot = {
-            child: null,
-            exited,
-            cleanup() {
-              if (cleaned) return;
-              cleaned = true;
-              closeFiles();
-              launchedSlot?.cleanup();
-              if (!settled) {
-                settled = true;
-                resolveExited(1);
-              }
-            },
-            abort(error: Error) {
-              closeFiles();
-              launchedSlot?.cleanup();
-              if (!settled) {
-                settled = true;
-                rejectExited(error);
-              }
-            },
-            deferredStart(inputBytes, onSpawned) {
-              if (cleaned || settled) {
-                closeFiles();
-                return;
-              }
-              try {
-                const launched = launchChild(argv, env, stdio, closeFiles);
-                launchedSlot = launched;
-                slot.child = launched.child;
-                onSpawned(launched.child);
-                for (let off = 0; off < inputBytes.byteLength; off += 65536) {
-                  launched.child.stdin?.write(
-                    inputBytes.subarray(off, Math.min(off + 65536, inputBytes.byteLength)),
-                  );
-                }
-                launched.child.stdin?.end();
-                launched.exited.then(
-                  (status) => {
-                    if (!settled) {
-                      settled = true;
-                      resolveExited(status);
-                    }
-                  },
-                  (err) => {
-                    if (!settled) {
-                      settled = true;
-                      rejectExited(err);
-                    }
-                  },
-                );
-              } catch (error) {
-                closeFiles();
-                if (!settled) {
-                  settled = true;
-                  rejectExited(error);
-                }
-              }
-            },
-          };
-          children.push(slot);
-          continue;
-        }
+        // Piped stdin is fed and backpressured through the kernel and output
+        // through host flow control; downstream WASI `_start` blocks on reads
+        // and streams too, so no deferred whole-pipe buffering is required.
         children.push(launchChild(argv, env, stdio, closeFiles));
       }
-      const maxPipeBytes = resourceLimits().child.pipeBytes;
-      const wireStageFrom = (stage: number) => {
-        const nextSlot = children[stage];
-        if (!nextSlot) return;
+      for (let stage = 1; stage < children.length; stage++) {
         const output = children[stage - 1]?.child?.stdout;
-        if (nextSlot.deferredStart) {
-          const startDeferred = nextSlot.deferredStart;
-          const chunks: Buffer[] = [];
-          let bufferedBytes = 0;
-          let settledStage = false;
-          const launch = () => {
-            if (settledStage) return;
-            settledStage = true;
-            startDeferred(Buffer.concat(chunks), () => {
-              wireStageFrom(stage + 1);
-            });
-          };
-          if (output) {
-            output.on('data', (chunk: Uint8Array) => {
-              if (settledStage) return;
-              bufferedBytes += chunk.byteLength;
-              if (bufferedBytes > maxPipeBytes) {
-                settledStage = true;
-                chunks.length = 0;
-                output.destroy();
-                children[stage - 1]?.cleanup();
-                nextSlot.abort?.(new ShellError(1, 'E2BIG', 'Pipe buffer limit exceeded'));
-                return;
-              }
-              chunks.push(Buffer.from(chunk));
-            });
-            output.once('end', launch);
-            output.once('close', launch);
-          } else {
-            launch();
-          }
-          return;
-        }
-        const input = nextSlot.child?.stdin;
+        const nextSlot = children[stage];
+        const input = nextSlot?.child?.stdin;
         if (output && input) {
           input.once('error', () => output.destroy());
-          nextSlot.child?.once('close', () => output.destroy());
+          nextSlot?.child?.once('close', () => output.destroy());
           output.pipe(input);
         } else if (input) input.end();
         else if (output) output.destroy();
-      };
-      for (let stage = 1; stage < children.length; stage++) {
-        if (children[stage - 1]?.deferredStart) continue;
-        wireStageFrom(stage);
       }
       const statuses = await Promise.all(children.map((child) => child.exited));
       code = statuses[statuses.length - 1] ?? 0;
     } catch (error) {
       for (const slot of children) slot.cleanup();
+      await Promise.allSettled(children.map((slot) => slot.closed));
       if (!(error instanceof ShellError)) throw error;
       code = diagnostic(error);
     }

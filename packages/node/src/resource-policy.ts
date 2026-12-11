@@ -215,8 +215,6 @@ export interface TimersPolicy {
   contextCompilerMs: number;
   /** One outbound browser HTTP request. */
   httpRequestMs: number;
-  /** Guest crypto WASM initialization. */
-  cryptoInitMs: number;
   /** Host wait for a guest to listen on the previewed port. */
   previewLookupMs: number;
   /** Host wait for a guest reply to one forwarded preview request. */
@@ -248,27 +246,9 @@ export interface ResourcePolicy {
   timers: TimersPolicy;
 }
 
-/**
- * Keys that were removed from the policy. An override may still name one: it is
- * validated as before and then ignored, because the bound it set no longer
- * exists, so a boot configuration written for an older runtime keeps working.
- */
-export const REMOVED_LIMITS: {
-  readonly [Group in keyof ResourcePolicy]?: ReadonlyArray<string>;
-} = Object.freeze({
-  // Peer acknowledgement deadline. Removed: no channel times out a busy peer.
-  timers: Object.freeze(['channelAckMs'] as const),
-});
-
 /** Deep-partial overrides: any subset of groups, any subset of their keys. */
 export type ResourcePolicyOverrides = {
-  [Group in keyof ResourcePolicy]?: Partial<ResourcePolicy[Group]> &
-    (Group extends 'timers'
-      ? {
-          /** @deprecated Removed; accepted for compatibility and ignored. */
-          channelAckMs?: number;
-        }
-      : unknown);
+  [Group in keyof ResourcePolicy]?: Partial<ResourcePolicy[Group]>;
 };
 
 const MiB = 1024 * 1024;
@@ -370,7 +350,6 @@ export const DEFAULT_RESOURCE_POLICY: ResourcePolicy = Object.freeze({
     downloadMs: 20000,
     contextCompilerMs: 20000,
     httpRequestMs: 20000,
-    cryptoInitMs: 5000,
     previewLookupMs: 30000,
     previewHostRequestMs: 120000,
     // Must stay longer than previewHostRequestMs: the host's 503 reaches the
@@ -397,33 +376,63 @@ export const FIXED_LIMITS: Readonly<Record<string, number>> = Object.freeze({
   previewSocketBytes: 1 * MiB,
   previewSocketQueuedPackets: 1024,
   previewSocketFragments: 1024,
+  threadArraySlots: 1 * MiB,
 });
 
 const MAX_TIMER_MS = 2147483647;
+// Upper caps for non-unbounded limits keep `new Uint8Array(limit)` and
+// signed-32-bit syscall framing from overflowing and crashing a worker when
+// an embedder tries to raise a bound arbitrarily.
+const MAX_BYTE_LIMIT = 1024 * MiB;
+const MAX_COUNT_LIMIT = 16 * MiB;
 
-/** Hard maxima enforced on overrides and peer-supplied policies. */
-export const RESOURCE_POLICY_MAXIMA: {
+const SPECIFIC_MAXIMA: Readonly<Record<string, Readonly<Record<string, number>>>> = {
+  filesystem: {
+    descriptorReadBytes: 64 * MiB,
+    descriptorWriteBytes: 256 * MiB,
+    fileReadBytes: 256 * MiB,
+    maxTotalBytes: 4096 * MiB,
+    maxOpenDescriptors: 1 * MiB,
+  },
+  // The reply length travels in a signed 32-bit header word, and the buffer
+  // reserves its maximum as address space up front.
+  modules: { contextSourceBytes: 256 * MiB, contextOutputBytes: 1024 * MiB },
+  http: { responseBytes: 64 * MiB },
+  child: {
+    maxProcesses: 4096,
+    ipcGraphDepth: 4096,
+    threadGraphDepth: 4096,
+  },
+  install: { unzipBytes: 256 * MiB },
+};
+
+type ResourcePolicyMaxima = {
   readonly [Group in keyof ResourcePolicy]: Readonly<
     Partial<Record<keyof ResourcePolicy[Group], number>>
   >;
-} = Object.freeze({
-  syscall: Object.freeze({ callTimeoutMs: MAX_TIMER_MS, kernelRequestTimeoutMs: MAX_TIMER_MS }),
-  filesystem: Object.freeze({ descriptorReadBytes: 64 * MiB }),
-  // The reply length travels in a signed 32-bit header word, and the buffer
-  // reserves its maximum as address space up front.
-  modules: Object.freeze({ contextSourceBytes: 256 * MiB, contextOutputBytes: 1024 * MiB }),
-  http: Object.freeze({ responseBytes: 64 * MiB }),
-  preview: Object.freeze({}),
-  child: Object.freeze({}),
-  snapshot: Object.freeze({}),
-  install: Object.freeze({ unzipBytes: 256 * MiB }),
-  // setTimeout/setInterval treat delays beyond a signed 32-bit int as 1 ms.
-  timers: Object.freeze(
-    Object.fromEntries(
-      Object.keys(DEFAULT_RESOURCE_POLICY.timers).map((key) => [key, MAX_TIMER_MS]),
-    ) as Record<keyof TimersPolicy, number>,
+};
+
+/** Hard maxima enforced on overrides and peer-supplied policies. */
+export const RESOURCE_POLICY_MAXIMA: ResourcePolicyMaxima = Object.freeze(
+  Object.fromEntries(
+    Object.entries(DEFAULT_RESOURCE_POLICY).map(([group, defaults]) => {
+      const specific = SPECIFIC_MAXIMA[group];
+      const out: Record<string, number> = {};
+      for (const key of Object.keys(defaults)) {
+        // Unbounded totals are checked separately; if a finite value is given it
+        // must still be a positive safe integer, but is not clamped to 1 GiB.
+        if (group === 'preview' && (key === 'requestBodyBytes' || key === 'responseBytes'))
+          continue;
+        if (specific?.[key] !== undefined) out[key] = specific[key]!;
+        // setTimeout/setInterval treat delays beyond a signed 32-bit int as 1 ms.
+        else if (key.endsWith('Ms')) out[key] = MAX_TIMER_MS;
+        else if (key.endsWith('Bytes') || key === 'bytes') out[key] = MAX_BYTE_LIMIT;
+        else out[key] = MAX_COUNT_LIMIT;
+      }
+      return [group, Object.freeze(out)];
+    }),
   ),
-});
+) as ResourcePolicyMaxima;
 
 /**
  * The value that marks a total budget as unbounded. Only the limits named in
@@ -438,13 +447,6 @@ export const UNBOUNDED_LIMITS: {
 } = Object.freeze({
   preview: Object.freeze(['requestBodyBytes', 'responseBytes'] as const),
 });
-
-function removedLimit(group: string, key: string): boolean {
-  const keys: ReadonlyArray<string> | undefined = (
-    REMOVED_LIMITS as Record<string, ReadonlyArray<string> | undefined>
-  )[group];
-  return keys !== undefined && keys.includes(key);
-}
 
 function unboundable(group: string, key: string): boolean {
   const keys: ReadonlyArray<string> | undefined = (
@@ -517,16 +519,10 @@ function structuredPolicy(overrides: Record<string, unknown>): ResourcePolicy {
       const maxima: Partial<Record<string, number>> = RESOURCE_POLICY_MAXIMA[group];
       for (const [key, value] of Object.entries(supplied as Record<string, unknown>)) {
         const path = `resources.${group}.${key}`;
-        const removed = removedLimit(group, key);
-        if (!removed && !Object.prototype.hasOwnProperty.call(defaults, key))
+        if (!Object.prototype.hasOwnProperty.call(defaults, key))
           throw invalidType(path, 'a known resource limit', undefined);
         if (value === undefined) continue;
         if (typeof value !== 'number') throw invalidType(path, 'a number', value);
-        if (removed) {
-          if (!Number.isSafeInteger(value) || value < 1)
-            throw outOfRange(path, 'a positive safe integer', value);
-          continue;
-        }
         if (value === UNBOUNDED && unboundable(group, key)) {
           values[key] = value;
           continue;
@@ -574,6 +570,8 @@ export function aliasResourceOverrides(
   const merged: Record<string, unknown> = { ...mapped };
   for (const [group, values] of Object.entries(overrides as Record<string, unknown>)) {
     const base = merged[group];
+    if (typeof values === 'object' && values !== null && Array.isArray(values))
+      throw invalidType(`resources.${group}`, 'an object', values);
     merged[group] =
       typeof values === 'object' && values !== null && typeof base === 'object' && base !== null
         ? { ...(base as object), ...(values as object) }
@@ -756,9 +754,10 @@ export function validateHttpEgressPolicy(
     allowedHostsAlias === undefined &&
     blockedHostsAlias === undefined
   )
-    return egress;
+    return cloneResolvedEgress(egress);
   if (egress !== undefined) {
-    if (!record(egress)) throw fault('EINVAL', 'Invalid HTTP egress policy');
+    if (!record(egress) || Array.isArray(egress))
+      throw fault('EINVAL', 'Invalid HTTP egress policy');
     for (const key of Object.keys(egress)) {
       if (key !== 'allowedHosts' && key !== 'blockedHosts')
         throw fault('EINVAL', `Unknown HTTP egress policy option: ${key}`);
@@ -768,7 +767,7 @@ export function validateHttpEgressPolicy(
     if (list === undefined) return undefined;
     if (!Array.isArray(list) || list.length > 1024)
       throw fault('EINVAL', 'HTTP egress host list must be an array of at most 1024 patterns');
-    return Object.freeze(list.map((entry) => parseHttpEgressRule(entry)));
+    return Object.freeze(Array.from(list, (entry) => parseHttpEgressRule(entry)));
   };
   const aliasAllowed = parseList(allowedHostsAlias);
   const aliasBlocked = parseList(blockedHostsAlias);
@@ -786,9 +785,19 @@ export function validateHttpEgressPolicy(
 function isHttpEgressRule(value: unknown): value is HttpEgressRule {
   return (
     record(value) &&
+    !Array.isArray(value) &&
+    Object.keys(value).every((key) => key === 'mode' || key === 'host' || key === 'port') &&
     (value.mode === 'any' || value.mode === 'exact' || value.mode === 'subdomain') &&
     typeof value.host === 'string' &&
     value.host.length <= 512 &&
+    (value.mode === 'any'
+      ? value.host.length === 0
+      : value.host.length > 0 &&
+        value.host === value.host.toLowerCase() &&
+        !/[\s/?#@\\*\[\]]/.test(value.host) &&
+        !value.host.startsWith('.') &&
+        !value.host.endsWith('.') &&
+        (value.mode !== 'subdomain' || !value.host.includes(':'))) &&
     (value.port === undefined ||
       (typeof value.port === 'number' &&
         Number.isInteger(value.port) &&
@@ -797,8 +806,13 @@ function isHttpEgressRule(value: unknown): value is HttpEgressRule {
   );
 }
 
+function denseEvery<T>(arr: readonly unknown[], predicate: (item: unknown) => item is T): boolean {
+  for (let i = 0; i < arr.length; i++) if (!predicate(arr[i])) return false;
+  return true;
+}
+
 function isResolvedHttpEgressPolicy(value: unknown): value is ResolvedHttpEgressPolicy {
-  if (!record(value)) return false;
+  if (!record(value) || Array.isArray(value)) return false;
   for (const key of Object.keys(value)) {
     if (key !== 'allowed' && key !== 'allowedLayers' && key !== 'blocked') return false;
   }
@@ -806,7 +820,7 @@ function isResolvedHttpEgressPolicy(value: unknown): value is ResolvedHttpEgress
     value.allowed !== undefined &&
     (!Array.isArray(value.allowed) ||
       value.allowed.length > 1024 ||
-      !value.allowed.every(isHttpEgressRule))
+      !denseEvery(value.allowed, isHttpEgressRule))
   )
     return false;
   if (
@@ -814,8 +828,10 @@ function isResolvedHttpEgressPolicy(value: unknown): value is ResolvedHttpEgress
     (!Array.isArray(value.allowedLayers) ||
       value.allowedLayers.length === 0 ||
       value.allowedLayers.length > 16 ||
-      !value.allowedLayers.every(
-        (layer) => Array.isArray(layer) && layer.length <= 1024 && layer.every(isHttpEgressRule),
+      !denseEvery(
+        value.allowedLayers,
+        (layer): layer is readonly HttpEgressRule[] =>
+          Array.isArray(layer) && layer.length <= 1024 && denseEvery(layer, isHttpEgressRule),
       ))
   )
     return false;
@@ -823,12 +839,29 @@ function isResolvedHttpEgressPolicy(value: unknown): value is ResolvedHttpEgress
     value.blocked !== undefined &&
     (!Array.isArray(value.blocked) ||
       value.blocked.length > 1024 ||
-      !value.blocked.every(isHttpEgressRule))
+      !denseEvery(value.blocked, isHttpEgressRule))
   )
     return false;
   return (
     value.allowed !== undefined || value.allowedLayers !== undefined || value.blocked !== undefined
   );
+}
+
+function cloneResolvedEgress(policy: ResolvedHttpEgressPolicy): ResolvedHttpEgressPolicy {
+  const cloneRule = (rule: HttpEgressRule): HttpEgressRule =>
+    Object.freeze(
+      rule.port === undefined
+        ? { mode: rule.mode, host: rule.host }
+        : { mode: rule.mode, host: rule.host, port: rule.port },
+    );
+  const cloneList = (list: readonly HttpEgressRule[]) => Object.freeze(Array.from(list, cloneRule));
+  return Object.freeze({
+    ...(policy.allowed !== undefined ? { allowed: cloneList(policy.allowed) } : {}),
+    ...(policy.allowedLayers !== undefined
+      ? { allowedLayers: Object.freeze(Array.from(policy.allowedLayers, cloneList)) }
+      : {}),
+    ...(policy.blocked !== undefined ? { blocked: cloneList(policy.blocked) } : {}),
+  });
 }
 
 export function intersectHttpEgressPolicies(
@@ -945,8 +978,14 @@ export function policyOrDefault(value: unknown): ResourcePolicy {
     rebuilt[group] = out;
   }
   const egress: unknown = Reflect.get(value, 'httpEgress');
-  if (egress !== undefined) rebuilt.httpEgress = egress;
+  if (isResolvedHttpEgressPolicy(egress)) rebuilt.httpEgress = cloneResolvedEgress(egress);
   return rebuilt as unknown as ResourcePolicy;
+}
+
+/** Strict variant for internal peers where missing/invalid limits must fail closed. */
+export function requireResourcePolicy(value: unknown): ResourcePolicy {
+  if (!isResourcePolicy(value)) throw fault('EPROTO', 'Invalid or missing resource policy');
+  return policyOrDefault(value);
 }
 
 // One realm, one policy, for the realm's whole lifetime. The host installs the

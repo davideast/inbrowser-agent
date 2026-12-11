@@ -51,9 +51,18 @@ test('isolates parent, sandbox host, and preview across 3 origins with quota cla
         const runtimeUrl = '/runtime.js';
         const { SandboxContainer, LimitError } = (await import(runtimeUrl)) as typeof RuntimeModule;
 
+        let privilegedRejected = false;
+        try {
+          await SandboxContainer.boot(`${sbOrigin}/sandbox.html`, {
+            bootOptions: { httpAgentMode: 'fetch' },
+          });
+        } catch (err) {
+          privilegedRejected = (err as { code?: string }).code === 'EINVAL';
+        }
+        if (!privilegedRejected) throw new Error('Expected privileged client boot rejection');
+
         const sandbox = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`, {
           bootOptions: {
-            httpAgentMode: 'fetch',
             httpAllowedHosts: [`127.0.0.1:${allowedPort}`],
             resources: {
               filesystem: { maxTotalBytes: 4096 },

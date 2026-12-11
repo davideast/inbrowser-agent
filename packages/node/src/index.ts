@@ -54,9 +54,21 @@ export type { TerminalDimensions } from './terminal';
 import { type FilesystemSnapshot, parseSnapshot } from './snapshot';
 import { readSnapshot, snapshotKey, writeSnapshot } from './snapshot-store';
 export type { FilesystemSnapshot, SnapshotEntry } from './snapshot';
-import { type MountEntry, parseMountEntries } from './mount-entries';
+import { type MountEntry, parseMountEntries, tightMountFiles } from './mount-entries';
 export type { MountEntry } from './mount-entries';
-import { CAPACITY, HEADER_BYTES, VERSION, errorRecord, fault, record, unwrap } from './protocol';
+import {
+  CAPACITY,
+  HEADER_BYTES,
+  VERSION,
+  asCloneFault,
+  errorRecord,
+  fault,
+  isUnsharedUint8Array,
+  record,
+  sliceBytes,
+  tightBytes,
+  unwrap,
+} from './protocol';
 // Public error taxonomy: an embedder discriminates on `kind` or `instanceof`
 // instead of parsing messages. Codes, errno, syscall and messages are unchanged.
 export { RuntimeError, UnsupportedError, LimitError, ChannelError, LifecycleError } from './errors';
@@ -217,12 +229,14 @@ export class ContainerProcess {
   readonly exit: Promise<number>;
   private resolveExit!: (code: number) => void;
   private done = false;
-  private readonly out = new OutputChannel();
-  private readonly err = new OutputChannel();
-  readonly stdoutStream = this.out.stream;
-  readonly stderrStream = this.err.stream;
+  private readonly out: OutputChannel;
+  private readonly err: OutputChannel;
+  readonly stdoutStream: ReadableStream<Uint8Array>;
+  readonly stderrStream: ReadableStream<Uint8Array>;
   readonly stdin: WritableStream<Uint8Array> | null;
   private inputController?: WritableStreamDefaultController;
+  /** @internal Intercepts output before capture/observer for direct relaying (sandbox). */
+  onOutput?: (stream: 'stdout' | 'stderr', bytes: Uint8Array) => Promise<void> | void;
   constructor(
     readonly pid: number,
     private stop: () => Promise<void>,
@@ -230,37 +244,82 @@ export class ContainerProcess {
     private resizeTerminal?: (dimensions: TerminalDimensions) => void,
     private readonly stdinChunkBytes = DEFAULT_RESOURCE_POLICY.child.stdinChunkBytes,
     captureBytes = DEFAULT_RESOURCE_POLICY.child.captureBytes,
+    outputObserverBytes = DEFAULT_RESOURCE_POLICY.child.outputObserverBytes,
   ) {
     this.captures = {
       stdout: new TailCapture(captureBytes),
       stderr: new TailCapture(captureBytes),
     };
+    this.out = new OutputChannel(outputObserverBytes);
+    this.err = new OutputChannel(outputObserverBytes);
+    this.stdoutStream = this.out.stream;
+    this.stderrStream = this.err.stream;
+    let writeFailed = false;
+    let killRequested = false;
     this.stdin = input
       ? new WritableStream<Uint8Array>(
           {
             start: (controller) => {
               this.inputController = controller;
+              // Abort/pipeTo-failure during a backpressured write must unstick
+              // `await input(...)` before standard `abort()` gets queued behind it.
+              if (controller.signal instanceof AbortSignal) {
+                controller.signal.addEventListener(
+                  'abort',
+                  () => {
+                    if (!this.done && !writeFailed) {
+                      killRequested = true;
+                      void this.stop().catch(() => undefined);
+                    }
+                  },
+                  { once: true },
+                );
+              }
             },
-            write: async (bytes) => {
+            write: async (bytes, controller) => {
               try {
-                if (!(bytes instanceof Uint8Array))
-                  throw fault('EINVAL', 'stdin expects Uint8Array chunks');
+                if (!isUnsharedUint8Array(bytes))
+                  throw fault('EINVAL', 'stdin expects a non-shared Uint8Array chunk');
                 if (bytes.byteLength > this.stdinChunkBytes)
-                  throw fault('E2BIG', 'stdin chunk exceeds 32 MiB');
-                if (!bytes.length) await input(bytes);
-                for (let offset = 0; offset < bytes.length; offset += 65536)
-                  await input(bytes.subarray(offset, offset + 65536));
+                  throw fault('E2BIG', `stdin chunk exceeds ${this.stdinChunkBytes} byte limit`, {
+                    limit: this.stdinChunkBytes,
+                    actual: bytes.byteLength,
+                  });
+                if (!bytes.byteLength) await input(new Uint8Array(0));
+                for (let offset = 0; offset < bytes.byteLength; offset += 65536) {
+                  if (controller.signal?.aborted)
+                    throw fault('ABORT_ERR', 'stdin aborted', { kind: 'lifecycle' });
+                  await input(
+                    sliceBytes(bytes, offset, Math.min(offset + 65536, bytes.byteLength)),
+                  );
+                }
               } catch (error) {
-                try {
-                  await input(null);
-                } catch {
-                  /* An exited reader already owns cleanup. */
+                writeFailed = true;
+                // Kill instead of graceful EOF so a partial or rejected write
+                // cannot be processed by the guest as complete truncated input.
+                // A closed reader (EPIPE/ESRCH) is the guest's own doing unless aborted.
+                const aborted = controller.signal?.aborted === true;
+                const code = record(error) ? error.code : undefined;
+                if (!this.done && (aborted || (code !== 'EPIPE' && code !== 'ESRCH'))) {
+                  killRequested = true;
+                  const stopping = this.stop().catch(() => undefined);
+                  if (aborted) await stopping;
                 }
                 throw error;
               }
             },
-            close: () => input(null),
-            abort: () => input(null),
+            close: async () => {
+              try {
+                await input(null);
+              } catch (error) {
+                writeFailed = true;
+                throw error;
+              }
+            },
+            abort: async () => {
+              if (!this.done && (!writeFailed || killRequested))
+                await this.stop().catch(() => undefined);
+            },
           },
           {
             highWaterMark: 65536,
@@ -287,13 +346,19 @@ export class ContainerProcess {
       this.out.close();
       this.err.close();
       this.inputController?.error(fault('EPIPE', 'Process stdin is closed'));
-      this.resolveExit(code);
+      this.resolveExit(Number.isFinite(code) ? Math.trunc(code) | 0 : 1);
     }
   }
-  /** @internal */ output(stream: 'stdout' | 'stderr', bytes: Uint8Array) {
-    if (this.done) return;
+  /** @internal */ output(
+    stream: 'stdout' | 'stderr',
+    bytes: Uint8Array,
+  ): Promise<void> | undefined {
+    if (this.done || bytes.byteLength === 0) return;
+    if (this.onOutput) return this.onOutput(stream, bytes) ?? undefined;
     this.captures[stream].push(bytes);
-    (stream === 'stdout' ? this.out : this.err).push(bytes);
+    const channel = stream === 'stdout' ? this.out : this.err;
+    channel.push(bytes);
+    return channel.waitForRoom();
   }
 }
 async function sha256Hex(prefix: string, body: string): Promise<string> {
@@ -426,11 +491,17 @@ export class BrowserContainer {
     if (this.bridges) {
       if (message.type === 'http') {
         port.postMessage({ version: VERSION, type: 'head', status: 503, headers: {} });
-        port.postMessage({
-          version: VERSION,
-          type: 'data',
-          bytes: new TextEncoder().encode('Prefix preview disabled in origin mode'),
-        });
+        const bytes = new TextEncoder()
+          .encode('Prefix preview disabled in origin mode')
+          .slice(
+            0,
+            Math.min(
+              65536,
+              this.policy.preview.responseWindowBytes,
+              this.policy.preview.responseBytes,
+            ),
+          );
+        if (bytes.byteLength > 0) port.postMessage({ version: VERSION, type: 'data', bytes });
         port.postMessage({ version: VERSION, type: 'end' });
       } else if (message.type === 'socket') {
         port.postMessage({ version: VERSION, type: 'error' });
@@ -463,6 +534,10 @@ export class BrowserContainer {
   private nextId = 1;
   private nextPid = 1;
   private startingProcesses = 0;
+  private finishing = new Map<number, { parent?: number; promise: Promise<void> }>();
+  private startingByParent = new Map<number, Set<Promise<unknown>>>();
+  private allStarting = new Set<Promise<unknown>>();
+  private drainWaiters = new Map<number, Set<() => void>>();
   private closed = false;
   private installing = false;
   private caching = false;
@@ -501,6 +576,8 @@ export class BrowserContainer {
       interactiveShell: boolean;
       commandInterrupted: boolean;
       interrupt?: { id: number; timer: ReturnType<typeof setTimeout> };
+      flow: Int32Array;
+      onBridgeClosed?: () => void;
       terminal?: {
         device: {
           dimensions: TerminalDimensions;
@@ -555,6 +632,19 @@ export class BrowserContainer {
         this.interruptTerminal(event.data.pid);
         return;
       }
+      if (
+        record(event.data) &&
+        event.data.type === 'stdin-drain' &&
+        event.data.version === VERSION &&
+        typeof event.data.pid === 'number'
+      ) {
+        const waiters = this.drainWaiters.get(event.data.pid);
+        if (waiters) {
+          this.drainWaiters.delete(event.data.pid);
+          for (const wake of waiters) wake();
+        }
+        return;
+      }
       if (!record(event.data) || typeof event.data.id !== 'number') return;
       const task = this.pending.get(event.data.id);
       if (!task) return;
@@ -581,7 +671,8 @@ export class BrowserContainer {
   }
   static async boot(options: BootOptions = {}): Promise<BrowserContainer> {
     if (
-      !record(options) ||
+      typeof options !== 'object' ||
+      options === null ||
       Array.isArray(options) ||
       Object.keys(options).some(
         (key) =>
@@ -648,11 +739,6 @@ export class BrowserContainer {
       ),
       egressPolicy,
     );
-    // Host-realm helper modules (persistence stores, install, output observers)
-    // read their bounds from the realm accessor. A page hosting several
-    // containers shares that realm, so those host bounds follow the most
-    // recently booted container; kernel, process and preview bounds are exact.
-    installResourcePolicy(policy);
     if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined')
       throw fault('ENOTSUP', 'COOP/COEP cross-origin isolation is required');
     if (typeof Worker !== 'function') throw fault('ENOTSUP', 'Dedicated Workers are required');
@@ -669,9 +755,6 @@ export class BrowserContainer {
     const httpOmit = validateHttpHeaderPolicy(options.httpOmitHeaders);
     const assetBase = assetLocation(options.assetBaseURL, new URL('./', import.meta.url).href);
     const identity = await createContainerIdentity();
-    // Validate identity derivation after `await` before creating the container
-    // and installing: if multiple parallel boots race, reinstall our policy.
-    installResourcePolicy(policy);
     const container = new BrowserContainer(
       options.asyncContext,
       options.httpAgentMode ?? 'socket',
@@ -691,6 +774,11 @@ export class BrowserContainer {
           'Incompatible kernel protocol version; serve matching runtime assets',
         );
       await container.connectServiceWorker();
+      // Host-realm helper modules (persistence stores, install) read from the
+      // realm accessor at call time and reinstall per operation; installing here
+      // keeps pre-op reads aligned with the latest live boot without a failed
+      // boot clobbering `resourceLimits()` for `httpOmitHeaders`/rpc rejects.
+      installResourcePolicy(policy);
       return container;
     } catch (error) {
       await container.teardown();
@@ -715,7 +803,7 @@ export class BrowserContainer {
       } catch (error) {
         clearTimeout(timer);
         this.pending.delete(id);
-        reject(error);
+        reject(asCloneFault(error));
       }
     });
   }
@@ -1434,9 +1522,8 @@ export class BrowserContainer {
     this.requireCacheIdle();
     this.requireInstallIdle();
     // The kernel validates again (protocol input is untrusted); this rejects
-    // before the round trip.
-    parseMountEntries(files);
-    await this.rpc({ op: 'mount', files });
+    // before the round trip and tightens any subarray views before cloning.
+    await this.rpc({ op: 'mount', files: tightMountFiles(files) });
   }
   async snapshot(): Promise<FilesystemSnapshot> {
     if (this.installing) throw fault('EBUSY', 'Wait for installation before taking a snapshot');
@@ -1457,10 +1544,12 @@ export class BrowserContainer {
     await this.rpc({ op: 'restore', snapshot: normalized });
   }
   async saveSnapshot(name: string): Promise<void> {
+    installResourcePolicy(this.policy);
     const key = snapshotKey(name);
     await writeSnapshot(key, await this.snapshot(), this.installation.signal);
   }
   async restoreSnapshot(name: string): Promise<void> {
+    installResourcePolicy(this.policy);
     const key = snapshotKey(name);
     const snapshot = parseSnapshot(
       await readSnapshot(key, this.installation.signal),
@@ -1472,6 +1561,7 @@ export class BrowserContainer {
     name: string,
     options: { startup: StartupConfiguration | null } = { startup: null },
   ): Promise<CheckpointReceipt> {
+    installResourcePolicy(this.policy);
     const key = checkpointKey(name);
     if (!record(options) || Object.keys(options).some((key) => key !== 'startup'))
       throw fault('EINVAL', 'Invalid checkpoint options');
@@ -1493,6 +1583,7 @@ export class BrowserContainer {
     }
   }
   async recover(name: string): Promise<{ revision: number; startup: StartupConfiguration | null }> {
+    installResourcePolicy(this.policy);
     const key = checkpointKey(name);
     this.requireCacheIdle();
     if (this.installing) throw fault('EBUSY', 'Wait for installation before recovery');
@@ -1506,6 +1597,7 @@ export class BrowserContainer {
     }
   }
   async removePackageCache(name: string): Promise<void> {
+    installResourcePolicy(this.policy);
     const key = packageCacheKey(name);
     this.requireCacheIdle();
     if (this.installing) throw fault('EBUSY', 'Wait for installation before caching');
@@ -1519,6 +1611,7 @@ export class BrowserContainer {
     }
   }
   async savePackageCache(name: string, options: { path: string }): Promise<void> {
+    installResourcePolicy(this.policy);
     const key = packageCacheKey(name);
     const root = packageCachePath(options);
     this.requireCacheIdle();
@@ -1549,6 +1642,7 @@ export class BrowserContainer {
     }
   }
   async restorePackageCache(name: string, options: { path: string }): Promise<void> {
+    installResourcePolicy(this.policy);
     const key = packageCacheKey(name);
     const root = packageCachePath(options);
     this.requireCacheIdle();
@@ -1590,7 +1684,8 @@ export class BrowserContainer {
     if (this.closed) throw fault('EPIPE', 'Container closed');
     if (this.installing) throw fault('EBUSY', 'An installation is already running');
     if (
-      !record(options) ||
+      typeof options !== 'object' ||
+      options === null ||
       Array.isArray(options) ||
       Object.keys(options).some(
         (key) =>
@@ -1632,8 +1727,7 @@ export class BrowserContainer {
         {
           readFile: this.fs.readFile,
           mount: async (files) => {
-            parseMountEntries(files);
-            await this.rpc({ op: 'mount', files }, [], commitTimeoutMs);
+            await this.rpc({ op: 'mount', files: tightMountFiles(files) }, [], commitTimeoutMs);
           },
           chmod: async (filename, mode) => {
             await this.rpc({ op: 'fs', method: 'chmodSync', args: [filename, mode] });
@@ -1696,8 +1790,10 @@ export class BrowserContainer {
       path: string,
       options: { recursive?: boolean } = {},
     ): Promise<ReadableStream<FilesystemChange>> => {
+      if (typeof path !== 'string') throw fault('EINVAL', 'Invalid path');
       if (
         !record(options) ||
+        Array.isArray(options) ||
         Object.keys(options).some((key) => key !== 'recursive') ||
         (options.recursive !== undefined && typeof options.recursive !== 'boolean')
       )
@@ -1715,18 +1811,27 @@ export class BrowserContainer {
           },
           [channel.port2],
         );
+        if (this.closed) throw fault('EPIPE', 'Container closed');
         return filesystemWatch(
           channel.port1,
           async () => {
-            await this.rpc({ op: 'hostUnwatch', token });
+            if (!this.closed)
+              await this.rpc({ op: 'hostUnwatch', token }).catch((err: unknown) => {
+                if (!this.closed) throw err;
+              });
           },
           this.installation.signal,
         );
       } catch (error) {
         // Also reaches a registration whose RPC response arrived after its timeout.
-        channel.port1.postMessage({ version: VERSION, type: 'close' });
+        try {
+          channel.port1.postMessage({ version: VERSION, type: 'close' });
+        } catch {
+          /* Closed or neutered. */
+        }
         channel.port1.close();
         channel.port2.close();
+        if (!this.closed) void this.rpc({ op: 'hostUnwatch', token }).catch(() => undefined);
         throw error;
       }
     },
@@ -1743,28 +1848,39 @@ export class BrowserContainer {
       return value;
     },
     writeFile: async (path: string, data: string | Uint8Array): Promise<void> => {
-      if (typeof path !== 'string' || (typeof data !== 'string' && !(data instanceof Uint8Array)))
+      if (typeof path !== 'string' || (typeof data !== 'string' && !isUnsharedUint8Array(data)))
         throw fault('EINVAL', 'Invalid writeFile arguments');
       this.requireCacheIdle();
       this.requireInstallIdle();
-      await this.rpc({ op: 'fs', method: 'writeFileSync', args: [path, data] });
+      const payload = typeof data === 'string' ? data : tightBytes(data);
+      await this.rpc({ op: 'fs', method: 'writeFileSync', args: [path, payload] });
     },
     readdir: async (path: string): Promise<string[]> => {
+      if (typeof path !== 'string') throw fault('EINVAL', 'Invalid path');
       const value = await this.rpc({ op: 'fs', method: 'readdirSync', args: [path] });
-      if (!Array.isArray(value) || !value.every((name: unknown) => typeof name === 'string'))
+      if (
+        !Array.isArray(value) ||
+        !Array.from(value).every((name: unknown) => typeof name === 'string')
+      )
         throw fault('EPROTO', 'Invalid directory listing');
       return value;
     },
-    stat: async (path: string): Promise<FileStat> =>
-      fileStat(await this.rpc({ op: 'fs', method: 'statSync', args: [path] })),
-    lstat: async (path: string): Promise<FileStat> =>
-      fileStat(await this.rpc({ op: 'fs', method: 'lstatSync', args: [path] })),
+    stat: async (path: string): Promise<FileStat> => {
+      if (typeof path !== 'string') throw fault('EINVAL', 'Invalid path');
+      return fileStat(await this.rpc({ op: 'fs', method: 'statSync', args: [path] }));
+    },
+    lstat: async (path: string): Promise<FileStat> => {
+      if (typeof path !== 'string') throw fault('EINVAL', 'Invalid path');
+      return fileStat(await this.rpc({ op: 'fs', method: 'lstatSync', args: [path] }));
+    },
     mkdir: async (
       path: string,
       options: { recursive?: boolean; mode?: number } = {},
     ): Promise<void> => {
+      if (typeof path !== 'string') throw fault('EINVAL', 'Invalid path');
       if (
         !record(options) ||
+        Array.isArray(options) ||
         Object.keys(options).some((key) => key !== 'recursive' && key !== 'mode') ||
         (options.recursive !== undefined && typeof options.recursive !== 'boolean') ||
         (options.mode !== undefined &&
@@ -1773,9 +1889,21 @@ export class BrowserContainer {
         throw fault('EINVAL', 'Invalid mkdir options');
       this.requireCacheIdle();
       this.requireInstallIdle();
-      await this.rpc({ op: 'fs', method: 'mkdirSync', args: [path, options] });
+      await this.rpc({
+        op: 'fs',
+        method: 'mkdirSync',
+        args: [
+          path,
+          {
+            ...(options.recursive !== undefined ? { recursive: options.recursive } : {}),
+            ...(options.mode !== undefined ? { mode: options.mode } : {}),
+          },
+        ],
+      });
     },
     rename: async (source: string, destination: string): Promise<void> => {
+      if (typeof source !== 'string' || typeof destination !== 'string')
+        throw fault('EINVAL', 'Invalid rename paths');
       this.requireCacheIdle();
       this.requireInstallIdle();
       await this.rpc({ op: 'fs', method: 'renameSync', args: [source, destination] });
@@ -1784,8 +1912,10 @@ export class BrowserContainer {
       path: string,
       options: { recursive?: boolean; force?: boolean } = {},
     ): Promise<void> => {
+      if (typeof path !== 'string') throw fault('EINVAL', 'Invalid path');
       if (
         !record(options) ||
+        Array.isArray(options) ||
         Object.keys(options).some((key) => key !== 'recursive' && key !== 'force') ||
         (options.recursive !== undefined && typeof options.recursive !== 'boolean') ||
         (options.force !== undefined && typeof options.force !== 'boolean')
@@ -1793,7 +1923,17 @@ export class BrowserContainer {
         throw fault('EINVAL', 'Invalid removal options');
       this.requireCacheIdle();
       this.requireInstallIdle();
-      await this.rpc({ op: 'fs', method: 'rmSync', args: [path, options] });
+      await this.rpc({
+        op: 'fs',
+        method: 'rmSync',
+        args: [
+          path,
+          {
+            ...(options.recursive !== undefined ? { recursive: options.recursive } : {}),
+            ...(options.force !== undefined ? { force: options.force } : {}),
+          },
+        ],
+      });
     },
   };
   async spawn(
@@ -1802,17 +1942,26 @@ export class BrowserContainer {
     options: SpawnOptions = {},
   ): Promise<ContainerProcess> {
     if (
-      !record(options) ||
+      typeof options !== 'object' ||
+      options === null ||
+      Array.isArray(options) ||
+      Object.keys(options).some(
+        (key) => key !== 'stdin' && key !== 'terminal' && key !== 'cwd' && key !== 'env',
+      ) ||
       (options.stdin !== undefined && options.stdin !== 'pipe' && options.stdin !== 'ignore')
     )
-      throw fault('EINVAL', 'Invalid stdin mode');
+      throw fault('EINVAL', 'Invalid spawn options');
     const terminal =
       options.terminal === undefined ? undefined : terminalDimensions(options.terminal);
     if (terminal && options.stdin === 'ignore') throw fault('EINVAL', 'A terminal requires input');
     return this.spawnProcess(
       command,
       argv,
-      { ...options, terminal },
+      {
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        terminal,
+      },
       undefined,
       undefined,
       terminal !== undefined || options.stdin === 'pipe',
@@ -1841,27 +1990,45 @@ export class BrowserContainer {
     outputPipes: OutputPipes = createOutputPipes(),
     stdio: StdioBindings = [null, null, null],
   ): Promise<ContainerProcess> {
+    installResourcePolicy(this.policy);
     const startup = parseExecArgv(execArgv);
     if (
+      typeof command !== 'string' ||
       !Array.isArray(argv) ||
       Array.from(argv).some(
         (arg, index) => typeof arg !== 'string' || (index === 0 && !arg) || arg.includes('\0'),
       ) ||
       !record(options) ||
       (options.cwd !== undefined &&
-        (typeof options.cwd !== 'string' || !options.cwd.startsWith('/'))) ||
+        (typeof options.cwd !== 'string' ||
+          !options.cwd.startsWith('/') ||
+          options.cwd.includes('\0') ||
+          options.cwd.length > 4096)) ||
       (options.env !== undefined &&
         (!record(options.env) ||
-          Object.values(options.env).some((value) => typeof value !== 'string')))
+          Array.isArray(options.env) ||
+          Object.entries(options.env).some(
+            ([key, value]) =>
+              typeof value !== 'string' ||
+              key === '' ||
+              key === '__proto__' ||
+              key.includes('\0') ||
+              key.includes('=') ||
+              value.includes('\0'),
+          )))
     ) {
       throw fault(
         'EINVAL',
         'spawn requires string arguments, absolute cwd, and string environment values',
       );
     }
-    if ((command !== 'node' && command !== 'sh') || argv.length < 1)
+    const cleanArgv = Array.from(argv);
+    const cleanEnv = options.env ? Object.fromEntries(Object.entries(options.env)) : undefined;
+    if ((command !== 'node' && command !== 'sh') || cleanArgv.length < 1)
       throw fault('ENOSYS', 'Only node <entry> or sh -c <command> is supported');
     if (this.closed) throw fault('EPIPE', 'Container closed');
+    if (parent !== undefined && !this.processes.has(parent))
+      throw fault('EPIPE', 'Parent process exited during child startup');
     // An existing parent makes cache preflight reject. Its descendants must
     // remain runnable while that resource query is in flight.
     if (parent === undefined) {
@@ -1869,7 +2036,7 @@ export class BrowserContainer {
       this.requireInstallIdle();
     }
     const maxProcesses = this.policy.child.maxProcesses;
-    const activeProcesses = this.processes.size + this.startingProcesses;
+    const activeProcesses = this.processes.size + this.startingProcesses + this.finishing.size;
     if (activeProcesses >= maxProcesses)
       throw fault('EAGAIN', `Process count exceeds ${maxProcesses} process limit`, {
         kind: 'limit',
@@ -1910,507 +2077,783 @@ export class BrowserContainer {
       admissionDevice = this.processes.get(ancestor)?.terminal?.device;
     const interruptEpoch = admissionDevice?.interruptEpoch;
     this.startingProcesses++;
-    let registered = false;
-    let channel: MessageChannel;
-    let shared: SharedArrayBuffer;
-    let fileStdio: number[];
-    let worker: Worker;
-    let handle: ContainerProcess;
-    let process: {
-      worker: Worker;
-      handle: ContainerProcess;
-      modules: Map<string, string>;
-      moduleBytes: number;
-      parent?: number;
-      bridge?: MessagePort;
-      interactiveShell: boolean;
-      commandInterrupted: boolean;
-      interrupt?: { id: number; timer: ReturnType<typeof setTimeout> };
-      terminal?: typeof terminal;
-    };
-    try {
-      channel = new MessageChannel();
-      shared = new SharedArrayBuffer(HEADER_BYTES + CAPACITY);
-      const attached = await this.rpc(
-        {
-          op: 'attach',
+    let tracked: Promise<unknown> | undefined;
+    let runDone = false;
+    const run = (async (): Promise<ContainerProcess> => {
+      let registered = false;
+      let kernelAttached = false;
+      let channel: MessageChannel | undefined;
+      let workerCreated: Worker | undefined;
+      let handleCreated: ContainerProcess | undefined;
+      const flowBuf = createFlowBuffer();
+      const flow = new Int32Array(flowBuf);
+      try {
+        channel = new MessageChannel();
+        const shared = new SharedArrayBuffer(HEADER_BYTES + CAPACITY);
+        const attached = await this.rpc(
+          {
+            op: 'attach',
+            pid,
+            shared,
+            port: channel.port1,
+            stdinPipe,
+            terminal: options.terminal !== undefined,
+            stdinParent: stdinInherit ? parent : undefined,
+            descriptorParent: parent,
+            stdio,
+            flow: flowBuf,
+          },
+          [channel.port1],
+        ).catch((error: unknown) => {
+          // A timed-out attach RPC may still land in the kernel's table after rejection.
+          if (record(error) && error.code === 'ETIMEDOUT') kernelAttached = true;
+          throw error;
+        });
+        kernelAttached = true;
+        if (
+          !Array.isArray(attached) ||
+          attached.length > 3 ||
+          Array.from(attached).some((fd) => fd !== 0 && fd !== 1 && fd !== 2)
+        )
+          throw fault('EPROTO', 'Invalid stdio attachment reply');
+        const fileStdio: number[] = Array.from(attached);
+        if (this.closed || (parent !== undefined && !this.processes.has(parent)))
+          throw fault('EPIPE', 'Parent process exited during child startup');
+        if (
+          parent !== undefined &&
+          admissionDevice &&
+          (admissionDevice.interruptEpoch !== interruptEpoch ||
+            this.processes.get(parent)?.commandInterrupted)
+        ) {
+          channel.port2.close();
+          ipcPort?.close();
+          thread?.port.close();
+          if (thread?.threadPorts) for (const tp of thread.threadPorts) tp.close();
+          if (thread?.transfer) {
+            for (const item of thread.transfer) {
+              if (item instanceof MessagePort) item.close();
+            }
+          }
+          kernelAttached = false;
+          try {
+            await this.rpc({ op: 'remove', pid });
+          } catch (removeErr) {
+            if (!this.closed) void this.teardown();
+            throw removeErr;
+          }
+          bridge?.postMessage({ type: 'spawned', version: VERSION, pid });
+          bridge?.postMessage({ type: 'exit', version: VERSION, code: 130, signal: 'SIGINT' });
+          bridge?.close();
+          const cancelled = new ContainerProcess(pid, async () => {});
+          cancelled.complete(130);
+          return cancelled;
+        }
+
+        let inputEnded = !stdinPipe;
+        let inputFailed = false;
+        let bridgeClosed = false;
+        const stdinStep = Math.min(65536, Math.max(1, Math.floor(this.policy.child.pipeBytes / 2)));
+        // Serializes 64 KiB (or smaller) host->kernel stdin forwarding per piped
+        // process so backpressure, ordering and close/EOF interleave safely for
+        // top-level input and bridged child stdin alike.
+        let stdinChain: Promise<unknown> = Promise.resolve();
+        const enqueueStdin = (bytes: Uint8Array | null): Promise<void> => {
+          const op = async (): Promise<void> => {
+            if (inputFailed || this.closed || !this.processes.has(pid))
+              throw fault('EPIPE', 'Process stdin is closed');
+            if (bytes === null) {
+              await this.rpc({ op: 'stdin', pid, bytes: null, backpressure: true });
+              return;
+            }
+            if (bytes.byteLength === 0) {
+              const empty = new Uint8Array(0);
+              await this.rpc({ op: 'stdin', pid, bytes: empty, backpressure: true }, [
+                empty.buffer,
+              ]);
+              return;
+            }
+            let off = 0;
+            while (off < bytes.byteLength) {
+              if (inputFailed || this.closed || !this.processes.has(pid))
+                throw fault('EPIPE', 'Process stdin is closed');
+              const end = Math.min(off + stdinStep, bytes.byteLength);
+              const chunk = sliceBytes(bytes, off, end);
+              let wake!: () => void;
+              const drained = new Promise<void>((resolve) => {
+                wake = resolve;
+              });
+              let waiters = this.drainWaiters.get(pid);
+              if (!waiters) {
+                waiters = new Set();
+                this.drainWaiters.set(pid, waiters);
+              }
+              waiters.add(wake);
+              let blocked = false;
+              try {
+                const reply = await this.rpc(
+                  { op: 'stdin', pid, bytes: chunk, backpressure: true },
+                  [chunk.buffer],
+                );
+                blocked = record(reply) && reply.blocked === true;
+              } finally {
+                if (!blocked) {
+                  waiters.delete(wake);
+                  if (waiters.size === 0 && this.drainWaiters.get(pid) === waiters)
+                    this.drainWaiters.delete(pid);
+                }
+              }
+              if (blocked) await drained;
+              else off = end;
+            }
+          };
+          const next = stdinChain.then(op, op).catch((err: unknown) => {
+            inputFailed = true;
+            throw err;
+          });
+          stdinChain = next.catch(() => undefined);
+          return next;
+        };
+
+        const worker = new Worker(new URL('process.js', this.assetBaseURL), { type: 'module' });
+        workerCreated = worker;
+        const handle = new ContainerProcess(
           pid,
-          shared,
-          port: channel.port1,
-          stdinPipe,
-          terminal: options.terminal !== undefined,
-          stdinParent: stdinInherit ? parent : undefined,
-          descriptorParent: parent,
-          stdio,
-        },
-        [channel.port1],
-      ).catch((error: unknown) => {
-        channel.port2.close();
-        throw error;
-      });
-      if (
-        !Array.isArray(attached) ||
-        attached.length > 3 ||
-        Array.from(attached).some((fd) => fd !== 0 && fd !== 1 && fd !== 2)
-      ) {
-        channel.port2.close();
-        await this.rpc({ op: 'remove', pid });
-        throw fault('EPROTO', 'Invalid stdio attachment reply');
-      }
-      fileStdio = attached;
-      if (this.closed || (parent !== undefined && !this.processes.has(parent))) {
-        channel.port2.close();
-        if (!this.closed) await this.rpc({ op: 'remove', pid });
-        throw fault('EPIPE', 'Parent process exited during child startup');
-      }
-      if (
-        parent !== undefined &&
-        admissionDevice &&
-        (admissionDevice.interruptEpoch !== interruptEpoch ||
-          this.processes.get(parent)?.commandInterrupted)
-      ) {
-        channel.port2.close();
-        ipcPort?.close();
-        thread?.port.close();
-        if (thread?.transfer) {
-          for (const item of thread.transfer) {
-            if (item instanceof MessagePort) item.close();
+          () => this.finish(pid, 137),
+          parent === undefined && stdinPipe
+            ? async (bytes) => {
+                if (bytes === null && (!this.processes.has(pid) || inputEnded || inputFailed)) {
+                  inputEnded = true;
+                  return;
+                }
+                if (!this.processes.has(pid) || inputEnded)
+                  throw fault('EPIPE', 'Process stdin is closed');
+                if (bytes === null) inputEnded = true;
+                try {
+                  await enqueueStdin(bytes);
+                } catch (error) {
+                  const code = record(error) ? error.code : undefined;
+                  if (
+                    bytes === null &&
+                    !this.processes.has(pid) &&
+                    (code === 'EPIPE' || code === 'ESRCH')
+                  )
+                    return;
+                  throw error;
+                }
+              }
+            : undefined,
+          options.terminal
+            ? (dimensions) => {
+                if (!this.processes.has(pid)) throw fault('EPIPE', 'Process has exited');
+                if (!terminal) throw fault('ENOTTY', 'Process has no terminal');
+                terminal.device.dimensions = dimensions;
+                for (const entry of this.processes.values())
+                  if (
+                    entry.terminal?.device === terminal.device &&
+                    entry.terminal.fds.some(Boolean)
+                  )
+                    entry.worker.postMessage({
+                      type: 'terminal-resize',
+                      version: VERSION,
+                      dimensions,
+                    });
+              }
+            : undefined,
+          this.policy.child.stdinChunkBytes,
+          bridge ? 1 : this.policy.child.captureBytes,
+          bridge ? 1 : this.policy.child.outputObserverBytes,
+        );
+        handleCreated = handle;
+        const process: NonNullable<ReturnType<typeof this.processes.get>> = {
+          worker,
+          handle,
+          modules: new Map<string, string>(),
+          moduleBytes: 0,
+          parent,
+          bridge,
+          flow,
+          onBridgeClosed: () => {
+            bridgeClosed = true;
+          },
+          terminal,
+          interactiveShell: command === 'sh' && cleanArgv.length === 1 && cleanArgv[0] === '-i',
+          commandInterrupted: false,
+        };
+        if (parent !== undefined && this.processes.get(parent)?.interactiveShell && terminal)
+          terminal.device.foreground.add(pid);
+        this.processes.set(pid, process);
+        registered = true;
+        this.startingProcesses--;
+
+        const outWindow = outputWindow(
+          this.policy.child.outputObserverBytes,
+          this.policy.child.outputBytes,
+        );
+        let hostUnacked = 0;
+        let lastInputId = 0;
+        let inputDeliveries = 0;
+        let inputBytes = 0;
+
+        worker.onmessage = (event: MessageEvent<unknown>) => {
+          const message = event.data;
+          if (!record(message) || this.processes.get(pid) !== process) return;
+          if (message.type === 'terminal-prompt' && message.version === VERSION) {
+            if (process.interactiveShell) process.commandInterrupted = false;
+            return;
           }
-        }
-        await this.rpc({ op: 'remove', pid });
-        bridge?.postMessage({ type: 'exit', version: VERSION, code: 130, signal: 'SIGINT' });
-        bridge?.close();
-        const cancelled = new ContainerProcess(pid, async () => {});
-        cancelled.complete(130);
-        return cancelled;
-      }
-      worker = new Worker(new URL('process.js', this.assetBaseURL), { type: 'module' });
-      handle = new ContainerProcess(
-        pid,
-        () => this.finish(pid, 137),
-        parent === undefined && stdinPipe
-          ? async (bytes) => {
-              if (!this.processes.has(pid)) throw fault('EPIPE', 'Process stdin is closed');
-              await this.rpc({ op: 'stdin', pid, bytes });
+          if (message.type === 'page-memory' && message.version === VERSION) {
+            answerPageHeap(message.shared);
+            return;
+          }
+          if (message.type === 'signal-ack' && message.version === VERSION) {
+            if (process.interrupt && message.id === process.interrupt.id) {
+              clearTimeout(process.interrupt.timer);
+              process.interrupt = undefined;
             }
-          : undefined,
-        options.terminal
-          ? (dimensions) => {
-              if (!this.processes.has(pid)) throw fault('EPIPE', 'Process has exited');
-              if (!terminal) throw fault('ENOTTY', 'Process has no terminal');
-              terminal.device.dimensions = dimensions;
-              for (const entry of this.processes.values())
-                if (entry.terminal?.device === terminal.device && entry.terminal.fds.some(Boolean))
-                  entry.worker.postMessage({
-                    type: 'terminal-resize',
+            return;
+          }
+          if (message.type === 'spawn-child') {
+            this.handleSpawnChild(pid, message, outputPipes);
+            return;
+          }
+          if (
+            message.type === 'unpublish-modules' &&
+            message.version === VERSION &&
+            Array.isArray(message.paths)
+          ) {
+            const prefix = `/__modules__/${this.id}/${pid}/`;
+            for (const p of message.paths) {
+              if (typeof p !== 'string' || !p.startsWith(prefix)) continue;
+              const src = process.modules.get(p);
+              if (src !== undefined) {
+                process.modules.delete(p);
+                process.moduleBytes = Math.max(
+                  0,
+                  process.moduleBytes - new TextEncoder().encode(src).length,
+                );
+              }
+            }
+            return;
+          }
+          if (message.type === 'publish-modules') {
+            const reply = event.ports[0];
+            if (!reply) return;
+            try {
+              if (message.version !== VERSION || !Array.isArray(message.modules))
+                throw fault('EPROTO', 'Invalid module publication');
+              if (
+                process.modules.size + message.modules.length >
+                this.policy.modules.countPerProcess
+              )
+                throw fault('E2BIG', 'Module count exceeds process limit');
+              const entries = new Map<string, string>();
+              let mbytes = 0;
+              for (const entry of message.modules) {
+                if (
+                  !Array.isArray(entry) ||
+                  entry.length !== 2 ||
+                  typeof entry[0] !== 'string' ||
+                  !entry[0].startsWith(`/__modules__/${this.id}/${pid}/`) ||
+                  typeof entry[1] !== 'string'
+                )
+                  throw fault('EPROTO', 'Invalid module entry');
+                const [url, source] = entry;
+                const size = new TextEncoder().encode(source).length;
+                mbytes += size;
+                if (
+                  size > this.policy.modules.sourceBytes ||
+                  process.moduleBytes + mbytes > this.policy.modules.graphBytes
+                )
+                  throw fault('E2BIG', 'Module source exceeds process limit');
+                if (entries.has(url) || process.modules.has(url))
+                  throw fault('EEXIST', 'Module URL was already published');
+                entries.set(url, source);
+              }
+              // Validate the entire graph before publishing any member. A failed
+              // graph cannot strand dependency URLs and poison a later import.
+              for (const [url, source] of entries) process.modules.set(url, source);
+              process.moduleBytes += mbytes;
+              reply.postMessage({ ok: true });
+            } catch (error) {
+              reply.postMessage({ ok: false, error: errorRecord(error) });
+            }
+            reply.close();
+            return;
+          }
+          if (
+            message.type === 'output' &&
+            (message.stream === 'stdout' || message.stream === 'stderr') &&
+            isUnsharedUint8Array(message.bytes)
+          ) {
+            const len = message.bytes.byteLength;
+            if (len === 0) return;
+            if (len > OUTPUT_CHUNK_MAX || hostUnacked + len > outWindow) {
+              void this.finish(pid, 137);
+              return;
+            }
+            const tight = tightBytes(message.bytes);
+            if (bridge) {
+              hostUnacked += len;
+              bridge.postMessage(
+                { type: 'output', version: VERSION, stream: message.stream, bytes: tight },
+                [tight.buffer],
+              );
+            } else {
+              const deferred = handle.output(message.stream, tight);
+              if (deferred) {
+                hostUnacked += len;
+                void deferred.then(() => {
+                  hostUnacked -= len;
+                  releaseOutput(flow, len);
+                });
+              } else {
+                releaseOutput(flow, len);
+              }
+            }
+            return;
+          }
+          if (
+            thread &&
+            message.version === VERSION &&
+            (message.type === 'thread-online' || message.type === 'thread-error')
+          ) {
+            bridge?.postMessage(
+              message.type === 'thread-online'
+                ? { type: 'thread-online', version: VERSION }
+                : {
+                    type: 'thread-error',
                     version: VERSION,
-                    dimensions,
-                  });
-            }
-          : undefined,
-        this.policy.child.stdinChunkBytes,
-        this.policy.child.captureBytes,
-      );
-      process = {
-        worker,
-        handle,
-        modules: new Map<string, string>(),
-        moduleBytes: 0,
-        parent,
-        bridge,
-        terminal,
-        interactiveShell: command === 'sh' && argv.length === 1 && argv[0] === '-i',
-        commandInterrupted: false,
-      };
-      if (parent !== undefined && this.processes.get(parent)?.interactiveShell && terminal)
-        terminal.device.foreground.add(pid);
-      this.processes.set(pid, process);
-      registered = true;
-      this.startingProcesses--;
-    } finally {
-      if (!registered) this.startingProcesses--;
-    }
-    // The Worker message queue owns accepted input bytes until delivery. Track
-    // capacity here so a busy guest cannot prevent writes that fit from completing.
-    const inputDeliveries = new Map<number, number>();
-    let inputBytes = 0;
-    let inputEnded = !stdinPipe;
-    let inputFailed = false;
-    let lastInputId = 0;
-    worker.onmessage = (event: MessageEvent<unknown>) => {
-      const message = event.data;
-      if (!record(message)) return;
-      if (message.type === 'terminal-prompt' && message.version === VERSION) {
-        const owner = this.processes.get(pid);
-        if (owner?.interactiveShell) owner.commandInterrupted = false;
-        return;
-      }
-      if (message.type === 'page-memory' && message.version === VERSION) {
-        answerPageHeap(message.shared);
-        return;
-      }
-      if (message.type === 'signal-ack' && message.version === VERSION) {
-        const owner = this.processes.get(pid);
-        if (owner?.interrupt && message.id === owner.interrupt.id) {
-          clearTimeout(owner.interrupt.timer);
-          owner.interrupt = undefined;
-        }
-        return;
-      }
-      if (message.type === 'spawn-child') {
-        const port = message.port;
-        if (!(port instanceof MessagePort)) return;
-        const closeSpawnThreadPorts = () => {
-          if (!record(message.thread)) return;
-          if (message.thread.port instanceof MessagePort) message.thread.port.close();
-          if (Array.isArray(message.thread.transfer)) {
-            for (const item of message.thread.transfer) {
-              if (item instanceof MessagePort) item.close();
-            }
+                    message: typeof message.message === 'string' ? message.message : 'Worker error',
+                    name: typeof message.name === 'string' ? message.name : 'Error',
+                  },
+            );
+            return;
           }
-          if (Array.isArray(message.thread.threadPorts)) {
-            for (const item of message.thread.threadPorts) {
-              if (item instanceof MessagePort) item.close();
-            }
+          if (
+            message.type === 'exit' &&
+            typeof message.code === 'number' &&
+            Number.isSafeInteger(message.code) &&
+            (message.signal === undefined ||
+              message.signal === 'SIGTERM' ||
+              message.signal === 'SIGINT' ||
+              message.signal === 'SIGPIPE' ||
+              message.signal === 'SIGKILL' ||
+              message.signal === 'SIGABRT')
+          ) {
+            const ipcSent =
+              typeof message.ipcSent === 'number' &&
+              Number.isSafeInteger(message.ipcSent) &&
+              message.ipcSent >= 0
+                ? message.ipcSent
+                : undefined;
+            void this.finish(pid, message.code | 0, message.signal, ipcSent);
           }
         };
-        const threadValid =
-          message.thread === undefined ||
-          (record(message.thread) &&
-            message.thread.port instanceof MessagePort &&
-            typeof message.thread.processId === 'number' &&
-            Number.isSafeInteger(message.thread.processId) &&
-            message.thread.processId >= 1 &&
-            (message.thread.name === undefined ||
-              (typeof message.thread.name === 'string' &&
-                new TextEncoder().encode(message.thread.name).byteLength <=
-                  this.policy.child.threadMessageBytes)) &&
-            (message.thread.evalSource === undefined ||
-              (typeof message.thread.evalSource === 'string' &&
-                new TextEncoder().encode(message.thread.evalSource).byteLength <=
-                  this.policy.modules.sourceBytes)) &&
-            (message.thread.threadPorts === undefined ||
-              (Array.isArray(message.thread.threadPorts) &&
-                message.thread.threadPorts.every((item) => item instanceof MessagePort))) &&
-            (message.thread.transfer === undefined ||
-              (Array.isArray(message.thread.transfer) &&
-                message.thread.transfer.every(
-                  (item) => item instanceof MessagePort || item instanceof ArrayBuffer,
-                ))));
-        if (
-          !threadValid ||
-          message.version !== VERSION ||
-          (message.command !== 'node' && message.command !== 'sh') ||
-          typeof message.stdinPipe !== 'boolean' ||
-          typeof message.stdinInherit !== 'boolean' ||
-          (message.outputPipes !== undefined && !isOutputPipes(message.outputPipes)) ||
-          (message.stdio !== undefined && !isStdioBindings(message.stdio)) ||
-          (message.ipcPort !== undefined && !(message.ipcPort instanceof MessagePort)) ||
-          (message.ipcSerialization !== undefined &&
-            message.ipcSerialization !== 'json' &&
-            message.ipcSerialization !== 'advanced') ||
-          !Array.isArray(message.args) ||
-          !message.args.every((arg) => typeof arg === 'string') ||
-          !record(message.options)
-        ) {
-          port.postMessage({
-            type: 'error',
-            version: VERSION,
-            code: 'EINVAL',
-            message: 'Invalid child request',
-          });
-          if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
-          closeSpawnThreadPorts();
-          port.close();
-          return;
-        }
-        const options = message.options;
-        if (
-          typeof options.cwd !== 'string' ||
-          !record(options.env) ||
-          !Object.values(options.env).every((value) => typeof value === 'string')
-        ) {
-          port.postMessage({
-            type: 'error',
-            version: VERSION,
-            code: 'EINVAL',
-            message: 'Invalid child options',
-          });
-          if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
-          closeSpawnThreadPorts();
-          port.close();
-          return;
-        }
-        const env: Record<string, string> = {};
-        for (const [key, value] of Object.entries(options.env))
-          if (typeof value === 'string') env[key] = value;
-        const threadPayload =
-          record(message.thread) &&
-          message.thread.port instanceof MessagePort &&
-          typeof message.thread.processId === 'number'
-            ? {
-                port: message.thread.port,
-                data: message.thread.data,
-                processId: message.thread.processId,
-                ...(typeof message.thread.name === 'string' ? { name: message.thread.name } : {}),
-                ...(typeof message.thread.evalSource === 'string'
-                  ? { evalSource: message.thread.evalSource }
-                  : {}),
-                ...(Array.isArray(message.thread.threadPorts)
-                  ? {
-                      threadPorts: message.thread.threadPorts.filter(
-                        (item): item is MessagePort => item instanceof MessagePort,
-                      ),
-                    }
-                  : {}),
-                ...(Array.isArray(message.thread.transfer)
-                  ? {
-                      transfer: message.thread.transfer.filter(
-                        (item): item is Transferable =>
-                          item instanceof MessagePort || item instanceof ArrayBuffer,
-                      ),
-                    }
-                  : {}),
-              }
-            : undefined;
-        void this.spawnProcess(
-          message.command,
-          message.args,
-          { cwd: options.cwd, env },
-          pid,
-          port,
-          message.stdinPipe,
-          message.stdinInherit,
-          message.ipcPort,
-          message.ipcSerialization,
-          threadPayload,
-          message.execArgv,
-          isOutputPipes(message.outputPipes) ? message.outputPipes : outputPipes,
-          isStdioBindings(message.stdio) ? message.stdio : [null, 'inherit', 'inherit'],
-        ).catch((error: unknown) => {
-          if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
-          closeSpawnThreadPorts();
-          port.postMessage({ type: 'error', version: VERSION, ...errorRecord(error) });
-          port.close();
-        });
-      }
-      if (
-        message.type === 'unpublish-modules' &&
-        message.version === VERSION &&
-        Array.isArray(message.paths)
-      ) {
-        const prefix = `/__modules__/${this.id}/${pid}/`;
-        for (const p of message.paths) {
-          if (typeof p !== 'string' || !p.startsWith(prefix)) continue;
-          const src = process.modules.get(p);
-          if (src !== undefined) {
-            process.modules.delete(p);
-            process.moduleBytes = Math.max(
-              0,
-              process.moduleBytes - new TextEncoder().encode(src).length,
-            );
-          }
-        }
-      }
-      if (message.type === 'publish-modules') {
-        const reply = event.ports[0];
-        if (!reply) return;
-        try {
-          if (message.version !== VERSION || !Array.isArray(message.modules))
-            throw fault('EPROTO', 'Invalid module publication');
-          if (process.modules.size + message.modules.length > this.policy.modules.countPerProcess)
-            throw fault('E2BIG', 'Module count exceeds process limit');
-          const entries = new Map<string, string>();
-          let bytes = 0;
-          for (const entry of message.modules) {
-            if (
-              !Array.isArray(entry) ||
-              entry.length !== 2 ||
-              typeof entry[0] !== 'string' ||
-              !entry[0].startsWith(`/__modules__/${this.id}/${pid}/`) ||
-              typeof entry[1] !== 'string'
-            )
-              throw fault('EPROTO', 'Invalid module entry');
-            const [url, source] = entry;
-            const size = new TextEncoder().encode(source).length;
-            bytes += size;
-            if (
-              size > this.policy.modules.sourceBytes ||
-              process.moduleBytes + bytes > this.policy.modules.graphBytes
-            )
-              throw fault('E2BIG', 'Module source exceeds process limit');
-            if (entries.has(url) || process.modules.has(url))
-              throw fault('EEXIST', 'Module URL was already published');
-            entries.set(url, source);
-          }
-          // Validate the entire graph before publishing any member. A failed
-          // graph cannot strand dependency URLs and poison a later import.
-          for (const [url, source] of entries) process.modules.set(url, source);
-          process.moduleBytes += bytes;
-          reply.postMessage({ ok: true });
-        } catch (error) {
-          reply.postMessage({ ok: false, error: errorRecord(error) });
-        }
-        reply.close();
-      }
-      if (
-        message.type === 'output' &&
-        (message.stream === 'stdout' || message.stream === 'stderr') &&
-        message.bytes instanceof Uint8Array
-      ) {
-        handle.output(message.stream, message.bytes);
-        bridge?.postMessage({ ...message, version: VERSION });
-      }
-      if (
-        message.type === 'stdin-ack' &&
-        message.version === VERSION &&
-        typeof message.id === 'number'
-      ) {
-        const bytes = inputDeliveries.get(message.id);
-        if (bytes !== undefined) {
-          inputDeliveries.delete(message.id);
-          inputBytes -= bytes;
-          if (typeof message.error === 'string' && !inputFailed) {
-            inputFailed = true;
+        worker.onerror = (event) => {
+          if (this.processes.get(pid) !== process) return;
+          const errMsg =
+            event.message ||
+            `EASSET: Process worker failed (${new URL('process.js', this.assetBaseURL).href}); check assetBaseURL and hosting headers`;
+          if (thread) {
             bridge?.postMessage({
-              type: 'stdin-error',
+              type: 'thread-error',
               version: VERSION,
-              error: message.error,
-              code: message.code,
+              message: errMsg,
+              name: 'Error',
             });
+            void this.finish(pid, 1);
+            return;
           }
-        }
-      }
-      if (
-        thread &&
-        message.version === VERSION &&
-        (message.type === 'thread-online' || message.type === 'thread-error')
-      )
-        bridge?.postMessage(message);
-      if (
-        message.type === 'exit' &&
-        typeof message.code === 'number' &&
-        (message.signal === undefined ||
-          message.signal === 'SIGTERM' ||
-          message.signal === 'SIGINT' ||
-          message.signal === 'SIGPIPE' ||
-          message.signal === 'SIGKILL' ||
-          message.signal === 'SIGABRT')
-      )
-        void this.finish(pid, message.code, message.signal);
-    };
-    worker.onerror = (event) => {
-      const message =
-        event.message ||
-        `EASSET: Process worker failed (${new URL('process.js', this.assetBaseURL).href}); check assetBaseURL and hosting headers`;
-      if (thread) {
-        bridge?.postMessage({
-          type: 'thread-error',
-          version: VERSION,
-          message,
-          name: 'Error',
-        });
-        void this.finish(pid, 1);
-        return;
-      }
-      const bytes = new TextEncoder().encode(message + '\n');
-      handle.output('stderr', bytes);
-      bridge?.postMessage({ type: 'output', version: VERSION, stream: 'stderr', bytes });
-      void this.finish(pid, 1);
-    };
-    if (bridge) {
-      bridge.onmessage = (event: MessageEvent<unknown>) => {
-        const message = event.data;
-        if (
-          record(message) &&
-          message.version === VERSION &&
-          message.type === 'stdin' &&
-          typeof message.id === 'number' &&
-          Number.isSafeInteger(message.id) &&
-          (message.bytes === null || message.bytes instanceof Uint8Array)
-        ) {
-          try {
-            if (message.id <= lastInputId) throw fault('EPROTO', 'Stale stdin write');
-            lastInputId = message.id;
-            if (inputEnded || inputFailed || !this.processes.has(pid))
-              throw fault('EPIPE', 'Child stdin is closed');
-            const bytes = message.bytes?.byteLength ?? 0;
+          const bytes = new TextEncoder().encode(errMsg + '\n');
+          if (bridge)
+            bridge.postMessage({ type: 'output', version: VERSION, stream: 'stderr', bytes });
+          else void handle.output('stderr', bytes);
+          void this.finish(pid, 1);
+        };
+        if (bridge) {
+          bridge.onmessage = (event: MessageEvent<unknown>) => {
+            if (bridgeClosed) return;
+            const message = event.data;
+            if (!record(message) || message.version !== VERSION) return;
             if (
-              inputDeliveries.size >= this.policy.child.inputQueueDeliveries ||
-              inputBytes + bytes > this.policy.child.inputQueueBytes
-            )
-              throw fault('E2BIG', 'Child input delivery queue exceeds limit');
-            worker.postMessage(message);
-            inputDeliveries.set(message.id, bytes);
-            inputBytes += bytes;
-            if (message.bytes === null) inputEnded = true;
-            bridge.postMessage({ type: 'stdin-ack', version: VERSION, id: message.id });
-          } catch (error) {
-            const failure = errorRecord(error);
-            bridge.postMessage({
-              type: 'stdin-ack',
+              message.type === 'output-ack' &&
+              typeof message.bytes === 'number' &&
+              Number.isSafeInteger(message.bytes) &&
+              message.bytes > 0
+            ) {
+              const ack = Math.min(message.bytes, hostUnacked);
+              if (ack > 0) {
+                hostUnacked -= ack;
+                releaseOutput(flow, ack);
+              }
+              return;
+            }
+            if (
+              message.type === 'stdin' &&
+              typeof message.id === 'number' &&
+              Number.isSafeInteger(message.id) &&
+              (message.bytes === null || isUnsharedUint8Array(message.bytes))
+            ) {
+              const msgId = message.id;
+              let added = 0;
+              let accepted = false;
+              const replyError = (error: unknown) => {
+                if (bridgeClosed) return;
+                const failure = errorRecord(error);
+                const exited =
+                  this.processes.get(pid) !== process &&
+                  (failure.code === 'EPIPE' || failure.code === 'ESRCH');
+                bridge.postMessage(
+                  exited
+                    ? { type: 'stdin-ack', version: VERSION, id: msgId, ignored: true }
+                    : {
+                        type: 'stdin-ack',
+                        version: VERSION,
+                        id: msgId,
+                        error: failure.message,
+                        code: failure.code,
+                      },
+                );
+              };
+              try {
+                if (msgId <= lastInputId) throw fault('EPROTO', 'Stale stdin write');
+                lastInputId = msgId;
+                if (inputEnded || inputFailed || this.processes.get(pid) !== process)
+                  throw fault('EPIPE', 'Child stdin is closed');
+                added = message.bytes?.byteLength ?? 0;
+                if (
+                  inputDeliveries >= this.policy.child.inputQueueDeliveries ||
+                  inputBytes + added > this.policy.child.inputQueueBytes
+                )
+                  throw fault('E2BIG', 'Child input delivery queue exceeds limit');
+                inputDeliveries++;
+                inputBytes += added;
+                accepted = true;
+                if (message.bytes === null) inputEnded = true;
+                // Ack only after kernel acceptance / drain so bridge acks apply
+                // end-to-end backpressure to `child.stdin` and spawnSync pumps.
+                void enqueueStdin(message.bytes === null ? null : tightBytes(message.bytes)).then(
+                  () => {
+                    inputDeliveries--;
+                    inputBytes -= added;
+                    if (!bridgeClosed)
+                      bridge.postMessage({ type: 'stdin-ack', version: VERSION, id: msgId });
+                  },
+                  (error: unknown) => {
+                    inputDeliveries--;
+                    inputBytes -= added;
+                    replyError(error);
+                  },
+                );
+              } catch (error) {
+                if (accepted) {
+                  inputDeliveries--;
+                  inputBytes -= added;
+                }
+                replyError(error);
+              }
+              return;
+            }
+            if (message.type === 'kill' && this.processes.get(pid) === process) {
+              const signal = message.signal;
+              if (signal === undefined) void this.finish(pid, thread ? 1 : 137);
+              else if (!thread && signal === 'SIGKILL') void this.finish(pid, 137, signal);
+              else if (!thread && (signal === 'SIGTERM' || signal === 'SIGINT')) {
+                signalFlow(flow, signal);
+                worker.postMessage({ type: 'signal', version: VERSION, signal });
+              }
+            }
+          };
+        }
+        const bootThread = thread
+          ? {
+              port: thread.port,
+              data: thread.data,
+              processId: thread.processId,
+              ...(thread.name !== undefined ? { name: thread.name } : {}),
+              ...(thread.evalSource !== undefined ? { evalSource: thread.evalSource } : {}),
+              ...(thread.threadPorts !== undefined ? { threadPorts: thread.threadPorts } : {}),
+            }
+          : undefined;
+        try {
+          worker.postMessage(
+            {
+              type: 'boot',
               version: VERSION,
-              id: message.id,
-              error: failure.message,
-              code: failure.code,
-            });
+              advisoryHeapLimit: this.advisoryHeapLimit,
+              httpAgentMode: this.httpAgentMode,
+              httpOmitHeaders: this.httpOmitHeaders,
+              resources: this.policy,
+              asyncContext: this.asyncContext,
+              ...(this.contextCompilerWasmURL !== undefined
+                ? { contextCompilerWasmURL: this.contextCompilerWasmURL }
+                : {}),
+              command,
+              stdinPipe,
+              pid,
+              ipcPort,
+              ipcSerialization,
+              thread: bootThread,
+              argv: cleanArgv,
+              execArgv: startup.argv,
+              options: {
+                ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+                ...(cleanEnv !== undefined ? { env: cleanEnv } : {}),
+                terminal: terminal?.device.dimensions,
+              },
+              terminalFds: terminal?.fds,
+              outputPipes,
+              fileStdio,
+              shared,
+              flow: flowBuf,
+              moduleBase: new URL(`/__modules__/${this.id}/${pid}/`, location.origin).href,
+              port: channel.port2,
+            },
+            [
+              channel.port2,
+              ...(ipcPort ? [ipcPort] : []),
+              ...(thread ? [thread.port, ...(thread.transfer ?? [])] : []),
+            ],
+          );
+        } catch (error) {
+          throw asCloneFault(error);
+        }
+        if (bridge) bridge.postMessage({ type: 'spawned', version: VERSION, pid });
+        return handle;
+      } catch (error) {
+        abortFlow(flow);
+        channel?.port2.close();
+        if (registered && workerCreated && this.processes.get(pid)?.worker === workerCreated) {
+          const cur = this.processes.get(pid);
+          if (cur) {
+            cur.bridge = undefined;
+            cur.onBridgeClosed?.();
+            if (bridge) bridge.onmessage = null;
+          }
+          await this.finish(pid, 137).catch(() => undefined);
+        } else {
+          workerCreated?.terminate();
+          handleCreated?.complete(137);
+          const staleWaiters = this.drainWaiters.get(pid);
+          if (staleWaiters) {
+            this.drainWaiters.delete(pid);
+            for (const wake of staleWaiters) wake();
+          }
+          if (kernelAttached && !this.closed) {
+            try {
+              await this.rpc({ op: 'remove', pid });
+            } catch {
+              if (!this.closed) void this.teardown();
+            }
           }
         }
-        if (record(event.data) && event.data.version === VERSION && event.data.type === 'kill') {
-          const signal = event.data.signal;
-          if (signal === undefined) void this.finish(pid, thread ? 1 : 137);
-          else if (!thread && signal === 'SIGKILL') void this.finish(pid, 137, signal);
-          else if (!thread && (signal === 'SIGTERM' || signal === 'SIGINT'))
-            worker.postMessage({ type: 'signal', version: VERSION, signal });
+        throw error;
+      } finally {
+        runDone = true;
+        if (!registered) this.startingProcesses--;
+        if (tracked) {
+          this.allStarting.delete(tracked);
+          if (parent !== undefined) {
+            const set = this.startingByParent.get(parent);
+            if (set) {
+              set.delete(tracked);
+              if (set.size === 0) this.startingByParent.delete(parent);
+            }
+          }
         }
-      };
-      bridge.postMessage({ type: 'spawned', version: VERSION, pid });
-    }
-    const bootThread = thread
-      ? {
-          port: thread.port,
-          data: thread.data,
-          processId: thread.processId,
-          ...(thread.name !== undefined ? { name: thread.name } : {}),
-          ...(thread.evalSource !== undefined ? { evalSource: thread.evalSource } : {}),
-          ...(thread.threadPorts !== undefined ? { threadPorts: thread.threadPorts } : {}),
-        }
-      : undefined;
-    worker.postMessage(
-      {
-        type: 'boot',
-        version: VERSION,
-        advisoryHeapLimit: this.advisoryHeapLimit,
-        httpAgentMode: this.httpAgentMode,
-        httpOmitHeaders: this.httpOmitHeaders,
-        resources: this.policy,
-        asyncContext: this.asyncContext,
-        ...(this.contextCompilerWasmURL !== undefined
-          ? { contextCompilerWasmURL: this.contextCompilerWasmURL }
-          : {}),
-        command,
-        stdinPipe,
-        pid,
-        ipcPort,
-        ipcSerialization,
-        thread: bootThread,
-        argv,
-        execArgv: startup.argv,
-        options: { ...options, terminal: terminal?.device.dimensions },
-        terminalFds: terminal?.fds,
-        outputPipes,
-        fileStdio,
-        shared,
-        moduleBase: new URL(`/__modules__/${this.id}/${pid}/`, location.origin).href,
-        port: channel.port2,
-      },
-      [
-        channel.port2,
-        ...(ipcPort ? [ipcPort] : []),
-        ...(thread ? [thread.port, ...(thread.transfer ?? [])] : []),
-      ],
+      }
+    })();
+    tracked = run.then(
+      () => undefined,
+      () => undefined,
     );
-    return handle;
+    if (!runDone) {
+      this.allStarting.add(tracked);
+      if (parent !== undefined) {
+        let set = this.startingByParent.get(parent);
+        if (!set) {
+          set = new Set();
+          this.startingByParent.set(parent, set);
+        }
+        set.add(tracked);
+      }
+    }
+    return await run;
+  }
+  private handleSpawnChild(
+    pid: number,
+    message: Record<string, unknown>,
+    outputPipes: OutputPipes,
+  ): void {
+    const port = message.port;
+    if (!(port instanceof MessagePort)) return;
+    const closeSpawnThreadPorts = () => {
+      if (!record(message.thread)) return;
+      if (message.thread.port instanceof MessagePort) message.thread.port.close();
+      if (Array.isArray(message.thread.transfer)) {
+        for (const item of message.thread.transfer) {
+          if (item instanceof MessagePort) item.close();
+        }
+      }
+      if (Array.isArray(message.thread.threadPorts)) {
+        for (const item of message.thread.threadPorts) {
+          if (item instanceof MessagePort) item.close();
+        }
+      }
+    };
+    const rejectReq = (msg: string) => {
+      try {
+        port.postMessage({ type: 'error', version: VERSION, code: 'EINVAL', message: msg });
+      } catch {
+        /* Bridge could overlap ipc/thread on malformed request; closed below. */
+      }
+      if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
+      closeSpawnThreadPorts();
+      port.close();
+    };
+    const threadValid =
+      message.thread === undefined ||
+      (record(message.thread) &&
+        !Array.isArray(message.thread) &&
+        message.thread.port instanceof MessagePort &&
+        typeof message.thread.processId === 'number' &&
+        Number.isSafeInteger(message.thread.processId) &&
+        message.thread.processId >= 1 &&
+        (message.thread.name === undefined ||
+          (typeof message.thread.name === 'string' &&
+            new TextEncoder().encode(message.thread.name).byteLength <=
+              this.policy.child.threadMessageBytes)) &&
+        (message.thread.evalSource === undefined ||
+          (typeof message.thread.evalSource === 'string' &&
+            new TextEncoder().encode(message.thread.evalSource).byteLength <=
+              this.policy.modules.sourceBytes)) &&
+        (message.thread.threadPorts === undefined ||
+          (Array.isArray(message.thread.threadPorts) &&
+            message.thread.threadPorts.length <= 65536 &&
+            Array.from(message.thread.threadPorts).every((item) => item instanceof MessagePort))) &&
+        (message.thread.transfer === undefined ||
+          (Array.isArray(message.thread.transfer) &&
+            message.thread.transfer.length <= 65536 &&
+            Array.from(message.thread.transfer).every(
+              (item) => item instanceof MessagePort || item instanceof ArrayBuffer,
+            ))));
+    if (
+      !threadValid ||
+      message.version !== VERSION ||
+      (message.command !== 'node' && message.command !== 'sh') ||
+      typeof message.stdinPipe !== 'boolean' ||
+      typeof message.stdinInherit !== 'boolean' ||
+      (message.outputPipes !== undefined && !isOutputPipes(message.outputPipes)) ||
+      (message.stdio !== undefined && !isStdioBindings(message.stdio)) ||
+      (message.ipcPort !== undefined && !(message.ipcPort instanceof MessagePort)) ||
+      (message.ipcSerialization !== undefined &&
+        message.ipcSerialization !== 'json' &&
+        message.ipcSerialization !== 'advanced') ||
+      !Array.isArray(message.args) ||
+      !Array.from(message.args).every((arg) => typeof arg === 'string') ||
+      !record(message.options) ||
+      Array.isArray(message.options)
+    ) {
+      rejectReq('Invalid child request');
+      return;
+    }
+    // Bridge, ipcPort and thread/transfer ports must all be disjoint and
+    // unaliased, and threadPorts must be a subset of transfer, so boot's
+    // transfer list cannot duplicate or miss a reachable port.
+    const usedObjects = new Set<object>([port]);
+    let disjoint = true;
+    const claim = (obj: object) => {
+      if (usedObjects.has(obj)) disjoint = false;
+      else usedObjects.add(obj);
+    };
+    if (message.ipcPort) claim(message.ipcPort);
+    if (record(message.thread) && message.thread.port instanceof MessagePort) {
+      claim(message.thread.port);
+      const xferSet = new Set<object>();
+      if (Array.isArray(message.thread.transfer)) {
+        for (const item of message.thread.transfer as object[]) {
+          claim(item);
+          xferSet.add(item);
+        }
+      }
+      if (Array.isArray(message.thread.threadPorts)) {
+        const tpSeen = new Set<object>();
+        for (const tp of message.thread.threadPorts as object[]) {
+          if (!xferSet.has(tp) || tpSeen.has(tp)) disjoint = false;
+          tpSeen.add(tp);
+        }
+      }
+    }
+    if (!disjoint) {
+      rejectReq('Invalid child request');
+      return;
+    }
+    const opts = message.options;
+    if (
+      typeof opts.cwd !== 'string' ||
+      !record(opts.env) ||
+      Array.isArray(opts.env) ||
+      !Object.values(opts.env).every((value) => typeof value === 'string')
+    ) {
+      rejectReq('Invalid child options');
+      return;
+    }
+    const env: Record<string, string> = Object.create(null);
+    for (const [key, value] of Object.entries(opts.env))
+      if (typeof value === 'string') env[key] = value;
+    const threadPayload =
+      record(message.thread) &&
+      message.thread.port instanceof MessagePort &&
+      typeof message.thread.processId === 'number'
+        ? {
+            port: message.thread.port,
+            data: message.thread.data,
+            processId: message.thread.processId,
+            ...(typeof message.thread.name === 'string' ? { name: message.thread.name } : {}),
+            ...(typeof message.thread.evalSource === 'string'
+              ? { evalSource: message.thread.evalSource }
+              : {}),
+            ...(Array.isArray(message.thread.threadPorts)
+              ? {
+                  threadPorts: message.thread.threadPorts.filter(
+                    (item): item is MessagePort => item instanceof MessagePort,
+                  ),
+                }
+              : {}),
+            ...(Array.isArray(message.thread.transfer)
+              ? {
+                  transfer: message.thread.transfer.filter(
+                    (item): item is Transferable =>
+                      item instanceof MessagePort || item instanceof ArrayBuffer,
+                  ),
+                }
+              : {}),
+          }
+        : undefined;
+    void this.spawnProcess(
+      message.command,
+      Array.from(message.args),
+      { cwd: opts.cwd, env },
+      pid,
+      port,
+      message.stdinPipe,
+      message.stdinInherit,
+      message.ipcPort,
+      message.ipcSerialization,
+      threadPayload,
+      message.execArgv,
+      isOutputPipes(message.outputPipes) ? message.outputPipes : outputPipes,
+      isStdioBindings(message.stdio) ? message.stdio : [null, 'inherit', 'inherit'],
+    ).catch((error: unknown) => {
+      if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
+      closeSpawnThreadPorts();
+      try {
+        port.postMessage({ type: 'error', version: VERSION, ...errorRecord(error) });
+      } catch {
+        /* Closed or dead during shutdown. */
+      }
+      port.close();
+    });
   }
   private interruptTerminal(pid: number) {
     const device = this.processes.get(pid)?.terminal?.device;
@@ -2441,41 +2884,82 @@ export class BrowserContainer {
           void this.finish(target, 130, 'SIGINT');
       }, this.policy.timers.interruptGraceMs);
       process.interrupt = { id, timer };
+      signalFlow(process.flow, 'SIGINT');
       process.worker.postMessage({ type: 'signal', version: VERSION, signal: 'SIGINT', id });
     }
   }
-  private async finish(
+  private finish(
     pid: number,
     code: number,
     signal?: 'SIGTERM' | 'SIGKILL' | 'SIGPIPE' | 'SIGINT' | 'SIGABRT',
+    ipcSent?: number,
   ): Promise<void> {
+    const existing = this.finishing.get(pid);
+    if (existing) return existing.promise;
     const process = this.processes.get(pid);
-    if (!process) return;
+    if (!process) return Promise.resolve();
     if (process.interrupt) clearTimeout(process.interrupt.timer);
+    abortFlow(process.flow);
     this.processes.delete(pid);
+    const stale = this.drainWaiters.get(pid);
+    if (stale) {
+      this.drainWaiters.delete(pid);
+      for (const wake of stale) wake();
+    }
     for (const socket of this.sockets) if (socket.pid === pid) socket.close();
     for (const [port, policy] of this.previewPaths)
       if (policy.pid === pid) {
         this.previewPaths.delete(port);
         if (!this.closed) this.bridges?.evict(port);
       }
+    process.worker.onmessage = null;
+    process.worker.onerror = null;
     process.worker.terminate();
-    for (const [childPid, child] of this.processes)
-      if (child.parent === pid) await this.finish(childPid, 137);
     // A response the guest had not started gets a 503; one already streaming
     // has its body errored, so the browser reader fails instead of waiting.
     this.streams.closeProcess(pid, 'Guest exited');
-    try {
-      if (!this.closed) await this.rpc({ op: 'remove', pid });
-    } catch {
-      // A failed kernel cleanup means this container cannot safely continue.
-      if (!this.closed) await this.teardown();
-    } finally {
+    const childWaits: Promise<unknown>[] = [];
+    for (const [childPid, child] of [...this.processes])
+      if (child.parent === pid) childWaits.push(this.finish(childPid, 137));
+    for (const entry of this.finishing.values())
+      if (entry.parent === pid) childWaits.push(entry.promise);
+    const starting = this.startingByParent.get(pid);
+    if (starting) for (const sp of starting) childWaits.push(sp);
+    let resolveDone!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    this.finishing.set(pid, { parent: process.parent, promise });
+    void (async () => {
+      let needTeardown = false;
+      try {
+        if (childWaits.length > 0) await Promise.all(childWaits);
+        if (!this.closed) await this.rpc({ op: 'remove', pid });
+      } catch {
+        // A failed kernel cleanup means this container cannot safely continue.
+        if (!this.closed) needTeardown = true;
+      }
+      this.finishing.delete(pid);
+      if (needTeardown) void this.teardown();
       process.terminal?.device.foreground.delete(pid);
-      process.bridge?.postMessage({ type: 'exit', version: VERSION, code, signal });
+      process.onBridgeClosed?.();
+      try {
+        process.bridge?.postMessage({
+          type: 'exit',
+          version: VERSION,
+          code,
+          signal,
+          ...(ipcSent !== undefined ? { ipcSent } : {}),
+        });
+      } catch {
+        /* Bridge peer or structured clone failure; close regardless. */
+      }
+      if (process.bridge) process.bridge.onmessage = null;
       process.bridge?.close();
       process.handle.complete(code);
-    }
+      resolveDone();
+    })();
+    return promise;
   }
   private tearingDown?: Promise<void>;
   teardown(): Promise<void> {
@@ -2510,13 +2994,32 @@ export class BrowserContainer {
       task.reject(fault('EPIPE', 'Container closed'));
     }
     this.pending.clear();
+    for (const set of this.drainWaiters.values()) for (const wake of set) wake();
+    this.drainWaiters.clear();
+    this.kernel.onmessage = null;
+    this.kernel.onerror = null;
     this.kernel.terminate();
-    for (const [pid] of this.processes) await this.finish(pid, 137);
+    const waits: Promise<unknown>[] = [
+      ...Array.from(this.finishing.values(), (entry) => entry.promise),
+      ...this.allStarting,
+    ];
+    for (const pid of [...this.processes.keys()]) waits.push(this.finish(pid, 137));
+    await Promise.all(waits);
     this.streams.closeAll('Guest exited');
     await bridges;
   }
 }
-import { type OutputPipes, createOutputPipes, isOutputPipes } from './output-pipe';
+import {
+  OUTPUT_CHUNK_MAX,
+  type OutputPipes,
+  abortFlow,
+  createFlowBuffer,
+  createOutputPipes,
+  isOutputPipes,
+  outputWindow,
+  releaseOutput,
+  signalFlow,
+} from './output-pipe';
 export {
   installSandboxHost,
   installSandboxHost as serveSandboxHost,

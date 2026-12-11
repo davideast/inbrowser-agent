@@ -3,6 +3,7 @@ import { Volume } from 'memfs';
 import { copyFileMode } from './copy-file-mode';
 import { errorTaxonomy } from './errors';
 import { parseMountEntries } from './mount-entries';
+import { isFlowBuffer, notifyStdinFlow } from './output-pipe';
 import {
   CAPACITY,
   HEADER_BYTES,
@@ -18,7 +19,7 @@ import {
   isStdioBindings,
   record,
 } from './protocol';
-import { installResourcePolicy, policyOrDefault, resourceLimits } from './resource-policy';
+import { installResourcePolicy, requireResourcePolicy, resourceLimits } from './resource-policy';
 import { type FilesystemSnapshot, type SnapshotEntry, parseSnapshot } from './snapshot';
 import { TerminalInput } from './terminal-input';
 
@@ -1284,6 +1285,8 @@ type InputPipe = {
   consumed: number;
   eofPositions: number[];
   terminal?: TerminalInput;
+  blocked?: boolean;
+  writerPid?: number;
 };
 type NonFileStamp = {
   atimeMs: number;
@@ -1318,6 +1321,7 @@ interface ProcState {
   watchPendingBytes: number;
   input: InputPipe;
   inputWriter: boolean;
+  flow?: Int32Array;
   disposeTransport: () => void;
 }
 
@@ -1581,7 +1585,17 @@ function drainInputPipe(pipe: InputPipe, maxBytes: number): Uint8Array {
   if (pipe.chunks.length === 0) pipe.tailSize = 0;
   if (pipe.eofPositions.length > 0) pipe.consumed += result.length;
   else pipe.consumed = 0;
+  maybeNotifyDrain(pipe);
   return result;
+}
+
+function maybeNotifyDrain(pipe: InputPipe): void {
+  if (!pipe.blocked || pipe.writerPid === undefined) return;
+  const low = Math.floor(resourceLimits().child.pipeBytes / 2);
+  if (pipe.size <= low || pipe.ended || !pipeHasOpenReader(pipe)) {
+    pipe.blocked = false;
+    self.postMessage({ type: 'stdin-drain', version: VERSION, pid: pipe.writerPid });
+  }
 }
 
 function lseekDescriptor(pid: number, args: unknown[]): number {
@@ -2552,6 +2566,7 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     owner!.fds.delete(descriptor);
     owner!.fileStdio.delete(descriptor);
     if (desc.kind === 'file') closeUnownedDescriptor(desc.memfsFd);
+    else if (desc.kind === 'stdin') maybeNotifyDrain(desc.pipe);
     return;
   }
   if (op === 'ftruncateSync') {
@@ -2622,7 +2637,8 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
         buf.set(chunk, offset);
         return { bytesRead: chunk.byteLength, buffer: buf };
       }
-      if (consumeLeadingEof(desc.pipe) || desc.pipe.ended) return emptyReply();
+      if (args[5] !== 'noEof' && (consumeLeadingEof(desc.pipe) || desc.pipe.ended))
+        return emptyReply();
       throw makeFsError('EAGAIN', 'read');
     }
     const file = volume.fds[desc.memfsFd]!;
@@ -2898,6 +2914,7 @@ function removeProcess(pid: number) {
   for (const held of proc.fds.values()) if (held.kind === 'file') fileFds.add(held.memfsFd);
   for (const actual of fileFds) closeUnownedDescriptor(actual);
   for (const [port, portOwner] of listeners) if (portOwner === pid) listeners.delete(port);
+  maybeNotifyDrain(proc.input);
 }
 
 function pipeHasOpenReader(pipe: InputPipe): boolean {
@@ -2933,12 +2950,14 @@ function appendToPipe(pipe: InputPipe, bytes: Uint8Array): void {
 function notifyPipeReaders(pipe: InputPipe): void {
   for (const proc of processes.values()) {
     const d = proc.fds.get(0);
-    if (d && d.kind === 'stdin' && d.pipe === pipe)
+    if (d && d.kind === 'stdin' && d.pipe === pipe) {
       proc.port.postMessage({ type: 'stdin-ready', version: VERSION });
+      if (proc.flow) notifyStdinFlow(proc.flow);
+    }
   }
 }
 
-function inputCall(pid: number, op: string, args: unknown[]): unknown {
+function inputCall(pid: number, op: string, args: unknown[], fromHost = false): unknown {
   const owner = processes.get(pid);
   if (!owner) throw fault('ESRCH', 'Input owner exited');
   const pipe = owner.input;
@@ -2966,10 +2985,12 @@ function inputCall(pid: number, op: string, args: unknown[]): unknown {
     owner.fds.delete(0);
     owner.fileStdio.delete(0);
     if (d && d.kind === 'file') closeUnownedDescriptor(d.memfsFd);
+    else if (d && d.kind === 'stdin') maybeNotifyDrain(d.pipe);
     return;
   }
   if (op === 'stdin.write') {
     const packet = args[0];
+    const backpressure = fromHost && args[1] === true;
     if (!owner.inputWriter || pipe.ended || !pipeHasOpenReader(pipe))
       throw fault('EPIPE', 'Guest stdin is closed');
     if (packet !== null && (!(packet instanceof Uint8Array) || packet.length > 65536))
@@ -2999,12 +3020,18 @@ function inputCall(pid: number, op: string, args: unknown[]): unknown {
       if (received.bytes.length > 0) appendToPipe(pipe, received.bytes);
       for (const off of received.eofOffsets) pipe.eofPositions.push(baseAbs + off);
     } else {
-      if (pipe.size + packet.length > resourceLimits().child.pipeBytes)
+      const limit = resourceLimits().child.pipeBytes;
+      if (pipe.size + packet.length > limit) {
+        if (backpressure && pipe.size > 0 && packet.length <= limit) {
+          pipe.blocked = true;
+          return { blocked: true };
+        }
         throw fault('E2BIG', 'Guest stdin buffer exceeds limit');
+      }
       if (packet.length > 0) appendToPipe(pipe, packet);
     }
     notifyPipeReaders(pipe);
-    return;
+    return backpressure ? { blocked: false } : undefined;
   }
   if (op === 'stdin.read') {
     const length = args[0];
@@ -3253,12 +3280,14 @@ function attach(
   descriptorParent: unknown,
   stdio: unknown,
   terminal: unknown,
+  flow: unknown,
 ) {
   if (
     !Number.isSafeInteger(pid) ||
     pid <= 0 ||
     processes.has(pid) ||
-    shared.byteLength !== HEADER_BYTES + CAPACITY
+    shared.byteLength !== HEADER_BYTES + CAPACITY ||
+    (flow !== undefined && !isFlowBuffer(flow))
   )
     throw fault('EINVAL', 'Invalid process channel');
   const maxProcesses = resourceLimits().child.maxProcesses;
@@ -3324,6 +3353,7 @@ function attach(
           consumed: 0,
           eofPositions: [],
           terminal: terminal ? new TerminalInput() : undefined,
+          ...(piped ? { writerPid: pid } : {}),
         };
   const now = Date.now();
   const stamp = (): NonFileStamp => ({
@@ -3373,10 +3403,16 @@ function attach(
     watchPendingBytes: 0,
     input,
     inputWriter: piped,
+    ...(isFlowBuffer(flow) ? { flow: new Int32Array(flow) } : {}),
     disposeTransport: () => responder.dispose(),
   });
   port.onmessage = (event: MessageEvent<unknown>) => {
-    responder.handleMessage(event.data);
+    try {
+      responder.handleMessage(event.data);
+    } catch {
+      // Malformed or OOM guest traffic must not crash the shared kernel Worker;
+      // un-replied the caller times out and poisons its channel.
+    }
   };
   return [...fileStdio];
 }
@@ -3814,7 +3850,7 @@ self.onmessage = (event: MessageEvent<unknown>) => {
   try {
     let value: unknown;
     if (request.op === 'ready') {
-      installResourcePolicy(policyOrDefault(request.resources));
+      installResourcePolicy(requireResourcePolicy(request.resources));
       value = VERSION;
     } else if (request.op === 'hostWatch' && request.port instanceof MessagePort)
       hostWatch(request.token, request.path, request.recursive, request.port);
@@ -3829,7 +3865,12 @@ self.onmessage = (event: MessageEvent<unknown>) => {
       request.pid > 0 &&
       (request.bytes === null || request.bytes instanceof Uint8Array)
     )
-      value = inputCall(request.pid, 'stdin.write', [request.bytes]);
+      value = inputCall(
+        request.pid,
+        'stdin.write',
+        [request.bytes, request.backpressure === true],
+        true,
+      );
     else if (request.op === 'resources')
       value = {
         processes: processes.size,
@@ -3854,6 +3895,7 @@ self.onmessage = (event: MessageEvent<unknown>) => {
         request.descriptorParent,
         request.stdio,
         request.terminal,
+        request.flow,
       );
     else if (request.op === 'remove' && typeof request.pid === 'number') removeProcess(request.pid);
     else if (request.op === 'mount' && record(request.files)) executeAtomicMount(request.files);

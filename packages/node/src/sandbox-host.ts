@@ -13,9 +13,10 @@ import {
   type ResourcePolicyOverrides,
   type SpawnOptions,
 } from './index';
+import { outputWindow } from './output-pipe';
 import { isPackageCacheBackend } from './package-cache-store';
 import { parsePreviewOptions } from './preview-origin';
-import { VERSION, errorRecord, fault, record } from './protocol';
+import { VERSION, errorRecord, fault, isUnsharedUint8Array, record } from './protocol';
 import {
   DEFAULT_RESOURCE_POLICY,
   aliasResourceOverrides,
@@ -56,10 +57,8 @@ export interface SandboxHostHandle {
   dispose(): Promise<void>;
 }
 
-const BOOT_OPTION_KEYS = new Set([
+const CLIENT_BOOT_OPTION_KEYS = new Set([
   'asyncContext',
-  'httpAgentMode',
-  'httpOmitHeaders',
   'httpAllowedHosts',
   'httpBlockedHosts',
   'httpEgress',
@@ -68,12 +67,17 @@ const BOOT_OPTION_KEYS = new Set([
   'httpResponseLimit',
   'unzipLimit',
   'descriptorReadLimit',
+]);
+
+const HOST_BOOT_OPTION_KEYS = new Set([
+  ...CLIENT_BOOT_OPTION_KEYS,
+  'httpAgentMode',
+  'httpOmitHeaders',
   'assetBaseURL',
   'serviceWorker',
   'preview',
+  'contextCompilerWasmURL',
 ]);
-
-const HOST_BOOT_OPTION_KEYS = new Set([...BOOT_OPTION_KEYS, 'contextCompilerWasmURL']);
 
 function validateAndSnapshotHostBoot(raw: unknown): BootOptions | undefined {
   if (raw === undefined) return undefined;
@@ -126,7 +130,7 @@ function parseAllowedParentOrigins(value: unknown): Set<string> | '*' {
     );
   if (value.length === 1 && value[0] === '*') return '*';
   const origins = new Set<string>();
-  for (const item of value) {
+  for (const item of Array.from(value)) {
     if (typeof item !== 'string')
       throw fault('EINVAL', 'allowedParentOrigins entries must be origin strings');
     let parsed: URL;
@@ -216,10 +220,20 @@ function clampResourceOverrides(
 
 function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined): BootOptions {
   if (clientRaw !== undefined) {
+    if (!record(clientRaw) || Array.isArray(clientRaw))
+      throw fault('EINVAL', 'Invalid client bootOptions');
+    for (const key of Object.keys(clientRaw)) {
+      if (CLIENT_BOOT_OPTION_KEYS.has(key)) continue;
+      if (HOST_BOOT_OPTION_KEYS.has(key)) {
+        if (Reflect.get(clientRaw, key) === undefined) continue;
+        throw fault(
+          'EINVAL',
+          `Client bootOptions.${key} is privileged and supplied exclusively by installSandboxHost`,
+        );
+      }
+      throw fault('EINVAL', 'Invalid client bootOptions');
+    }
     if (
-      !record(clientRaw) ||
-      Array.isArray(clientRaw) ||
-      Object.keys(clientRaw).some((key) => !BOOT_OPTION_KEYS.has(key)) ||
       (clientRaw.asyncContext !== undefined && clientRaw.asyncContext !== 'experimental') ||
       (clientRaw.packageCacheBackend !== undefined &&
         !isPackageCacheBackend(clientRaw.packageCacheBackend))
@@ -248,6 +262,7 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
   if (record(clientRaw) && clientRaw.httpEgress !== undefined) {
     if (
       !record(clientRaw.httpEgress) ||
+      Array.isArray(clientRaw.httpEgress) ||
       Object.keys(clientRaw.httpEgress).some(
         (key) => key !== 'allowedHosts' && key !== 'blockedHosts',
       )
@@ -290,29 +305,59 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
   };
 }
 
-async function pumpProcessStream(
-  stream: ReadableStream<Uint8Array>,
-  channelName: 'stdout' | 'stderr',
-  port: MessagePort,
-): Promise<void> {
-  const reader = stream.getReader();
-  try {
-    for (;;) {
-      const step = await reader.read();
-      if (step.done) break;
-      port.postMessage({
-        sandbox: SANDBOX_PROTOCOL_VERSION,
-        version: VERSION,
-        type: 'output',
-        stream: channelName,
-        bytes: step.value,
-      });
+/** @internal Validates and copies client `bootOptions` to structured-cloneable plain data before connect. */
+export function sanitizeClientBootOptions(raw: unknown): BootOptions | undefined {
+  if (raw === undefined) return undefined;
+  // Reuses full privileged-key, resource-range and egress validation in the
+  // parent realm so malformed or uncloneable inputs fail fast and typed.
+  mergeBootOptions(raw, undefined);
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  if (src.asyncContext === 'experimental') out.asyncContext = 'experimental';
+  if (isPackageCacheBackend(src.packageCacheBackend))
+    out.packageCacheBackend = src.packageCacheBackend;
+  const resources = foldClientAliases(src);
+  if (resources !== undefined) {
+    const cleanRes: Record<string, Record<string, number>> = {};
+    for (const [group, gv] of Object.entries(resources)) {
+      if (!record(gv)) continue;
+      const cg: Record<string, number> = {};
+      let any = false;
+      for (const [k, v] of Object.entries(gv)) {
+        if (typeof v === 'number') {
+          cg[k] = v;
+          any = true;
+        }
+      }
+      if (any) cleanRes[group] = cg;
     }
-  } catch {
-    /* Stream cancelled on process teardown. */
-  } finally {
-    reader.releaseLock();
+    out.resources = cleanRes;
   }
+  const strArr = (v: unknown): string[] | undefined =>
+    Array.isArray(v) ? Array.from(v, (s) => String(s)) : undefined;
+  if (record(src.httpEgress)) {
+    const ah = strArr(src.httpEgress.allowedHosts);
+    const bh = strArr(src.httpEgress.blockedHosts);
+    out.httpEgress = {
+      ...(ah !== undefined ? { allowedHosts: ah } : {}),
+      ...(bh !== undefined ? { blockedHosts: bh } : {}),
+    };
+  }
+  const ah = strArr(src.httpAllowedHosts);
+  const bh = strArr(src.httpBlockedHosts);
+  if (ah !== undefined) out.httpAllowedHosts = ah;
+  if (bh !== undefined) out.httpBlockedHosts = bh;
+  return out as BootOptions;
+}
+
+type PendingOp = { cancelled: boolean; done: Promise<void>; settle: () => void };
+
+function makePendingOp(): PendingOp {
+  let settle!: () => void;
+  const done = new Promise<void>((resolve) => {
+    settle = resolve;
+  });
+  return { cancelled: false, done, settle };
 }
 
 async function startWatchSession(
@@ -320,7 +365,8 @@ async function startWatchSession(
   request: Record<string, unknown>,
   attachedPort: MessagePort | undefined,
   watchers: Map<string, () => Promise<void>>,
-  pendingWatchTokens: Set<string>,
+  pendingWatches: Map<string, PendingOp>,
+  maxWatchers: number,
   isSessionClosed: () => boolean,
 ): Promise<void> {
   if (
@@ -332,54 +378,64 @@ async function startWatchSession(
   const token = request.token;
   if (token.length < 1 || token.length > 128)
     throw fault('EINVAL', 'Watch token must be between 1 and 128 characters');
-  if (watchers.has(token) || pendingWatchTokens.has(token))
+  if (watchers.has(token) || pendingWatches.has(token))
     throw fault('EEXIST', 'Duplicate watch token');
+  if (watchers.size + pendingWatches.size >= maxWatchers)
+    throw fault('E2BIG', 'Too many host watchers');
 
   let watchOpts: { recursive?: boolean } | undefined;
   if (request.options !== undefined) {
-    if (!record(request.options)) throw fault('EINVAL', 'Invalid watch options');
+    if (!record(request.options) || Array.isArray(request.options))
+      throw fault('EINVAL', 'Invalid watch options');
     // Invariant: container.fs.watch validates keys and boolean recursive flag.
     watchOpts = request.options as { recursive?: boolean };
   }
 
-  pendingWatchTokens.add(token);
-  let stream: ReadableStream<FilesystemChange>;
+  const pending = makePendingOp();
+  pendingWatches.set(token, pending);
+  let stream: ReadableStream<FilesystemChange> | undefined;
   try {
     stream = await container.fs.watch(request.path, watchOpts);
-  } finally {
-    pendingWatchTokens.delete(token);
+    if (isSessionClosed() || pending.cancelled) {
+      await stream.cancel().catch(() => undefined);
+      stream = undefined;
+      attachedPort.close();
+      throw pending.cancelled
+        ? fault('ABORT_ERR', 'Watch cancelled', { kind: 'lifecycle' })
+        : fault('EPIPE', 'Sandbox container closed');
+    }
+  } catch (error) {
+    if (pendingWatches.get(token) === pending) pendingWatches.delete(token);
+    pending.settle();
+    throw error;
   }
 
   const reader = stream.getReader();
-  if (isSessionClosed()) {
-    await reader.cancel().catch(() => undefined);
-    try {
-      reader.releaseLock();
-    } catch {
-      /* Already released. */
-    }
-    attachedPort.close();
-    throw fault('EPIPE', 'Sandbox container closed');
-  }
-
   let watcherClosed = false;
-  const cleanupWatcher = async () => {
-    if (watcherClosed) return;
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanupWatcher = (): Promise<void> => {
+    if (cleanupPromise) return cleanupPromise;
     watcherClosed = true;
-    watchers.delete(token);
     attachedPort.onmessage = null;
-    try {
-      await reader.cancel().catch(() => undefined);
-    } finally {
+    attachedPort.onmessageerror = null;
+    cleanupPromise = (async () => {
       try {
-        reader.releaseLock();
-      } catch {
-        /* Reader already released. */
+        await reader.cancel().catch(() => undefined);
+      } finally {
+        if (watchers.get(token) === cleanupWatcher) watchers.delete(token);
+        try {
+          reader.releaseLock();
+        } catch {
+          /* Reader already released. */
+        }
+        attachedPort.close();
       }
-      attachedPort.close();
-    }
+    })();
+    return cleanupPromise;
   };
   watchers.set(token, cleanupWatcher);
+  if (pendingWatches.get(token) === pending) pendingWatches.delete(token);
+  pending.settle();
 
   let pumping = false;
   let credits = 0;
@@ -444,51 +500,97 @@ async function startWatchSession(
       void cleanupWatcher();
       return;
     }
-    if (data.type === 'close') {
+    if (data.type === 'close' || credits >= 1024) {
       void cleanupWatcher();
       return;
     }
     credits++;
     void pumpWatch();
   };
+  attachedPort.onmessageerror = () => {
+    void cleanupWatcher();
+  };
 }
+
+type SpawnTracker = {
+  cancelled: boolean;
+  kill?: () => Promise<void>;
+  done: Promise<void>;
+  settle: () => void;
+};
 
 async function startProcessSession(
   container: BrowserContainer,
   request: Record<string, unknown>,
   attachedPort: MessagePort | undefined,
   processCleanups: Set<() => void>,
+  spawnTrackers: Map<string, SpawnTracker>,
+  outWindow: number,
   isSessionClosed: () => boolean,
 ): Promise<{ pid: number; hasStdin: boolean; hasTerminal: boolean }> {
   if (
     typeof request.command !== 'string' ||
     !Array.isArray(request.argv) ||
-    !request.argv.every((arg): arg is string => typeof arg === 'string') ||
+    !Array.from(request.argv).every((arg): arg is string => typeof arg === 'string') ||
     !(attachedPort instanceof MessagePort)
   )
     throw fault('EINVAL', 'Invalid spawn request');
+  const spawnToken =
+    typeof request.spawnToken === 'string' &&
+    request.spawnToken.length > 0 &&
+    request.spawnToken.length <= 128 &&
+    !spawnTrackers.has(request.spawnToken)
+      ? request.spawnToken
+      : undefined;
   let spawnOpts: SpawnOptions | undefined;
   if (request.options !== undefined) {
-    if (!record(request.options)) throw fault('EINVAL', 'Invalid spawn options');
-    // Invariant: BrowserContainer.spawn validates stdin, terminal, cwd, and env fields.
+    if (!record(request.options) || Array.isArray(request.options))
+      throw fault('EINVAL', 'Invalid spawn options');
+    // Invariant: BrowserContainer.spawn validates option keys and stdin/terminal/cwd/env.
     spawnOpts = request.options as SpawnOptions;
   }
 
-  const proc = await container.spawn(request.command, request.argv, spawnOpts);
-  if (isSessionClosed()) {
-    await proc.kill().catch(() => undefined);
-    attachedPort.close();
-    throw fault('EPIPE', 'Sandbox container closed');
+  const tracker: SpawnTracker | undefined = spawnToken !== undefined ? makePendingOp() : undefined;
+  if (spawnToken !== undefined && tracker) spawnTrackers.set(spawnToken, tracker);
+  const dropTracker = () => {
+    if (spawnToken !== undefined && tracker && spawnTrackers.get(spawnToken) === tracker)
+      spawnTrackers.delete(spawnToken);
+    tracker?.settle();
+  };
+  let proc: Awaited<ReturnType<BrowserContainer['spawn']>>;
+  try {
+    proc = await container.spawn(request.command, Array.from(request.argv), spawnOpts);
+    if (isSessionClosed() || tracker?.cancelled) {
+      await proc.kill().catch(() => undefined);
+      attachedPort.close();
+      throw tracker?.cancelled
+        ? fault('ABORT_ERR', 'Spawn cancelled', { kind: 'lifecycle' })
+        : fault('EPIPE', 'Sandbox container closed');
+    }
+  } catch (error) {
+    dropTracker();
+    throw error;
   }
+  if (tracker) tracker.kill = () => proc.kill().catch(() => undefined);
+  void proc.exit.finally(dropTracker);
+
+  // The relay taps onOutput directly; cancel unused host-side observers up front.
+  void proc.stdoutStream.cancel().catch(() => undefined);
+  void proc.stderrStream.cancel().catch(() => undefined);
 
   const stdinWriter = proc.stdin ? proc.stdin.getWriter() : null;
+  if (stdinWriter) void stdinWriter.closed.catch(() => undefined);
   let stdinClosed = false;
+  let stdinInFlight = false;
   let procDisposed = false;
+  const relayQueue: Array<{ remaining: number; resolve: () => void }> = [];
 
   const cleanupProcessPort = () => {
     if (procDisposed) return;
     procDisposed = true;
     processCleanups.delete(cleanupProcessPort);
+    proc.onOutput = undefined;
+    for (const entry of relayQueue.splice(0)) entry.resolve();
     if (stdinWriter) {
       try {
         stdinWriter.releaseLock();
@@ -497,18 +599,63 @@ async function startProcessSession(
       }
     }
     attachedPort.onmessage = null;
+    attachedPort.onmessageerror = null;
     attachedPort.close();
   };
   processCleanups.add(cleanupProcessPort);
+
+  proc.onOutput = (stream, bytes) => {
+    if (procDisposed || bytes.byteLength === 0) return;
+    try {
+      const copy = new Uint8Array(bytes);
+      attachedPort.postMessage(
+        {
+          sandbox: SANDBOX_PROTOCOL_VERSION,
+          version: VERSION,
+          type: 'output',
+          stream,
+          bytes: copy,
+        },
+        [copy.buffer],
+      );
+    } catch {
+      return;
+    }
+    return new Promise<void>((resolve) => {
+      relayQueue.push({ remaining: bytes.byteLength, resolve });
+    });
+  };
+
+  attachedPort.onmessageerror = () => {
+    void proc.kill().catch(() => undefined);
+    cleanupProcessPort();
+  };
 
   attachedPort.onmessage = (procEvent: MessageEvent<unknown>) => {
     closePorts(procEvent.ports);
     if (procDisposed) return;
     const msg = procEvent.data;
+    if (!record(msg) || msg.sandbox !== SANDBOX_PROTOCOL_VERSION || msg.version !== VERSION) return;
     if (
-      !record(msg) ||
-      msg.sandbox !== SANDBOX_PROTOCOL_VERSION ||
-      msg.version !== VERSION ||
+      msg.type === 'output-ack' &&
+      typeof msg.bytes === 'number' &&
+      Number.isSafeInteger(msg.bytes) &&
+      msg.bytes > 0
+    ) {
+      let budget = Math.min(msg.bytes, outWindow);
+      while (budget > 0 && relayQueue.length > 0) {
+        const head = relayQueue[0]!;
+        const take = Math.min(budget, head.remaining);
+        head.remaining -= take;
+        budget -= take;
+        if (head.remaining <= 0) {
+          relayQueue.shift();
+          head.resolve();
+        }
+      }
+      return;
+    }
+    if (
       typeof msg.id !== 'number' ||
       !Number.isSafeInteger(msg.id) ||
       msg.id < 1 ||
@@ -517,17 +664,26 @@ async function startProcessSession(
       return;
     const msgId = msg.id;
     void (async () => {
+      let claimedStdin = false;
       try {
         if (procDisposed) throw fault('EPIPE', 'Process channel closed');
         if (msg.op === 'stdin') {
           if (!stdinWriter || stdinClosed) throw fault('EPIPE', 'Process stdin is closed');
+          if (msg.bytes !== null) {
+            if (!isUnsharedUint8Array(msg.bytes))
+              throw fault('EINVAL', 'stdin expects an unshared Uint8Array or null');
+            if (msg.bytes.byteLength > 65536)
+              throw fault('E2BIG', 'stdin relay chunk exceeds 65536 bytes');
+          }
+          // Writes are serialized end-to-end; rejecting overlap bounds queued unconsumed memory for rogue/raced clients.
+          if (stdinInFlight) throw fault('EBUSY', 'Concurrent stdin relay operation');
+          stdinInFlight = true;
+          claimedStdin = true;
           if (msg.bytes === null) {
             stdinClosed = true;
             await stdinWriter.close();
-          } else if (msg.bytes instanceof Uint8Array) {
-            await stdinWriter.write(msg.bytes);
           } else {
-            throw fault('EINVAL', 'stdin expects Uint8Array or null');
+            await stdinWriter.write(msg.bytes);
           }
         } else if (msg.op === 'kill') {
           await proc.kill();
@@ -536,6 +692,7 @@ async function startProcessSession(
         } else {
           throw fault('ENOSYS', `Unsupported process operation: ${msg.op}`);
         }
+        if (claimedStdin) stdinInFlight = false;
         if (!procDisposed) {
           attachedPort.postMessage({
             sandbox: SANDBOX_PROTOCOL_VERSION,
@@ -546,22 +703,29 @@ async function startProcessSession(
           });
         }
       } catch (procErr) {
+        if (claimedStdin) {
+          stdinInFlight = false;
+          // Any non-ignored write failure errors the host stream; block further ops.
+          stdinClosed = true;
+        }
         if (!procDisposed) {
-          attachedPort.postMessage({
-            sandbox: SANDBOX_PROTOCOL_VERSION,
-            version: VERSION,
-            id: msgId,
-            ok: false,
-            error: errorRecord(procErr),
-          });
+          try {
+            attachedPort.postMessage({
+              sandbox: SANDBOX_PROTOCOL_VERSION,
+              version: VERSION,
+              id: msgId,
+              ok: false,
+              error: errorRecord(procErr),
+            });
+          } catch {
+            /* Closed concurrently. */
+          }
         }
       }
     })();
   };
 
-  const stdoutDone = pumpProcessStream(proc.stdoutStream, 'stdout', attachedPort);
-  const stderrDone = pumpProcessStream(proc.stderrStream, 'stderr', attachedPort);
-  void Promise.all([proc.exit, stdoutDone, stderrDone]).then(([exitCode]) => {
+  void proc.exit.then((exitCode) => {
     if (procDisposed) return;
     try {
       attachedPort.postMessage({
@@ -570,6 +734,8 @@ async function startProcessSession(
         type: 'exit',
         code: exitCode,
       });
+    } catch {
+      /* Port closed concurrently. */
     } finally {
       cleanupProcessPort();
     }
@@ -583,7 +749,8 @@ async function startProcessSession(
 }
 
 export function installSandboxHost(options: SandboxHostOptions): SandboxHostHandle {
-  if (!record(options)) throw fault('EINVAL', 'SandboxHostOptions object is required');
+  if (!record(options) || Array.isArray(options))
+    throw fault('EINVAL', 'SandboxHostOptions object is required');
   if (
     options.allowClientBootOptions !== undefined &&
     typeof options.allowClientBootOptions !== 'boolean'
@@ -606,7 +773,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
   const activeSessions = new Set<() => Promise<void>>();
   const sessionDone = new Set<Promise<void>>();
 
-  const announceReady = (targetOrigin: string) => {
+  const announceReady = (targetOrigin: string, nonce?: string) => {
     if (typeof window === 'undefined' || window.parent === window) return;
     try {
       window.parent.postMessage(
@@ -614,6 +781,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
           sandbox: SANDBOX_PROTOCOL_VERSION,
           version: VERSION,
           type: 'sandbox-host-ready',
+          ...(nonce !== undefined ? { nonce } : {}),
         },
         targetOrigin,
       );
@@ -651,13 +819,18 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       mergedBoot.resources !== undefined
         ? resolveResourcePolicy(mergedBoot.resources)
         : DEFAULT_RESOURCE_POLICY;
+    const outWindow = outputWindow(
+      effectivePolicy.child.outputObserverBytes,
+      effectivePolicy.child.outputBytes,
+    );
 
     let sessionClosed = false;
     let disposeAckId: number | undefined;
     let closePromise: Promise<void> | undefined;
     const isSessionClosed = () => sessionClosed;
     const watchers = new Map<string, () => Promise<void>>();
-    const pendingWatchTokens = new Set<string>();
+    const pendingWatches = new Map<string, PendingOp>();
+    const spawnTrackers = new Map<string, SpawnTracker>();
     const processCleanups = new Set<() => void>();
     const previewListeners = new Map<number, () => void>();
     const previewBuffers = new Map<
@@ -688,6 +861,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       if (closePromise) return closePromise;
       sessionClosed = true;
       port.onmessage = null;
+      port.onmessageerror = null;
       for (const ac of previewAborts.values()) ac.abort();
       previewAborts.clear();
       const closingInstalls: Promise<void>[] = [];
@@ -696,14 +870,21 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
         closingInstalls.push(entry.done);
       }
       installAborts.clear();
+      for (const p of pendingWatches.values()) {
+        p.cancelled = true;
+        closingInstalls.push(p.done);
+      }
+      for (const t of spawnTrackers.values()) {
+        t.cancelled = true;
+        closingInstalls.push(t.done);
+      }
       for (const bp of Array.from(previewBuffers.keys())) clearPreviewBuffer(bp);
       for (const unsub of previewListeners.values()) unsub();
       previewListeners.clear();
-      for (const cleanupProc of Array.from(processCleanups)) cleanupProc();
-      processCleanups.clear();
       // Abort streams and terminate the kernel via teardown up front: watcher
       // cancels then see ended/rejected state instead of stalled hostUnwatch
-      // RPCs, and bridge unregister overlaps with local cleanup.
+      // RPCs, and bridge unregister overlaps with local cleanup. Process port
+      // cleanup runs after teardown so in-flight natural exits can still post.
       const teardownP = container.teardown().catch(() => undefined);
       const closingWatchers = Array.from(watchers.values(), (cleanup) =>
         cleanup().catch(() => undefined),
@@ -712,7 +893,12 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       closePromise = (async () => {
         try {
           await Promise.all([teardownP, ...closingWatchers, ...closingInstalls]);
+          // Let proc.exit microtasks forward any coalesced natural exit before fallback cleanup.
+          await Promise.resolve();
+          await Promise.resolve();
         } finally {
+          for (const cleanupProc of Array.from(processCleanups)) cleanupProc();
+          processCleanups.clear();
           // Keep draining sessions in inFlight until teardown has settled.
           activeSessions.delete(closeSession);
           if (disposeAckId !== undefined) {
@@ -737,10 +923,24 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
     startingSessions--;
 
     if (hostDisposed) {
+      try {
+        port.postMessage({
+          sandbox: SANDBOX_PROTOCOL_VERSION,
+          version: VERSION,
+          id: 0,
+          ok: false,
+          error: errorRecord(fault('EPIPE', 'Sandbox host disposed')),
+        });
+      } catch {
+        /* Peer closed. */
+      }
       await closeSession();
       return;
     }
 
+    port.onmessageerror = () => {
+      void closeSession();
+    };
     port.onmessage = (event: MessageEvent<unknown>) => {
       closePorts(event.ports, 1);
       const request = event.data;
@@ -775,13 +975,14 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
           if (op === 'resources') {
             value = await container.resources();
           } else if (op === 'mount') {
-            if (!record(request.files)) throw fault('EINVAL', 'mount requires a files object');
+            if (!record(request.files) || Array.isArray(request.files))
+              throw fault('EINVAL', 'mount requires a files object');
             // Invariant: BrowserContainer.mount runs parseMountEntries on the record before RPC dispatch.
             await container.mount(request.files as Record<string, MountEntry>);
           } else if (op === 'snapshot') {
             value = await container.snapshot();
           } else if (op === 'restore') {
-            if (!record(request.snapshot))
+            if (!record(request.snapshot) || Array.isArray(request.snapshot))
               throw fault('EINVAL', 'restore requires a snapshot object');
             // Invariant: BrowserContainer.restore runs parseSnapshot with container bounds before RPC dispatch.
             await container.restore(request.snapshot as unknown as FilesystemSnapshot);
@@ -796,7 +997,11 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               throw fault('EINVAL', 'Invalid preview port');
             let previewOpts: PreviewOptions | undefined;
             if (request.options !== undefined) {
-              if (!record(request.options) || request.options.signal !== undefined)
+              if (
+                !record(request.options) ||
+                Array.isArray(request.options) ||
+                request.options.signal !== undefined
+              )
                 throw fault('EINVAL', 'Invalid preview options');
               // Invariant: BrowserContainer.preview validates option keys and field types.
               previewOpts = { ...(request.options as PreviewOptions) };
@@ -974,7 +1179,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
           } else if (op === 'fs.writeFile') {
             if (
               typeof request.path !== 'string' ||
-              (typeof request.data !== 'string' && !(request.data instanceof Uint8Array))
+              (typeof request.data !== 'string' && !isUnsharedUint8Array(request.data))
             )
               throw fault('EINVAL', 'Invalid writeFile arguments');
             await container.fs.writeFile(request.path, request.data);
@@ -991,7 +1196,8 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
             if (typeof request.path !== 'string') throw fault('EINVAL', 'Invalid path');
             let mkdirOpts: { recursive?: boolean; mode?: number } | undefined;
             if (request.options !== undefined) {
-              if (!record(request.options)) throw fault('EINVAL', 'Invalid mkdir options');
+              if (!record(request.options) || Array.isArray(request.options))
+                throw fault('EINVAL', 'Invalid mkdir options');
               // Invariant: container.fs.mkdir validates keys, boolean recursive, and mode integer bounds.
               mkdirOpts = request.options as { recursive?: boolean; mode?: number };
             }
@@ -1004,7 +1210,8 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
             if (typeof request.path !== 'string') throw fault('EINVAL', 'Invalid path');
             let rmOpts: { recursive?: boolean; force?: boolean } | undefined;
             if (request.options !== undefined) {
-              if (!record(request.options)) throw fault('EINVAL', 'Invalid rm options');
+              if (!record(request.options) || Array.isArray(request.options))
+                throw fault('EINVAL', 'Invalid rm options');
               // Invariant: container.fs.rm validates keys and boolean flags before RPC dispatch.
               rmOpts = request.options as { recursive?: boolean; force?: boolean };
             }
@@ -1015,11 +1222,17 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               request,
               attachedPort,
               watchers,
-              pendingWatchTokens,
+              pendingWatches,
+              effectivePolicy.filesystem.hostWatchers,
               isSessionClosed,
             );
           } else if (op === 'fs.unwatch') {
             if (typeof request.token === 'string') {
+              const pending = pendingWatches.get(request.token);
+              if (pending) {
+                pending.cancelled = true;
+                await pending.done;
+              }
               const cleanup = watchers.get(request.token);
               if (cleanup) await cleanup();
             }
@@ -1029,10 +1242,21 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               request,
               attachedPort,
               processCleanups,
+              spawnTrackers,
+              outWindow,
               isSessionClosed,
             );
+          } else if (op === 'spawn.abort') {
+            if (typeof request.spawnToken === 'string') {
+              const tracker = spawnTrackers.get(request.spawnToken);
+              if (tracker) {
+                tracker.cancelled = true;
+                if (tracker.kill) await tracker.kill();
+                await tracker.done;
+              }
+            }
           } else {
-            throw fault('ENOSYS', `Unsupported sandbox RPC operation: ${op}`);
+            throw fault('ENOSYS', `Unsupported sandbox RPC operation: ${op.slice(0, 64)}`);
           }
           if (!sessionClosed) {
             port.postMessage({
@@ -1046,48 +1270,68 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
         } catch (error) {
           if (op === 'spawn' || op === 'fs.watch') attachedPort?.close();
           if (!sessionClosed) {
-            port.postMessage({
-              sandbox: SANDBOX_PROTOCOL_VERSION,
-              version: VERSION,
-              id: reqId,
-              ok: false,
-              error: errorRecord(error),
-            });
+            try {
+              port.postMessage({
+                sandbox: SANDBOX_PROTOCOL_VERSION,
+                version: VERSION,
+                id: reqId,
+                ok: false,
+                error: errorRecord(error),
+              });
+            } catch {
+              /* Closed or message failure. */
+            }
           }
         }
       })();
     };
 
-    port.postMessage({
-      sandbox: SANDBOX_PROTOCOL_VERSION,
-      version: VERSION,
-      id: 0,
-      ok: true,
-      value: {
-        containerId: container.id,
-        origin: location.origin,
-        stdinChunkBytes: effectivePolicy.child.stdinChunkBytes,
-        captureBytes: effectivePolicy.child.captureBytes,
-        snapshotEntries: effectivePolicy.snapshot.entries,
-        snapshotBytes: effectivePolicy.snapshot.bytes,
-        hasPreview: hasPreviewOrigin,
-      },
-    });
+    try {
+      port.postMessage({
+        sandbox: SANDBOX_PROTOCOL_VERSION,
+        version: VERSION,
+        id: 0,
+        ok: true,
+        value: {
+          containerId: container.id,
+          origin: location.origin,
+          stdinChunkBytes: effectivePolicy.child.stdinChunkBytes,
+          captureBytes: effectivePolicy.child.captureBytes,
+          outputObserverBytes: effectivePolicy.child.outputObserverBytes,
+          snapshotEntries: effectivePolicy.snapshot.entries,
+          snapshotBytes: effectivePolicy.snapshot.bytes,
+          hasPreview: hasPreviewOrigin,
+        },
+      });
+    } catch {
+      await closeSession();
+    }
   };
 
   const onWindowMessage = (event: MessageEvent<unknown>) => {
     if (typeof window === 'undefined' || event.source !== window.parent || window.parent === window)
       return;
+    const data = event.data;
+    // Leave non-sandbox parent/iframe protocols (and their ports) untouched.
+    if (!record(data) || data.sandbox !== SANDBOX_PROTOCOL_VERSION) return;
     if (hostDisposed || !isOriginPermitted(event.origin, allowedOrigins)) {
       closePorts(event.ports);
       return;
     }
-    const data = event.data;
-    if (!record(data) || data.sandbox !== SANDBOX_PROTOCOL_VERSION) {
+    if (data.type === 'sandbox-ping') {
       closePorts(event.ports);
+      const nonce =
+        typeof data.nonce === 'string' && data.nonce.length > 0 && data.nonce.length <= 128
+          ? data.nonce
+          : undefined;
+      announceReady(event.origin, nonce);
       return;
     }
     if (data.version !== VERSION) {
+      if (data.type !== 'sandbox-connect') {
+        closePorts(event.ports);
+        return;
+      }
       closePorts(event.ports, 1);
       const replyPort = event.ports[0];
       if (replyPort) {
@@ -1108,11 +1352,6 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
           replyPort.close();
         }
       }
-      return;
-    }
-    if (data.type === 'sandbox-ping') {
-      closePorts(event.ports);
-      announceReady(event.origin);
       return;
     }
     if (data.type === 'sandbox-connect') {

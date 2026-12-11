@@ -1,14 +1,18 @@
 import { decoder, encoder, errorRecord, fault, record, unwrap } from './value-guards';
 
 export {
+  asCloneFault,
   decoder,
   encoder,
   errorRecord,
   fault,
   isFileDescriptor,
   isStdioBindings,
+  isUnsharedUint8Array,
   record,
   reviveError,
+  sliceBytes,
+  tightBytes,
   unwrap,
   type ErrorRecord,
   type StdioBindings,
@@ -453,19 +457,24 @@ export class Syscalls {
 
     const deadline = Date.now() + this.callTimeoutMs;
     Atomics.store(this.control, 0, STATUS_WAITING);
-    if (request.length <= CAPACITY) {
-      this.port.postMessage(request);
-    } else {
-      for (let offset = 0; offset < request.length; offset += CAPACITY) {
-        const end = Math.min(request.length, offset + CAPACITY);
-        this.port.postMessage({
-          v5Chunk: 'req',
-          sequence,
-          totalBytes: request.length,
-          offset,
-          data: request.slice(offset, end),
-        });
+    try {
+      if (request.length <= CAPACITY) {
+        this.port.postMessage(request);
+      } else {
+        for (let offset = 0; offset < request.length; offset += CAPACITY) {
+          const end = Math.min(request.length, offset + CAPACITY);
+          this.port.postMessage({
+            v5Chunk: 'req',
+            sequence,
+            totalBytes: request.length,
+            offset,
+            data: request.slice(offset, end),
+          });
+        }
       }
+    } catch (error) {
+      this.poisoned = true;
+      throw error;
     }
 
     const firstStatus = this.waitForTurn(deadline);
@@ -489,7 +498,13 @@ export class Syscalls {
     )
       this.failProtocol();
 
-    const assembled = new Uint8Array(totalBytes);
+    let assembled: Uint8Array;
+    try {
+      assembled = new Uint8Array(totalBytes);
+    } catch (error) {
+      this.poisoned = true;
+      throw error;
+    }
     assembled.set(this.payload.subarray(0, firstSize), 0);
     let received = firstSize;
 
@@ -537,7 +552,8 @@ export function createSyscallResponder(
     offset: number;
     buffer: Uint8Array;
   } | null = null;
-  let rejectedRequest: { sequence: number; limit: number; actual: number } | null = null;
+  let rejectedRequest: { sequence: number; limit: number; actual: number; oom?: boolean } | null =
+    null;
   let pendingReply: { sequence: number; bytes: Uint8Array; offset: number } | null = null;
 
   const publishChunk = (
@@ -594,14 +610,23 @@ export function createSyscallResponder(
       sequence = request.sequence;
       encodedReply = encode({ ok: true, value: handler(request.op, request.args) });
     } catch (error) {
-      encodedReply = encode({ ok: false, error: errorRecord(error) });
+      try {
+        encodedReply = encode({ ok: false, error: errorRecord(error) });
+      } catch {
+        encodedReply = encode({
+          ok: false,
+          error: errorRecord(
+            fault('ENOMEM', 'Syscall failed and response encoding ran out of memory'),
+          ),
+        });
+      }
     }
     sendReplyBytes(sequence, encodedReply, maxBytes);
   };
 
   return {
     handleMessage(data: unknown): void {
-      const maxBytes = getMaxPayloadBytes();
+      const maxBytes = Math.min(getMaxPayloadBytes(), 0x7fffffff);
 
       if (data instanceof Uint8Array) {
         pendingRequest = null;
@@ -633,6 +658,8 @@ export function createSyscallResponder(
         if (
           typeof sequence !== 'number' ||
           !Number.isInteger(sequence) ||
+          sequence < -0x80000000 ||
+          sequence > 0x7fffffff ||
           typeof totalBytes !== 'number' ||
           !Number.isSafeInteger(totalBytes) ||
           totalBytes <= CAPACITY ||
@@ -642,11 +669,18 @@ export function createSyscallResponder(
           !(chunk instanceof Uint8Array) ||
           chunk.byteLength === 0 ||
           chunk.byteLength > CAPACITY ||
-          offset + chunk.byteLength > totalBytes
+          offset + chunk.byteLength > totalBytes ||
+          (offset + chunk.byteLength !== totalBytes && chunk.byteLength !== CAPACITY)
         ) {
           pendingRequest = null;
           rejectedRequest = null;
-          const seq = typeof sequence === 'number' && Number.isInteger(sequence) ? sequence : -1;
+          const seq =
+            typeof sequence === 'number' &&
+            Number.isInteger(sequence) &&
+            sequence >= -0x80000000 &&
+            sequence <= 0x7fffffff
+              ? sequence
+              : -1;
           sendReplyBytes(
             seq,
             encode({ ok: false, error: errorRecord(fault('EPROTO', 'Invalid request chunk')) }),
@@ -662,14 +696,16 @@ export function createSyscallResponder(
         }
         if (rejectedRequest && rejectedRequest.sequence === sequence) {
           if (isFinal) {
-            const { limit, actual } = rejectedRequest;
+            const { limit, actual, oom } = rejectedRequest;
             rejectedRequest = null;
             sendReplyBytes(
               sequence,
               encode({
                 ok: false,
                 error: errorRecord(
-                  fault('E2BIG', 'Syscall request exceeds policy limit', { limit, actual }),
+                  oom
+                    ? fault('ENOMEM', 'Syscall request assembly failed')
+                    : fault('E2BIG', 'Syscall request exceeds policy limit', { limit, actual }),
                 ),
               }),
               maxBytes,
@@ -680,7 +716,14 @@ export function createSyscallResponder(
         rejectedRequest = null;
 
         if (offset === 0) {
-          const buffer = new Uint8Array(totalBytes);
+          let buffer: Uint8Array;
+          try {
+            buffer = new Uint8Array(totalBytes);
+          } catch {
+            pendingRequest = null;
+            rejectedRequest = { sequence, limit: maxBytes, actual: totalBytes, oom: true };
+            return;
+          }
           buffer.set(chunk, 0);
           pendingRequest = { sequence, totalBytes, offset: chunk.byteLength, buffer };
         } else if (

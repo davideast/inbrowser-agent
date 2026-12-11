@@ -143,6 +143,25 @@ export function createFsBuiltins({
       throw fault('ENOSYS', 'Virtual filesystem capacity statistics are unavailable');
     },
     ...fs.promiseForms,
+    readFile: (...args: unknown[]) => {
+      const check = Reflect.get(fs, 'isAsyncStdin');
+      if (typeof check === 'function' && Reflect.apply(check, fs, [args[0]]) === true) {
+        return new Promise((resolve, reject) => {
+          try {
+            fs.readFile(...args, (err: unknown, data: unknown) =>
+              err ? reject(err) : resolve(data),
+            );
+          } catch (err) {
+            worked();
+            reject(err);
+          }
+        });
+      }
+      return (async () => {
+        worked();
+        return fs.readFileSync(...args);
+      })();
+    },
     // Unlike opendirSync, the asynchronous forms report the path in their errors.
     opendir: (target: unknown, options?: unknown) =>
       new Promise((resolve, reject) =>
