@@ -480,6 +480,7 @@ export function createMisc(
     const nonblock = Reflect.get(fs, 'withNonblockStdin') as
       | (<T>(fn: () => T, skipEof?: boolean) => T)
       | undefined;
+    const isAsyncStdin = Reflect.get(fs, 'isAsyncStdin') as ((fd: unknown) => boolean) | undefined;
     const run = (fd: number, buffers: ArrayBufferView[], position: unknown): number => {
       if (syscall === 'read' && buffers.length === 0) throw nodeError('EINVAL', 'read');
       let total = 0;
@@ -526,6 +527,48 @@ export function createMisc(
       if (typeof completion !== 'function')
         throw invalidArgType('cb', 'of type function', completion);
       const finish = completion as (error: unknown, count: number, buffers: unknown) => void;
+      if (
+        syscall === 'read' &&
+        typeof fs.read === 'function' &&
+        typeof isAsyncStdin === 'function' &&
+        isAsyncStdin(descriptor)
+      ) {
+        // Route through async stdin FIFO directly so a later readv cannot
+        // steal kernel-buffered bytes ahead of an earlier pending async read.
+        if (views.length === 0) {
+          worked();
+          queueMicrotask(() => finish(nodeError('EINVAL', 'read'), 0, buffers));
+          return;
+        }
+        const at =
+          typeof position === 'number' && Number.isSafeInteger(position) && position >= 0
+            ? position
+            : null;
+        if (at !== null) {
+          worked();
+          queueMicrotask(() => finish(nodeError('ESPIPE', 'read'), 0, buffers));
+          return;
+        }
+        const first = views.find((v) => v.byteLength > 0) ?? views[0]!;
+        try {
+          fs.read(descriptor, first, 0, first.byteLength, null, (err: unknown, n: unknown) => {
+            if (err) {
+              const code = record(err) ? err.code : undefined;
+              finish(
+                typeof code === 'string' && code in ERRNO ? nodeError(code, 'read') : err,
+                0,
+                buffers,
+              );
+            } else {
+              finish(null, typeof n === 'number' ? n : 0, buffers);
+            }
+          });
+        } catch (err) {
+          worked();
+          queueMicrotask(() => finish(err, 0, buffers));
+        }
+        return;
+      }
       worked();
       queueMicrotask(() => {
         let count: number;

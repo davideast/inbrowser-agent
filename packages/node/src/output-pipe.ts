@@ -26,7 +26,7 @@ export function checkOutputPipe(buffer: SharedArrayBuffer) {
 }
 
 // Per-process-worker backpressure, stdin wake, and cooperative signal markers.
-// [0] unacked output bytes sent to host; host/consumers subtract and notify.
+// [0] unacked output cost sent to host; host/consumers subtract and notify.
 // [1] aborted/terminated (1 = unblock emitOutput or readSync-wait loops).
 // [2] stdin readable/eof epoch for this process's input pipe; kernel increments
 //     and notifies on stdin activity so a blocked sync read can retry.
@@ -34,6 +34,7 @@ export function checkOutputPipe(buffer: SharedArrayBuffer) {
 export const FLOW_BYTES = 32;
 export const OUTPUT_CHUNK_MAX = 65536;
 export const OUTPUT_WINDOW_MAX = 512 * 1024;
+export const OUTPUT_MIN_COST = 512;
 
 export function createFlowBuffer(): SharedArrayBuffer {
   return new SharedArrayBuffer(FLOW_BYTES);
@@ -50,6 +51,14 @@ export function outputWindow(observerBytes: number, outputBytes: number): number
 
 export function outputChunkSize(window: number): number {
   return Math.max(1, Math.min(OUTPUT_CHUNK_MAX, window));
+}
+
+/**
+ * Per-message window charge: floors tiny writes so a runaway loop cannot flood
+ * host or bridge mailboxes with hundreds of thousands of in-flight messages.
+ */
+export function outputCost(len: number, window: number): number {
+  return Math.max(len, Math.min(window, OUTPUT_MIN_COST));
 }
 
 /**

@@ -1890,4 +1890,26 @@ describe('backend resolution and option allowlists', () => {
       bootSpy.mockRestore();
     }
   });
+
+  it('keeps fitting in-flight getMany reads when a concurrent peer truncates the budget', async () => {
+    installResourcePolicy(
+      resolveResourcePolicy({
+        install: { archiveBytes: 16, packageBytes: 16 },
+        snapshot: { packageCacheBytes: 16 },
+      }),
+    );
+    const mock = createMockOpfs({
+      async onArrayBuffer() {
+        await new Promise((r) => setTimeout(r, 10));
+      },
+    });
+    const store = createOpfsPackageCacheStore({ provider: mock.provider, concurrency: 4 });
+    const sig = new AbortController().signal;
+    const blob = new Uint8Array(10).fill(7);
+    await store.put('sha512-trunc-a==', blob, sig);
+    await store.put('sha512-trunc-b==', blob, sig);
+    const hits = await store.getMany!(['sha512-trunc-a==', 'sha512-trunc-b=='], sig);
+    expect(hits.size).toBe(1);
+    expect([...hits.values()][0]).toEqual(blob);
+  });
 });

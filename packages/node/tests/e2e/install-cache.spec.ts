@@ -1029,4 +1029,109 @@ test('reinstall prunes stale packages/bins atomically, rejects symlink ancestors
   releaseHeld?.();
   expect(heldCount).toBeGreaterThan(0);
   expect(sandboxResult).toEqual({ timeoutCode: 'ETIMEDOUT', nmGone: true, abortCode: 'ABORT_ERR' });
+
+  // Abort ack scales past commit+rollback budget and is not capped at 60s;
+  // disjoint small-archive put does not purge a looser peer's cached blob when under total cap.
+  const crossResult = await page.evaluate(
+    async ({ sbOrigin, manifestText, lockText }) => {
+      const runtimeUrl = '/runtime.js';
+      const {
+        BrowserContainer,
+        SandboxContainer,
+        clearPackageCache,
+        createIndexedDbPackageCacheStore,
+      } = (await import(runtimeUrl)) as typeof RuntimeModule;
+      const delays: number[] = [];
+      const origSet = window.setTimeout.bind(window);
+      window.setTimeout = ((fn: TimerHandler, ms?: number, ...rest: unknown[]) => {
+        if (typeof ms === 'number' && ms > 60000) delays.push(ms);
+        return origSet(fn, ms, ...rest);
+      }) as typeof window.setTimeout;
+      const sb = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`, {
+        rpcTimeoutMs: 5000,
+        installTimeoutMs: 250,
+      });
+      try {
+        await sb.mount({ '/app/package.json': '{}', '/app/package-lock.json': '{}' });
+        const ac = new AbortController();
+        const pending = sb.install({ cwd: '/app', signal: ac.signal }).catch(() => undefined);
+        ac.abort();
+        await pending;
+      } finally {
+        window.setTimeout = origSet;
+        await sb.dispose().catch(() => {});
+      }
+
+      await clearPackageCache('indexeddb');
+      const sig = new AbortController().signal;
+      const bcBig = await BrowserContainer.boot();
+      try {
+        await bcBig.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        await bcBig.install({ cwd: '/app' });
+      } finally {
+        await bcBig.teardown().catch(() => {});
+      }
+      const bcSmall = await BrowserContainer.boot({ resources: { install: { archiveBytes: 8 } } });
+      try {
+        const store = createIndexedDbPackageCacheStore();
+        await store.put('sha512-tiny-disjoint', new Uint8Array([1, 2, 3]), sig);
+      } finally {
+        await bcSmall.teardown().catch(() => {});
+      }
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const req = indexedDB.open('inbrowser-node:package-cache:v1');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      const count = await new Promise<number>((resolve, reject) => {
+        const tx = db.transaction('tarballs', 'readonly');
+        const req = tx.objectStore('tarballs').count();
+        req.onsuccess = () => resolve(req.result);
+        tx.onerror = tx.onabort = () => reject(tx.error);
+      });
+      db.close();
+      await clearPackageCache('indexeddb');
+      const bcWedged = await BrowserContainer.boot();
+      let wedgeCode = '';
+      let afterCode = '';
+      try {
+        await bcWedged.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        const raw = bcWedged as unknown as {
+          rpc: (req: Record<string, unknown>, t?: Transferable[], ms?: number) => Promise<unknown>;
+        };
+        const origRpc = raw.rpc.bind(bcWedged);
+        raw.rpc = (req, t, ms) =>
+          req.op === 'installCommit'
+            ? Promise.reject(Object.assign(new Error('hung'), { code: 'ETIMEDOUT' }))
+            : origRpc(req, t, ms);
+        try {
+          await bcWedged.install({ cwd: '/app', cacheStore: null });
+        } catch (err) {
+          wedgeCode = (err as { code?: string }).code ?? 'unknown';
+        }
+        try {
+          await bcWedged.fs.stat('/app/package.json');
+          afterCode = 'ok';
+        } catch (err) {
+          afterCode = (err as { code?: string }).code ?? 'unknown';
+        }
+      } finally {
+        await bcWedged.teardown().catch(() => {});
+      }
+      return { hasLargeAck: delays.some((d) => d >= 130000), count, wedgeCode, afterCode };
+    },
+    { sbOrigin, manifestText: fixture.manifestText, lockText: fixture.lockText },
+  );
+  expect(crossResult).toEqual({
+    hasLargeAck: true,
+    count: 3,
+    wedgeCode: 'ETIMEDOUT',
+    afterCode: 'EPIPE',
+  });
 });

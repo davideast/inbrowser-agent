@@ -1,5 +1,5 @@
 import { fault, record } from './protocol';
-import { resourceLimits } from './resource-policy';
+import { type ResourcePolicy, resourceLimits } from './resource-policy';
 
 const text = new TextDecoder('utf-8', { fatal: true });
 const MAX_PACKAGE_FILES = 10000;
@@ -22,6 +22,8 @@ export interface BoundedBytesOptions {
   /** Cap this read independently of `install.archiveBytes` (e.g. remaining bytes). */
   maxBytes?: number;
   label?: 'archive' | 'download' | 'decompressed archive';
+  /** Caller-bound policy so concurrent operations do not read swapped globals. */
+  limits?: ResourcePolicy;
 }
 
 export interface PackageFilesOptions {
@@ -31,6 +33,8 @@ export interface PackageFilesOptions {
   /** Hard ceiling on returned file count and payload bytes for this archive. */
   maxFiles?: number;
   maxFileBytes?: number;
+  /** Caller-bound policy so concurrent operations do not read swapped globals. */
+  limits?: ResourcePolicy;
 }
 
 function abortReason(signal: AbortSignal): unknown {
@@ -110,6 +114,40 @@ function parseTarOctal(bytes: Uint8Array, offset: number, length: number): numbe
   }
   if (!Number.isSafeInteger(number)) throw fault('E2BIG', 'Tar numeric field exceeds range');
   return number;
+}
+
+function isZeroOrOctalTime(bytes: Uint8Array, offset: number): boolean {
+  let any = false;
+  for (let i = offset; i < offset + 12; i++) {
+    if (bytes[i] !== 0) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) return true;
+  const last = bytes[offset + 11];
+  if (last !== 0 && last !== 0x20) return false;
+  try {
+    parseTarOctal(bytes, offset, 12);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function decodePosixPrefix(bytes: Uint8Array, offset: number): string {
+  // node-tar (when not portable, as in some published @types/* tarballs) places
+  // atime/ctime at +476/+488 inside ustar\000 when +475 is NUL and the prefix
+  // occupies at most 130 bytes. Standard readers stop the prefix at the first
+  // NUL, so decoded paths agree across implementations.
+  if (
+    bytes[offset + 475] === 0 &&
+    isZeroOrOctalTime(bytes, offset + 476) &&
+    isZeroOrOctalTime(bytes, offset + 488)
+  ) {
+    return decodeTarString(bytes, offset + 345, 131);
+  }
+  return decodeTarString(bytes, offset + 345, 155);
 }
 
 function parsePaxRecords(
@@ -235,7 +273,14 @@ function splitTarPath(
       if (firstEnd < 0) {
         first = trimmed.slice(0, i);
         firstEnd = i;
-      } else if (segLen === 12 && trimmed.slice(segStart, i) === 'node_modules') {
+      } else if (
+        segStart === firstEnd + 1 &&
+        segLen === 12 &&
+        trimmed.slice(segStart, i) === 'node_modules'
+      ) {
+        // Reject top-of-package bundled trees that could overlap install-managed
+        // nested lockfile locations or .bin dirs; deeper node_modules segments are
+        // inert package contents (for example resolver test fixtures).
         throw fault('ENOSYS', 'Bundled node_modules trees are not supported');
       }
       segStart = i + 1;
@@ -338,12 +383,14 @@ async function gunzipBounded(
   compressed: Uint8Array,
   signal: AbortSignal,
   budget?: StreamBudget,
+  limits?: ResourcePolicy,
 ): Promise<Uint8Array> {
   throwIfAborted(signal);
   if (!(compressed instanceof Uint8Array))
     throw fault('EINVAL', 'Malformed gzip archive: expected bytes');
   if (compressed.byteLength === 0) throw fault('EINVAL', 'Malformed gzip archive: empty input');
-  const maxBytes = resourceLimits().install.archiveBytes;
+  const resolvedLimits = limits ?? resourceLimits();
+  const maxBytes = resolvedLimits.install.archiveBytes;
   if (compressed.byteLength > maxBytes)
     throw fault('E2BIG', `Package archive exceeds ${maxBytes} bytes`, {
       limit: maxBytes,
@@ -351,7 +398,7 @@ async function gunzipBounded(
     });
   const view = toArrayBufferView(compressed);
   const deadline = makePausableTimeout(
-    resourceLimits().timers.downloadMs,
+    resolvedLimits.timers.downloadMs,
     'Package decompression timed out',
   );
   const lifetime = AbortSignal.any([signal, deadline.signal]);
@@ -495,13 +542,14 @@ export async function boundedBytes(
   } catch (error) {
     throw wrapStreamError(error, signal, 'EIO', 'Package stream read failed', STREAM_PASSTHROUGH);
   }
-  const archiveMax = resourceLimits().install.archiveBytes;
+  const resolvedLimits = options?.limits ?? resourceLimits();
+  const archiveMax = resolvedLimits.install.archiveBytes;
   const maxBytes =
     options?.maxBytes !== undefined ? Math.min(archiveMax, options.maxBytes) : archiveMax;
   const label = options?.label ?? 'archive';
   const budget = options?.budget;
   const deadline = makePausableTimeout(
-    resourceLimits().timers.downloadMs,
+    resolvedLimits.timers.downloadMs,
     'Package stream timed out',
   );
   const lifetime = AbortSignal.any([signal, deadline.signal]);
@@ -598,7 +646,7 @@ export async function packageFiles(
   let releasedCompressed = false;
   let bytes: Uint8Array;
   try {
-    bytes = await gunzipBounded(compressed, signal, budget);
+    bytes = await gunzipBounded(compressed, signal, budget, options?.limits);
   } catch (error) {
     if (budget && options!.releaseCompressed) {
       budget.shrink(options!.releaseCompressed);
@@ -725,7 +773,7 @@ export async function packageFiles(
       } else if (gnuLongName !== undefined) {
         name = gnuLongName;
       } else {
-        const prefix = kind === 'posix' ? decodeTarString(bytes, offset + 345, 155) : '';
+        const prefix = kind === 'posix' ? decodePosixPrefix(bytes, offset) : '';
         const base = decodeTarString(bytes, offset, 100);
         if (!base) throw fault('EINVAL', 'Invalid empty tar name field');
         name = prefix ? prefix + '/' + base : base;

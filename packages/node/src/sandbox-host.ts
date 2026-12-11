@@ -914,6 +914,15 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
     }
 
     port.onmessageerror = () => {
+      try {
+        port.postMessage({
+          sandbox: SANDBOX_PROTOCOL_VERSION,
+          version: VERSION,
+          type: 'session-error',
+        });
+      } catch {
+        /* Peer closed. */
+      }
       void closeSession();
     };
     port.onmessage = (event: MessageEvent<unknown>) => {
@@ -1282,6 +1291,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
           outputObserverBytes: effectivePolicy.child.outputObserverBytes,
           snapshotEntries: effectivePolicy.snapshot.entries,
           snapshotBytes: effectivePolicy.snapshot.bytes,
+          kernelRequestTimeoutMs: effectivePolicy.syscall.kernelRequestTimeoutMs,
           hasPreview: hasPreviewOrigin,
         },
       });

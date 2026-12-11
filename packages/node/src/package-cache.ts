@@ -1,6 +1,6 @@
 import type { FileStat } from './file-stat';
 import { fault, record } from './protocol';
-import { resourceLimits } from './resource-policy';
+import { type ResourcePolicy, resourceLimits } from './resource-policy';
 
 export interface PackageCache {
   version: 1;
@@ -145,10 +145,11 @@ async function validatePackageCacheInternal(
   value: unknown,
   signal: AbortSignal,
   owned: boolean,
+  policy: ResourcePolicy,
 ): Promise<PackageCache> {
   if (!record(value) || value.version !== 1 || !record(value.files) || Array.isArray(value.files))
     throw fault('EINVAL', 'Invalid package cache record');
-  const limits = resourceLimits().snapshot;
+  const limits = policy.snapshot;
   const files: Record<string, Uint8Array> = Object.create(null);
   const entries = Object.entries(value.files);
   if (entries.length > limits.packageCacheFiles)
@@ -280,17 +281,19 @@ async function validatePackageCacheInternal(
 export async function validatePackageCache(
   value: unknown,
   signal: AbortSignal,
+  policy: ResourcePolicy = resourceLimits(),
 ): Promise<PackageCache> {
-  return validatePackageCacheInternal(value, signal, false);
+  return validatePackageCacheInternal(value, signal, false, policy);
 }
 
 export async function capturePackageCache(
   fs: CacheFilesystem,
   root: string,
   signal: AbortSignal,
+  policy: ResourcePolicy = resourceLimits(),
 ): Promise<PackageCache> {
   signal.throwIfAborted();
-  const limits = resourceLimits().snapshot;
+  const limits = policy.snapshot;
   const files: Record<string, Uint8Array> = Object.create(null);
   let statTotal = 0;
   let actualTotal = 0;
@@ -402,5 +405,5 @@ export async function capturePackageCache(
   }
   if (failed) throw firstError;
   signal.throwIfAborted();
-  return validatePackageCacheInternal({ version: 1, files }, signal, true);
+  return validatePackageCacheInternal({ version: 1, files }, signal, true, policy);
 }

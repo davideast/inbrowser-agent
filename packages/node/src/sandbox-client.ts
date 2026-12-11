@@ -180,6 +180,7 @@ export class SandboxContainer {
     Set<(clientPort: MessagePort) => void>
   >();
 
+  private hostSessionErrored = false;
   readonly fs: SandboxFilesystem;
 
   private constructor(
@@ -195,15 +196,14 @@ export class SandboxContainer {
     private readonly outputObserverBytes: number,
     private readonly snapshotEntries: number,
     private readonly snapshotBytes: number,
+    private readonly kernelRequestTimeoutMs: number,
     private readonly allowSameOrigin: boolean,
     private readonly hasPreview: boolean,
     private readonly previewOriginValidator?: (url: URL) => boolean,
   ) {
-    this.port.onmessageerror = () => {
+    const failChannel = (message: string) => {
       if (this.closed) return;
-      const err = fault('EPROTO', 'Sandbox RPC message deserialization failed', {
-        kind: 'channel',
-      });
+      const err = fault('EPROTO', message, { kind: 'channel' });
       for (const task of this.pending.values()) {
         clearTimeout(task.timer);
         task.reject(err);
@@ -211,6 +211,7 @@ export class SandboxContainer {
       this.pending.clear();
       void this.dispose();
     };
+    this.port.onmessageerror = () => failChannel('Sandbox RPC message deserialization failed');
     this.port.onmessage = (event: MessageEvent<unknown>) => {
       const reply = event.data;
       if (
@@ -240,15 +241,14 @@ export class SandboxContainer {
         return;
       }
       closeEventPorts(event.ports);
-      if (
-        !record(reply) ||
-        reply.sandbox !== SANDBOX_PROTOCOL_VERSION ||
-        reply.version !== VERSION ||
-        typeof reply.id !== 'number' ||
-        !Number.isSafeInteger(reply.id) ||
-        reply.id < 1
-      )
+      if (!record(reply) || reply.sandbox !== SANDBOX_PROTOCOL_VERSION || reply.version !== VERSION)
         return;
+      if (reply.type === 'session-error') {
+        this.hostSessionErrored = true;
+        failChannel('Sandbox host closed session after message deserialization failure');
+        return;
+      }
+      if (typeof reply.id !== 'number' || !Number.isSafeInteger(reply.id) || reply.id < 1) return;
       const entry = this.pending.get(reply.id);
       if (!entry) return;
       this.pending.delete(reply.id);
@@ -605,6 +605,8 @@ export class SandboxContainer {
               !isBoundedInt(init.outputObserverBytes, 1, MAX_INIT_BYTES) ||
               !isBoundedInt(init.snapshotEntries, 1, MAX_INIT_ENTRIES) ||
               !isBoundedInt(init.snapshotBytes, 1, MAX_INIT_BYTES) ||
+              (init.kernelRequestTimeoutMs !== undefined &&
+                !isBoundedInt(init.kernelRequestTimeoutMs, 1, MAX_TIMEOUT_MS)) ||
               typeof init.hasPreview !== 'boolean'
             )
               throw fault('EPROTO', 'Invalid sandbox initialization payload');
@@ -621,6 +623,9 @@ export class SandboxContainer {
               init.outputObserverBytes,
               init.snapshotEntries,
               init.snapshotBytes,
+              typeof init.kernelRequestTimeoutMs === 'number'
+                ? init.kernelRequestTimeoutMs
+                : DEFAULT_RPC_TIMEOUT_MS,
               allowSameOrigin,
               init.hasPreview,
               previewOriginValidator,
@@ -1183,12 +1188,26 @@ export class SandboxContainer {
     };
     const installId = crypto.randomUUID();
     let abortSent: Promise<unknown> | undefined;
+    let abortAckTimedOut = false;
     const sendAbort = (): Promise<unknown> => {
       if (abortSent) return abortSent;
       if (this.closed) return Promise.resolve();
-      const ackTimeout = Math.min(this.rpcTimeoutMs, 60000);
+      // Host commit + abort-triggered rollback RPCs are non-preemptible and each
+      // bounded by max(kernelRequestTimeoutMs, 60s); wait long enough to observe
+      // rollback/finally clearing installing (or rollback-timeout teardown).
+      const commitMs = Math.max(this.kernelRequestTimeoutMs, DEFAULT_RPC_TIMEOUT_MS);
+      const ackTimeout = Math.min(
+        MAX_TIMEOUT_MS,
+        Math.max(this.rpcTimeoutMs, commitMs * 2 + 10000),
+      );
       abortSent = this.sendRawRpc({ op: 'install.abort', installId }, ackTimeout).catch(
-        () => undefined,
+        (error: unknown) => {
+          if (!this.closed && record(error) && error.code === 'ETIMEDOUT') {
+            abortAckTimedOut = true;
+            void this.dispose();
+          }
+          return undefined;
+        },
       );
       return abortSent;
     };
@@ -1232,6 +1251,10 @@ export class SandboxContainer {
     } catch (error) {
       if (timedOut || signal?.aborted) await sendAbort();
       dropPending();
+      if (abortAckTimedOut)
+        throw fault('ETIMEDOUT', 'Sandbox install abort acknowledgement timed out', {
+          kind: 'channel',
+        });
       if (signal?.aborted) throw fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' });
       throw error;
     } finally {
@@ -1240,6 +1263,10 @@ export class SandboxContainer {
     if (signal?.aborted) {
       await sendAbort();
       dropPending();
+      if (abortAckTimedOut)
+        throw fault('ETIMEDOUT', 'Sandbox install abort acknowledgement timed out', {
+          kind: 'channel',
+        });
       throw fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' });
     }
   }
@@ -1297,7 +1324,7 @@ export class SandboxContainer {
     }
     this.pending.clear();
 
-    if (this.frame.isConnected) {
+    if (this.frame.isConnected && !this.hostSessionErrored) {
       try {
         await this.sendRawRpc(
           { op: 'dispose' },

@@ -20,7 +20,7 @@ export interface FsStdioHooks {
   onCloseFd?: (fd: number) => void;
   /** Returns current stdin epoch before a non-blocking attempt; waitStdin then blocks on EAGAIN. */
   loadStdinEpoch?: () => number;
-  waitStdin?: (epoch: number) => void;
+  waitStdin?: (epoch: number, state?: { since: number; key: string }) => void;
   /** Async fd-0 routing for callback-form read/readFile and readv/promises when unredirected. */
   isAsyncStdin?: (fd: unknown) => boolean;
   asyncRead?: (
@@ -473,6 +473,7 @@ export function createFs(
       });
     const noBlock = fd === 0 && suppressStdinBlock > 0;
     let result: unknown;
+    let waitState: { since: number; key: string } | undefined;
     for (;;) {
       const epoch = !noBlock && fd === 0 ? stdioHooks?.loadStdinEpoch?.() : undefined;
       try {
@@ -492,7 +493,8 @@ export function createFs(
           record(error) &&
           error.code === 'EAGAIN'
         ) {
-          stdioHooks.waitStdin(epoch);
+          waitState ??= { since: 0, key: '' };
+          stdioHooks.waitStdin(epoch, waitState);
           continue;
         }
         throw error;

@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { installLocked } from '../../src/install';
 import { packageFiles } from '../../src/package-archive';
 import { validatePackageCache } from '../../src/package-cache';
-import { createIndexedDbPackageCacheStore, throwIfAborted } from '../../src/package-cache-store';
+import {
+  type PackageCacheStore,
+  TARBALL_TOUCH,
+  createIndexedDbPackageCacheStore,
+  throwIfAborted,
+} from '../../src/package-cache-store';
 import { reviveError } from '../../src/protocol';
 import { installResourcePolicy, resolveResourcePolicy } from '../../src/resource-policy';
 
@@ -550,6 +555,109 @@ describe('aggregate inode cap, in-flight bounds, falsy aborts and IDB input vali
     await expectCode(
       store.put('sha512-z', 'bad' as unknown as Uint8Array, new AbortController().signal),
       'EINVAL',
+    );
+  });
+
+  it('accepts node-tar atime/ctime ustar headers and deep node_modules fixtures while rejecting garbage or top-level bundles', async () => {
+    const withTimes = new Uint8Array(2048);
+    const hdr = makeHdr({ name: 'index.d.ts', prefix: 'package/types' }, 1);
+    hdr.fill(32, 148, 156);
+    hdr.set(enc.encode('14522451650\0'), 476);
+    hdr.set(enc.encode('14522451650\0'), 488);
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += hdr[i]!;
+    hdr.set(enc.encode(`${sum.toString(8).padStart(6, '0')}\0 `), 148);
+    withTimes.set(hdr, 0);
+    withTimes[512] = 0x78;
+    const files = await packageFiles(
+      new Uint8Array(gzipSync(withTimes)),
+      new AbortController().signal,
+    );
+    expect(Object.keys(files)).toEqual(['types/index.d.ts']);
+
+    // Non-octal junk at +476 with short prefix still rejected as bad padding.
+    const bad = new Uint8Array(withTimes);
+    bad.fill(32, 148, 156);
+    bad[476] = 0x61;
+    let badSum = 0;
+    for (let i = 0; i < 512; i++) badSum += bad[i]!;
+    bad.set(enc.encode(`${badSum.toString(8).padStart(6, '0')}\0 `), 148);
+    await expectCode(
+      packageFiles(new Uint8Array(gzipSync(bad)), new AbortController().signal),
+      'EINVAL',
+      /padding/,
+    );
+
+    const deep = await packageFiles(
+      buildTar([
+        { name: 'package/package.json', body: '{"name":"res","version":"1.0.0"}' },
+        { name: 'package/test/fixtures/node_modules/foo/index.js', body: 'ok' },
+      ]),
+      new AbortController().signal,
+    );
+    expect(Object.keys(deep).sort()).toEqual([
+      'package.json',
+      'test/fixtures/node_modules/foo/index.js',
+    ]);
+  });
+
+  it('uses per-install bound limits across awaits and touches warm hits even with no cold writes', async () => {
+    const tgz = buildTar([
+      { name: 'package/package.json', body: '{"name":"ok","version":"1.0.0"}' },
+      { name: 'package/data.txt', body: 'x'.repeat(2048) },
+    ]);
+    const integrity = integrityOf(tgz);
+    const url = 'https://registry.npmjs.org/ok/-/ok-1.0.0.tgz';
+    const deps = { ok: '1.0.0' };
+    const manifest = { dependencies: deps };
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: deps },
+        'node_modules/ok': { version: '1.0.0', resolved: url, integrity },
+      },
+    };
+    const generous = resolveResourcePolicy({});
+    const tight = resolveResourcePolicy({ install: { archiveBytes: 32 } });
+    let puts = 0;
+    const touched: string[][] = [];
+    const warmStore: PackageCacheStore & {
+      [TARBALL_TOUCH]: (keys: readonly string[]) => Promise<void>;
+    } = {
+      async get() {
+        // Simulate another container swapping installed limits during an await.
+        await Promise.resolve();
+        installResourcePolicy(tight);
+        return new Uint8Array(tgz);
+      },
+      async put() {
+        puts++;
+      },
+      async delete() {},
+      [TARBALL_TOUCH]: async (keys) => {
+        touched.push([...keys]);
+      },
+    };
+    const ctx = makeFs(manifest, lock);
+    await installLocked(ctx.fs, '/app', new AbortController().signal, false, {
+      cacheStore: warmStore,
+      limits: generous,
+    });
+    expect(ctx.mounted).toHaveLength(1);
+    expect(puts).toBe(0);
+    expect(touched).toEqual([[integrity]]);
+
+    // Inverse: tight bound still enforced even if globals widen mid-install.
+    installResourcePolicy(generous);
+    stubFetch(tgz);
+    const ctx2 = makeFs(manifest, lock);
+    await expectCode(
+      installLocked(ctx2.fs, '/app', new AbortController().signal, false, {
+        cacheStore: null,
+        limits: tight,
+      }),
+      'E2BIG',
+      /exceeds 32 bytes/,
     );
   });
 });

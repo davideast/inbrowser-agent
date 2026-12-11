@@ -88,6 +88,7 @@ import {
   readPackageCache,
   removePackageCache,
   validatePackageCacheStore,
+  withCacheLimits,
   writePackageCache,
 } from './package-cache-store';
 export {
@@ -1514,13 +1515,13 @@ export class BrowserContainer {
   async saveSnapshot(name: string): Promise<void> {
     installResourcePolicy(this.policy);
     const key = snapshotKey(name);
-    await writeSnapshot(key, await this.snapshot(), this.installation.signal);
+    await writeSnapshot(key, await this.snapshot(), this.installation.signal, this.policy);
   }
   async restoreSnapshot(name: string): Promise<void> {
     installResourcePolicy(this.policy);
     const key = snapshotKey(name);
     const snapshot = parseSnapshot(
-      await readSnapshot(key, this.installation.signal),
+      await readSnapshot(key, this.installation.signal, this.policy),
       ...this.snapshotBounds(),
     );
     await this.restore(snapshot);
@@ -1533,18 +1534,24 @@ export class BrowserContainer {
     const key = checkpointKey(name);
     if (!record(options) || Object.keys(options).some((key) => key !== 'startup'))
       throw fault('EINVAL', 'Invalid checkpoint options');
-    const startup = parseStartup(options.startup);
+    const startup = parseStartup(options.startup, this.policy);
     this.requireCacheIdle();
     if (this.installing) throw fault('EBUSY', 'Wait for installation before checkpointing');
     this.checkpointing = true;
     try {
       const snapshot = await this.snapshot();
-      const prepared = await prepareCheckpoint(snapshot, startup, this.installation.signal);
+      const prepared = await prepareCheckpoint(
+        snapshot,
+        startup,
+        this.installation.signal,
+        this.policy,
+      );
       return await commitWorkspace(
         key,
         prepared.manifest,
         prepared.blobs,
         this.installation.signal,
+        this.policy,
       );
     } finally {
       this.checkpointing = false;
@@ -1557,7 +1564,7 @@ export class BrowserContainer {
     if (this.installing) throw fault('EBUSY', 'Wait for installation before recovery');
     this.checkpointing = true;
     try {
-      const saved = await loadWorkspace(key, this.installation.signal);
+      const saved = await loadWorkspace(key, this.installation.signal, this.policy);
       await this.rpc({ op: 'restore', snapshot: saved.snapshot });
       return { revision: saved.revision, startup: saved.startup };
     } finally {
@@ -1573,7 +1580,7 @@ export class BrowserContainer {
     try {
       if ((await this.resources()).processes)
         throw fault('EBUSY', 'Stop processes before evicting their download cache');
-      await removePackageCache(key, this.installation.signal);
+      await removePackageCache(key, this.installation.signal, this.policy);
     } finally {
       this.caching = false;
     }
@@ -1587,7 +1594,9 @@ export class BrowserContainer {
     installResourcePolicy(this.policy);
     this.caching = true;
     try {
-      await clearPackageCache(backend, this.installation.signal);
+      await withCacheLimits(this.policy, () =>
+        clearPackageCache(backend, this.installation.signal),
+      );
     } finally {
       this.caching = false;
     }
@@ -1617,8 +1626,8 @@ export class BrowserContainer {
           return value;
         },
       };
-      const cache = await capturePackageCache(pkgFs, root, this.installation.signal);
-      await writePackageCache(key, cache, this.installation.signal);
+      const cache = await capturePackageCache(pkgFs, root, this.installation.signal, this.policy);
+      await writePackageCache(key, cache, this.installation.signal, this.policy);
     } finally {
       this.caching = false;
     }
@@ -1634,8 +1643,9 @@ export class BrowserContainer {
       if ((await this.resources()).processes)
         throw fault('EBUSY', 'Stop processes before restoring their download cache');
       const cache = await validatePackageCache(
-        await readPackageCache(key, this.installation.signal),
+        await readPackageCache(key, this.installation.signal, this.policy),
         this.installation.signal,
+        this.policy,
       );
       try {
         await this.fs.lstat(root);
@@ -1703,6 +1713,7 @@ export class BrowserContainer {
       ? AbortSignal.any([this.installation.signal, callController.signal])
       : this.installation.signal;
     const commitTimeoutMs = Math.max(this.policy.syscall.kernelRequestTimeoutMs, 60000);
+    let rollbackTimedOut = false;
     this.installing = true;
     try {
       await installLocked(
@@ -1726,11 +1737,21 @@ export class BrowserContainer {
           rm: async (_targetPath) => {
             // An empty installCommit prunes `<cwd>/node_modules` with the same
             // strict non-following lstat walk and inner-mode-agnostic teardown.
-            await this.rpc(
-              { op: 'installCommit', cwd: options.cwd, files: {}, executables: [], links: [] },
-              [],
-              commitTimeoutMs,
-            );
+            try {
+              await this.rpc(
+                { op: 'installCommit', cwd: options.cwd, files: {}, executables: [], links: [] },
+                [],
+                commitTimeoutMs,
+              );
+            } catch (error) {
+              // Fail closed if rollback times out so `installing=false` is never
+              // observed with stale commit/prune work still queued on the kernel.
+              if (!this.closed && record(error) && error.code === 'ETIMEDOUT') {
+                rollbackTimedOut = true;
+                void this.teardown();
+              }
+              throw error;
+            }
           },
           commit: async (cwd, files, executables, links) => {
             const seen = new Set<ArrayBuffer>();
@@ -1760,8 +1781,15 @@ export class BrowserContainer {
         {
           cacheBackend: options.cacheBackend ?? this.packageCacheBackend,
           ...(validatedCacheStore !== undefined ? { cacheStore: validatedCacheStore } : {}),
+          limits: this.policy,
         },
       );
+    } catch (error) {
+      if (rollbackTimedOut)
+        throw fault('ETIMEDOUT', 'Installation rollback timed out; container torn down', {
+          kind: 'channel',
+        });
+      throw error;
     } finally {
       callerSignal?.removeEventListener('abort', onCallerAbort);
       this.installing = false;
@@ -2392,27 +2420,28 @@ export class BrowserContainer {
           ) {
             const len = message.bytes.byteLength;
             if (len === 0) return;
-            if (len > OUTPUT_CHUNK_MAX || hostUnacked + len > outWindow) {
+            const cost = outputCost(len, outWindow);
+            if (len > OUTPUT_CHUNK_MAX || hostUnacked + cost > outWindow) {
               void this.finish(pid, 137);
               return;
             }
             const tight = tightBytes(message.bytes);
             if (bridge) {
-              hostUnacked += len;
+              hostUnacked += cost;
               bridge.postMessage(
-                { type: 'output', version: VERSION, stream: message.stream, bytes: tight },
+                { type: 'output', version: VERSION, stream: message.stream, bytes: tight, cost },
                 [tight.buffer],
               );
             } else {
               const deferred = handle.output(message.stream, tight);
               if (deferred) {
-                hostUnacked += len;
+                hostUnacked += cost;
                 void deferred.then(() => {
-                  hostUnacked -= len;
-                  releaseOutput(flow, len);
+                  hostUnacked -= cost;
+                  releaseOutput(flow, cost);
                 });
               } else {
-                releaseOutput(flow, len);
+                releaseOutput(flow, cost);
               }
             }
             return;
@@ -3021,6 +3050,7 @@ import {
   createFlowBuffer,
   createOutputPipes,
   isOutputPipes,
+  outputCost,
   outputWindow,
   releaseOutput,
   signalFlow,
