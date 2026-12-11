@@ -1,6 +1,6 @@
 {
   "name": "@inbrowser/driver",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "1-RTT browser UI observation, transactional action, and visual capture driver for live iframes, MessagePorts, container previews, and real-CDP tabs.",
   "type": "module",
   "main": "./dist/index.js",
@@ -27,7 +27,7 @@
   "files": ["dist", "LICENSE", "THIRD_PARTY_NOTICES.txt", "README.md", "AGENTS.md"],
   "peerDependencies": {
     "@inbrowser/agent": ">=0.4.0",
-    "@inbrowser/node": ">=0.4.0",
+    "@inbrowser/node": ">=0.7.0",
     "@inbrowser/sandbox": ">=0.4.0",
     "puppeteer-core": "^24.0.0"
   },
