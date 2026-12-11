@@ -1,8 +1,6 @@
 import { assetLocation, contextCompilerWasmLocation } from './asset-location';
-import { validateDescriptorReadLimit } from './descriptor-read-limit';
 import type { FilesystemChange } from './filesystem-watch';
 import { validateHttpHeaderPolicy } from './http-header-policy';
-import { validateHttpResponseLimit } from './http-response-limit';
 import {
   type BootOptions,
   BrowserContainer,
@@ -19,13 +17,11 @@ import { parsePreviewOptions } from './preview-origin';
 import { VERSION, errorRecord, fault, isUnsharedUint8Array, record } from './protocol';
 import {
   DEFAULT_RESOURCE_POLICY,
-  aliasResourceOverrides,
   intersectHttpEgressPolicies,
   resolveResourcePolicy,
   validateHttpEgressPolicy,
 } from './resource-policy';
 import { terminalDimensions } from './terminal';
-import { validateUnzipLimit } from './unzip-limit';
 
 export const SANDBOX_PROTOCOL_VERSION = 1;
 
@@ -64,9 +60,6 @@ const CLIENT_BOOT_OPTION_KEYS = new Set([
   'httpEgress',
   'packageCacheBackend',
   'resources',
-  'httpResponseLimit',
-  'unzipLimit',
-  'descriptorReadLimit',
 ]);
 
 const HOST_BOOT_OPTION_KEYS = new Set([
@@ -108,7 +101,7 @@ function validateAndSnapshotHostBoot(raw: unknown): BootOptions | undefined {
   }
   const omitHeaders =
     raw.httpOmitHeaders !== undefined ? validateHttpHeaderPolicy(raw.httpOmitHeaders) : undefined;
-  // mergeBootOptions folds aliases, validates resource and egress bounds, and
+  // mergeBootOptions validates resource and egress bounds and
   // deep-copies mutable sub-objects so later `options` mutation is inert.
   const merged = mergeBootOptions(undefined, raw as BootOptions);
   return Object.freeze({
@@ -160,32 +153,14 @@ function isOriginPermitted(origin: string, allowed: Set<string> | '*'): boolean 
   return allowed.has(origin);
 }
 
-function foldAliases(raw: BootOptions): ResourcePolicyOverrides | undefined {
-  return aliasResourceOverrides(raw.resources, {
-    ...(raw.httpResponseLimit !== undefined
-      ? { httpResponseLimit: validateHttpResponseLimit(raw.httpResponseLimit) }
-      : {}),
-    ...(raw.unzipLimit !== undefined ? { unzipLimit: validateUnzipLimit(raw.unzipLimit) } : {}),
-    ...(raw.descriptorReadLimit !== undefined
-      ? { descriptorReadLimit: validateDescriptorReadLimit(raw.descriptorReadLimit) }
-      : {}),
-  });
-}
-
-function foldClientAliases(raw: Record<string, unknown>): ResourcePolicyOverrides | undefined {
+function clientResourceOverrides(
+  raw: Record<string, unknown>,
+): ResourcePolicyOverrides | undefined {
   const resourcesRaw = raw.resources;
-  if (resourcesRaw !== undefined && !record(resourcesRaw))
+  if (resourcesRaw !== undefined && (!record(resourcesRaw) || Array.isArray(resourcesRaw)))
     throw fault('EINVAL', 'Expected an object for resources');
   // Invariant: resolveResourcePolicy validates every group, key, and numeric range on resourcesRaw.
-  return aliasResourceOverrides(resourcesRaw as ResourcePolicyOverrides | undefined, {
-    ...(raw.httpResponseLimit !== undefined
-      ? { httpResponseLimit: validateHttpResponseLimit(raw.httpResponseLimit) }
-      : {}),
-    ...(raw.unzipLimit !== undefined ? { unzipLimit: validateUnzipLimit(raw.unzipLimit) } : {}),
-    ...(raw.descriptorReadLimit !== undefined
-      ? { descriptorReadLimit: validateDescriptorReadLimit(raw.descriptorReadLimit) }
-      : {}),
-  });
+  return resourcesRaw as ResourcePolicyOverrides | undefined;
 }
 
 function clampResourceOverrides(
@@ -247,8 +222,8 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
     throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
   }
 
-  const hostCeilings = resolveResourcePolicy(foldAliases(hostBoot ?? {}));
-  const clientOverrides = record(clientRaw) ? foldClientAliases(clientRaw) : undefined;
+  const hostCeilings = resolveResourcePolicy(hostBoot?.resources);
+  const clientOverrides = record(clientRaw) ? clientResourceOverrides(clientRaw) : undefined;
   const clientValidated = resolveResourcePolicy(clientOverrides);
   const clampedResources = clampResourceOverrides(clientOverrides, clientValidated, hostCeilings);
 
@@ -316,7 +291,7 @@ export function sanitizeClientBootOptions(raw: unknown): BootOptions | undefined
   if (src.asyncContext === 'experimental') out.asyncContext = 'experimental';
   if (isPackageCacheBackend(src.packageCacheBackend))
     out.packageCacheBackend = src.packageCacheBackend;
-  const resources = foldClientAliases(src);
+  const resources = clientResourceOverrides(src);
   if (resources !== undefined) {
     const cleanRes: Record<string, Record<string, number>> = {};
     for (const [group, gv] of Object.entries(resources)) {
@@ -1155,6 +1130,13 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
             } finally {
               if (installId !== undefined) installAborts.delete(installId);
             }
+          } else if (op === 'clearPackageCache') {
+            if (request.backend !== undefined && !isPackageCacheBackend(request.backend))
+              throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
+            const effectiveBackend =
+              hostBootOptions?.packageCacheBackend ??
+              (allowClientBootOptions ? request.backend : 'indexeddb');
+            await container.clearPackageCache(effectiveBackend);
           } else if (op === 'install.abort') {
             if (typeof request.installId === 'string') {
               const entry = installAborts.get(request.installId);

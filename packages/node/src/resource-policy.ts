@@ -4,7 +4,6 @@ import { DEFAULT_HTTP_RESPONSE_LIMIT } from './http-response-limit';
 import { MODULE_SOURCE_LIMIT, MODULE_TOTAL_LIMIT } from './module-limits';
 import { CALL_TIMEOUT, CAPACITY, HEADER_BYTES, fault, record } from './protocol';
 import { SNAPSHOT_BYTES, SNAPSHOT_ENTRIES } from './snapshot';
-import { DEFAULT_UNZIP_LIMIT } from './unzip-limit';
 
 // One place to see, configure and validate every bounded value the runtime
 // enforces. The defaults below are exactly the constants the code shipped with,
@@ -193,10 +192,6 @@ export interface InstallPolicy {
   packageBytes: number;
   /** Bytes per downloaded package archive. */
   archiveBytes: number;
-  /** Input and output bytes per gzip/gunzip operation. */
-  gzipBytes: number;
-  /** Input and output bytes per `Unzip` decoder. */
-  unzipBytes: number;
   /** Locked package entries installed in one call. */
   lockedPackages: number;
 }
@@ -205,8 +200,6 @@ export interface InstallPolicy {
 export interface TimersPolicy {
   /** Grace period between delivering SIGINT and terminating the Worker. */
   interruptGraceMs: number;
-  /** One gzip/gunzip operation. */
-  gzipMs: number;
   /** IndexedDB open and transaction deadline. */
   storeMs: number;
   /** One package download or archive stream. */
@@ -339,13 +332,10 @@ export const DEFAULT_RESOURCE_POLICY: ResourcePolicy = Object.freeze({
   install: Object.freeze({
     packageBytes: 256 * MiB,
     archiveBytes: 64 * MiB,
-    gzipBytes: 32 * MiB,
-    unzipBytes: DEFAULT_UNZIP_LIMIT,
     lockedPackages: 2048,
   }),
   timers: Object.freeze({
     interruptGraceMs: 250,
-    gzipMs: 7000,
     storeMs: 7000,
     downloadMs: 20000,
     contextCompilerMs: 20000,
@@ -403,7 +393,6 @@ const SPECIFIC_MAXIMA: Readonly<Record<string, Readonly<Record<string, number>>>
     ipcGraphDepth: 4096,
     threadGraphDepth: 4096,
   },
-  install: { unzipBytes: 256 * MiB },
 };
 
 type ResourcePolicyMaxima = {
@@ -453,13 +442,6 @@ function unboundable(group: string, key: string): boolean {
     UNBOUNDED_LIMITS as Record<string, ReadonlyArray<string> | undefined>
   )[group];
   return keys !== undefined && keys.includes(key);
-}
-
-/** The three deprecated `BootOptions` aliases, already range-validated. */
-export interface ResourcePolicyAliases {
-  httpResponseLimit?: number;
-  unzipLimit?: number;
-  descriptorReadLimit?: number;
 }
 
 function invalidType(path: string, expected: string, value: unknown): TypeError {
@@ -546,38 +528,6 @@ function structuredPolicy(overrides: Record<string, unknown>): ResourcePolicy {
   // One entry per group, each a copy of that group's defaults with only
   // validated numeric overrides applied, so the shape matches the interface.
   return resolved as unknown as ResourcePolicy;
-}
-
-/**
- * Folds the deprecated per-limit boot aliases into a `resources` override. An
- * explicit `resources` entry wins, so the modern spelling is always the answer
- * when both are present.
- */
-export function aliasResourceOverrides(
-  overrides: ResourcePolicyOverrides | undefined,
-  aliases: ResourcePolicyAliases,
-): ResourcePolicyOverrides | undefined {
-  const mapped: ResourcePolicyOverrides = {};
-  if (aliases.httpResponseLimit !== undefined)
-    mapped.http = { responseBytes: aliases.httpResponseLimit };
-  if (aliases.unzipLimit !== undefined) mapped.install = { unzipBytes: aliases.unzipLimit };
-  if (aliases.descriptorReadLimit !== undefined)
-    mapped.filesystem = { descriptorReadBytes: aliases.descriptorReadLimit };
-  if (!Object.keys(mapped).length) return overrides;
-  if (overrides === undefined) return mapped;
-  if (typeof overrides !== 'object' || overrides === null || Array.isArray(overrides))
-    throw invalidType('resources', 'an object', overrides);
-  const merged: Record<string, unknown> = { ...mapped };
-  for (const [group, values] of Object.entries(overrides as Record<string, unknown>)) {
-    const base = merged[group];
-    if (typeof values === 'object' && values !== null && Array.isArray(values))
-      throw invalidType(`resources.${group}`, 'an object', values);
-    merged[group] =
-      typeof values === 'object' && values !== null && typeof base === 'object' && base !== null
-        ? { ...(base as object), ...(values as object) }
-        : values;
-  }
-  return merged as ResourcePolicyOverrides;
 }
 
 /** Outbound guest HTTP/HTTPS host allowlist and blocklist policy. */

@@ -1,0 +1,10 @@
+{
+  "id": "zlib#wasm32-window-enosys",
+  "surface": "zlib",
+  "title": "32-bit wasm codec window ceilings reject >27 explicitly (and deflate params() is ENOSYS)",
+  "lane": "sqlite-crypto-zlib",
+  "status": "enosys-intentional",
+  "oracleTarget": "v24.23.0",
+  "probe": null,
+  "notes": "Brotli and zstd are 32-bit bundled wasm codecs: large-window Brotli encode rejects LGWIN 28..30 to avoid ring-buffer overflow traps, and zstd c_windowLog / d_windowLogMax 28..31 throw ENOSYS at stream construction because wasm decode is fixed at default windowLog 27 (no DCtx setParameter), keeping encode/decode symmetric and avoiding silent decode-time windowTooLarge. Deflate.prototype.params() also throws ENOSYS since deflateParams is unavailable on the JS engine."
+}

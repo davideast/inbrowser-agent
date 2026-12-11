@@ -1148,6 +1148,12 @@ export class SandboxContainer {
     };
   }
 
+  async clearPackageCache(backend?: PackageCacheBackend): Promise<void> {
+    if (backend !== undefined && !isPackageCacheBackend(backend))
+      throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
+    await this.rpc({ op: 'clearPackageCache', ...(backend !== undefined ? { backend } : {}) });
+  }
+
   async install(options: {
     cwd: string;
     omitOptional?: boolean;
@@ -1291,13 +1297,15 @@ export class SandboxContainer {
     }
     this.pending.clear();
 
-    try {
-      await this.sendRawRpc(
-        { op: 'dispose' },
-        Math.min(this.rpcTimeoutMs, DISPOSE_GRACE_TIMEOUT_MS),
-      );
-    } catch {
-      /* Host frame already navigated, unresponsive, or closed. */
+    if (this.frame.isConnected) {
+      try {
+        await this.sendRawRpc(
+          { op: 'dispose' },
+          Math.min(this.rpcTimeoutMs, DISPOSE_GRACE_TIMEOUT_MS),
+        );
+      } catch {
+        /* Host frame already navigated, unresponsive, or closed. */
+      }
     }
 
     if (this.activeProcesses.size > 0) {

@@ -55,7 +55,7 @@
   "devDependencies": {
     "@playwright/test": "1.58.2",
     "@types/node": "22.20.2",
-    "esbuild": "^0.25.12",
+    "esbuild": "0.28.2",
     "puppeteer-core": "24.43.1",
     "typescript": "^5.7.0",
     "vitest": "5.0.0"

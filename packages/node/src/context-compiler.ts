@@ -7,6 +7,7 @@ import {
   replyTooLarge,
   sourceTooLarge,
 } from './context-compiler-buffer';
+import { CONTEXT_ESBUILD_WASM_VERSION } from './context-esbuild-version';
 import { createLoweredMarks, markLowered } from './context-lowered';
 import { prepareContextSource, prepareModuleSource } from './context-source';
 import { type ScriptOrigin, createScriptMaps, formatStack } from './context-stack';
@@ -47,7 +48,14 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
     const timer = setTimeout(() => {
       failed = true;
       worker.terminate();
-      reject(fault('ETIMEDOUT', 'Context compiler initialization timed out'));
+      reject(
+        fault(
+          'ETIMEDOUT',
+          `Context compiler initialization timed out; ensure contextCompilerWasmURL serves ` +
+            `esbuild-wasm@${CONTEXT_ESBUILD_WASM_VERSION} (CONTEXT_ESBUILD_WASM_VERSION) ` +
+            'with CORS/COEP-compatible headers and application/wasm or octet-stream content type',
+        ),
+      );
     }, resourceLimits().timers.contextCompilerMs);
     worker.onmessage = (event) => {
       clearTimeout(timer);
@@ -65,7 +73,12 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
       clearTimeout(timer);
       failed = true;
       worker.terminate();
-      reject(fault('EIO', 'Context compiler Worker failed'));
+      reject(
+        fault(
+          'EIO',
+          `Context compiler Worker failed before ready (requires esbuild-wasm@${CONTEXT_ESBUILD_WASM_VERSION})`,
+        ),
+      );
     };
     worker.postMessage({ type: 'init', wasmURL });
   });

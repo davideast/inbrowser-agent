@@ -66,7 +66,7 @@ installRuntimeServiceWorker();
 | `@inbrowser/node` | `BrowserContainer`, `SandboxContainer`, `installSandboxHost`, `DEFAULT_RESOURCE_POLICY`, typed error classes (`RuntimeError`, `UnsupportedError`, `LimitError`, `ChannelError`, `LifecycleError`), and TypeScript types. |
 | `@inbrowser/node/service-worker` | `installRuntimeServiceWorker()` and `isRuntimeRequest()` for composing with an existing root Service Worker (`serviceWorker: 'existing'`). |
 | `@inbrowser/node/sandbox-host` | Cross-origin sandbox iframe host bootstrap (`installSandboxHost()`, `SandboxContainer`). |
-| `@inbrowser/node/assets/*` | Prebuilt Worker scripts (`kernel.js`, `process.js`, `sw.js`, `preview-socket.js`, `context-compiler-worker.js`), shared `chunk-*.js` ESM modules, and lazy WebAssembly sidecars (`sqlite.wasm`, `zlib-brotli.wasm`, `zlib-zstd.wasm`; `context-esbuild.wasm` is externalized via `BootOptions.contextCompilerWasmURL` or opted in via `build:context-wasm`). |
+| `@inbrowser/node/assets/*` | Prebuilt Worker scripts (`kernel.js`, `process.js`, `sw.js`, `preview-socket.js`, `context-compiler-worker.js`), shared `chunk-*.js` ESM modules, and lazy WebAssembly sidecars (`sqlite.wasm`, `zlib-brotli.wasm`, `zlib-zstd.wasm`; `context-esbuild.wasm` is externalized via `BootOptions.contextCompilerWasmURL` using the exact optional-peer `esbuild-wasm` version exported as `CONTEXT_ESBUILD_WASM_VERSION`, or opted in via `build:context-wasm`). |
 | `@inbrowser/node/preview-origin/*` | Static assets (`__inbrowser_preview_sw.js`, `__inbrowser__/bridge.html`, `__inbrowser__/unavailable.html`) for dedicated per-origin preview domains. |
 
 ## Capabilities

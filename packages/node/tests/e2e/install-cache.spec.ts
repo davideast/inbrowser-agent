@@ -837,7 +837,9 @@ test('SandboxContainer isolates OPFS package cache on the sandbox host origin an
           '/app/package-lock.json': lockText,
         });
         await sandbox.install({ cwd: '/app' });
-        return await sandbox.fs.readFile('/app/node_modules/shared-pkg/index.js', 'utf8');
+        const content = await sandbox.fs.readFile('/app/node_modules/shared-pkg/index.js', 'utf8');
+        await sandbox.clearPackageCache('opfs');
+        return content;
       } finally {
         await sandbox.dispose().catch(() => {});
       }
@@ -846,6 +848,10 @@ test('SandboxContainer isolates OPFS package cache on the sandbox host origin an
   );
   expect(third).toBe('module.exports = "shared-authentic";\n');
   expect(requests).toBe(2);
+
+  // clearPackageCache RPC evicted sandbox-origin OPFS tarballs: next install re-fetches.
+  expect(await runSandboxInstall('opfs')).toBe('module.exports = "shared-authentic";\n');
+  expect(requests).toBe(4);
 
   // Parent embedder origin OPFS must remain completely empty.
   const parentEntries = await page.evaluate(async () => {

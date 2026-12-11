@@ -81,3 +81,32 @@ describe('context compiler limit errors', () => {
     expect(describeBytes(1000)).toBe('1000 bytes');
   });
 });
+
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { CONTEXT_ESBUILD_WASM_VERSION } from '../../src/index';
+
+describe('context esbuild-wasm version coupling', () => {
+  it('exact-pins devDep, optional peer and exported constant to the installed bundle host', () => {
+    expect(CONTEXT_ESBUILD_WASM_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    const pkg = JSON.parse(
+      readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+    ) as {
+      devDependencies: Record<string, string>;
+      peerDependencies: Record<string, string>;
+      peerDependenciesMeta: Record<string, { optional?: boolean }>;
+      dependencies?: Record<string, string>;
+    };
+    expect(pkg.dependencies).toBeUndefined();
+    expect(pkg.devDependencies['esbuild-wasm']).toBe(CONTEXT_ESBUILD_WASM_VERSION);
+    expect(pkg.peerDependencies['esbuild-wasm']).toBe(CONTEXT_ESBUILD_WASM_VERSION);
+    expect(pkg.peerDependenciesMeta['esbuild-wasm']?.optional).toBe(true);
+    const req = createRequire(import.meta.url);
+    const installed = JSON.parse(
+      readFileSync(req.resolve('esbuild-wasm/package.json'), 'utf8'),
+    ) as {
+      version: string;
+    };
+    expect(installed.version).toBe(CONTEXT_ESBUILD_WASM_VERSION);
+  });
+});

@@ -1,4 +1,4 @@
-import { initialize, transform } from 'esbuild-wasm';
+import { version as esbuildVersion, initialize, transform } from 'esbuild-wasm';
 import {
   HEADER_BYTES,
   REPLY_FAILED,
@@ -8,22 +8,86 @@ import {
   isReplyBuffer,
   reserveReply,
 } from './context-compiler-buffer';
+import { CONTEXT_ESBUILD_WASM_VERSION } from './context-esbuild-version';
 import { encoder, record } from './protocol';
 
 let ready: Promise<void> | undefined;
 
+async function initAndVerify(targetUrl: string): Promise<void> {
+  if (esbuildVersion !== CONTEXT_ESBUILD_WASM_VERSION) {
+    throw new Error(
+      `Bundled esbuild-wasm host ${esbuildVersion} disagrees with CONTEXT_ESBUILD_WASM_VERSION ${CONTEXT_ESBUILD_WASM_VERSION}`,
+    );
+  }
+  // esbuild-wasm with worker:false resolves initialize() as soon as instantiation
+  // succeeds but before the Go service parses argv / emits its version packet: a
+  // mismatched binary then logs to stderr (routed through console.log by Go's
+  // wasm bridge) and exits, or throws an unhandled rejection from
+  // handleIncomingPacket, leaving transform() hanging. Tap both and run a
+  // trivial compile before signaling ready so mismatch is caught in init.
+  let fail: (err: Error) => void = () => {};
+  const failed = new Promise<never>((_, reject) => {
+    fail = reject;
+  });
+  void failed.catch(() => {});
+  const stderrLines: string[] = [];
+  const origLog = console.log;
+  const origWarn = console.warn;
+  const origError = console.error;
+  const tap =
+    (orig: (...args: unknown[]) => void) =>
+    (...args: unknown[]): void => {
+      try {
+        const line = args.map((arg) => (typeof arg === 'string' ? arg : String(arg))).join(' ');
+        if (stderrLines.length < 20) stderrLines.push(line.slice(0, 500));
+        if (
+          /does not match binary version|Cannot start service|exit code:\s*[1-9]|fatal error:|panic:/i.test(
+            line,
+          )
+        ) {
+          fail(new Error(stderrLines.join(' | ')));
+        }
+      } catch {
+        // Ignore stringify/tap failures and fall through to the original logger.
+      }
+      orig.apply(console, args);
+    };
+  console.log = tap(origLog);
+  console.warn = tap(origWarn);
+  console.error = tap(origError);
+  const onRejection = (event: PromiseRejectionEvent): void => {
+    event.preventDefault();
+    const reason: unknown = event.reason;
+    fail(reason instanceof Error ? reason : new Error(String(reason)));
+  };
+  self.addEventListener('unhandledrejection', onRejection);
+  try {
+    const work = (async () => {
+      await initialize({ wasmURL: targetUrl, worker: false });
+      await transform('', { loader: 'js', target: 'es2016' });
+    })();
+    void work.catch(() => {});
+    await Promise.race([work, failed]);
+  } finally {
+    self.removeEventListener('unhandledrejection', onRejection);
+    console.log = origLog;
+    console.warn = origWarn;
+    console.error = origError;
+  }
+}
+
 function startInit(rawUrl?: string): void {
   if (ready) return;
   const targetUrl = rawUrl ?? new URL('context-esbuild.wasm', import.meta.url).href;
-  ready = initialize({
-    wasmURL: targetUrl,
-    worker: false,
-  }).catch((error: unknown) => {
+  ready = initAndVerify(targetUrl).catch((error: unknown) => {
     const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `Failed to load context-esbuild.wasm from ${targetUrl}: ${detail}. ` +
-        'Supply BootOptions.contextCompilerWasmURL (pointing to esbuild-wasm/esbuild.wasm) ' +
-        "or build with --include-context-wasm when using asyncContext: 'experimental'.",
+      `Failed to initialize context esbuild.wasm from ${targetUrl}: ${detail}. ` +
+        `asyncContext: 'experimental' requires the exact paired ` +
+        `esbuild-wasm@${CONTEXT_ESBUILD_WASM_VERSION} binary (exported as ` +
+        'CONTEXT_ESBUILD_WASM_VERSION and listed as an optional peerDependency); ' +
+        'supply BootOptions.contextCompilerWasmURL pointing to that ' +
+        'esbuild-wasm/esbuild.wasm, or build with --include-context-wasm.',
     );
   });
   void ready.then(

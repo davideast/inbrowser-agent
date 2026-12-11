@@ -100,16 +100,39 @@ interface BrotliStateCleanup {
   state: number;
 }
 
+const MAX_WASM_BUFFER = 0x3fffffff;
+
 let sharedExports: BrotliWasmExports | undefined;
+let liveInstances = 0;
+const faultedExports = new WeakSet<BrotliWasmExports>();
+
+function invalidateBrotliExports(wasm: BrotliWasmExports): void {
+  faultedExports.add(wasm);
+  if (sharedExports === wasm) {
+    sharedExports = undefined;
+    liveInstances = 0;
+  }
+}
+
+function maybeReleaseBrotli(wasm: BrotliWasmExports): void {
+  if (sharedExports !== wasm) return;
+  if (liveInstances > 0) liveInstances--;
+  if (liveInstances === 0 && wasm.memory.buffer.byteLength > 16 * 1024 * 1024) {
+    faultedExports.add(wasm);
+    sharedExports = undefined;
+  }
+}
 
 const stateRegistry =
   typeof FinalizationRegistry === 'function'
     ? new FinalizationRegistry<BrotliStateCleanup>(({ wasm, mode, state }) => {
+        if (faultedExports.has(wasm)) return;
         try {
           if (mode === BROTLI_ENCODE) wasm.BrotliEncoderDestroyInstance(state);
           else wasm.BrotliDecoderDestroyInstance(state);
+          maybeReleaseBrotli(wasm);
         } catch {
-          // Ignore teardown errors if the WASM instance was already invalidated.
+          invalidateBrotliExports(wasm);
         }
       })
     : undefined;
@@ -126,6 +149,7 @@ function instantiateBrotliModule(mod: WebAssembly.Module): BrotliWasmExports {
   });
   // Safe: wasm-brotli@2.0.2 exports the exact C-ABI functions declared in BrotliWasmExports.
   sharedExports = instance.exports as unknown as BrotliWasmExports;
+  liveInstances = 0;
   return sharedExports;
 }
 
@@ -194,7 +218,6 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
     #writeState: Uint32Array = new Uint32Array(2);
     #wasm: BrotliWasmExports | null = null;
     #state = 0;
-    #paramsApplied = false;
     #largeWindowDecode = false;
     #firstByteChecked = false;
     #poisoned = false;
@@ -221,27 +244,36 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
           if (i === BROTLI_PARAM_DISABLE_LITERAL_CONTEXT_MODELING && val !== 0 && val !== 1) {
             throw brotliInitFailed();
           }
-        } else if (i > BROTLI_DECODER_PARAM_LARGE_WINDOW) {
-          throw brotliInitFailed();
+          if (i === BROTLI_PARAM_LARGE_WINDOW) {
+            this.#paramValues[i] = val !== 0 ? 1 : 0;
+          } else if (val > 0x7fffffff) {
+            throw brotliInitFailed();
+          }
+        } else {
+          if (i > BROTLI_DECODER_PARAM_LARGE_WINDOW) throw brotliInitFailed();
+          this.#paramValues[i] = val !== 0 ? 1 : 0;
         }
       }
 
       if (this.#mode === BROTLI_ENCODE) {
         const largeWin =
-          parsed.present[BROTLI_PARAM_LARGE_WINDOW] !== 0 &&
-          parsed.values[BROTLI_PARAM_LARGE_WINDOW] !== 0;
-        const lgwin = parsed.values[BROTLI_PARAM_LGWIN] | 0;
-        if (
-          largeWin &&
-          parsed.present[BROTLI_PARAM_LGWIN] !== 0 &&
-          lgwin > MAX_WASM_ENCODER_LARGE_LGWIN
-        ) {
-          throw brotliInitFailed();
+          this.#paramPresent[BROTLI_PARAM_LARGE_WINDOW] !== 0 &&
+          this.#paramValues[BROTLI_PARAM_LARGE_WINDOW] !== 0;
+        if (this.#paramPresent[BROTLI_PARAM_LGWIN] !== 0) {
+          const lgwin = this.#paramValues[BROTLI_PARAM_LGWIN];
+          if (largeWin) {
+            if (lgwin < 10 || lgwin > MAX_WASM_ENCODER_LARGE_LGWIN) {
+              throw brotliInitFailed();
+            }
+          } else {
+            // Standard C libbrotli / Node clamp out-of-range non-large lgwin.
+            this.#paramValues[BROTLI_PARAM_LGWIN] = Math.min(24, Math.max(10, lgwin));
+          }
         }
       } else {
         this.#largeWindowDecode =
-          parsed.present[BROTLI_DECODER_PARAM_LARGE_WINDOW] !== 0 &&
-          parsed.values[BROTLI_DECODER_PARAM_LARGE_WINDOW] !== 0;
+          this.#paramPresent[BROTLI_DECODER_PARAM_LARGE_WINDOW] !== 0 &&
+          this.#paramValues[BROTLI_DECODER_PARAM_LARGE_WINDOW] !== 0;
       }
     }
 
@@ -258,8 +290,9 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
     }
 
     #ensureState(wasm: BrotliWasmExports): number {
-      if (this.#poisoned) {
-        throw brotliInitFailed();
+      if (this.#poisoned || faultedExports.has(wasm)) {
+        this.#poisoned = true;
+        throw brotliInitFailed('Brotli stream state was invalidated by a WebAssembly fault');
       }
       if (this.#state !== 0) {
         if (this.#wasm === wasm) return this.#state;
@@ -270,7 +303,6 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
         throw brotliInitFailed('Brotli stream state was invalidated by a WebAssembly fault');
       }
 
-      this.#wasm = wasm;
       const state =
         (this.#mode === BROTLI_ENCODE
           ? wasm.BrotliEncoderCreateInstance(0, 0, 0)
@@ -278,49 +310,53 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
       if (!state) {
         throw brotliInitFailed();
       }
+      this.#wasm = wasm;
       this.#state = state;
+      if (sharedExports === wasm) liveInstances++;
       stateRegistry?.register(this, { wasm, mode: this.#mode, state }, this);
 
-      if (!this.#paramsApplied) {
-        this.#paramsApplied = true;
-        if (this.#mode === BROTLI_ENCODE) {
-          for (const i of ENCODER_PARAM_ORDER) {
-            if (this.#paramPresent[i] === 0) continue;
-            // NPOSTFIX (7) and NDIRECT (8) succeed in Node's C libbrotli; wasm-brotli's
-            // Rust C-shim omits those two cases in BrotliEncoderSetParameter.
-            if (i === BROTLI_PARAM_NPOSTFIX || i === BROTLI_PARAM_NDIRECT) continue;
-            const ok = wasm.BrotliEncoderSetParameter(state, i, this.#paramValues[i]);
-            if (!ok) {
-              this.destroyNativeState();
-              throw brotliInitFailed();
-            }
+      if (this.#mode === BROTLI_ENCODE) {
+        for (const i of ENCODER_PARAM_ORDER) {
+          if (this.#paramPresent[i] === 0) continue;
+          // NPOSTFIX (7) and NDIRECT (8) succeed in Node's C libbrotli; wasm-brotli's
+          // Rust C-shim omits those two cases in BrotliEncoderSetParameter.
+          if (i === BROTLI_PARAM_NPOSTFIX || i === BROTLI_PARAM_NDIRECT) continue;
+          const ok = wasm.BrotliEncoderSetParameter(state, i, this.#paramValues[i]);
+          if (!ok) {
+            this.destroyNativeState();
+            throw brotliInitFailed();
           }
-        } else {
-          for (let i = 0; i <= BROTLI_DECODER_PARAM_LARGE_WINDOW; i++) {
-            if (this.#paramPresent[i] === 0) continue;
-            wasm.BrotliDecoderSetParameter(state, i, this.#paramValues[i]);
-          }
+        }
+      } else {
+        for (let i = 0; i <= BROTLI_DECODER_PARAM_LARGE_WINDOW; i++) {
+          if (this.#paramPresent[i] === 0) continue;
+          wasm.BrotliDecoderSetParameter(state, i, this.#paramValues[i]);
         }
       }
       return state;
     }
 
     protected override destroyNativeState(): void {
-      if (this.#state !== 0 && this.#wasm) {
-        stateRegistry?.unregister(this);
-        try {
-          if (this.#mode === BROTLI_ENCODE) {
-            this.#wasm.BrotliEncoderDestroyInstance(this.#state);
-          } else {
-            this.#wasm.BrotliDecoderDestroyInstance(this.#state);
-          }
-        } catch {
-          sharedExports = undefined;
-        }
-        this.#state = 0;
-        this.#wasm = null;
-      }
+      const wasm = this.#wasm;
+      const state = this.#state;
+      this.#state = 0;
+      this.#wasm = null;
       this.#firstByteChecked = false;
+      if (state !== 0 && wasm) {
+        stateRegistry?.unregister(this);
+        if (!faultedExports.has(wasm)) {
+          try {
+            if (this.#mode === BROTLI_ENCODE) {
+              wasm.BrotliEncoderDestroyInstance(state);
+            } else {
+              wasm.BrotliDecoderDestroyInstance(state);
+            }
+            maybeReleaseBrotli(wasm);
+          } catch {
+            invalidateBrotliExports(wasm);
+          }
+        }
+      }
     }
 
     protected override runStep(
@@ -333,20 +369,23 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
       outOff: number,
       outLen: number,
     ): CodecStepError | undefined {
-      const state = this.#ensureState(wasm);
+      if (
+        !Number.isSafeInteger(inLen) ||
+        !Number.isSafeInteger(outLen) ||
+        inLen < 0 ||
+        outLen < 0 ||
+        inLen > MAX_WASM_BUFFER ||
+        outLen > MAX_WASM_BUFFER
+      ) {
+        throw brotliInitFailed('Brotli buffer size exceeds 32-bit WebAssembly bounds');
+      }
 
-      // In C libbrotli (DecodeWindowBits), bits 0..6 == 0b0010001 (0x11) signal a
-      // large-window header, which is rejected immediately unless BROTLI_DECODER_PARAM_LARGE_WINDOW
-      // was enabled (rust-brotli accepts large-window headers unconditionally by default).
-      if (this.#mode === BROTLI_DECODE && !this.#firstByteChecked && inLen > 0) {
-        this.#firstByteChecked = true;
-        if (!this.#largeWindowDecode && (input[inOff] & 0x7f) === 0x11) {
-          return {
-            message: 'Decompression failed',
-            code: 'ERR__ERROR_FORMAT_WINDOW_BITS',
-            errno: BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS,
-          };
-        }
+      if (
+        (faultedExports.has(wasm) || sharedExports !== wasm) &&
+        !this.#poisoned &&
+        this.#state === 0
+      ) {
+        wasm = ensureBrotliExportsSync();
       }
 
       const allocIn = Math.max(inLen, 1);
@@ -357,9 +396,28 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
       let trapped = false;
 
       try {
+        const state = this.#ensureState(wasm);
+
+        // In C libbrotli (DecodeWindowBits), bits 0..6 == 0b0010001 (0x11) signal a
+        // large-window header, which is rejected immediately unless BROTLI_DECODER_PARAM_LARGE_WINDOW
+        // was enabled (rust-brotli accepts large-window headers unconditionally by default).
+        if (this.#mode === BROTLI_DECODE && !this.#firstByteChecked && inLen > 0) {
+          this.#firstByteChecked = true;
+          if (!this.#largeWindowDecode && (input[inOff] & 0x7f) === 0x11) {
+            return {
+              message: 'Decompression failed',
+              code: 'ERR__ERROR_FORMAT_WINDOW_BITS',
+              errno: BROTLI_DECODER_ERROR_FORMAT_WINDOW_BITS,
+            };
+          }
+        }
+
         scratchPtr = wasm.__wbindgen_malloc(20) >>> 0;
         inPtr = wasm.__wbindgen_malloc(allocIn) >>> 0;
         outPtr = wasm.__wbindgen_malloc(allocOut) >>> 0;
+        if (!scratchPtr || !inPtr || !outPtr) {
+          throw brotliInitFailed('Brotli WebAssembly allocation failed');
+        }
 
         const memBefore = new Uint8Array(wasm.memory.buffer);
         if (inLen > 0) {
@@ -445,33 +503,44 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
 
         return undefined;
       } catch (err) {
-        trapped = true;
-        sharedExports = undefined;
-        stateRegistry?.unregister(this);
-        this.#state = 0;
-        this.#wasm = null;
+        const coded =
+          err instanceof Error &&
+          'code' in err &&
+          typeof (err as Error & { code?: unknown }).code === 'string';
+        if (!coded) {
+          trapped = true;
+          invalidateBrotliExports(wasm);
+          stateRegistry?.unregister(this);
+          this.#state = 0;
+          this.#wasm = null;
+        } else {
+          this.destroyNativeState();
+        }
         this.#poisoned = true;
-        throw err;
+        throw coded ? err : brotliInitFailed(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!trapped) {
-          if (outPtr) wasm.__wbindgen_free(outPtr, allocOut);
-          if (inPtr) wasm.__wbindgen_free(inPtr, allocIn);
-          if (scratchPtr) wasm.__wbindgen_free(scratchPtr, 20);
+        if (!trapped && !faultedExports.has(wasm)) {
+          try {
+            if (outPtr) wasm.__wbindgen_free(outPtr, allocOut);
+            if (inPtr) wasm.__wbindgen_free(inPtr, allocIn);
+            if (scratchPtr) wasm.__wbindgen_free(scratchPtr, 20);
+          } catch {
+            invalidateBrotliExports(wasm);
+            stateRegistry?.unregister(this);
+            this.#state = 0;
+            this.#wasm = null;
+            this.#poisoned = true;
+          }
         }
       }
     }
 
     override reset(): void {
+      this.guardReset();
       if (this.#poisoned) throw brotliInitFailed();
+      // Constructor params persist on the handle per Node v24 ResetStream semantics;
+      // the next write lazily recreates state and reapplies them.
       this.destroyNativeState();
-      // Node's BrotliEncoderContext::ResetStream / BrotliDecoderContext::ResetStream
-      // re-initializes a fresh default C instance without re-applying constructor params.
-      this.#paramsApplied = true;
-      this.#largeWindowDecode = false;
-      this.#firstByteChecked = false;
-      if (sharedExports) {
-        this.#ensureState(sharedExports);
-      }
     }
   }
 
