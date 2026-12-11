@@ -8,10 +8,14 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-0.6.0}"
+VERSION="${1:-0.7.0}"
 OUT_DIR=".release/v${VERSION}"
 
+# Optional extra args select a subset of package dirs to pack. Each entry may
+# be `packages/foo` (must match VERSION) or `packages/foo@x.y.z` for mixed bumps.
+PARTIAL=0
 if [[ "$#" -gt 1 ]]; then
+  PARTIAL=1
   PACKAGES=("${@:2}")
 else
   PACKAGES=(
@@ -46,13 +50,22 @@ echo
 echo "Packing packages into ${OUT_DIR}"
 TARBALLS=()
 UNPUBLISHED=()
-for package_dir in "${PACKAGES[@]}"; do
+TAGS=()
+for spec in "${PACKAGES[@]}"; do
+  if [[ "$spec" == *@* ]]; then
+    package_dir="${spec%%@*}"
+    expected_version="${spec#*@}"
+  else
+    package_dir="$spec"
+    expected_version="$VERSION"
+  fi
   pkg_name="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).name)' "${package_dir}/package.json")"
   pkg_version="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version)' "${package_dir}/package.json")"
-  if [[ "$pkg_version" != "$VERSION" ]]; then
-    echo "ERROR: ${pkg_name} version is ${pkg_version}, expected ${VERSION}" >&2
+  if [[ "$pkg_version" != "$expected_version" ]]; then
+    echo "ERROR: ${pkg_name} version is ${pkg_version}, expected ${expected_version}" >&2
     exit 1
   fi
+  TAGS+=("$(basename "$package_dir")-v${pkg_version}")
   tarball_path="$(cd "$package_dir" && bun pm pack --destination "../../${OUT_DIR}" --quiet)"
   tarball="${OUT_DIR}/$(basename "$tarball_path")"
   # Verify bun pm pack rewrote every internal workspace: specifier.
@@ -86,14 +99,14 @@ else
   done
 fi
 
-if [[ "${#PACKAGES[@]}" -eq 1 ]]; then
-  tag_name="$(basename "${PACKAGES[0]}")-v${VERSION}"
-else
-  tag_name="v${VERSION}"
+if [[ "$PARTIAL" -eq 0 ]]; then
+  TAGS=("v${VERSION}")
 fi
 
 echo
 echo "After npm publish succeeds:"
-echo "git tag ${tag_name}"
-echo "git push origin ${tag_name}"
+for tag_name in "${TAGS[@]}"; do
+  echo "git tag ${tag_name}"
+done
+echo "git push origin ${TAGS[*]}"
 echo "Create the GitHub release from releases/v${VERSION}.md"
