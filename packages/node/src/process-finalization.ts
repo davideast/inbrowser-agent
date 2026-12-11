@@ -19,6 +19,7 @@ export function createFinalization(process: FinalizationProcess) {
   let registry: FinalizationRegistry<Ref> | null = null;
   const refs: Record<Event, Set<Ref>> = { exit: new Set(), beforeExit: new Set() };
   const installed: Record<Event, boolean> = { exit: false, beforeExit: false };
+  const draining: Record<Event, number> = { exit: 0, beforeExit: 0 };
   const functions: Record<Event, () => void> = {
     exit: () => callRefsToFree('exit'),
     beforeExit: () => callRefsToFree('beforeExit'),
@@ -31,18 +32,25 @@ export function createFinalization(process: FinalizationProcess) {
   }
 
   function uninstall(event: Event) {
-    if (refs[event].size > 0 || !installed[event]) return;
+    if (draining[event] > 0 || refs[event].size > 0 || !installed[event]) return;
     installed[event] = false;
     process.removeListener(event, functions[event]);
-    if (refs.exit.size === 0 && refs.beforeExit.size === 0) registry = null;
+    if (
+      refs.exit.size === 0 &&
+      refs.beforeExit.size === 0 &&
+      draining.exit === 0 &&
+      draining.beforeExit === 0
+    )
+      registry = null;
   }
 
   function callRefsToFree(event: Event) {
-    const batch = [...refs[event]];
     let firstError: { value: unknown } | undefined;
+    draining[event]++;
     try {
-      for (const ref of batch) {
-        if (!refs[event].delete(ref)) continue;
+      // Live Set iteration visits re-entrant additions in the same emission, matching Node.
+      for (const ref of refs[event]) {
+        refs[event].delete(ref);
         registry?.unregister(ref);
         const obj = ref.deref();
         const fn = ref.fn;
@@ -56,8 +64,8 @@ export function createFinalization(process: FinalizationProcess) {
         }
       }
     } finally {
-      // Detach once drained even on throw; any refs added during beforeExit
-      // survive for the next beforeExit/exit instead of dup-firing listeners.
+      draining[event]--;
+      // Detach once drained even on throw; installed guards against dup re-adds.
       uninstall(event);
     }
     if (firstError) throw firstError.value;

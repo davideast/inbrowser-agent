@@ -394,7 +394,7 @@ function reserveFile(acc: NodeAccounting, needed: number): Uint8Array {
   if (needed <= acc.buf.byteLength) return acc.buf;
   // Amortized growth with bounded slack so repeated small appends avoid
   // quadratic reallocation without inflating resident memory far past usage.
-  const slack = Math.min(Math.max(4096, Math.floor(needed / 4)), 1024 * 1024);
+  const slack = Math.min(Math.max(64, Math.floor(needed / 4)), 4 * 1024 * 1024);
   let cap = Math.max(needed, acc.buf.byteLength * 2);
   if (cap > needed + slack) cap = needed + slack;
   if (cap > MAX_FILE_BYTES) cap = needed;
@@ -410,7 +410,7 @@ function maybeCompact(acc: NodeAccounting): void {
     return;
   }
   const slack = acc.buf.byteLength - acc.bytes;
-  if (slack > 4096 && slack > Math.floor(acc.bytes / 2)) {
+  if (slack > 64 && slack > Math.floor(acc.bytes / 2)) {
     try {
       acc.buf = acc.buf.slice(0, acc.bytes);
     } catch {
@@ -444,14 +444,16 @@ function writeFileNode(acc: NodeAccounting, src: Uint8Array, pos: number): void 
 function truncateFileNode(acc: NodeAccounting, len: number): void {
   if (!acc.node.isFile()) throw makeFsError('EINVAL', 'ftruncate');
   checkNodeGrow(acc, len);
-  if (len > acc.bytes) {
+  const prevBytes = acc.bytes;
+  if (len > prevBytes) {
     const backing = reserveFile(acc, len);
-    backing.fill(0, acc.bytes, len);
+    backing.fill(0, prevBytes, len);
   }
   commitNodeBytes(acc, len);
-  if (acc.bytes < acc.buf.byteLength) {
+  if (len < prevBytes && acc.bytes < acc.buf.byteLength) {
     maybeCompact(acc);
-    if (acc.bytes < acc.buf.byteLength) acc.buf.fill(0, acc.bytes);
+    if (acc.bytes < acc.buf.byteLength)
+      acc.buf.fill(0, acc.bytes, Math.min(prevBytes, acc.buf.byteLength));
   }
   touchNode(acc);
 }
@@ -817,7 +819,19 @@ function unlinkOne(parent: KLink, link: KLink, fire: boolean): void {
     link.children.delete('.');
     node._nlink = 0;
   }
+  node._ctime = new Date();
   if (fire) fireRename(parent, nm, link, 'delete');
+}
+
+function detachOverwrittenWatchers(link: KLink): void {
+  if (activeWatchers.size === 0) return;
+  for (const w of [...activeWatchers]) {
+    if (!w.closed && w.link === link) {
+      w.link = null;
+      if (w.isDir) w.targetNode = null;
+      emitWatch(w, 'rename', w.selfName);
+    }
+  }
 }
 
 function removeTree(topParent: KLink, topLink: KLink): void {
@@ -887,6 +901,7 @@ function renameLinkInTree(link: KLink, oldParent: KLink, newParent: KLink, newNa
     link.name = newName;
     for (const u of updates) u.l._steps = u.steps;
     newParent.setChild(newName, link);
+    link.getNode()._ctime = new Date();
   } finally {
     movingLink = prevMoving;
   }
@@ -1013,16 +1028,10 @@ function startKernelWatch(
 ): KWatcher {
   const res = lookupPath(absPath, true, true, true, false, false, 'watch', absPath);
   const link = res.link!;
-  let selfName: string | null = null;
   const parts = absPath.split('/').filter(Boolean);
-  for (let i = parts.length - 1; i >= 0; i--) {
-    if (parts[i] !== '.' && parts[i] !== '..') {
-      selfName = parts[i]!;
-      break;
-    }
-  }
-  if (selfName === null && link.name) selfName = link.name;
+  const selfName = parts.length > 0 ? parts[parts.length - 1]! : null;
   const node = link.getNode();
+  if (!node.canRead()) throw makeFsError('EACCES', 'watch', absPath);
   const watcher: KWatcher = {
     link,
     targetNode: node,
@@ -1310,7 +1319,7 @@ interface ProcessWatch {
   base: KWatcher;
   inflight: number;
   inflightBytes: number[];
-  queue: QueuedWatchEvent[];
+  queue: Map<string | null, QueuedWatchEvent>;
 }
 interface ProcState {
   port: MessagePort;
@@ -1649,7 +1658,7 @@ const STRING_FLAGS: Record<string, number> = {
 };
 
 function parseFlags(value: unknown, fallback: number): number {
-  if (value === undefined) return fallback;
+  if (value === undefined || value === null) return fallback;
   if (typeof value === 'string') {
     // Reject `577`-style numeric reverse lookups and unknown modes strictly.
     if (Object.prototype.hasOwnProperty.call(STRING_FLAGS, value)) return STRING_FLAGS[value]!;
@@ -1717,6 +1726,25 @@ function encodeStr(str: string, enc: string): string | Uint8Array {
   if (enc === 'utf8' || enc === 'utf-8') return str;
   if (enc === 'buffer') return utf8Encoder.encode(str);
   return Buffer.from(str, 'utf8').toString(enc as BufferEncoding);
+}
+
+function encodedReplyBytes(value: string | Uint8Array): number {
+  if (typeof value !== 'string') return value.byteLength;
+  const utf8 = Buffer.byteLength(value, 'utf8');
+  // Lone surrogates use UTF-16 framing (2 bytes per code unit), which can exceed utf8 bytes.
+  return /[\ud800-\udfff]/.test(value) ? Math.max(utf8, value.length * 2) : utf8;
+}
+
+function guestMaxPayloadBytes(): number {
+  const fsLimits = resourceLimits().filesystem;
+  return (
+    Math.max(
+      CAPACITY,
+      fsLimits.descriptorReadBytes,
+      fsLimits.descriptorWriteBytes,
+      fsLimits.fileReadBytes,
+    ) + SYSCALL_FRAMING_SLACK
+  );
 }
 
 function parsePosition(rp: unknown, syscall: string): number | null {
@@ -1889,6 +1917,10 @@ function mkdirRecursive(abs: string, mode: number): string | undefined {
   };
   const realOverlay = new Map<KLink, Map<string, VDir>>();
   let links = 0;
+  let ops = 0;
+  const tick = () => {
+    if (++ops > 200000) throw makeFsError('ELOOP', 'mkdir', abs);
+  };
 
   type StepRes =
     | { kind: 'dir'; vdir: VDir; trailing: boolean }
@@ -1897,11 +1929,13 @@ function mkdirRecursive(abs: string, mode: number): string | undefined {
   const resolveSym = (base: VDir, target: string): StepRes => {
     if (typeof target !== 'string' || target.length === 0 || target.includes('\0'))
       throw makeFsError('ENOENT', 'mkdir', abs);
+    tick();
     const trailing = target.endsWith('/');
     const segs = target.split('/').filter(Boolean);
     let cur: VDir = target.startsWith('/') ? realVdir(root) : base;
     if (segs.length === 0) return { kind: 'dir', vdir: cur, trailing: true };
     for (let i = 0; i < segs.length; i++) {
+      tick();
       const sg = segs[i]!;
       const last = i === segs.length - 1;
       const cx = cur.kind === 'real' ? cur.link.getNode().canExecute() : (mode & 0o100) !== 0;
@@ -1956,6 +1990,7 @@ function mkdirRecursive(abs: string, mode: number): string | undefined {
   const ordered: Extract<VDir, { kind: 'new' }>[] = [];
   let pos = 1;
   while (pos < abs.length) {
+    tick();
     if (abs[pos] === '/') {
       pos++;
       continue;
@@ -1992,7 +2027,7 @@ function mkdirRecursive(abs: string, mode: number): string | undefined {
       if (child) {
         const cnd = child.getNode();
         if (cnd.isSymlink()) {
-          links = 1;
+          if (++links > MAX_SYMLINK_HOPS) throw makeFsError('ELOOP', 'mkdir', abs);
           const sub = resolveSym(curr, typeof cnd.symlink === 'string' ? cnd.symlink : '');
           if (sub.kind === 'nondir')
             throw makeFsError(!isLast || hasSlashAfter ? 'ENOTDIR' : 'EEXIST', 'mkdir', abs);
@@ -2100,11 +2135,15 @@ function copyFile(args: unknown[]): void {
       checkNodeGrow(dacc, sacc.bytes);
       // Direct in-memory copy into target backing avoids unbounded transient
       // buffers when copying large append-grown files.
+      const prevBytes = dacc.bytes;
       const backing = reserveFile(dacc, sacc.bytes);
       if (sacc.bytes > 0) backing.set(sacc.buf.subarray(0, sacc.bytes), 0);
       commitNodeBytes(dacc, sacc.bytes);
-      maybeCompact(dacc);
-      if (dacc.bytes < dacc.buf.byteLength) dacc.buf.fill(0, dacc.bytes);
+      if (dacc.bytes < prevBytes && dacc.bytes < dacc.buf.byteLength) {
+        maybeCompact(dacc);
+        if (dacc.bytes < dacc.buf.byteLength)
+          dacc.buf.fill(0, dacc.bytes, Math.min(prevBytes, dacc.buf.byteLength));
+      }
       dnd.mode = S_IFREG | (snd.mode & 0o7777);
       snd._atime = new Date();
       touchNode(dacc);
@@ -2400,7 +2439,10 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
       if (snd.isDirectory() && sr.parent !== dr.parent && !snd.canWrite())
         throw makeFsError('EACCES', 'rename', src);
       ensureRenameFits(slink, dr.parent, dr.name, src);
-      if (dr.link) unlinkOne(dr.parent, dr.link, true);
+      if (dr.link) {
+        unlinkOne(dr.parent, dr.link, false);
+        detachOverwrittenWatchers(dr.link);
+      }
       const oldParent = sr.parent;
       const oldName = sr.name;
       renameLinkInTree(slink, oldParent, dr.parent, dr.name);
@@ -2463,8 +2505,9 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     let baseAbs = abs;
     while (baseAbs.length > 1 && baseAbs.endsWith('/')) baseAbs = baseAbs.slice(0, -1);
     const list: unknown[] = [];
-    const replyCap = Math.max(64 * 1024 * 1024, resourceLimits().snapshot.bytes);
-    let replyBytes = 0;
+    const baseCap = Math.max(64 * 1024 * 1024, resourceLimits().snapshot.bytes);
+    const replyCap = pid === 0 ? baseCap : Math.min(baseCap, guestMaxPayloadBytes());
+    let replyBytes = 256;
     const stack: Array<{ link: KLink; parent: KLink; rel: string; nm: string }> = [];
     const pushChildren = (dir: KLink, rel: string) => {
       const names: string[] = [];
@@ -2492,13 +2535,15 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
             : baseAbs === '/'
               ? '/' + subRel
               : baseAbs + '/' + subRel;
-        replyBytes += 64 + Buffer.byteLength(f.nm, 'utf8') + Buffer.byteLength(pp, 'utf8');
+        const encName = encodeStr(f.nm, encoding);
+        replyBytes += 64 + encodedReplyBytes(encName) + Buffer.byteLength(pp, 'utf8');
         if (replyBytes > replyCap) throw fault('E2BIG', 'Directory listing exceeds limit');
-        list.push({ name: encodeStr(f.nm, encoding), mode: nd.mode, parentPath: pp });
+        list.push({ name: encName, mode: nd.mode, parentPath: pp });
       } else {
-        replyBytes += 32 + Buffer.byteLength(f.rel, 'utf8');
+        const encRel = encodeStr(f.rel, encoding);
+        replyBytes += 8 + encodedReplyBytes(encRel);
         if (replyBytes > replyCap) throw fault('E2BIG', 'Directory listing exceeds limit');
-        list.push(encodeStr(f.rel, encoding));
+        list.push(encRel);
       }
       if (recursive && nd.isDirectory()) {
         if (!f.parent.getNode().canExecute() || !nd.canRead())
@@ -2627,10 +2672,11 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
         actual: length,
       });
     const emptyReply = () => ({ bytesRead: 0, buffer: buf === null ? new Uint8Array(0) : buf });
+    // Node short-circuits zero-length reads after validation, even for wronly/dir/bad handles.
+    if (length === 0) return emptyReply();
     if (desc.kind === 'output') throw makeFsError('EBADF', 'read');
     if (desc.kind === 'stdin') {
       if (position !== null) throw makeFsError('ESPIPE', 'read');
-      if (length === 0) return emptyReply();
       if (pipeReadableBytes(desc.pipe) > 0) {
         const chunk = drainInputPipe(desc.pipe, length);
         if (buf === null) return { bytesRead: chunk.byteLength, buffer: chunk };
@@ -2645,7 +2691,6 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     if ((file.flags & 3) === O_WRONLY) throw makeFsError('EBADF', 'read');
     if (file.node.isDirectory()) throw makeFsError('EISDIR', 'read');
     if (!file.node.isFile()) throw makeFsError('EBADF', 'read');
-    if (length === 0) return emptyReply();
     const acc = requireAcc(file.node);
     const start = position ?? normalizeCursor(file.position);
     const toRead = start >= acc.bytes ? 0 : Math.min(length, acc.bytes - start);
@@ -2720,8 +2765,11 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     if (bytes.byteLength === 0) return 0;
     const acc = requireAcc(file.node);
     // O_APPEND forces writes to current end, ignoring lseek/explicit position per Linux pwrite.
-    const start =
-      (file.flags & O_APPEND) !== 0 ? acc.bytes : (position ?? normalizeCursor(file.position));
+    // WASI fd_write/fd_pwrite pass a per-call hint so fdstat_set_flags and pwrite apply even to inherited stdio fds.
+    const hint = args[1] instanceof Uint8Array ? args[5] : undefined;
+    const isAppend =
+      hint === 'append' ? true : hint === 'noAppend' ? false : (file.flags & O_APPEND) !== 0;
+    const start = isAppend ? acc.bytes : (position ?? normalizeCursor(file.position));
     if (start > acc.bytes) {
       const gap = start - acc.bytes;
       if (gap > wl || gap + bytes.byteLength > wl) {
@@ -2746,7 +2794,7 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
         encoding = parseEncodingForData(args[2].encoding);
       // Falsy flag (empty string or 0) falls back to the op default per `|| 'w'`.
       if (args[2].flag) flagRaw = args[2].flag;
-      if (args[2].mode !== undefined) modeRaw = args[2].mode;
+      if (args[2].mode !== undefined && args[2].mode !== null) modeRaw = args[2].mode;
     } else if (args[2] !== undefined && args[2] !== null) {
       throw invalidArgType('The "options" argument must be a string or object');
     }
@@ -2768,11 +2816,15 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
         actual: bytes.byteLength,
       });
     if (typeof args[0] === 'number') {
+      if (bytes.byteLength === 0) {
+        if (!Number.isSafeInteger(args[0]) || args[0] < -2147483648 || args[0] > 2147483647)
+          throw makeFsError('EBADF', 'write');
+        return;
+      }
       const file = getOpenFileForFd(owner, args[0], 'write');
       if ((file.flags & 3) === O_RDONLY) throw makeFsError('EBADF', 'write');
       if (!file.node.isFile())
         throw makeFsError(file.node.isDirectory() ? 'EISDIR' : 'EBADF', 'write');
-      if (bytes.byteLength === 0) return;
       const acc = requireAcc(file.node);
       const pos = (file.flags & O_APPEND) !== 0 ? acc.bytes : normalizeCursor(file.position);
       if (pos > acc.bytes) {
@@ -2812,12 +2864,16 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
       // Quota runs before truncation so an oversize `w` does not leave an empty partial file.
       checkNodeGrow(acc, next);
       if (bytes.byteLength === 0 && !trunc) return;
-      const pos = app ? acc.bytes : 0;
+      const prevBytes = acc.bytes;
+      const pos = app ? prevBytes : 0;
       const backing = reserveFile(acc, next);
       if (bytes.byteLength > 0) backing.set(bytes, pos);
       commitNodeBytes(acc, next);
-      maybeCompact(acc);
-      if (acc.bytes < acc.buf.byteLength) acc.buf.fill(0, acc.bytes);
+      if (acc.bytes < prevBytes && acc.bytes < acc.buf.byteLength) {
+        maybeCompact(acc);
+        if (acc.bytes < acc.buf.byteLength)
+          acc.buf.fill(0, acc.bytes, Math.min(prevBytes, acc.buf.byteLength));
+      }
       touchNode(acc);
     } else {
       ensureInodeQuota(volume, 1);
@@ -2849,6 +2905,30 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     let limit = resourceLimits().filesystem.fileReadBytes;
     if (pid === 0 && typeof args[2] === 'number' && Number.isSafeInteger(args[2]) && args[2] > 0)
       limit = Math.max(limit, Math.min(args[2], 256 * 1024 * 1024));
+    const outCap =
+      encoding === null ? 0 : pid === 0 ? 256 * 1024 * 1024 : guestMaxPayloadBytes() - 256;
+    const checkSize = (actual: number) => {
+      if (actual > limit)
+        throw fault('E2BIG', `File exceeds ${limit} byte read limit`, { limit, actual });
+      if (encoding !== null) {
+        const lower = encoding.toLowerCase();
+        let minOut = actual;
+        if (lower === 'hex') minOut = actual * 2;
+        else if (lower === 'base64' || lower === 'base64url') minOut = Math.floor((actual * 4) / 3);
+        else if (
+          lower === 'ucs2' ||
+          lower === 'ucs-2' ||
+          lower === 'utf16le' ||
+          lower === 'utf-16le'
+        )
+          minOut = Math.floor(actual / 2);
+        if (minOut > outCap)
+          throw fault('E2BIG', `Encoded file exceeds ${outCap} byte reply limit`, {
+            limit: outCap,
+            actual: minOut,
+          });
+      }
+    };
     let raw: Uint8Array;
     if (typeof args[0] === 'number') {
       const file = getOpenFileForFd(owner, args[0], 'read');
@@ -2858,8 +2938,7 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
       const acc = requireAcc(file.node);
       const pos = Math.min(acc.bytes, normalizeCursor(file.position));
       const avail = acc.bytes - pos;
-      if (avail > limit)
-        throw fault('E2BIG', `File exceeds ${limit} byte read limit`, { limit, actual: avail });
+      checkSize(avail);
       raw = avail === 0 ? new Uint8Array(0) : acc.buf.slice(pos, acc.bytes);
       file.position = acc.bytes;
       file.node._atime = new Date();
@@ -2878,17 +2957,22 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
         const acc = requireAcc(plan.node);
         if ((flags & O_TRUNC) !== 0) truncateFileNode(acc, 0);
         if ((flags & 3) === O_WRONLY) throw makeFsError('EBADF', 'read');
-        if (acc.bytes > limit)
-          throw fault('E2BIG', `File exceeds ${limit} byte read limit`, {
-            limit,
-            actual: acc.bytes,
-          });
+        checkSize(acc.bytes);
         raw = acc.bytes === 0 ? new Uint8Array(0) : acc.buf.slice(0, acc.bytes);
         plan.node._atime = new Date();
       }
     }
     if (encoding === null) return raw;
-    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString(encoding);
+    const out = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString(encoding);
+    if (pid !== 0) {
+      const actual = encodedReplyBytes(out);
+      if (actual > outCap)
+        throw fault('E2BIG', `Encoded file exceeds ${outCap} byte reply limit`, {
+          limit: outCap,
+          actual,
+        });
+    }
+    return out;
   }
   throw fault('ENOSYS', `Unsupported fs operation: ${op}`);
 }
@@ -3066,8 +3150,10 @@ const PROC_WATCH_TOTAL_BYTES = 8 * 1024 * 1024;
 const PROC_WATCH_INFLIGHT = 64;
 
 function flushProcWatch(owner: ProcState, pw: ProcessWatch): void {
-  while (pw.inflight < PROC_WATCH_INFLIGHT && pw.queue.length > 0 && !pw.base.closed) {
-    const ev = pw.queue.shift()!;
+  while (pw.inflight < PROC_WATCH_INFLIGHT && pw.queue.size > 0 && !pw.base.closed) {
+    const first = pw.queue.entries().next().value as [string | null, QueuedWatchEvent];
+    pw.queue.delete(first[0]);
+    const ev = first[1];
     pw.inflight++;
     pw.inflightBytes.push(ev.bytes);
     owner.port.postMessage({
@@ -3081,22 +3167,86 @@ function flushProcWatch(owner: ProcState, pw: ProcessWatch): void {
 }
 
 function dropProcWatchAccounting(owner: ProcState, pw: ProcessWatch): void {
-  let dropped = pw.queue.length + pw.inflightBytes.length;
+  const dropped = pw.queue.size + pw.inflightBytes.length;
   let droppedBytes = 0;
-  for (const ev of pw.queue) droppedBytes += ev.bytes;
+  for (const ev of pw.queue.values()) droppedBytes += ev.bytes;
   for (const b of pw.inflightBytes) droppedBytes += b;
-  pw.queue.length = 0;
+  pw.queue.clear();
   pw.inflightBytes.length = 0;
   pw.inflight = 0;
   if (dropped > 0) {
     owner.watchPendingEvents = Math.max(0, owner.watchPendingEvents - dropped);
     owner.watchPendingBytes = Math.max(0, owner.watchPendingBytes - droppedBytes);
   }
-  dropped = 0;
 }
 
 function syscall(pid: number, op: string, args: unknown[]): unknown {
   if (op === 'lseek') return lseekDescriptor(pid, args);
+  if (op === 'fd.getAppend') {
+    const owner = processes.get(pid);
+    if (!owner) throw fault('ESRCH', 'Process exited');
+    const { desc } = resolveFd(owner, args[0], 'fcntl');
+    return desc.kind === 'file' && (volume.fds[desc.memfsFd]!.flags & O_APPEND) !== 0;
+  }
+  if (op === 'fd.pollRead') {
+    const owner = processes.get(pid);
+    if (!owner) throw fault('ESRCH', 'Process exited');
+    const { desc } = resolveFd(owner, args[0], 'poll');
+    if (desc.kind === 'output') return { ready: true, nbytes: 0, hangup: true };
+    if (desc.kind === 'file') {
+      const file = volume.fds[desc.memfsFd]!;
+      const sz = file.node.isFile() ? requireAcc(file.node).bytes : 0;
+      const pos = normalizeCursor(file.position);
+      const nb = sz > pos ? sz - pos : 0;
+      return { ready: true, nbytes: nb, hangup: nb === 0 };
+    }
+    const rb = pipeReadableBytes(desc.pipe);
+    if (rb > 0) return { ready: true, nbytes: rb, hangup: false };
+    const atEof =
+      desc.pipe.ended ||
+      (desc.pipe.eofPositions.length > 0 && desc.pipe.eofPositions[0]! <= desc.pipe.consumed);
+    return { ready: atEof, nbytes: 0, hangup: atEof };
+  }
+  if (op === 'wasi.validateMoved') {
+    if (!processes.has(pid)) throw fault('ESRCH', 'Process exited');
+    const abs = normalizePathArg(args[0], 'rename');
+    const depth = args[1];
+    if (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 0)
+      throw makeFsError('EINVAL', 'rename', abs);
+    const top = lookupPath(abs, false, false, false, false, false, 'rename', abs).link!;
+    // Permission-agnostic descendant walk so unreadable subtrees cannot spuriously block
+    // rename or hide escaping pre-existing symlinks from unjailed preopen validation.
+    const stack: Array<{ link: KLink; depth: number }> = [{ link: top, depth }];
+    const seen = new Set<KLink>();
+    let ops = 0;
+    while (stack.length > 0) {
+      if (++ops > 400000) throw makeFsError('ELOOP', 'rename', abs);
+      const cur = stack.pop()!;
+      if (seen.has(cur.link)) continue;
+      seen.add(cur.link);
+      const nd = cur.link.getNode();
+      if (nd.isSymlink()) {
+        const tgt = typeof nd.symlink === 'string' ? nd.symlink : '';
+        if (tgt.startsWith('/') || tgt.includes('\0')) return false;
+        let ups = 0;
+        let seenNormal = false;
+        for (const sg of tgt.split('/').filter(Boolean)) {
+          if (sg === '.') continue;
+          if (sg === '..') {
+            if (seenNormal) return false;
+            ups++;
+          } else seenNormal = true;
+        }
+        if (ups > cur.depth) return false;
+      } else if (nd.isDirectory()) {
+        for (const [nm, ch] of cur.link.children) {
+          if (++ops > 400000) throw makeFsError('ELOOP', 'rename', abs);
+          if (ch && nm !== '.' && nm !== '..') stack.push({ link: ch, depth: cur.depth + 1 });
+        }
+      }
+    }
+    return true;
+  }
   if (op === 'stdio.prepare') {
     const owner = processes.get(pid);
     if (!owner) throw fault('ESRCH', 'Process exited');
@@ -3201,13 +3351,13 @@ function syscall(pid: number, op: string, args: unknown[]): unknown {
           : typeof name === 'string'
             ? name
             : Buffer.from(name.buffer, name.byteOffset, name.byteLength).toString('utf8');
-      // Coalesce queued events for the same path (rename subsumes change).
-      for (let qi = pw.queue.length - 1; qi >= 0; qi--) {
-        const qe = pw.queue[qi]!;
-        if (qe.key === key) {
-          if (event === 'rename') qe.event = 'rename';
-          return;
-        }
+      // Coalesce queued events per path (rename subsumes change); reinsert at tail for recency.
+      const existing = pw.queue.get(key);
+      if (existing) {
+        if (event === 'rename') existing.event = 'rename';
+        pw.queue.delete(key);
+        pw.queue.set(key, existing);
+        return;
       }
       const nameBytes =
         name === null
@@ -3225,10 +3375,10 @@ function syscall(pid: number, op: string, args: unknown[]): unknown {
         return;
       owner.watchPendingEvents += 1;
       owner.watchPendingBytes += cost;
-      pw.queue.push({ event, filename: name, key, bytes: cost });
+      pw.queue.set(key, { event, filename: name, key, bytes: cost });
       flushProcWatch(owner, pw);
     });
-    box.pw = { id, base, inflight: 0, inflightBytes: [], queue: [] };
+    box.pw = { id, base, inflight: 0, inflightBytes: [], queue: new Map() };
     owner.watchers.set(id, box.pw);
     return;
   }
@@ -3382,17 +3532,7 @@ function attach(
   const responder = createSyscallResponder(
     shared,
     (op, args) => syscall(pid, op, args),
-    () => {
-      const fsLimits = resourceLimits().filesystem;
-      return (
-        Math.max(
-          CAPACITY,
-          fsLimits.descriptorReadBytes,
-          fsLimits.descriptorWriteBytes,
-          fsLimits.fileReadBytes,
-        ) + SYSCALL_FRAMING_SLACK
-      );
-    },
+    guestMaxPayloadBytes,
   );
   processes.set(pid, {
     port,
@@ -3522,6 +3662,12 @@ function executeAtomicMount(rawFiles: unknown): void {
     }
 
     const bytes = typeof data === 'string' ? utf8Encoder.encode(data) : data;
+    if (bytes.byteLength > MAX_FILE_BYTES)
+      throw fault('ENOSPC', 'Mounted file exceeds per-file hard limit', {
+        kind: 'limit',
+        limit: MAX_FILE_BYTES,
+        actual: bytes.byteLength,
+      });
     if (finalExisting) {
       const prevPlan = plannedExistingFiles.get(finalExisting);
       const currentlyWritable = prevPlan ? prevPlan.writable : finalExisting.canWrite();

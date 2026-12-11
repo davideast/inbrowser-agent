@@ -61,6 +61,7 @@ import { parseEnv } from './env-file';
 import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from './exec-argv';
 import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from './file-url';
 import { createFs } from './fs';
+import { ERRNO, nodeError } from './fs-errors';
 import { validateHttpHeaderPolicy } from './http-header-policy';
 import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
@@ -239,7 +240,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       if (isMutatingFsSyscall(op, args)) fsVersion++;
     }
   };
-  let cwd = typeof boot.options.cwd === 'string' ? boot.options.cwd : '/';
+  let cwd =
+    typeof boot.options.cwd === 'string' &&
+    boot.options.cwd.startsWith('/') &&
+    !boot.options.cwd.includes('\0')
+      ? boot.options.cwd
+      : '/';
   const outputPipes = boot.outputPipes;
   const fileStdio = boot.fileStdio;
   const closedStdio = new Set<number>();
@@ -331,9 +337,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         if (fd === 0) input.closeDescriptor();
       },
       loadStdinEpoch: () => Atomics.load(flow, 2),
-      waitStdin: (epoch, state) => {
+      waitStdin: (epoch, state, maxMs) => {
         if (Atomics.load(flow, 1) !== 0) terminate(137);
-        const res = Atomics.wait(flow, 2, epoch, 50);
+        const ms = maxMs !== undefined && maxMs >= 0 && maxMs < 50 ? Math.trunc(maxMs) : 50;
+        const res = Atomics.wait(flow, 2, epoch, ms);
         if (Atomics.load(flow, 1) !== 0) terminate(137);
         if (res === 'timed-out') onBlocked(false, state ?? immediateBlockState);
       },
@@ -671,12 +678,35 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return 0;
     },
     cwd: () => cwd,
-    chdir: (value: string) => {
-      const next = path.resolve(cwd, value);
-      const stat = fs.statSync(next);
-      if (!record(stat) || typeof stat.isDirectory !== 'function' || !stat.isDirectory())
-        throw fault('ENOTDIR', next);
-      cwd = next;
+    chdir: (value: unknown) => {
+      if (typeof value !== 'string') throw invalidArgType('directory', 'of type string', value);
+      if (value.length === 0) throw nodeError('ENOENT', 'chdir', cwd, '');
+      if (value.includes('\0'))
+        throw Object.assign(
+          new TypeError("The argument 'directory' must be a string without null bytes"),
+          { code: 'ERR_INVALID_ARG_VALUE' },
+        );
+      // Do not path.resolve: let the kernel follow intermediates and `..` in order.
+      const joined = value.startsWith('/') ? value : cwd === '/' ? '/' + value : cwd + '/' + value;
+      try {
+        const stat = fs.statSync(joined);
+        if (!record(stat) || typeof stat.isDirectory !== 'function' || !stat.isDirectory())
+          throw nodeError('ENOTDIR', 'chdir', cwd, value);
+        fs.accessSync(joined, 1);
+        const resolved = fs.realpathSync(joined);
+        if (typeof resolved !== 'string' || !resolved.startsWith('/'))
+          throw fault('EPROTO', 'Invalid realpath');
+        cwd = resolved;
+      } catch (error) {
+        if (
+          record(error) &&
+          typeof error.code === 'string' &&
+          error.syscall !== 'chdir' &&
+          Object.prototype.hasOwnProperty.call(ERRNO, error.code)
+        )
+          throw nodeError(error.code, 'chdir', cwd, value);
+        throw error;
+      }
     },
     // Node begins unset; guest assignment can subsequently supply a numeric status.
     exitCode: undefined as number | undefined,
@@ -1583,6 +1613,20 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     return target;
   };
   try {
+    if (cwd !== '/') {
+      try {
+        const st = fs.statSync(cwd);
+        if (record(st) && typeof st.isDirectory === 'function' && st.isDirectory()) {
+          const rp = fs.realpathSync(cwd);
+          if (typeof rp === 'string' && rp.startsWith('/')) cwd = rp;
+        } else {
+          cwd = path.resolve('/', cwd);
+        }
+      } catch {
+        // Defer missing-cwd failure to entry resolution to preserve prior -e/spawn behavior.
+        cwd = path.resolve('/', cwd);
+      }
+    }
     if (boot.command === 'sh' && boot.argv.length === 1 && boot.argv[0] === '-i') {
       if (!process.stdin.isTTY || !process.stderr.isTTY)
         throw fault('ENOTTY', 'Interactive shell requires terminal input and stderr');

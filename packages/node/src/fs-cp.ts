@@ -223,7 +223,7 @@ function validatedOptions(options: unknown): CpOptions {
 export function createCp(
   fs: Fs,
   /** True when a proper ancestor of the path is a non-directory (ENOTDIR, not ENOENT). */
-  throughFile: (target: unknown) => boolean,
+  _throughFile: (target: unknown) => boolean,
   cwd: () => string,
   /** Told when a callback or promise operation starts: Node counts it as loop work. */
   worked: () => void,
@@ -267,13 +267,23 @@ export function createCp(
       if (quiet) return undefined;
       throw nodeError('ENOENT', syscall, target);
     }
-    const stat = guard(syscall, target, undefined, () =>
-      fs[follow ? 'statSync' : 'lstatSync'](target, { throwIfNoEntry: false }),
-    );
-    if (stat) return stat as Stat;
-    const code = throughFile(target) ? 'ENOTDIR' : 'ENOENT';
-    if (quiet && (code === 'ENOENT' || follow)) return undefined;
-    throw nodeError(code, syscall, target);
+    if (!quiet) {
+      try {
+        return fs[follow ? 'statSync' : 'lstatSync'](target) as Stat;
+      } catch (error) {
+        if (record(error) && typeof error.code === 'string' && error.code in ERRNO)
+          throw nodeError(error.code, syscall, target);
+        throw error;
+      }
+    }
+    try {
+      const stat = fs[follow ? 'statSync' : 'lstatSync'](target, { throwIfNoEntry: false });
+      return stat ? (stat as Stat) : undefined;
+    } catch (error) {
+      if (record(error) && typeof error.code === 'string' && error.code in ERRNO)
+        throw nodeError(error.code, syscall, target);
+      throw error;
+    }
   };
   const missing = (error: unknown) => record(error) && error.code === 'ENOENT';
   const followed = (target: string) => statOf(target, true, false) as Stat;
@@ -442,6 +452,7 @@ export function createCp(
     options: CpOptions,
     makeDir: boolean,
     srcMode?: number,
+    ancestors?: Set<number>,
   ) => {
     // Node does the whole copy natively when there is no filter, and that code
     // neither calls back into JavaScript nor applies the source directory's mode.
@@ -460,20 +471,50 @@ export function createCp(
         const srcItem = path.join(src, name);
         const destItem = path.join(dest, name);
         if (options.filter && !notPromise(options.filter(srcItem, destItem))) continue;
-        getStatsSync(srcItem, destItem, options, native);
+        getStatsSync(srcItem, destItem, options, native, ancestors);
       }
     } finally {
       if (!native && srcMode !== undefined) setMode(dest, srcMode);
     }
   };
 
-  const getStatsSync = (src: string, dest: string, options: CpOptions, native = false) => {
+  const getStatsSync = (
+    src: string,
+    dest: string,
+    options: CpOptions,
+    native = false,
+    ancestors?: Set<number>,
+  ) => {
     const follow = options.dereference;
     const srcStat = statOf(src, follow, false) as Stat;
     const destStat = statOf(dest, follow, true);
+    if (destStat) {
+      if (isDirectory(srcStat) && !isDirectory(destStat))
+        throw cpError(
+          'ERR_FS_CP_DIR_TO_NON_DIR',
+          `Cannot overwrite non-directory ${src} with directory ${dest}`,
+        );
+      if (!isDirectory(srcStat) && !isSymbolicLink(srcStat) && isDirectory(destStat))
+        throw cpError(
+          'ERR_FS_CP_NON_DIR_TO_DIR',
+          `Cannot overwrite directory ${dest} with non-directory ${src}`,
+        );
+    }
     if (isDirectory(srcStat) && options.recursive) {
-      if (!destStat) return copyDirSync(src, dest, options, true, srcStat.mode);
-      return copyDirSync(src, dest, options, false);
+      let nextAncestors = ancestors;
+      let pushed = false;
+      if (follow && srcStat.ino > 0) {
+        if (ancestors?.has(srcStat.ino)) throw nodeError('ELOOP', 'stat', src);
+        nextAncestors = ancestors ?? new Set<number>();
+        nextAncestors.add(srcStat.ino);
+        pushed = true;
+      }
+      try {
+        if (!destStat) return copyDirSync(src, dest, options, true, srcStat.mode, nextAncestors);
+        return copyDirSync(src, dest, options, false, undefined, nextAncestors);
+      } finally {
+        if (pushed) nextAncestors?.delete(srcStat.ino);
+      }
     }
     if (isRegular(srcStat)) return onFileSync(srcStat, destStat, src, dest, options, native);
     if (isSymbolicLink(srcStat)) return onLinkSync(destStat, src, dest, options);
@@ -574,15 +615,28 @@ export function createCp(
     src: string,
     dest: string,
     options: CpOptions,
+    ancestors?: Set<number>,
   ): Promise<void> => {
     const srcStat = statOf(src, options.dereference, false) as Stat;
     if (isDirectory(srcStat) && options.recursive) {
-      if (!destStat) {
-        guard('mkdir', dest, undefined, () => fs.mkdirSync(dest));
-        await copyDirAsync(src, dest, options);
-        return setMode(dest, srcStat.mode);
+      let nextAncestors = ancestors;
+      let pushed = false;
+      if (options.dereference && srcStat.ino > 0) {
+        if (ancestors?.has(srcStat.ino)) throw nodeError('ELOOP', 'stat', src);
+        nextAncestors = ancestors ?? new Set<number>();
+        nextAncestors.add(srcStat.ino);
+        pushed = true;
       }
-      return copyDirAsync(src, dest, options);
+      try {
+        if (!destStat) {
+          guard('mkdir', dest, undefined, () => fs.mkdirSync(dest));
+          await copyDirAsync(src, dest, options, nextAncestors);
+          return setMode(dest, srcStat.mode);
+        }
+        return await copyDirAsync(src, dest, options, nextAncestors);
+      } finally {
+        if (pushed) nextAncestors?.delete(srcStat.ino);
+      }
     }
     if (isDirectory(srcStat))
       throw systemError(
@@ -636,13 +690,18 @@ export function createCp(
     );
   };
 
-  const copyDirAsync = async (src: string, dest: string, options: CpOptions) => {
+  const copyDirAsync = async (
+    src: string,
+    dest: string,
+    options: CpOptions,
+    ancestors?: Set<number>,
+  ) => {
     for (const name of entries(src)) {
       const srcItem = path.join(src, name);
       const destItem = path.join(dest, name);
       const checked = await checkPathsAsync(srcItem, destItem, options);
       if (!checked.skipped)
-        await getStatsForCopyAsync(checked.destStat, srcItem, destItem, options);
+        await getStatsForCopyAsync(checked.destStat, srcItem, destItem, options, ancestors);
     }
   };
 

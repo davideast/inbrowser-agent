@@ -375,6 +375,18 @@ export function installRuntimeServiceWorker(): void {
       event.respondWith(new Response('Bad request', { status: 400 }));
       return;
     }
+    if (
+      route === 'modules' &&
+      (request.method !== 'GET' ||
+        url.search !== '' ||
+        request.mode === 'navigate' ||
+        (request.mode as string) === 'nested-navigate' ||
+        request.destination !== 'script')
+    ) {
+      // Module serves are consume-on-fetch; reject non-import fetches early.
+      event.respondWith(new Response('Bad request', { status: 400 }));
+      return;
+    }
     event.respondWith(
       (async () => {
         const resolved = await resolveOwner(containerId);

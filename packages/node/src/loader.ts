@@ -1046,12 +1046,54 @@ export function createLoader(
   const loading = new Map<number, () => void>();
   const moduleIds = new Map<string, number>();
   let nextModuleId = 1;
+  interface UnsettledModule {
+    url: string;
+    deps: string[];
+  }
+  const unsettled = new Map<string, UnsettledModule>();
+  const loadEnds = new Map<number, () => void>();
+  let activeLoads = 0;
+  let needsCleanup = false;
+  const settleOk = (root: string) => {
+    const stack = [root];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      const u = unsettled.get(id);
+      if (!u) continue;
+      unsettled.delete(id);
+      for (const dep of u.deps) stack.push(dep);
+    }
+  };
+  const maybeCleanupFailed = () => {
+    if (activeLoads > 0 || !needsCleanup) return;
+    needsCleanup = false;
+    if (unsettled.size === 0) return;
+    const paths: string[] = [];
+    for (const [id, u] of unsettled) {
+      if (modules.get(id) === u.url) {
+        modules.delete(id);
+        preloadedCjs.delete(id);
+        moduleFormats.delete(id);
+        moduleIds.delete(id);
+        metadata.delete(id);
+        evaluations.delete(id);
+      }
+      paths.push(new URL(u.url).pathname);
+    }
+    unsettled.clear();
+    if (paths.length > 0) transport.unpublish?.(paths);
+  };
   const release = (id: number) => {
     loading.get(id)?.();
     loading.delete(id);
   };
   // Runs as the first statement of an import's evaluation job.
   const begin = (id: number) => {
+    const end = loadEnds.get(id);
+    if (end) {
+      loadEnds.delete(id);
+      end();
+    }
     transport.moduleContext?.begin(id);
     release(id);
   };
@@ -1071,6 +1113,7 @@ export function createLoader(
     identity: string,
     initialFormat?: string,
     initialAttrs: ImportAttributes = {},
+    nonce = '',
   ): Promise<{ url: string; pending: Map<string, string>; rollback: () => void }> {
     await initCjs();
     const pending = new Map<string, string>();
@@ -1082,6 +1125,7 @@ export function createLoader(
         moduleFormats.delete(id);
         moduleIds.delete(id);
         metadata.delete(id);
+        unsettled.delete(id);
       }
       added.length = 0;
       pending.clear();
@@ -1102,9 +1146,14 @@ export function createLoader(
       const isBuiltinId = identity.startsWith('node:');
       const isFileUrl = identity.startsWith('file:');
       const filename = isBuiltinId ? identity : isFileUrl ? fileURLToPath(identity) : identity;
-      const url = new URL(encodeURIComponent(identity), transport.base).href;
+      const url = new URL(
+        (nonce ? `g${nonce}/` : '') + encodeURIComponent(identity),
+        transport.base,
+      ).href;
       modules.set(identity, url);
       added.push(identity);
+      const unsettledEntry: UnsettledModule = { url, deps: [] };
+      unsettled.set(identity, unsettledEntry);
 
       const emitCjsFacade = (cjsSource: string, label: string, canResolveReexports: boolean) => {
         const parsed = parseCjs(cjsSource, label);
@@ -1283,6 +1332,7 @@ export function createLoader(
             depAttrs = parseStaticImportAttributes(source.slice(item.a, item.se));
           }
           const dependency = resolveImportEntry(item.n, identity, true, depAttrs);
+          unsettledEntry.deps.push(dependency.url);
           const target = await visit(
             dependency.url,
             dependency.format,
@@ -1354,13 +1404,25 @@ export function createLoader(
     const existing = evaluations.get(identity);
     if (existing) return existing;
     const evaluation = nextEvaluation++;
+    const nonce = crypto.randomUUID().replaceAll('-', '');
+    let loadTracked = true;
+    activeLoads++;
+    const endLoad = (ok: boolean) => {
+      if (!loadTracked) return;
+      loadTracked = false;
+      if (ok) settleOk(identity);
+      else needsCleanup = true;
+      activeLoads--;
+      maybeCleanupFailed();
+    };
+    loadEnds.set(evaluation, () => endLoad(true));
     // Synchronous with the guest's import() call, so this is the importer's frame.
     transport.moduleContext?.open(evaluation);
     loading.set(evaluation, transport.retain());
-    const start = new URL(`@start/${evaluation}`, transport.base);
-    const wrapper = new URL(`@load/${evaluation}`, transport.base);
+    const start = new URL(`@start/${nonce}`, transport.base);
+    const wrapper = new URL(`@load/${nonce}`, transport.base);
     const task = preparation.then(async () => {
-      const prep = await prepare(identity, resolved.format, resolved.importAttributes);
+      const prep = await prepare(identity, resolved.format, resolved.importAttributes, nonce);
       const batch: [string, string][] = [...prep.pending].map(([u, s]) => [new URL(u).pathname, s]);
       // Bundling start/wrapper with pending makes host admission all-or-nothing,
       // so wrapper E2BIG cannot strand unlinked dependency URLs and quota.
@@ -1394,13 +1456,18 @@ export function createLoader(
         // graph. begin() releases import I/O ownership there; pending guest promises
         // alone must not act like live handles. The real namespace retains its identity.
         const namespace: unknown = await import(href);
+        // begin() already ran in start; this is idempotent defense-in-depth.
+        endLoad(true);
         if (!record(namespace)) throw fault('EPROTO', 'Invalid module namespace');
         return namespace.namespace;
       } catch (error) {
-        if (!published && evaluations.get(identity) === entry.promise) evaluations.delete(identity);
+        if (loadTracked && evaluations.get(identity) === entry.promise)
+          evaluations.delete(identity);
         throw error;
       } finally {
         if (published) transport.unpublish?.([start.pathname, wrapper.pathname]);
+        loadEnds.delete(evaluation);
+        endLoad(false);
         transport.moduleContext?.close(evaluation);
         release(evaluation);
       }

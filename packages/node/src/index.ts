@@ -2303,6 +2303,8 @@ export class BrowserContainer {
         let lastInputId = 0;
         let inputDeliveries = 0;
         let inputBytes = 0;
+        // Unguessable per-process segment so a leaked containerId/pid cannot forge a consuming GET.
+        const modulePrefix = `/__modules__/${this.id}/${pid}/${crypto.randomUUID().replaceAll('-', '')}/`;
 
         worker.onmessage = (event: MessageEvent<unknown>) => {
           const message = event.data;
@@ -2331,7 +2333,7 @@ export class BrowserContainer {
             message.version === VERSION &&
             Array.isArray(message.paths)
           ) {
-            const prefix = `/__modules__/${this.id}/${pid}/`;
+            const prefix = modulePrefix;
             for (const p of message.paths) {
               if (typeof p !== 'string' || !p.startsWith(prefix)) continue;
               const src = process.modules.get(p);
@@ -2356,7 +2358,11 @@ export class BrowserContainer {
                 this.policy.modules.countPerProcess
               )
                 throw fault('E2BIG', 'Module count exceeds process limit');
-              const prefix = `/__modules__/${this.id}/${pid}/`;
+              const prefix = modulePrefix;
+              const srcLimit = Math.min(
+                this.policy.modules.sourceBytes,
+                this.policy.preview.moduleSourceBytes,
+              );
               const entries = new Map<string, string>();
               let mbytes = 0;
               for (const entry of message.modules) {
@@ -2369,10 +2375,7 @@ export class BrowserContainer {
                   throw fault('EPROTO', 'Invalid module entry');
                 const [url, source] = entry;
                 // Cheap pre-checks before regex/URL parsing bound hostile lengths.
-                if (
-                  url.length > this.policy.modules.sourceBytes ||
-                  source.length > this.policy.modules.sourceBytes
-                )
+                if (url.length > srcLimit || source.length > srcLimit)
                   throw fault('E2BIG', 'Module entry exceeds process limit');
                 // Canonical fetchable pathname only (no query/fragment/dot collapse):
                 // the service worker forwards `url.pathname`, so non-canonical keys
@@ -2394,7 +2397,7 @@ export class BrowserContainer {
                 const size = new TextEncoder().encode(source).length;
                 mbytes += url.length + size;
                 if (
-                  size > this.policy.modules.sourceBytes ||
+                  size > srcLimit ||
                   process.moduleBytes + mbytes > this.policy.modules.graphBytes
                 )
                   throw fault('E2BIG', 'Module source exceeds process limit');
@@ -2640,7 +2643,7 @@ export class BrowserContainer {
               fileStdio,
               shared,
               flow: flowBuf,
-              moduleBase: new URL(`/__modules__/${this.id}/${pid}/`, location.origin).href,
+              moduleBase: new URL(modulePrefix, location.origin).href,
               port: channel.port2,
             },
             [

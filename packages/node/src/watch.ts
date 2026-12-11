@@ -3,7 +3,10 @@ import { EventEmitter } from 'events';
 import path from 'path-browserify';
 import { invalidArgType } from './arg-errors';
 import { fileURLToPath } from './file-url';
+import { ERRNO } from './fs-errors';
 import { type Syscalls, VERSION, fault, record } from './protocol';
+
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 
 export function createWatch(
   sys: Syscalls,
@@ -27,16 +30,25 @@ export function createWatch(
     const handler = deliveries.get(message.id);
     if (!handler) return;
     pendingAcks.set(message.id, (pendingAcks.get(message.id) ?? 0) + 1);
-    if (!ackScheduled) {
+    pendingTotal++;
+    if (!ackScheduled && pendingTotal < 32) {
       ackScheduled = true;
-      queueMicrotask(flushAcks);
+      hostSetTimeout(() => {
+        ackScheduled = false;
+        flushAcks();
+      }, 0);
     }
-    handler(message);
+    try {
+      handler(message);
+    } finally {
+      if (pendingTotal >= 32) flushAcks();
+    }
   });
   const pendingAcks = new Map<number, number>();
+  let pendingTotal = 0;
   let ackScheduled = false;
   const flushAcks = () => {
-    ackScheduled = false;
+    pendingTotal = 0;
     if (pendingAcks.size === 0) return;
     const payload: number[] = [];
     for (const [wid, cnt] of pendingAcks) if (deliveries.has(wid)) payload.push(wid, cnt);
@@ -115,7 +127,11 @@ export function createWatch(
           signal.removeEventListener('abort', onAbort);
           onAbort = undefined;
         }
-        pendingAcks.delete(id);
+        const stale = pendingAcks.get(id);
+        if (stale !== undefined) {
+          pendingTotal = Math.max(0, pendingTotal - stale);
+          pendingAcks.delete(id);
+        }
         deliveries.delete(id);
         try {
           sys.call('unwatch', [id]);
@@ -150,7 +166,22 @@ export function createWatch(
       : base === '/'
         ? '/' + filename
         : base + '/' + filename;
-    sys.call('watch', [id, abs, options.recursive ?? false, encoding]);
+    try {
+      sys.call('watch', [id, abs, options.recursive ?? false, encoding]);
+    } catch (error) {
+      if (
+        record(error) &&
+        typeof error.code === 'string' &&
+        error.syscall === 'watch' &&
+        Object.prototype.hasOwnProperty.call(ERRNO, error.code)
+      ) {
+        const [errno, desc] = ERRNO[error.code]!;
+        error.errno = errno;
+        error.path = filename;
+        error.message = `${error.code}: ${desc}, watch '${filename}'`;
+      }
+      throw error;
+    }
     const deliver = (message: unknown) => {
       if (!record(message)) return;
       if (message.event === 'error' && record(message.error)) {
