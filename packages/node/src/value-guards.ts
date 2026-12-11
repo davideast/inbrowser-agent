@@ -98,21 +98,18 @@ export function reviveError(error: Record<string, unknown>): Error {
         });
   // `runtimeError` already placed the taxonomy where this realm keeps it: own
   // fields on a host class, or the guest side table with no own property.
+  // Allowlist standard ErrorRecord fields with type checks so untrusted abort
+  // or cross-sandbox payloads cannot smuggle non-string codes or extra props.
   const fields = Object.fromEntries(
     Object.entries(error).filter(([key, val]) => {
-      if (
-        key === 'kind' ||
-        key === 'limit' ||
-        key === 'actual' ||
-        key === '__proto__' ||
-        key === 'constructor' ||
-        key === 'prototype' ||
-        key === 'stack'
-      )
-        return false;
-      if ((key === 'name' || key === 'message' || key === 'code') && typeof val !== 'string')
-        return false;
-      return true;
+      if (key === 'name' || key === 'message' || key === 'code') return typeof val === 'string';
+      if (val === undefined)
+        return key === 'errno' || key === 'syscall' || key === 'path' || key === 'dest';
+      if (key === 'errno') return typeof val === 'number' && Number.isFinite(val);
+      if (key === 'syscall') return typeof val === 'string';
+      if (key === 'path' || key === 'dest')
+        return typeof val === 'string' || val instanceof Uint8Array;
+      return false;
     }),
   );
   return Object.assign(revived, fields);

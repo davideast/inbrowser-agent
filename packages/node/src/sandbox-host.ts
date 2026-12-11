@@ -665,6 +665,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       { unsub: () => void; ports: MessagePort[]; timer: ReturnType<typeof setTimeout> }
     >();
     const previewAborts = new Map<string, AbortController>();
+    const installAborts = new Map<string, { ac: AbortController; done: Promise<void> }>();
     const hasPreviewOrigin = mergedBoot.preview !== undefined;
     const requirePreviewOrigin = () => {
       if (!hasPreviewOrigin)
@@ -689,6 +690,12 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       port.onmessage = null;
       for (const ac of previewAborts.values()) ac.abort();
       previewAborts.clear();
+      const closingInstalls: Promise<void>[] = [];
+      for (const entry of installAborts.values()) {
+        entry.ac.abort();
+        closingInstalls.push(entry.done);
+      }
+      installAborts.clear();
       for (const bp of Array.from(previewBuffers.keys())) clearPreviewBuffer(bp);
       for (const unsub of previewListeners.values()) unsub();
       previewListeners.clear();
@@ -704,7 +711,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       watchers.clear();
       closePromise = (async () => {
         try {
-          await Promise.all([teardownP, ...closingWatchers]);
+          await Promise.all([teardownP, ...closingWatchers, ...closingInstalls]);
         } finally {
           // Keep draining sessions in inFlight until teardown has settled.
           activeSessions.delete(closeSession);
@@ -911,7 +918,15 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
             const effectiveCacheBackend =
               hostBootOptions?.packageCacheBackend ??
               (allowClientBootOptions ? request.options.cacheBackend : 'indexeddb');
-            await container.install({
+            const installId =
+              typeof request.installId === 'string' &&
+              request.installId.length > 0 &&
+              request.installId.length <= 128 &&
+              !installAborts.has(request.installId)
+                ? request.installId
+                : undefined;
+            const ac = installId !== undefined ? new AbortController() : undefined;
+            const run = container.install({
               cwd: request.options.cwd,
               ...(request.options.omitOptional !== undefined
                 ? { omitOptional: request.options.omitOptional }
@@ -919,7 +934,32 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               ...(effectiveCacheBackend !== undefined
                 ? { cacheBackend: effectiveCacheBackend }
                 : {}),
+              ...(ac ? { signal: ac.signal } : {}),
             });
+            if (installId !== undefined && ac) {
+              installAborts.set(installId, {
+                ac,
+                done: run.then(
+                  () => undefined,
+                  () => undefined,
+                ),
+              });
+            }
+            try {
+              await run;
+            } finally {
+              if (installId !== undefined) installAborts.delete(installId);
+            }
+          } else if (op === 'install.abort') {
+            if (typeof request.installId === 'string') {
+              const entry = installAborts.get(request.installId);
+              if (entry) {
+                entry.ac.abort();
+                // Ack only once rollback/finally clears installing, preventing wedged
+                // EBUSY retries and zombie late commit/link races against recovery.
+                await entry.done;
+              }
+            }
           } else if (op === 'fs.readFile') {
             if (typeof request.path !== 'string') throw fault('EINVAL', 'Invalid path');
             const enc =

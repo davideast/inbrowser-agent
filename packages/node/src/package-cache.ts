@@ -61,13 +61,29 @@ export function packageCachePath(options: unknown): string {
 }
 
 async function digest(algorithm: string, bytes: Uint8Array): Promise<string> {
-  return toHex(await crypto.subtle.digest(algorithm, toArrayBufferView(bytes)));
+  try {
+    return toHex(await crypto.subtle.digest(algorithm, toArrayBufferView(bytes)));
+  } catch (error) {
+    throw fault(
+      'EIO',
+      record(error) && typeof error.message === 'string'
+        ? `Package cache digest failed: ${error.message}`
+        : 'Package cache digest failed',
+    );
+  }
 }
 
 function contentPath(integrity: unknown): string {
   if (typeof integrity !== 'string' || !integrityPattern.test(integrity))
     throw fault('ENOSYS', 'Package cache requires a single SHA-512 integrity value');
-  const raw = atob(integrity.slice(7));
+  let raw: string;
+  try {
+    raw = atob(integrity.slice(7));
+  } catch {
+    throw fault('EINVAL', 'Invalid package cache integrity encoding');
+  }
+  if (raw.length !== 64 || btoa(raw) !== integrity.slice(7))
+    throw fault('EINVAL', 'Invalid package cache integrity encoding');
   let hash = '';
   for (let i = 0; i < raw.length; i++) hash += HEX[raw.charCodeAt(i)];
   return 'content-v2/sha512/' + hash.slice(0, 2) + '/' + hash.slice(2, 4) + '/' + hash.slice(4);
@@ -148,7 +164,11 @@ async function validatePackageCacheInternal(
     if (!(bytes instanceof Uint8Array) || (!content && !index))
       throw fault('EINVAL', 'Unsupported package cache file');
     total += bytes.byteLength;
-    if (total > limits.packageCacheBytes) throw fault('E2BIG', 'Package cache exceeds 128 MiB');
+    if (total > limits.packageCacheBytes)
+      throw fault('E2BIG', `Package cache exceeds ${limits.packageCacheBytes} bytes`, {
+        limit: limits.packageCacheBytes,
+        actual: total,
+      });
     // Snapshot external caller bytes before hashing to prevent TOCTOU mutation
     // and avoid retaining oversized backing buffers.
     const stored = owned && isOwnedTightBuffer(bytes) ? bytes : new Uint8Array(bytes);
@@ -170,7 +190,12 @@ async function validatePackageCacheInternal(
   const indexRecords: IndexRecord[] = [];
   for (const raw of rawIndices) {
     signal.throwIfAborted();
-    const lines = utf8Decoder.decode(raw.bytes).split('\n');
+    let lines: string[];
+    try {
+      lines = utf8Decoder.decode(toArrayBufferView(raw.bytes)).split('\n');
+    } catch {
+      throw fault('EINVAL', 'Package cache index is not valid UTF-8');
+    }
     const parsedLines: Array<Record<string, unknown> | undefined> = [];
     const indexRecord: IndexRecord = {
       expectedKeyHash: raw.expectedKeyHash,
@@ -204,8 +229,13 @@ async function validatePackageCacheInternal(
     if ((await digest('SHA-1', utf8Encoder.encode(task.json))) !== task.expectedSha1)
       throw fault('EINTEGRITY', 'Package cache index checksum mismatch');
     lifetime.throwIfAborted();
-    const entry: unknown = JSON.parse(task.json);
-    if (!record(entry) || typeof entry.key !== 'string')
+    let entry: unknown;
+    try {
+      entry = JSON.parse(task.json);
+    } catch {
+      throw fault('EINVAL', 'Package cache index entry is not valid JSON');
+    }
+    if (!record(entry) || Array.isArray(entry) || typeof entry.key !== 'string')
       throw fault('EINTEGRITY', 'Package cache index key mismatch');
     const key = entry.key;
     let keyCheck = task.record.verifiedKeys.get(key);
@@ -302,20 +332,32 @@ export async function capturePackageCache(
       const children = await fs.readdir(filename);
       signal.throwIfAborted();
       if (failed) return;
-      for (const name of children) queue.push(relative + '/' + name);
+      if (count + queue.length + children.length > limits.packageCacheFiles)
+        throw fault('E2BIG', 'Package cache has too many entries');
+      for (const name of children) {
+        if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\0'))
+          throw fault('EPROTO', 'Invalid package cache directory listing');
+        queue.push(relative + '/' + name);
+      }
     } else if (stat.type === 'file') {
       if (!Number.isFinite(stat.size) || stat.size < 0)
         throw fault('EPROTO', 'Invalid package cache file size');
       statTotal += stat.size;
       if (statTotal > limits.packageCacheBytes)
-        throw fault('E2BIG', 'Package cache exceeds 128 MiB');
+        throw fault('E2BIG', `Package cache exceeds ${limits.packageCacheBytes} bytes`, {
+          limit: limits.packageCacheBytes,
+          actual: statTotal,
+        });
       const bytes = await fs.readFile(filename);
       signal.throwIfAborted();
       if (failed) return;
       if (typeof bytes === 'string') throw fault('EPROTO', 'Package cache read must be binary');
       actualTotal += bytes.byteLength;
       if (actualTotal > limits.packageCacheBytes)
-        throw fault('E2BIG', 'Package cache exceeds 128 MiB');
+        throw fault('E2BIG', `Package cache exceeds ${limits.packageCacheBytes} bytes`, {
+          limit: limits.packageCacheBytes,
+          actual: actualTotal,
+        });
       files[relative] = bytes;
     } else {
       throw fault('ENOSYS', 'Package cache cannot contain symbolic links');

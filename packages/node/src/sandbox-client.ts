@@ -27,6 +27,8 @@ export interface SandboxConnectOptions {
   connectTimeoutMs?: number;
   /** Per-RPC reply deadline in milliseconds (default `60_000`). */
   rpcTimeoutMs?: number;
+  /** Install RPC deadline in milliseconds (defaults to `max(rpcTimeoutMs, 300_000)`). */
+  installTimeoutMs?: number;
   /**
    * Permit connecting to a same-origin sandbox URL (default `false`).
    * Keep `false` in production so parent DOM, cookies, `localStorage` and
@@ -57,6 +59,8 @@ export interface SandboxFilesystem {
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15000;
 const DEFAULT_RPC_TIMEOUT_MS = 60000;
+const DEFAULT_INSTALL_TIMEOUT_MS = 300000;
+const MAX_TIMEOUT_MS = 0x7fffffff;
 const DISPOSE_GRACE_TIMEOUT_MS = 5000;
 const MAX_INIT_BYTES = 1024 * 1024 * 1024;
 const MAX_INIT_ENTRIES = 16 * 1024 * 1024;
@@ -155,6 +159,7 @@ export class SandboxContainer {
     private readonly frame: HTMLIFrameElement,
     private readonly ownsFrame: boolean,
     private readonly rpcTimeoutMs: number,
+    private readonly installTimeoutMs: number,
     private readonly stdinChunkBytes: number,
     private readonly captureBytes: number,
     private readonly snapshotEntries: number,
@@ -315,6 +320,7 @@ export class SandboxContainer {
             'bootOptions',
             'connectTimeoutMs',
             'rpcTimeoutMs',
+            'installTimeoutMs',
             'allowSameOrigin',
             'previewOriginValidator',
           ].includes(key),
@@ -322,11 +328,18 @@ export class SandboxContainer {
       (options.connectTimeoutMs !== undefined &&
         (typeof options.connectTimeoutMs !== 'number' ||
           !Number.isFinite(options.connectTimeoutMs) ||
-          options.connectTimeoutMs <= 0)) ||
+          options.connectTimeoutMs <= 0 ||
+          options.connectTimeoutMs > MAX_TIMEOUT_MS)) ||
       (options.rpcTimeoutMs !== undefined &&
         (typeof options.rpcTimeoutMs !== 'number' ||
           !Number.isFinite(options.rpcTimeoutMs) ||
-          options.rpcTimeoutMs <= 0)) ||
+          options.rpcTimeoutMs <= 0 ||
+          options.rpcTimeoutMs > MAX_TIMEOUT_MS)) ||
+      (options.installTimeoutMs !== undefined &&
+        (typeof options.installTimeoutMs !== 'number' ||
+          !Number.isFinite(options.installTimeoutMs) ||
+          options.installTimeoutMs <= 0 ||
+          options.installTimeoutMs > MAX_TIMEOUT_MS)) ||
       (options.allowSameOrigin !== undefined && typeof options.allowSameOrigin !== 'boolean') ||
       (options.previewOriginValidator !== undefined &&
         typeof options.previewOriginValidator !== 'function') ||
@@ -347,6 +360,8 @@ export class SandboxContainer {
     );
     const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     const rpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
+    const installTimeoutMs =
+      options.installTimeoutMs ?? Math.max(rpcTimeoutMs, DEFAULT_INSTALL_TIMEOUT_MS);
     const allowSameOrigin = options.allowSameOrigin === true;
     const expectedOrigin = sandboxUrl.origin;
 
@@ -470,6 +485,7 @@ export class SandboxContainer {
                 frame,
                 ownsFrame,
                 rpcTimeoutMs,
+                installTimeoutMs,
                 init.stdinChunkBytes,
                 init.captureBytes,
                 init.snapshotEntries,
@@ -890,19 +906,90 @@ export class SandboxContainer {
     cwd: string;
     omitOptional?: boolean;
     cacheBackend?: PackageCacheBackend;
+    signal?: AbortSignal;
   }): Promise<void> {
     if (
       !record(options) ||
       Array.isArray(options) ||
       typeof options.cwd !== 'string' ||
       Object.keys(options).some(
-        (key) => key !== 'cwd' && key !== 'omitOptional' && key !== 'cacheBackend',
+        (key) =>
+          key !== 'cwd' && key !== 'omitOptional' && key !== 'cacheBackend' && key !== 'signal',
       ) ||
       (options.omitOptional !== undefined && typeof options.omitOptional !== 'boolean') ||
-      (options.cacheBackend !== undefined && !isPackageCacheBackend(options.cacheBackend))
+      (options.cacheBackend !== undefined && !isPackageCacheBackend(options.cacheBackend)) ||
+      (options.signal !== undefined && !(options.signal instanceof AbortSignal))
     )
       throw fault('EINVAL', 'Invalid install options');
-    await this.rpc({ op: 'install', options });
+    const signal = options.signal;
+    if (signal?.aborted) throw fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' });
+    if (this.closed) throw fault('EPIPE', 'Sandbox container closed');
+    const forwarded = {
+      cwd: options.cwd,
+      ...(options.omitOptional !== undefined ? { omitOptional: options.omitOptional } : {}),
+      ...(options.cacheBackend !== undefined ? { cacheBackend: options.cacheBackend } : {}),
+    };
+    const installId = crypto.randomUUID();
+    let abortSent: Promise<unknown> | undefined;
+    const sendAbort = (): Promise<unknown> => {
+      if (abortSent) return abortSent;
+      if (this.closed) return Promise.resolve();
+      const ackTimeout = Math.min(this.rpcTimeoutMs, 60000);
+      abortSent = this.sendRawRpc({ op: 'install.abort', installId }, ackTimeout).catch(
+        () => undefined,
+      );
+      return abortSent;
+    };
+    const installReqId = this.nextId;
+    const rpcPromise = this.sendRawRpc(
+      { op: 'install', options: forwarded, installId },
+      this.installTimeoutMs,
+    );
+    rpcPromise.catch(() => {});
+    const dropPending = () => {
+      const pending = this.pending.get(installReqId);
+      if (pending) {
+        this.pending.delete(installReqId);
+        clearTimeout(pending.timer);
+        pending.reject(fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' }));
+      }
+    };
+    let abortWake: (() => void) | undefined;
+    const onAbort = () => {
+      void sendAbort();
+      abortWake?.();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    let timedOut = false;
+    try {
+      const wrapped = rpcPromise.catch((error: unknown) => {
+        if (record(error) && error.code === 'ETIMEDOUT') timedOut = true;
+        throw error;
+      });
+      if (signal) {
+        wrapped.catch(() => {});
+        await Promise.race([
+          wrapped,
+          new Promise<void>((resolve) => {
+            abortWake = resolve;
+          }),
+        ]);
+      } else {
+        await wrapped;
+      }
+    } catch (error) {
+      if (timedOut || signal?.aborted) await sendAbort();
+      dropPending();
+      if (signal?.aborted) throw fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' });
+      throw error;
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+    }
+    if (signal?.aborted) {
+      await sendAbort();
+      dropPending();
+      throw fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' });
+    }
   }
 
   async snapshot(): Promise<FilesystemSnapshot> {

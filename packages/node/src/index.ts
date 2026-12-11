@@ -82,6 +82,7 @@ import {
   writePackageCache,
 } from './package-cache-store';
 export {
+  clearPackageCache,
   createAutoPackageCacheStore,
   createIndexedDbPackageCacheStore,
   createOpfsPackageCacheStore,
@@ -475,6 +476,10 @@ export class BrowserContainer {
     if (this.caching || this.checkpointing)
       throw fault('EBUSY', 'Wait for the persistence operation');
   }
+  private requireInstallIdle(): void {
+    if (this.installing)
+      throw fault('EBUSY', 'Wait for installation before mutating the filesystem or spawning');
+  }
   private readonly installation = new AbortController();
   private pending = new Map<
     number,
@@ -692,14 +697,18 @@ export class BrowserContainer {
       throw error;
     }
   }
-  private rpc(request: Record<string, unknown>, transfer: Transferable[] = []): Promise<unknown> {
+  private rpc(
+    request: Record<string, unknown>,
+    transfer: Transferable[] = [],
+    timeoutMs?: number,
+  ): Promise<unknown> {
     if (this.closed) return Promise.reject(fault('EPIPE', 'Container closed'));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(fault('ETIMEDOUT', 'Kernel request timed out'));
-      }, this.policy.syscall.kernelRequestTimeoutMs);
+      }, timeoutMs ?? this.policy.syscall.kernelRequestTimeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
         this.kernel.postMessage({ ...request, id }, transfer);
@@ -1423,6 +1432,7 @@ export class BrowserContainer {
   }
   async mount(files: Record<string, MountEntry>): Promise<void> {
     this.requireCacheIdle();
+    this.requireInstallIdle();
     // The kernel validates again (protocol input is untrusted); this rejects
     // before the round trip.
     parseMountEntries(files);
@@ -1574,6 +1584,7 @@ export class BrowserContainer {
     omitOptional?: boolean;
     cacheBackend?: PackageCacheBackend;
     cacheStore?: PackageCacheStore | null;
+    signal?: AbortSignal;
   }): Promise<void> {
     this.requireCacheIdle();
     if (this.closed) throw fault('EPIPE', 'Container closed');
@@ -1583,7 +1594,11 @@ export class BrowserContainer {
       Array.isArray(options) ||
       Object.keys(options).some(
         (key) =>
-          key !== 'cwd' && key !== 'omitOptional' && key !== 'cacheBackend' && key !== 'cacheStore',
+          key !== 'cwd' &&
+          key !== 'omitOptional' &&
+          key !== 'cacheBackend' &&
+          key !== 'cacheStore' &&
+          key !== 'signal',
       )
     )
       throw fault('EINVAL', 'Install options are required');
@@ -1591,16 +1606,35 @@ export class BrowserContainer {
       throw fault('EINVAL', 'omitOptional must be a boolean');
     if (options.cacheBackend !== undefined && !isPackageCacheBackend(options.cacheBackend))
       throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
+    if (options.signal !== undefined && !(options.signal instanceof AbortSignal))
+      throw fault('EINVAL', 'Invalid install abort signal');
     const validatedCacheStore =
       options.cacheStore === undefined || options.cacheStore === null
         ? options.cacheStore
         : validatePackageCacheStore(options.cacheStore);
+    const callerSignal = options.signal;
+    if (callerSignal?.aborted)
+      throw fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' });
+    // Reinstall this container's limits for host-side install/archive work in case
+    // another `boot()` swapped globals in the same browsing context.
+    installResourcePolicy(this.policy);
+    const callController = new AbortController();
+    const onCallerAbort = () =>
+      callController.abort(fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' }));
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+    const lifetime = callerSignal
+      ? AbortSignal.any([this.installation.signal, callController.signal])
+      : this.installation.signal;
+    const commitTimeoutMs = Math.max(this.policy.syscall.kernelRequestTimeoutMs, 60000);
     this.installing = true;
     try {
       await installLocked(
         {
           readFile: this.fs.readFile,
-          mount: (files) => this.mount(files),
+          mount: async (files) => {
+            parseMountEntries(files);
+            await this.rpc({ op: 'mount', files }, [], commitTimeoutMs);
+          },
           chmod: async (filename, mode) => {
             await this.rpc({ op: 'fs', method: 'chmodSync', args: [filename, mode] });
           },
@@ -1610,11 +1644,42 @@ export class BrowserContainer {
               method: 'mkdirSync',
               args: [filename.slice(0, filename.lastIndexOf('/')) || '/', { recursive: true }],
             });
+            if (lifetime.aborted) throw lifetime.reason;
             await this.rpc({ op: 'fs', method: 'symlinkSync', args: [target, filename] });
+          },
+          rm: async (_targetPath) => {
+            // An empty installCommit prunes `<cwd>/node_modules` with the same
+            // strict non-following lstat walk and inner-mode-agnostic teardown.
+            await this.rpc(
+              { op: 'installCommit', cwd: options.cwd, files: {}, executables: [], links: [] },
+              [],
+              commitTimeoutMs,
+            );
+          },
+          commit: async (cwd, files, executables, links) => {
+            const seen = new Set<ArrayBuffer>();
+            const transfer: Transferable[] = [];
+            for (const value of Object.values(files)) {
+              if (
+                value.byteLength > 0 &&
+                value.buffer instanceof ArrayBuffer &&
+                value.byteOffset === 0 &&
+                value.byteLength === value.buffer.byteLength &&
+                !seen.has(value.buffer)
+              ) {
+                seen.add(value.buffer);
+                transfer.push(value.buffer);
+              }
+            }
+            await this.rpc(
+              { op: 'installCommit', cwd, files, executables, links },
+              transfer,
+              commitTimeoutMs,
+            );
           },
         },
         options.cwd,
-        this.installation.signal,
+        lifetime,
         options.omitOptional,
         {
           cacheBackend: options.cacheBackend ?? this.packageCacheBackend,
@@ -1622,6 +1687,7 @@ export class BrowserContainer {
         },
       );
     } finally {
+      callerSignal?.removeEventListener('abort', onCallerAbort);
       this.installing = false;
     }
   }
@@ -1680,6 +1746,7 @@ export class BrowserContainer {
       if (typeof path !== 'string' || (typeof data !== 'string' && !(data instanceof Uint8Array)))
         throw fault('EINVAL', 'Invalid writeFile arguments');
       this.requireCacheIdle();
+      this.requireInstallIdle();
       await this.rpc({ op: 'fs', method: 'writeFileSync', args: [path, data] });
     },
     readdir: async (path: string): Promise<string[]> => {
@@ -1705,10 +1772,12 @@ export class BrowserContainer {
       )
         throw fault('EINVAL', 'Invalid mkdir options');
       this.requireCacheIdle();
+      this.requireInstallIdle();
       await this.rpc({ op: 'fs', method: 'mkdirSync', args: [path, options] });
     },
     rename: async (source: string, destination: string): Promise<void> => {
       this.requireCacheIdle();
+      this.requireInstallIdle();
       await this.rpc({ op: 'fs', method: 'renameSync', args: [source, destination] });
     },
     rm: async (
@@ -1723,6 +1792,7 @@ export class BrowserContainer {
       )
         throw fault('EINVAL', 'Invalid removal options');
       this.requireCacheIdle();
+      this.requireInstallIdle();
       await this.rpc({ op: 'fs', method: 'rmSync', args: [path, options] });
     },
   };
@@ -1794,7 +1864,10 @@ export class BrowserContainer {
     if (this.closed) throw fault('EPIPE', 'Container closed');
     // An existing parent makes cache preflight reject. Its descendants must
     // remain runnable while that resource query is in flight.
-    if (parent === undefined) this.requireCacheIdle();
+    if (parent === undefined) {
+      this.requireCacheIdle();
+      this.requireInstallIdle();
+    }
     const maxProcesses = this.policy.child.maxProcesses;
     const activeProcesses = this.processes.size + this.startingProcesses;
     if (activeProcesses >= maxProcesses)

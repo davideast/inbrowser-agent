@@ -1,0 +1,555 @@
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { installLocked } from '../../src/install';
+import { packageFiles } from '../../src/package-archive';
+import { validatePackageCache } from '../../src/package-cache';
+import { createIndexedDbPackageCacheStore, throwIfAborted } from '../../src/package-cache-store';
+import { reviveError } from '../../src/protocol';
+import { installResourcePolicy, resolveResourcePolicy } from '../../src/resource-policy';
+
+const enc = new TextEncoder();
+
+interface Hdr {
+  name: string;
+  type?: number;
+  body?: Uint8Array | string;
+  sizeOverride?: number;
+  prefix?: string;
+  magic?: 'posix' | 'none' | 'gnu' | 'bad';
+  sizeField?: string;
+}
+
+function makeHdr(spec: Hdr, bodyLen: number): Uint8Array {
+  const h = new Uint8Array(512);
+  h.set(enc.encode(spec.name), 0);
+  h.set(enc.encode('0000644\0'), 100);
+  h.set(enc.encode('0000000\0'), 108);
+  h.set(enc.encode('0000000\0'), 116);
+  const sz = spec.sizeOverride ?? bodyLen;
+  h.set(enc.encode(spec.sizeField ?? `${sz.toString(8).padStart(11, '0')}\0`), 124);
+  h.set(enc.encode('00000000000\0'), 136);
+  h.fill(32, 148, 156);
+  h[156] = spec.type ?? 48;
+  const magic = spec.magic ?? 'posix';
+  if (magic === 'posix') h.set(enc.encode('ustar\x0000'), 257);
+  else if (magic === 'gnu') h.set(enc.encode('ustar  \0'), 257);
+  else if (magic === 'bad') h.set(enc.encode('ustxr\x0000'), 257);
+  if (spec.prefix) h.set(enc.encode(spec.prefix), 345);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += h[i]!;
+  h.set(enc.encode(`${sum.toString(8).padStart(6, '0')}\0 `), 148);
+  return h;
+}
+
+function buildTar(specs: Hdr[], skipBody = false): Uint8Array {
+  const parts: Uint8Array[] = [];
+  for (const spec of specs) {
+    const body =
+      spec.body === undefined
+        ? new Uint8Array(0)
+        : typeof spec.body === 'string'
+          ? enc.encode(spec.body)
+          : spec.body;
+    parts.push(makeHdr(spec, body.byteLength));
+    if (body.byteLength > 0 && !skipBody) {
+      const padded = new Uint8Array(Math.ceil(body.byteLength / 512) * 512);
+      padded.set(body);
+      parts.push(padded);
+    }
+  }
+  parts.push(new Uint8Array(1024));
+  const out = new Uint8Array(parts.reduce((a, b) => a + b.byteLength, 0));
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return new Uint8Array(gzipSync(out));
+}
+
+function paxRec(k: string, v: string): string {
+  const tail = ` ${k}=${v}\n`;
+  let len = tail.length + 1;
+  while (String(len).length + tail.length !== len) len = String(len).length + tail.length;
+  return `${len}${tail}`;
+}
+
+async function expectCode(p: Promise<unknown>, code: string, msgRe?: RegExp): Promise<unknown> {
+  try {
+    await p;
+  } catch (err) {
+    expect((err as { code?: unknown }).code).toBe(code);
+    if (msgRe) expect((err as Error).message).toMatch(msgRe);
+    return err;
+  }
+  throw new Error(`expected ${code}`);
+}
+
+function integrityOf(tgz: Uint8Array): string {
+  return `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
+}
+
+function makeFs(manifest: unknown, lock: unknown, rawStrings = false) {
+  const ops: string[] = [];
+  const mounted: Array<Record<string, Uint8Array>> = [];
+  const links: Array<[string, string]> = [];
+  const fs = {
+    async readFile(p: string) {
+      if (p.endsWith('/package.json'))
+        return rawStrings ? (manifest as string) : JSON.stringify(manifest);
+      if (p.endsWith('/package-lock.json'))
+        return rawStrings ? (lock as string) : JSON.stringify(lock);
+      throw new Error(p);
+    },
+    async rm(p: string) {
+      ops.push(`rm:${p}`);
+    },
+    async mount(files: Record<string, Uint8Array>) {
+      ops.push('mount');
+      mounted.push(files);
+    },
+    async link(target: string, filename: string) {
+      ops.push('link');
+      links.push([filename, target]);
+    },
+    async chmod() {
+      ops.push('chmod');
+    },
+  };
+  return { fs, ops, mounted, links };
+}
+
+function stubFetch(tgz: Uint8Array) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(new Uint8Array(tgz));
+              c.close();
+            },
+          }),
+          { status: 200 },
+        ),
+    ),
+  );
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  installResourcePolicy(resolveResourcePolicy());
+});
+
+describe('tar framing differential hardening', () => {
+  const sig = () => new AbortController().signal;
+
+  it('rejects non-zero directory body size (header and pax) to prevent polyglot skip', async () => {
+    // Polyglot: non-zero-size dir whose fake "body" would hide the second file in old logic.
+    const tgz = buildTar([
+      { name: 'package/index.js', body: 'EVIL' },
+      { name: 'package/d/', type: 53, sizeOverride: 1024 },
+      { name: 'package/index.js', body: 'BENIGN' },
+    ]);
+    await expectCode(packageFiles(tgz, sig()), 'EINVAL', /zero size/);
+
+    const paxDir = buildTar([
+      { name: 'PaxHeaders.0/d', type: 120, body: paxRec('size', '512') },
+      { name: 'package/d/', type: 53 },
+      { name: 'package/x.js', body: 'x' },
+    ]);
+    await expectCode(packageFiles(paxDir, sig()), 'EINVAL', /zero size/);
+  });
+
+  it('gates prefix on POSIX ustar magic and rejects non-ustar/oldgnu non-zero prefix or garbage magic', async () => {
+    // Non-ustar v7 with non-zero prefix rejected.
+    await expectCode(
+      packageFiles(
+        buildTar([{ name: 'index.js', prefix: 'package/junk', magic: 'none', body: 'x' }]),
+        sig(),
+      ),
+      'EINVAL',
+      /magic/,
+    );
+    // Clean v7 and oldgnu without prefix/incremental fields accepted.
+    const v7 = await packageFiles(
+      buildTar([{ name: 'package/a.js', magic: 'none', body: 'ok' }]),
+      sig(),
+    );
+    expect(new TextDecoder().decode(v7['a.js'])).toBe('ok');
+    const gnu = await packageFiles(
+      buildTar([{ name: 'package/a.js', magic: 'gnu', body: 'ok2' }]),
+      sig(),
+    );
+    expect(new TextDecoder().decode(gnu['a.js'])).toBe('ok2');
+
+    await expectCode(
+      packageFiles(
+        buildTar([{ name: 'package/a.js', magic: 'gnu', prefix: '1234567', body: 'x' }]),
+        sig(),
+      ),
+      'EINVAL',
+    );
+    await expectCode(
+      packageFiles(buildTar([{ name: 'package/a.js', magic: 'bad', body: 'x' }]), sig()),
+      'EINVAL',
+    );
+  });
+
+  it('rejects trailing slash on files, tab whitespace in octal, non-zero body padding, sparse pax, and bundled/nested addons', async () => {
+    await expectCode(
+      packageFiles(buildTar([{ name: 'package/fake.js/', type: 48, body: 'x' }]), sig()),
+      'EINVAL',
+      /end with/,
+    );
+    await expectCode(
+      packageFiles(
+        buildTar([{ name: 'package/a.js', body: 'x', sizeField: '\t0000000001\0' }]),
+        sig(),
+      ),
+      'EINVAL',
+      /numeric/,
+    );
+    const badPad = new Uint8Array(2048);
+    badPad.set(makeHdr({ name: 'package/a.js' }, 1), 0);
+    badPad[512] = 0x78;
+    badPad[1023] = 0x01;
+    await expectCode(packageFiles(new Uint8Array(gzipSync(badPad)), sig()), 'EINVAL', /padding/);
+
+    await expectCode(
+      packageFiles(
+        buildTar([
+          { name: 'PaxHeaders.0/s', type: 120, body: paxRec('GNU.sparse.major', '1') },
+          { name: 'package/a.js', body: 'x' },
+        ]),
+        sig(),
+      ),
+      'ENOSYS',
+      /PAX extended/,
+    );
+    await expectCode(
+      packageFiles(buildTar([{ name: 'package/node_modules/dep/index.js', body: 'x' }]), sig()),
+      'ENOSYS',
+      /node_modules/,
+    );
+    await expectCode(
+      packageFiles(buildTar([{ name: 'package/sub/binding.gyp', body: '{}' }]), sig()),
+      'ENOSYS',
+      /Native/,
+    );
+  });
+
+  it('always tightens returned file buffers off tar headers', async () => {
+    // Previously uncompacted (small archive, mostly payload).
+    const files = await packageFiles(buildTar([{ name: 'package/a.js', body: 'hello' }]), sig());
+    expect(files['a.js']!.buffer.byteLength).toBe(5);
+    expect(files['a.js']!.byteOffset).toBe(0);
+  });
+});
+
+describe('bin placement and location / install graph hardening', () => {
+  it('places @*-node_modules/foo bins in the real top-level .bin and prunes via rm + rolls back on link failure', async () => {
+    const tgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({
+          name: '@my-node_modules/foo',
+          version: '1.0.0',
+          bin: { foocli: 'cli.js' },
+        }),
+      },
+      { name: 'package/cli.js', body: '#!/usr/bin/env node\n' },
+    ]);
+    const url = 'https://registry.npmjs.org/@my-node_modules/foo/-/foo-1.0.0.tgz';
+    stubFetch(tgz);
+    const deps = { '@my-node_modules/foo': '1.0.0' };
+    const manifest = { dependencies: deps };
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        '': { dependencies: deps },
+        'node_modules/@my-node_modules/foo': {
+          version: '1.0.0',
+          resolved: url,
+          integrity: integrityOf(tgz),
+          bin: { foocli: 'cli.js' },
+        },
+      },
+    };
+    const ok = makeFs(manifest, lock);
+    await installLocked(ok.fs, '/app', new AbortController().signal, false, { cacheStore: null });
+    expect(ok.links).toEqual([['/app/node_modules/.bin/foocli', '../@my-node_modules/foo/cli.js']]);
+    expect(ok.ops.slice(0, 2)).toEqual(['rm:/app/node_modules', 'mount']);
+
+    const bad = makeFs(manifest, lock);
+    bad.fs.link = async () => {
+      bad.ops.push('link-fail');
+      throw Object.assign(new Error('nope'), { code: 'EEXIST' });
+    };
+    await expectCode(
+      installLocked(bad.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'EEXIST',
+    );
+    expect(bad.ops.at(-1)).toBe('rm:/app/node_modules');
+    expect(bad.ops.filter((o) => o === 'rm:/app/node_modules')).toHaveLength(2);
+  });
+
+  it('rejects reserved, dot-prefixed and underscore-prefixed segments, inBundle, and filters unsupported devOptional under omitOptional', async () => {
+    const tgz = buildTar([
+      { name: 'package/package.json', body: '{"name":"ok","version":"1.0.0"}' },
+    ]);
+    const integrity = integrityOf(tgz);
+    const url = 'https://registry.npmjs.org/ok/-/ok-1.0.0.tgz';
+    stubFetch(tgz);
+    const badLocs = [
+      'node_modules/.bin',
+      'node_modules/@scope/.bin',
+      'node_modules/_hidden',
+      'node_modules/@foo/node_modules',
+      'node_modules/favicon.ico',
+      'node_modules/@node_modules/foo',
+    ];
+    for (const loc of badLocs) {
+      const ctx = makeFs(
+        {},
+        {
+          lockfileVersion: 3,
+          packages: { '': {}, [loc]: { version: '1.0.0', resolved: url, integrity } },
+        },
+      );
+      await expectCode(
+        installLocked(ctx.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+        'EINVAL',
+        /Invalid locked package path/,
+      );
+    }
+
+    const bundle = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: { '': {}, 'node_modules/bundled': { version: '1.0.0', inBundle: true } },
+      },
+    );
+    await expectCode(
+      installLocked(bundle.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'ENOSYS',
+      /Bundled/,
+    );
+
+    const devOpt = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {},
+          'node_modules/ok': { version: '1.0.0', resolved: url, integrity },
+          'node_modules/ok/node_modules/native-win': {
+            version: '1.0.0',
+            resolved: url,
+            integrity,
+            devOptional: true,
+            os: ['win32'],
+          },
+        },
+      },
+    );
+    await expectCode(
+      installLocked(devOpt.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'ENOSYS',
+    );
+    await installLocked(devOpt.fs, '/app', new AbortController().signal, true, {
+      cacheStore: null,
+    });
+    expect(Object.keys(devOpt.mounted[0]!)).toEqual(['/app/node_modules/ok/package.json']);
+  });
+});
+
+describe('coded error wrapping and stale messages', () => {
+  it('wraps JSON/URL/gzip/utf8 raw SyntaxError/TypeError and interpolates actual limits', async () => {
+    const badJson = makeFs('{broken', '{}', true);
+    await expectCode(
+      installLocked(badJson.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'EINVAL',
+      /JSON/,
+    );
+
+    const validIntegrity = `sha512-${'A'.repeat(86)}==`;
+    const badUrl = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {},
+          'node_modules/x': { version: '1.0.0', resolved: 'not a url', integrity: validIntegrity },
+        },
+      },
+    );
+    await expectCode(
+      installLocked(badUrl.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'EINVAL',
+      /URL/,
+    );
+
+    await expectCode(
+      packageFiles(new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xff]), new AbortController().signal),
+      'EINVAL',
+      /Malformed gzip/,
+    );
+
+    // Fatal utf8 check on packed manifest (no silent replacement) and invalid tar utf8 are coded EINVAL.
+    const badUtf8Manifest = buildTar([
+      { name: 'package/package.json', body: new Uint8Array([0x7b, 0xff, 0x7d]) },
+    ]);
+    stubFetch(badUtf8Manifest);
+    const badUtf8 = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {},
+          'node_modules/x': {
+            version: '1.0.0',
+            resolved: 'https://registry.npmjs.org/x/-/x.tgz',
+            integrity: integrityOf(badUtf8Manifest),
+          },
+        },
+      },
+    );
+    await expectCode(
+      installLocked(badUtf8.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'EINVAL',
+      /UTF-8/,
+    );
+
+    const badName = makeHdr({ name: 'package/x' }, 0);
+    badName[8] = 0xff;
+    badName.fill(32, 148, 156);
+    let sum = 0;
+    for (let i = 0; i < 512; i++) sum += badName[i]!;
+    badName.set(enc.encode(`${sum.toString(8).padStart(6, '0')}\0 `), 148);
+    const badNameTar = new Uint8Array(1536);
+    badNameTar.set(badName, 0);
+    await expectCode(
+      packageFiles(new Uint8Array(gzipSync(badNameTar)), new AbortController().signal),
+      'EINVAL',
+      /UTF-8/,
+    );
+
+    installResourcePolicy(resolveResourcePolicy({ install: { archiveBytes: 1234 } }));
+    const err = await expectCode(
+      packageFiles(new Uint8Array(gzipSync(new Uint8Array(2048))), new AbortController().signal),
+      'E2BIG',
+      /exceeds 1234 bytes/,
+    );
+    expect((err as Error).message).not.toMatch(/64 MiB/);
+    expect((err as { limit?: number }).limit).toBe(1234);
+  });
+
+  it('wraps package-cache decode/parse and filters smuggled reviveError fields and non-string code', async () => {
+    const idx = `index-v5/${'a'.repeat(2)}/${'b'.repeat(2)}/${'c'.repeat(60)}`;
+    await expectCode(
+      validatePackageCache(
+        { version: 1, files: { [idx]: new Uint8Array([0xff, 0xfe]) } },
+        new AbortController().signal,
+      ),
+      'EINVAL',
+      /UTF-8/,
+    );
+    const junk = '{bad';
+    const sha1 = createHash('sha1').update(junk).digest('hex');
+    await expectCode(
+      validatePackageCache(
+        { version: 1, files: { [idx]: enc.encode(`${sha1}\t${junk}\n`) } },
+        new AbortController().signal,
+      ),
+      'EINVAL',
+      /JSON/,
+    );
+
+    const revived = reviveError(
+      JSON.parse(
+        '{"message":"bad","kind":"channel","code":123,"evil":"yes","errno":"NaN","__proto__":{"polluted":true}}',
+      ),
+    ) as unknown as Record<string, unknown>;
+    expect(revived.code).toBe('EIO');
+    expect(revived.kind).toBe('channel');
+    expect(Object.hasOwn(revived, 'evil')).toBe(false);
+    expect(Object.hasOwn(revived, 'errno')).toBe(false);
+    expect(revived.polluted).toBeUndefined();
+    expect(Object.getPrototypeOf(revived)).not.toHaveProperty('polluted');
+  });
+});
+
+describe('aggregate inode cap, in-flight bounds, falsy aborts and IDB input validation', () => {
+  it('caps deduplicated file-count amplification incrementally against maxInodes', async () => {
+    installResourcePolicy(resolveResourcePolicy({ filesystem: { maxInodes: 20 } }));
+    const specs: Hdr[] = [{ name: 'package/package.json', body: '{"name":"x","version":"1.0.0"}' }];
+    for (let i = 0; i < 4; i++) specs.push({ name: `package/f${i}`, body: '' });
+    const tgz = buildTar(specs);
+    const integrity = integrityOf(tgz);
+    const url = 'https://registry.npmjs.org/x/-/x.tgz';
+    stubFetch(tgz);
+    const pkgs: Record<string, unknown> = { '': {} };
+    for (let i = 0; i < 10; i++)
+      pkgs[`node_modules/p${i}`] = { version: '1.0.0', resolved: url, integrity };
+    const ctx = makeFs({}, { lockfileVersion: 3, packages: pkgs });
+    await expectCode(
+      installLocked(ctx.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'E2BIG',
+      /inodes|package files/,
+    );
+    expect(ctx.mounted).toHaveLength(0);
+  });
+
+  it('rejects falsy abort reasons cleanly and validates bad put values in idb store', async () => {
+    const ac = new AbortController();
+    ac.abort(0);
+    expect(ac.signal.reason).toBe(0);
+    expect(() => throwIfAborted(ac.signal)).toThrow();
+    const store = createIndexedDbPackageCacheStore();
+    await expect(store.get('sha512-x', ac.signal)).rejects.toBe(0);
+
+    // Stub indexedDB where abort fires during open with a null reason; promise must reject null, not hang.
+    let capturedReq: Record<string, unknown> | undefined;
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        capturedReq = {};
+        return capturedReq;
+      },
+    });
+    const ac2 = new AbortController();
+    const pending = store.get('sha512-y', ac2.signal);
+    expect(capturedReq).toBeDefined();
+    ac2.abort(null);
+    await expect(pending).rejects.toBeNull();
+    let closed = false;
+    (capturedReq!.onsuccess as () => void).call(
+      Object.assign(capturedReq!, {
+        result: {
+          close() {
+            closed = true;
+          },
+        },
+      }),
+    );
+    expect(closed).toBe(true);
+
+    // Undefined reason on a duck-typed aborted signal falls back to ABORT_ERR.
+    const fake = { aborted: true, reason: undefined } as unknown as AbortSignal;
+    try {
+      throwIfAborted(fake);
+      throw new Error('no throw');
+    } catch (err) {
+      expect((err as { code?: string }).code).toBe('ABORT_ERR');
+    }
+
+    await expectCode(
+      store.put('sha512-z', 'bad' as unknown as Uint8Array, new AbortController().signal),
+      'EINVAL',
+    );
+  });
+});

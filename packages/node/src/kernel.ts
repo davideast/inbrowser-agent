@@ -3599,6 +3599,215 @@ function executeAtomicMount(rawFiles: unknown): void {
   }
 }
 
+function executeInstallCommit(request: Record<string, unknown>): void {
+  const cwd = request.cwd;
+  if (typeof cwd !== 'string' || !cwd.startsWith('/') || cwd.includes('\0'))
+    throw fault('EINVAL', 'Invalid install cwd');
+  if (cwd.length > MAX_PATH_BYTES || Buffer.byteLength(cwd, 'utf8') > MAX_PATH_BYTES)
+    throw fault('ENAMETOOLONG', 'Install cwd is too long');
+  const cwdParts = cwd === '/' ? [] : cwd.split('/').slice(1);
+  for (const seg of cwdParts)
+    if (!seg || seg === '.' || seg === '..') throw fault('EINVAL', 'Invalid install cwd');
+  if (!record(request.files) || request.files instanceof Uint8Array || Array.isArray(request.files))
+    throw fault('EINVAL', 'Invalid install files');
+  if (!Array.isArray(request.executables) || !Array.isArray(request.links))
+    throw fault('EINVAL', 'Invalid install commit request');
+
+  // Strict lstat walk: a guest-planted symlink at or above cwd/node_modules
+  // cannot redirect pruned or installed writes outside `<cwd>/node_modules`.
+  let cwdLink = volume.root;
+  for (const seg of cwdParts) {
+    if (!cwdLink.getNode().canExecute()) throw fault('EACCES', 'Permission denied');
+    const next = cwdLink.children.get(seg);
+    if (!next) throw fault('ENOENT', 'Install cwd does not exist');
+    const nd = next.getNode();
+    if (nd.isSymlink()) throw fault('ELOOP', 'Install cwd or ancestor must not be a symlink');
+    if (!nd.isDirectory()) throw fault('ENOTDIR', 'Install cwd component is not a directory');
+    cwdLink = next;
+  }
+  if (!cwdLink.getNode().canExecute() || !cwdLink.getNode().canWrite())
+    throw fault('EACCES', 'Permission denied');
+
+  const nmPath = (cwd === '/' ? '' : cwd) + '/node_modules';
+  const nmPrefix = nmPath + '/';
+  const maxInodes = resourceLimits().filesystem.maxInodes;
+  const fileEntries = Object.entries(request.files);
+  const enospcInodes = (actual: number): never => {
+    throw fault('ENOSPC', `Filesystem inode count exceeds ${maxInodes} inode limit`, {
+      kind: 'limit',
+      limit: maxInodes,
+      actual,
+    });
+  };
+  if (fileEntries.length > maxInodes) enospcInodes(fileEntries.length);
+  if (request.links.length > maxInodes) enospcInodes(request.links.length);
+  if (request.executables.length > fileEntries.length)
+    throw fault('EINVAL', 'Invalid install executable');
+  const execSet = new Set<string>();
+  for (const ep of request.executables as unknown[]) {
+    if (typeof ep !== 'string' || !Object.hasOwn(request.files, ep))
+      throw fault('EINVAL', 'Invalid install executable');
+    execSet.add(ep);
+  }
+
+  const plannedDirs = new Set<string>();
+  const plannedLeaves = new Set<string>();
+  const baseDepth = cwdParts.length;
+  const validateAbs = (abs: string) => {
+    if (abs.includes('\0') || !abs.startsWith(nmPrefix) || abs.endsWith('/'))
+      throw fault('EINVAL', 'Install path outside node_modules');
+    if (abs.length > MAX_PATH_BYTES || Buffer.byteLength(abs, 'utf8') > MAX_PATH_BYTES)
+      throw fault('ENAMETOOLONG', 'Installed path is too long');
+    const segs = abs.slice(nmPrefix.length).split('/');
+    for (const s of segs)
+      if (!s || s === '.' || s === '..') throw fault('EINVAL', 'Invalid install path');
+    if (baseDepth + 1 + segs.length > MAX_PATH_DEPTH)
+      throw fault('ENAMETOOLONG', 'Installed path is too deep');
+    if (plannedLeaves.has(abs) || plannedDirs.has(abs))
+      throw fault('EINVAL', 'Conflicting install paths');
+    plannedLeaves.add(abs);
+    plannedDirs.add(nmPath);
+    let built = nmPath;
+    for (let si = 0; si < segs.length - 1; si++) {
+      built += '/' + segs[si]!;
+      if (plannedLeaves.has(built)) throw fault('EINVAL', 'Conflicting install paths');
+      plannedDirs.add(built);
+    }
+    const tot = plannedLeaves.size + plannedDirs.size;
+    if (tot > maxInodes) enospcInodes(tot);
+  };
+
+  let newBytes = 0;
+  for (const [abs, data] of fileEntries) {
+    if (!(data instanceof Uint8Array)) throw fault('EINVAL', 'Invalid install file');
+    validateAbs(abs);
+    if (data.byteLength > MAX_FILE_BYTES)
+      throw fault('ENOSPC', `File size exceeds ${MAX_FILE_BYTES} byte hard limit`, {
+        kind: 'limit',
+        limit: MAX_FILE_BYTES,
+        actual: data.byteLength,
+      });
+    newBytes += data.byteLength;
+  }
+  const plannedLinks: Array<{ abs: string; target: string; tBytes: number }> = [];
+  for (const lp of request.links as unknown[]) {
+    if (
+      !Array.isArray(lp) ||
+      lp.length !== 2 ||
+      typeof lp[0] !== 'string' ||
+      typeof lp[1] !== 'string'
+    )
+      throw fault('EINVAL', 'Invalid install symlink');
+    validateAbs(lp[0]);
+    const tgt = lp[1];
+    if (tgt.length === 0 || tgt.includes('\0'))
+      throw fault('EINVAL', 'Invalid install symlink target');
+    const tBytes = Buffer.byteLength(tgt, 'utf8');
+    if (tBytes > MAX_SYMLINK_BYTES) throw fault('ENAMETOOLONG', 'Install symlink target too long');
+    newBytes += tBytes;
+    plannedLinks.push({ abs: lp[0], target: tgt, tBytes });
+  }
+
+  const existingNm = cwdLink.children.get('node_modules');
+  let freedLinks = 0;
+  let freedInodes = 0;
+  let freedBytes = 0;
+  if (existingNm) {
+    const linkCounts = new Map<NodeAccounting, number>();
+    const q: KLink[] = [existingNm];
+    const seen = new Set<KLink>();
+    while (q.length > 0) {
+      const c = q.pop()!;
+      if (seen.has(c)) throw fault('EIO', 'Filesystem graph contains a cycle');
+      seen.add(c);
+      if (reachableLinks.has(c)) {
+        freedLinks++;
+        const acc = nodeAccountings.get(c.getNode());
+        if (acc) linkCounts.set(acc, (linkCounts.get(acc) ?? 0) + 1);
+      }
+      if (c.getNode().isDirectory()) {
+        for (const [nm, ch] of c.children) if (ch && nm !== '.' && nm !== '..') q.push(ch);
+      }
+    }
+    for (const [acc, cnt] of linkCounts) {
+      if (acc.counted && acc.fds === 0 && acc.links === cnt) {
+        freedInodes++;
+        freedBytes += acc.bytes;
+      }
+    }
+  }
+  const addCount = plannedDirs.size + plannedLeaves.size;
+  if (addCount > 0) ensureDescriptorQuota(volume);
+  ensureInodeQuota(volume, addCount - freedInodes, addCount - freedLinks);
+  ensureByteQuota(volume, newBytes - freedBytes);
+  if (getVolumeUsage(volume).nextIno + addCount >= Number.MAX_SAFE_INTEGER)
+    throw fault('ENOSPC', 'Inode range exhausted', { kind: 'limit' });
+
+  const usedBuffers = new Set<ArrayBufferLike>();
+  const preparedFiles: Array<{ abs: string; buf: Uint8Array; mode: number }> = [];
+  for (const [abs, raw] of fileEntries) {
+    const b = raw as Uint8Array;
+    let buf: Uint8Array;
+    if (b.byteLength === 0) {
+      buf = EMPTY_BYTES;
+    } else if (
+      b.byteOffset === 0 &&
+      b.byteLength === b.buffer.byteLength &&
+      !(b.buffer instanceof SharedArrayBuffer) &&
+      !usedBuffers.has(b.buffer)
+    ) {
+      usedBuffers.add(b.buffer);
+      buf = b.constructor === Uint8Array ? b : new Uint8Array(b.buffer, 0, b.byteLength);
+    } else {
+      buf = new Uint8Array(b);
+    }
+    preparedFiles.push({ abs, buf, mode: execSet.has(abs) ? 0o755 : 0o666 });
+  }
+  const sortedDirs = [...plannedDirs].sort((a, b) => a.length - b.length);
+
+  // Fully validated and pre-allocated: apply prune then populate so any pre-commit
+  // failure leaves the prior tree intact and a successful commit leaves no stale
+  // package/bin residue and no window between files and their execute/symlink metadata.
+  if (existingNm) {
+    if (existingNm.getNode().isDirectory()) removeTree(cwdLink, existingNm);
+    else unlinkOne(cwdLink, existingNm, true);
+  }
+  if (addCount === 0) return;
+
+  const dirCache = new Map<string, KLink>();
+  dirCache.set(cwd === '/' ? '/' : cwd, cwdLink);
+  const parentOf = (abs: string): KLink => {
+    const slash = abs.lastIndexOf('/');
+    const p = dirCache.get(slash === 0 ? '/' : abs.slice(0, slash));
+    if (!p) throw fault('EIO', 'Install commit directory ordering violated');
+    return p;
+  };
+  for (const dir of sortedDirs) {
+    dirCache.set(
+      dir,
+      addChildLink(
+        parentOf(dir),
+        dir.slice(dir.lastIndexOf('/') + 1),
+        volume.createNode(S_IFDIR | 0o777),
+      ),
+    );
+  }
+  for (const pf of preparedFiles) {
+    const nd = volume.createNode(S_IFREG | pf.mode);
+    const acc = requireAcc(nd);
+    acc.buf = pf.buf;
+    acc.bytes = pf.buf.byteLength;
+    addChildLink(parentOf(pf.abs), pf.abs.slice(pf.abs.lastIndexOf('/') + 1), nd);
+    if (acc.bytes > 0) fireChangeForNode(acc);
+  }
+  for (const pl of plannedLinks) {
+    const nd = volume.createNode(S_IFLNK | 0o777);
+    nd.symlink = pl.target;
+    requireAcc(nd).bytes = pl.tBytes;
+    addChildLink(parentOf(pl.abs), pl.abs.slice(pl.abs.lastIndexOf('/') + 1), nd);
+  }
+}
+
 self.onmessage = (event: MessageEvent<unknown>) => {
   const request = event.data;
   if (!record(request) || typeof request.id !== 'number' || typeof request.op !== 'string') return;
@@ -3648,6 +3857,7 @@ self.onmessage = (event: MessageEvent<unknown>) => {
       );
     else if (request.op === 'remove' && typeof request.pid === 'number') removeProcess(request.pid);
     else if (request.op === 'mount' && record(request.files)) executeAtomicMount(request.files);
+    else if (request.op === 'installCommit') executeInstallCommit(request);
     else if (
       request.op === 'fs' &&
       typeof request.method === 'string' &&

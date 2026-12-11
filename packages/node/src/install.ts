@@ -1,9 +1,12 @@
 import path from 'path-browserify';
-import { boundedBytes, packageFiles } from './package-archive';
+import { type StreamBudget, boundedBytes, packageFiles } from './package-archive';
 import {
   type PackageCacheBackend,
   type PackageCacheStore,
+  TARBALL_TOUCH,
+  abortReason,
   resolvePackageCacheStore,
+  throwIfAborted,
   validatePackageCacheBackend,
   validatePackageCacheStore,
 } from './package-cache-store';
@@ -15,6 +18,19 @@ interface InstallFilesystem {
   mount(files: Record<string, Uint8Array>): Promise<void>;
   link(target: string, filename: string): Promise<void>;
   chmod(filename: string, mode: number): Promise<void>;
+  /** Optional force-recursive removal for pre-prune and rollback. */
+  rm?(path: string): Promise<void>;
+  /**
+   * Optional single-RPC atomic prune + mount + bin symlink commit on `cwd`.
+   * When present, used instead of rm/mount/chmod/link and `executableFiles`
+   * are written with mode 0o755.
+   */
+  commit?(
+    cwd: string,
+    files: Record<string, Uint8Array>,
+    executableFiles: readonly string[],
+    links: ReadonlyArray<readonly [filename: string, target: string]>,
+  ): Promise<void>;
 }
 
 export interface InstallOptions {
@@ -26,10 +42,19 @@ export interface InstallOptions {
 }
 
 const DEFAULT_INSTALL_CONCURRENCY = 16;
-const utf8 = new TextDecoder();
+const MAX_INSTALL_CONCURRENCY = 64;
+const EXTRACT_CONCURRENCY = 2;
+const CACHE_GET_BATCH = 16;
+const CACHE_PUT_BATCH = 32;
+const CACHE_PUT_BYTES = 8 * 1024 * 1024;
+const MAX_STAGED_INODES = 1_000_000;
+const INTEGRITY_RE = /^sha512-([A-Za-z0-9+/]{86}==)$/;
+const SAFE_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true });
 
 interface ValidatedLockEntry {
   location: string;
+  modulesPrefix: string;
   version: string;
   url: URL;
   integrity: string;
@@ -41,6 +66,7 @@ interface ExtractedPackage {
   files: Record<string, Uint8Array>;
   pkg: Record<string, unknown>;
   totalBytes: number;
+  fileCount: number;
 }
 
 interface UniqueTarballTask {
@@ -51,17 +77,30 @@ interface UniqueTarballTask {
   refCount: number;
 }
 
+function isObj(value: unknown): value is Record<string, unknown> {
+  return record(value) && !Array.isArray(value);
+}
+
+function own(obj: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
 function json(value: string | Uint8Array): Record<string, unknown> {
   if (typeof value !== 'string') throw fault('EINVAL', 'Expected a UTF-8 manifest');
-  const parsed: unknown = JSON.parse(value);
-  if (!record(parsed) || Array.isArray(parsed)) throw fault('EINVAL', 'Expected a manifest object');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw fault('EINVAL', 'Manifest or lockfile is not valid JSON');
+  }
+  if (!isObj(parsed)) throw fault('EINVAL', 'Expected a manifest object');
   return parsed;
 }
 
 function noLifecycle(manifest: Record<string, unknown>) {
-  const scripts = manifest.scripts;
+  const scripts = own(manifest, 'scripts');
   if (
-    record(scripts) &&
+    isObj(scripts) &&
     ['preinstall', 'install', 'postinstall', 'prepare'].some((name) => Object.hasOwn(scripts, name))
   )
     throw fault('ENOSYS', 'Installation lifecycle scripts are not supported');
@@ -75,43 +114,75 @@ function toDigestSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 }
 
 async function verifySha512(bytes: Uint8Array, expectedBase64: string): Promise<boolean> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-512', toDigestSource(bytes)));
+  let digestBuf: ArrayBuffer;
+  try {
+    if (typeof crypto === 'undefined' || typeof crypto.subtle?.digest !== 'function')
+      throw fault('ENOTSUP', 'Web Crypto SHA-512 is unavailable');
+    digestBuf = await crypto.subtle.digest('SHA-512', toDigestSource(bytes));
+  } catch (error) {
+    if (record(error) && typeof error.code === 'string') throw error;
+    throw fault(
+      'EIO',
+      record(error) && typeof error.message === 'string'
+        ? `Integrity digest failed: ${error.message}`
+        : 'Integrity digest failed',
+    );
+  }
+  const digest = new Uint8Array(digestBuf);
   return btoa(String.fromCharCode(...digest)) === expectedBase64;
 }
 
-async function fetchTarball(url: URL, signal: AbortSignal): Promise<Uint8Array> {
+async function fetchTarball(
+  url: URL,
+  signal: AbortSignal,
+  budget?: StreamBudget,
+): Promise<Uint8Array> {
+  throwIfAborted(signal);
+  // Defer starting non-front downloads when transient memory is saturated.
+  if (budget) await budget.grow(0, signal);
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(fault('ETIMEDOUT', 'Package download timed out')),
     resourceLimits().timers.downloadMs,
   );
+  let response: Response;
   try {
-    const lifetime = AbortSignal.any([signal, controller.signal]);
-    const response = await fetch(url, {
-      credentials: 'omit',
-      redirect: 'error',
-      signal: lifetime,
-    });
+    const headLifetime = AbortSignal.any([signal, controller.signal]);
+    try {
+      response = await fetch(url, {
+        credentials: 'omit',
+        redirect: 'error',
+        signal: headLifetime,
+      });
+    } catch (error) {
+      if (headLifetime.aborted) throw abortReason(headLifetime);
+      if (record(error) && typeof error.code === 'string') throw error;
+      const msg =
+        record(error) && typeof error.message === 'string' ? error.message : String(error);
+      throw fault('EIO', `Package download failed: ${msg}`);
+    }
+    throwIfAborted(headLifetime);
     if (!response.ok || !response.body) {
       if (response.body) void response.body.cancel().catch(() => {});
       throw fault('EIO', `Package download failed: ${response.status}`);
     }
-    return await boundedBytes(response.body, lifetime);
   } finally {
+    // boundedBytes runs its own pausable body timer so budget stalls do not time out.
     clearTimeout(timer);
   }
+  return await boundedBytes(response.body!, signal, { budget, label: 'archive' });
 }
 
-async function extractPackage(
-  compressed: Uint8Array,
-  signal: AbortSignal,
-): Promise<ExtractedPackage> {
-  const files = await packageFiles(compressed, signal);
-  if (!files['package.json']) throw fault('EINVAL', 'Package archive has no manifest');
-  const pkg = json(utf8.decode(files['package.json']));
-  let totalBytes = 0;
-  for (const bytes of Object.values(files)) totalBytes += bytes.length;
-  return { files, pkg, totalBytes };
+function parsePackedManifest(files: Record<string, Uint8Array>): Record<string, unknown> {
+  const raw = Object.hasOwn(files, 'package.json') ? files['package.json'] : undefined;
+  if (!raw) throw fault('EINVAL', 'Package archive has no manifest');
+  let decoded: string;
+  try {
+    decoded = utf8Fatal.decode(toDigestSource(raw));
+  } catch {
+    throw fault('EINVAL', 'Package manifest is not valid UTF-8');
+  }
+  return json(decoded);
 }
 
 async function runBoundedPool<T>(
@@ -121,9 +192,9 @@ async function runBoundedPool<T>(
   worker: (item: T, index: number, batchSignal: AbortSignal) => Promise<void>,
 ): Promise<void> {
   if (items.length === 0) return;
-  if (signal.aborted) throw signal.reason;
+  throwIfAborted(signal);
   const batch = new AbortController();
-  const onParentAbort = () => batch.abort(signal.reason);
+  const onParentAbort = () => batch.abort(abortReason(signal));
   signal.addEventListener('abort', onParentAbort, { once: true });
   let nextIndex = 0;
   let firstError: unknown;
@@ -138,8 +209,12 @@ async function runBoundedPool<T>(
       } catch (error) {
         if (!hasError) {
           hasError = true;
-          firstError = signal.aborted ? signal.reason : error;
-          batch.abort(firstError);
+          firstError = signal.aborted ? abortReason(signal) : error;
+          batch.abort(
+            firstError === undefined
+              ? fault('ABORT_ERR', 'Operation aborted', { kind: 'lifecycle' })
+              : firstError,
+          );
         }
         return;
       }
@@ -150,44 +225,131 @@ async function runBoundedPool<T>(
   } finally {
     signal.removeEventListener('abort', onParentAbort);
   }
-  if (signal.aborted) throw signal.reason;
+  throwIfAborted(signal);
   if (hasError) throw firstError;
 }
 
 function resolveConcurrency(value: number | undefined): number {
   if (value === undefined) return DEFAULT_INSTALL_CONCURRENCY;
-  if (!Number.isSafeInteger(value) || value < 1)
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
     throw fault('EINVAL', 'Install concurrency must be a positive safe integer');
-  return value;
+  return Math.min(value, MAX_INSTALL_CONCURRENCY);
 }
 
-async function readCachedTarballs(
-  store: PackageCacheStore,
-  keys: readonly string[],
-  concurrency: number,
-  signal: AbortSignal,
-): Promise<Map<string, unknown>> {
-  const hits = new Map<string, unknown>();
-  if (keys.length === 0) return hits;
-  try {
-    if (store.getMany) {
-      const batch = await store.getMany(keys, signal);
-      for (const [key, value] of batch) hits.set(key, value);
-      return hits;
-    }
-    await runBoundedPool(keys, concurrency, signal, async (key, _index, batchSignal) => {
-      try {
-        const value: unknown = await store.get(key, batchSignal);
-        if (value !== undefined) hits.set(key, value);
-      } catch {
-        if (batchSignal.aborted) throw batchSignal.reason;
-      }
-    });
-  } catch {
-    if (signal.aborted) throw signal.reason;
-    return new Map();
+/**
+ * Deadlock-free inflight byte gate for bounded pool fetches and gunzip: the
+ * lowest-index active task may always grow past `cap`, so progress is guaranteed
+ * and over-cap is bounded by one task plus uncharged microtask overshoot.
+ */
+class InflightBudget {
+  total = 0;
+  minActive = 0;
+  activeExtracts = 0;
+  private readonly done: Uint8Array;
+  private readonly waiters = new Set<() => void>();
+  constructor(
+    readonly cap: number,
+    taskCount: number,
+  ) {
+    this.done = new Uint8Array(taskCount);
   }
-  return hits;
+  private wake(): void {
+    if (this.waiters.size === 0) return;
+    const snap = [...this.waiters];
+    this.waiters.clear();
+    for (const w of snap) w();
+  }
+  finishTask(index: number): void {
+    this.done[index] = 1;
+    while (this.minActive < this.done.length && this.done[this.minActive] === 1) this.minActive++;
+    this.wake();
+  }
+  shrink(delta: number): void {
+    if (delta <= 0) return;
+    this.total = Math.max(0, this.total - delta);
+    this.wake();
+  }
+  forceAdd(delta: number): void {
+    if (delta > 0) this.total += delta;
+  }
+  async growFor(
+    index: number,
+    delta: number,
+    signal: AbortSignal,
+    pause?: () => void,
+    resume?: () => void,
+  ): Promise<void> {
+    throwIfAborted(signal);
+    if (delta < 0) return;
+    const blocked = () =>
+      index !== this.minActive &&
+      (delta === 0 ? this.total > this.cap : this.total + delta > this.cap);
+    if (blocked()) {
+      pause?.();
+      try {
+        while (blocked()) {
+          throwIfAborted(signal);
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              this.waiters.delete(resolveAndUnlisten);
+              resolve();
+            };
+            const resolveAndUnlisten = () => {
+              signal.removeEventListener('abort', onAbort);
+              resolve();
+            };
+            this.waiters.add(resolveAndUnlisten);
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+      } finally {
+        resume?.();
+      }
+      throwIfAborted(signal);
+    }
+    this.total += delta;
+  }
+  async enterExtract(index: number, limit: number, signal: AbortSignal): Promise<() => void> {
+    throwIfAborted(signal);
+    while (index !== this.minActive && this.activeExtracts >= limit) {
+      throwIfAborted(signal);
+      await new Promise<void>((resolve) => {
+        const onAbort = () => {
+          this.waiters.delete(resolveAndUnlisten);
+          resolve();
+        };
+        const resolveAndUnlisten = () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        this.waiters.add(resolveAndUnlisten);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    throwIfAborted(signal);
+    this.activeExtracts++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeExtracts--;
+      this.wake();
+    };
+  }
+  forTask(index: number, tracker: { held: number }): StreamBudget {
+    return {
+      grow: async (delta, signal, pause, resume) => {
+        await this.growFor(index, delta, signal, pause, resume);
+        if (delta > 0) tracker.held += delta;
+      },
+      shrink: (delta) => {
+        if (delta <= 0) return;
+        const actual = Math.min(delta, tracker.held);
+        tracker.held -= actual;
+        this.shrink(actual);
+      },
+    };
+  }
 }
 
 function evictCachedTarball(
@@ -202,49 +364,87 @@ function evictCachedTarball(
     try {
       await store.delete(key, signal);
     } catch {
-      if (signal.aborted) throw signal.reason;
+      throwIfAborted(signal);
     }
   })();
+  // Avoid unhandled rejections if an abort races between waiters.
+  task.catch(() => {});
   pending.set(key, task);
   return task;
 }
 
-async function writeCachedTarballs(
+async function writeCachedBatch(
   store: PackageCacheStore,
-  entries: ReadonlyArray<readonly [key: string, value: Uint8Array]>,
+  entries: ReadonlyArray<readonly [string, Uint8Array]>,
   concurrency: number,
   signal: AbortSignal,
 ): Promise<void> {
   if (entries.length === 0 || signal.aborted) return;
-  const maxCacheBytes = resourceLimits().snapshot.packageCacheBytes;
-  const bounded: Array<readonly [string, Uint8Array]> = [];
-  let totalBytes = 0;
-  for (const [key, value] of entries) {
-    if (totalBytes + value.byteLength > maxCacheBytes) continue;
-    totalBytes += value.byteLength;
-    bounded.push([key, value]);
-  }
-  if (bounded.length === 0) return;
   try {
     if (store.putMany) {
-      await store.putMany(bounded, signal);
+      await store.putMany(entries, signal);
       return;
     }
     await runBoundedPool(
-      bounded,
+      entries,
       concurrency,
       signal,
       async ([key, value], _index, batchSignal) => {
         try {
           await store.put(key, value, batchSignal);
         } catch {
-          if (batchSignal.aborted) throw batchSignal.reason;
+          throwIfAborted(batchSignal);
         }
       },
     );
   } catch {
-    // Persistent tarball caching is best-effort; caller checks `signal.aborted`.
+    // Persistent tarball caching is best-effort; caller propagates aborts.
   }
+}
+
+function validNamePart(segment: string): boolean {
+  if (segment.length > 214 || !SAFE_SEGMENT_RE.test(segment)) return false;
+  const low = segment.toLowerCase();
+  return low !== 'node_modules' && low !== 'favicon.ico';
+}
+
+function parseLocation(
+  location: string,
+): { modulesPrefix: string; parent: string | undefined } | undefined {
+  if (!location || location.includes('\0') || location.includes('\\')) return undefined;
+  const parts = location.split('/');
+  let p = 0;
+  let lastNm = -1;
+  let prevEnd = -1;
+  let curEnd = -1;
+  while (p < parts.length) {
+    if (parts[p] !== 'node_modules') return undefined;
+    lastNm = p;
+    prevEnd = curEnd;
+    p++;
+    if (p >= parts.length) return undefined;
+    const seg = parts[p]!;
+    if (seg.startsWith('@')) {
+      if (!validNamePart(seg.slice(1))) return undefined;
+      p++;
+      if (p >= parts.length || !validNamePart(parts[p]!)) return undefined;
+      if (seg.length + 1 + parts[p]!.length > 214) return undefined;
+      p++;
+    } else {
+      if (!validNamePart(seg)) return undefined;
+      p++;
+    }
+    curEnd = p;
+  }
+  if (lastNm < 0) return undefined;
+  return {
+    modulesPrefix: parts.slice(0, lastNm + 1).join('/') + '/',
+    parent: prevEnd > 0 ? parts.slice(0, prevEnd).join('/') : undefined,
+  };
+}
+
+function packageBytesError(limit: number, actual: number): Error {
+  return fault('E2BIG', `Installed package files exceed ${limit} bytes`, { limit, actual });
 }
 
 /** Install an existing registry lock; resolution and script execution belong to later gates. */
@@ -255,7 +455,7 @@ export async function installLocked(
   omitOptional = false,
   options?: InstallOptions,
 ): Promise<void> {
-  signal.throwIfAborted();
+  throwIfAborted(signal);
   const concurrency = resolveConcurrency(options?.concurrency);
   const cacheBackend =
     options?.cacheBackend === undefined
@@ -284,17 +484,20 @@ export async function installLocked(
     fs.readFile(base + '/package.json', 'utf8'),
     fs.readFile(base + '/package-lock.json', 'utf8'),
   ]);
+  throwIfAborted(signal);
   const manifest = json(rawManifest);
   const lock = json(rawLock);
-  if (lock.lockfileVersion !== 3 || !record(lock.packages) || !record(lock.packages['']))
+  const lockPackages = own(lock, 'packages');
+  const lockRoot = isObj(lockPackages) ? own(lockPackages, '') : undefined;
+  if (own(lock, 'lockfileVersion') !== 3 || !isObj(lockPackages) || !isObj(lockRoot))
     throw fault('ENOSYS', 'Installation requires a version 3 package lock');
   noLifecycle(manifest);
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
-    const requested = manifest[field] ?? {};
-    const locked = lock.packages[''][field] ?? {};
+    const requested = own(manifest, field) ?? {};
+    const locked = own(lockRoot, field) ?? {};
     if (
-      !record(requested) ||
-      !record(locked) ||
+      !isObj(requested) ||
+      !isObj(locked) ||
       Object.keys(requested).length !== Object.keys(locked).length ||
       Object.entries(requested).some(
         ([name, value]) =>
@@ -303,49 +506,94 @@ export async function installLocked(
     )
       throw fault('EINVAL', 'Package manifest and lockfile are out of sync');
   }
-  const entries = Object.entries(lock.packages)
+  const entries = Object.entries(lockPackages)
     .filter(([name]) => name !== '')
-    .sort(([a], [b]) => a.localeCompare(b));
-  if (entries.length > resourceLimits().install.lockedPackages)
-    throw fault('E2BIG', 'Too many locked packages');
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const limits = resourceLimits();
+  if (entries.length > limits.install.lockedPackages)
+    throw fault('E2BIG', `Too many locked packages (limit ${limits.install.lockedPackages})`, {
+      limit: limits.install.lockedPackages,
+      actual: entries.length,
+    });
+  const omittedLocations = new Set<string>();
   const validated: ValidatedLockEntry[] = [];
   for (const [location, entry] of entries) {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
+    const parsedLoc = parseLocation(location);
+    if (!parsedLoc) throw fault('EINVAL', 'Invalid locked package path');
+    let ancestorOmitted = false;
+    let anc: string | undefined = parsedLoc.parent;
+    while (anc !== undefined) {
+      if (omittedLocations.has(anc)) {
+        ancestorOmitted = true;
+        break;
+      }
+      anc = parseLocation(anc)?.parent;
+    }
+    if (ancestorOmitted) {
+      omittedLocations.add(location);
+      continue;
+    }
+    if (!isObj(entry)) throw fault('EINVAL', 'Invalid locked package entry');
     if (
-      !/^(?:node_modules\/(?:@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_.-]+)(?:\/node_modules\/(?:@[a-zA-Z0-9_.-]+\/)?[a-zA-Z0-9_.-]+)*$/.test(
-        location,
-      ) ||
-      location.split('/').some((part) => part === '.' || part === '..')
+      omitOptional &&
+      (own(entry, 'optional') === true ||
+        (own(entry, 'devOptional') === true &&
+          (own(entry, 'os') || own(entry, 'cpu') || own(entry, 'hasInstallScript'))))
+    ) {
+      omittedLocations.add(location);
+      continue;
+    }
+    if (own(entry, 'inBundle')) throw fault('ENOSYS', 'Bundled dependencies are not supported');
+    if (
+      own(entry, 'link') ||
+      own(entry, 'hasInstallScript') ||
+      own(entry, 'os') ||
+      own(entry, 'cpu')
     )
-      throw fault('EINVAL', 'Invalid locked package path');
+      throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
+    const version = own(entry, 'version');
+    const resolved = own(entry, 'resolved');
+    const integrityRaw = own(entry, 'integrity');
     if (
-      !record(entry) ||
-      typeof entry.version !== 'string' ||
-      typeof entry.resolved !== 'string' ||
-      typeof entry.integrity !== 'string'
+      typeof version !== 'string' ||
+      typeof resolved !== 'string' ||
+      typeof integrityRaw !== 'string'
     )
       throw fault('EINVAL', 'Locked package requires version, registry URL and integrity');
-    if (omitOptional && entry.optional === true) continue;
-    if (entry.link || entry.hasInstallScript || entry.os || entry.cpu)
-      throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
-    const url = new URL(entry.resolved);
+    let url: URL;
+    try {
+      url = new URL(resolved);
+    } catch {
+      throw fault('EINVAL', 'Locked package resolved field is not a valid URL');
+    }
     if (
       url.protocol !== 'https:' ||
       url.hostname !== 'registry.npmjs.org' ||
       url.port ||
       url.username ||
-      url.password
+      url.password ||
+      url.hash
     )
       throw fault('ENOSYS', 'Only public npm registry tarballs are currently supported');
-    const integrity = entry.integrity.match(/^sha512-([A-Za-z0-9+/]+={0,2})$/);
+    const integrity = integrityRaw.length === 95 ? INTEGRITY_RE.exec(integrityRaw) : null;
     if (!integrity) throw fault('ENOSYS', 'A SHA-512 registry integrity value is required');
+    let canonical = false;
+    try {
+      const raw = atob(integrity[1]!);
+      canonical = raw.length === 64 && btoa(raw) === integrity[1];
+    } catch {
+      canonical = false;
+    }
+    if (!canonical) throw fault('EINVAL', 'Invalid SHA-512 integrity encoding');
     validated.push({
       location,
-      version: entry.version,
+      modulesPrefix: parsedLoc.modulesPrefix,
+      version,
       url,
-      integrity: entry.integrity,
+      integrity: integrityRaw,
       expectedDigest: integrity[1]!,
-      bin: entry.bin,
+      bin: own(entry, 'bin'),
     });
   }
 
@@ -372,90 +620,313 @@ export async function installLocked(
     entryTaskIndex[i] = taskIndex;
   }
 
-  const uniqueIntegrities =
-    cacheStore !== null && uniqueTasks.length > 0
-      ? [...new Set(uniqueTasks.map((task) => task.integrity))]
-      : [];
-  const cachedByIntegrity =
-    cacheStore !== null && uniqueIntegrities.length > 0
-      ? await readCachedTarballs(cacheStore, uniqueIntegrities, concurrency, signal)
-      : new Map<string, unknown>();
-
-  const archiveLimit = resourceLimits().install.archiveBytes;
-  const maxPackageBytes = resourceLimits().install.packageBytes;
-  const maxCacheBytes = resourceLimits().snapshot.packageCacheBytes;
+  const archiveLimit = limits.install.archiveBytes;
+  const maxPackageBytes = limits.install.packageBytes;
+  const maxCacheBytes = limits.snapshot.packageCacheBytes;
+  const maxInodes = Math.min(limits.filesystem.maxInodes, MAX_STAGED_INODES);
+  // Transient compressed + decompressing bytes across the pool. Extracted file
+  // bytes leave this budget once retained in `extracted` under maxPackageBytes.
+  const inflight = new InflightBudget(
+    Math.min(
+      Math.max(archiveLimit * 2, 16 * 1024 * 1024) + Math.min(maxCacheBytes, 128 * 1024 * 1024),
+      256 * 1024 * 1024,
+    ),
+    uniqueTasks.length,
+  );
+  const extractLimit = Math.min(EXTRACT_CONCURRENCY, concurrency);
   const evictions = new Map<string, Promise<void>>();
-  const toPersistMap = new Map<string, Uint8Array>();
-  let queuedPersistBytes = 0;
+
+  // Chunked lazy getMany ordered with pool dispatch: avoids loading thousands of
+  // warm blobs up front while still batching IndexedDB/OPFS operations for hit
+  // latency. Hits are charged to inflight and handed off to their task exactly once.
+  const batchByStart = new Map<number, Promise<Map<number, Uint8Array>>>();
+  const badIndices = new Set<number>();
+  const deferredIndices = new Set<number>();
+  const singleGet = async (
+    task: UniqueTarballTask,
+    batchSignal: AbortSignal,
+    tracker: { held: number },
+  ): Promise<Uint8Array | 'corrupt' | undefined> => {
+    let value: unknown;
+    try {
+      value = await cacheStore!.get(task.integrity, batchSignal);
+    } catch {
+      throwIfAborted(batchSignal);
+      return undefined;
+    }
+    throwIfAborted(batchSignal);
+    if (value === undefined) return undefined;
+    if (!(value instanceof Uint8Array) || value.byteLength > archiveLimit) return 'corrupt';
+    inflight.forceAdd(value.byteLength);
+    tracker.held += value.byteLength;
+    return value;
+  };
+  const getCachedForTask = async (
+    index: number,
+    task: UniqueTarballTask,
+    batchSignal: AbortSignal,
+    tracker: { held: number },
+  ): Promise<Uint8Array | 'corrupt' | undefined> => {
+    if (cacheStore === null) return undefined;
+    await inflight.growFor(index, 0, batchSignal);
+    if (!cacheStore.getMany) return await singleGet(task, batchSignal, tracker);
+    const batchStart = index - (index % CACHE_GET_BATCH);
+    let batchPromise = batchByStart.get(batchStart);
+    if (!batchPromise) {
+      const batchEnd = Math.min(uniqueTasks.length, batchStart + CACHE_GET_BATCH);
+      const keys = [...new Set(uniqueTasks.slice(batchStart, batchEnd).map((t) => t.integrity))];
+      batchPromise = (async () => {
+        const out = new Map<number, Uint8Array>();
+        let raw: unknown;
+        try {
+          raw = await cacheStore.getMany!(keys, batchSignal);
+        } catch {
+          return out;
+        }
+        if (batchSignal.aborted || !(raw instanceof Map)) return out;
+        let accepted = 0;
+        let rawBytes = 0;
+        for (const rv of raw.values()) {
+          if (rv instanceof Uint8Array) rawBytes += rv.byteLength;
+        }
+        const readCap = Math.max(maxPackageBytes, maxCacheBytes, archiveLimit);
+        const maybeTruncated = rawBytes > 0 && rawBytes + archiveLimit > readCap;
+        const cap = Math.max(archiveLimit, 16 * 1024 * 1024);
+        for (let bi = batchStart; bi < batchEnd; bi++) {
+          const k = uniqueTasks[bi]!.integrity;
+          if (!raw.has(k)) {
+            if (maybeTruncated) deferredIndices.add(bi);
+            continue;
+          }
+          const v: unknown = raw.get(k);
+          if (!(v instanceof Uint8Array) || v.byteLength > archiveLimit) {
+            badIndices.add(bi);
+            continue;
+          }
+          if (accepted > 0 && accepted + v.byteLength > cap) {
+            deferredIndices.add(bi);
+            continue;
+          }
+          accepted += v.byteLength;
+          inflight.forceAdd(v.byteLength);
+          out.set(bi, v);
+        }
+        return out;
+      })();
+      batchPromise.catch(() => {});
+      batchByStart.set(batchStart, batchPromise);
+    }
+    const resolved = await batchPromise;
+    if (batchSignal.aborted) {
+      const stale = resolved.get(index);
+      if (stale) {
+        resolved.delete(index);
+        inflight.shrink(stale.byteLength);
+      }
+      throw abortReason(batchSignal);
+    }
+    const hit = resolved.get(index);
+    if (hit) {
+      resolved.delete(index);
+      tracker.held += hit.byteLength;
+      return hit;
+    }
+    if (badIndices.has(index)) return 'corrupt';
+    if (deferredIndices.has(index)) {
+      await inflight.growFor(index, 0, batchSignal);
+      return await singleGet(task, batchSignal, tracker);
+    }
+    return undefined;
+  };
+
+  const persistedIntegrities = new Set<string>();
+  const hitIntegrities = new Set<string>();
+  let totalPersistBytes = 0;
+  const pendingPersist: Array<readonly [string, Uint8Array]> = [];
+
   let runningBytes = 0;
+  let runningFiles = 0;
   const extracted = new Array<ExtractedPackage>(uniqueTasks.length);
-  await runBoundedPool(uniqueTasks, concurrency, signal, async (task, index, batchSignal) => {
-    let compressed: Uint8Array | undefined;
-    let fromCache = false;
-    if (cachedByIntegrity.has(task.integrity)) {
-      const candidate = cachedByIntegrity.get(task.integrity);
-      if (
-        candidate instanceof Uint8Array &&
-        candidate.byteLength <= archiveLimit &&
-        (await verifySha512(candidate, task.expectedDigest))
-      ) {
-        batchSignal.throwIfAborted();
-        compressed = candidate;
-        fromCache = true;
-      } else {
-        batchSignal.throwIfAborted();
-        if (cacheStore !== null) {
+  try {
+    await runBoundedPool(uniqueTasks, concurrency, signal, async (task, index, batchSignal) => {
+      const tracker = { held: 0 };
+      const taskBudget = inflight.forTask(index, tracker);
+      let compressed: Uint8Array | undefined;
+      try {
+        let fromCache = false;
+        const cached = await getCachedForTask(index, task, batchSignal, tracker);
+        if (cached instanceof Uint8Array) {
+          const ok = await verifySha512(cached, task.expectedDigest);
+          throwIfAborted(batchSignal);
+          if (ok) {
+            compressed = cached;
+            fromCache = true;
+            hitIntegrities.add(task.integrity);
+          } else {
+            taskBudget.shrink(cached.byteLength);
+            if (cacheStore !== null)
+              await evictCachedTarball(cacheStore, task.integrity, batchSignal, evictions);
+          }
+        } else if (cached === 'corrupt' && cacheStore !== null) {
           await evictCachedTarball(cacheStore, task.integrity, batchSignal, evictions);
         }
+
+        if (compressed === undefined) {
+          compressed = await fetchTarball(task.url, batchSignal, taskBudget);
+          throwIfAborted(batchSignal);
+          if (!(await verifySha512(compressed, task.expectedDigest)))
+            throw fault('EINTEGRITY', `Package integrity mismatch: ${task.firstLocation}`);
+          throwIfAborted(batchSignal);
+        }
+
+        const willPersist =
+          !fromCache &&
+          cacheStore !== null &&
+          !persistedIntegrities.has(task.integrity) &&
+          !hitIntegrities.has(task.integrity) &&
+          totalPersistBytes + compressed.byteLength <= maxCacheBytes;
+        if (willPersist) {
+          persistedIntegrities.add(task.integrity);
+          totalPersistBytes += compressed.byteLength;
+        }
+
+        const releaseExtract = await inflight.enterExtract(index, extractLimit, batchSignal);
+        let files: Record<string, Uint8Array>;
+        try {
+          if (runningBytes > maxPackageBytes)
+            throw packageBytesError(maxPackageBytes, runningBytes);
+          if (runningFiles > maxInodes)
+            throw fault('E2BIG', `Installed package inodes exceed ${maxInodes} limit`, {
+              limit: maxInodes,
+              actual: runningFiles,
+            });
+          const remBytes = Math.floor((maxPackageBytes - runningBytes) / task.refCount);
+          const remFiles = Math.floor((maxInodes - runningFiles) / task.refCount);
+          try {
+            files = await packageFiles(compressed, batchSignal, {
+              budget: taskBudget,
+              releaseCompressed: willPersist ? 0 : compressed.byteLength,
+              maxFileBytes: remBytes,
+              maxFiles: remFiles,
+            });
+          } catch (error) {
+            if (
+              !batchSignal.aborted &&
+              record(error) &&
+              error.code === 'E2BIG' &&
+              typeof error.message === 'string'
+            ) {
+              if (error.message.startsWith('Installed package files exceed'))
+                throw packageBytesError(maxPackageBytes, maxPackageBytes + 1);
+              if (error.message === 'Too many package files' && remFiles < 10000)
+                throw fault('E2BIG', `Installed package inodes exceed ${maxInodes} limit`, {
+                  limit: maxInodes,
+                  actual: maxInodes + 1,
+                });
+            }
+            throw error;
+          }
+        } finally {
+          releaseExtract();
+        }
+        const toSave = willPersist ? compressed : undefined;
+        compressed = undefined;
+        const pkg = parsePackedManifest(files);
+        if (typeof own(pkg, 'version') !== 'string')
+          throw fault('EINVAL', 'Archive version disagrees with lockfile');
+        noLifecycle(pkg);
+        let totalBytes = 0;
+        let fileCount = 0;
+        for (const bytes of Object.values(files)) {
+          totalBytes += bytes.byteLength;
+          fileCount++;
+        }
+        runningBytes += totalBytes * task.refCount;
+        if (runningBytes > maxPackageBytes) throw packageBytesError(maxPackageBytes, runningBytes);
+        runningFiles += fileCount * task.refCount;
+        if (runningFiles > maxInodes)
+          throw fault('E2BIG', `Installed package inodes exceed ${maxInodes} limit`, {
+            limit: maxInodes,
+            actual: runningFiles,
+          });
+        // Retained extracted bytes are now bounded by runningBytes/maxPackageBytes.
+        taskBudget.shrink(totalBytes);
+        extracted[index] = { files, pkg, totalBytes, fileCount };
+
+        if (toSave !== undefined) {
+          // Transfer compressed charge from task tracker to end-of-install writes.
+          tracker.held -= Math.min(tracker.held, toSave.byteLength);
+          pendingPersist.push([task.integrity, toSave]);
+        }
+      } finally {
+        if (tracker.held > 0) taskBudget.shrink(tracker.held);
+        inflight.finishTask(index);
       }
-    }
-    if (compressed === undefined) {
-      compressed = await fetchTarball(task.url, batchSignal);
-      batchSignal.throwIfAborted();
-      if (!(await verifySha512(compressed, task.expectedDigest)))
-        throw fault('EINTEGRITY', `Package integrity mismatch: ${task.firstLocation}`);
-    }
-    const pkgData = await extractPackage(compressed, batchSignal);
-    runningBytes += pkgData.totalBytes * task.refCount;
-    if (runningBytes > maxPackageBytes)
-      throw fault('E2BIG', 'Installed package files exceed 256 MiB');
-    extracted[index] = pkgData;
-    if (
-      !fromCache &&
-      cacheStore !== null &&
-      !toPersistMap.has(task.integrity) &&
-      queuedPersistBytes + compressed.byteLength <= maxCacheBytes
-    ) {
-      queuedPersistBytes += compressed.byteLength;
-      toPersistMap.set(task.integrity, compressed);
-    }
-  });
-  cachedByIntegrity.clear();
+    });
+    await Promise.allSettled([...evictions.values()]);
+  } catch (error) {
+    // Discard references; batch abort settles any in-flight evict best-effort.
+    pendingPersist.length = 0;
+    extracted.length = 0;
+    await Promise.allSettled([...evictions.values(), ...batchByStart.values()]);
+    throwIfAborted(signal);
+    throw error;
+  }
+  batchByStart.clear();
 
   const staged: Record<string, Uint8Array> = Object.create(null);
+  const stagedDirs = new Set<string>();
   const links = new Map<string, string>();
+  const executables = new Set<string>();
+  const claimLeaf = (absPath: string) => {
+    if (Object.hasOwn(staged, absPath) || links.has(absPath) || stagedDirs.has(absPath))
+      throw fault('EINVAL', 'Conflicting staged install paths');
+    let cur = absPath;
+    for (;;) {
+      const slash = cur.lastIndexOf('/');
+      if (slash <= base.length) break;
+      cur = cur.slice(0, slash);
+      if (Object.hasOwn(staged, cur) || links.has(cur))
+        throw fault('EINVAL', 'Conflicting staged install paths');
+      if (stagedDirs.has(cur)) break;
+      stagedDirs.add(cur);
+    }
+  };
   let total = 0;
+  let totalInodes = 0;
+  const checkInodes = () => {
+    const actual = totalInodes + stagedDirs.size;
+    if (actual > maxInodes)
+      throw fault('E2BIG', `Installed package inodes exceed ${maxInodes} limit`, {
+        limit: maxInodes,
+        actual,
+      });
+  };
   for (let i = 0; i < validated.length; i++) {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     const item = validated[i]!;
     const { files, pkg } = extracted[entryTaskIndex[i]!]!;
-    if (pkg.version !== item.version)
+    if (own(pkg, 'version') !== item.version)
       throw fault('EINVAL', 'Archive version disagrees with lockfile');
     noLifecycle(pkg);
+    const pkgBin = own(pkg, 'bin');
+    const pkgName = own(pkg, 'name');
     const bins =
-      typeof pkg.bin === 'string' && typeof pkg.name === 'string'
-        ? { [pkg.name.split('/').at(-1) ?? '']: pkg.bin }
+      typeof pkgBin === 'string' && typeof pkgName === 'string'
+        ? { [pkgName.split('/').at(-1) ?? '']: pkgBin }
         : // Lock metadata can supply bins absent from the packed manifest (for
           // example, an npm alias override). Targets must still be published files.
-          (pkg.bin ?? item.bin ?? {});
-    if (!record(bins)) throw fault('EINVAL', 'Invalid package bin map');
+          (pkgBin ?? item.bin ?? {});
+    if (!isObj(bins)) throw fault('EINVAL', 'Invalid package bin map');
     const lockedBins = item.bin ?? {};
-    if (!record(lockedBins) || Object.keys(bins).length !== Object.keys(lockedBins).length)
+    if (!isObj(lockedBins) || Object.keys(bins).length !== Object.keys(lockedBins).length)
       throw fault('EINVAL', 'Package bins disagree with lockfile');
     for (const [name, target] of Object.entries(bins)) {
       if (
+        name.length > 214 ||
         !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(name) ||
         typeof target !== 'string' ||
+        target.length === 0 ||
         !Object.hasOwn(lockedBins, name) ||
         typeof lockedBins[name] !== 'string' ||
         path.normalize(lockedBins[name]) !== path.normalize(target)
@@ -466,64 +937,140 @@ export async function installLocked(
         path.isAbsolute(relative) ||
         relative.startsWith('../') ||
         relative === '..' ||
+        relative === '.' ||
         target.includes('\\') ||
         target.includes('\0') ||
         !Object.hasOwn(files, relative)
       )
         throw fault('EINVAL', 'Package bin target must be a published file');
-      const modules = item.location.slice(
-        0,
-        item.location.lastIndexOf('node_modules/') + 'node_modules/'.length,
-      );
-      const filename = base + '/' + modules + '.bin/' + name;
+      const filename = base + '/' + item.modulesPrefix + '.bin/' + name;
       if (links.has(filename))
         throw fault('ENOSYS', 'Conflicting package bin names are not yet supported');
-      links.set(
-        filename,
-        path.relative(path.dirname(filename), base + '/' + item.location + '/' + relative),
-      );
+      const absTarget = base + '/' + item.location + '/' + relative;
+      claimLeaf(filename);
+      links.set(filename, path.relative(path.dirname(filename), absTarget));
+      executables.add(absTarget);
+      totalInodes++;
+      checkInodes();
     }
     for (const [name, bytes] of Object.entries(files)) {
-      total += bytes.length;
-      if (total > maxPackageBytes) throw fault('E2BIG', 'Installed package files exceed 256 MiB');
-      staged[base + '/' + item.location + '/' + name] = bytes;
+      total += bytes.byteLength;
+      if (total > maxPackageBytes) throw packageBytesError(maxPackageBytes, total);
+      const abs = base + '/' + item.location + '/' + name;
+      claimLeaf(abs);
+      staged[abs] = bytes;
+      totalInodes++;
+      checkInodes();
     }
   }
-  signal.throwIfAborted();
-  const toPersist = [...toPersistMap.entries()];
-  toPersistMap.clear();
+  extracted.length = 0;
+  stagedDirs.clear();
+  throwIfAborted(signal);
+
+  const linkEntries = [...links.entries()] as Array<readonly [string, string]>;
+  const nodeModulesPath = base + '/node_modules';
+  const rollback = async () => {
+    if (!fs.rm) return;
+    try {
+      await fs.rm(nodeModulesPath);
+    } catch {
+      /* Rollback is best-effort (e.g. closed container or unlinked races). */
+    }
+  };
+
   const writeController = new AbortController();
-  const onParentAbort = () => writeController.abort(signal.reason);
+  const onParentAbort = () => writeController.abort(abortReason(signal));
   signal.addEventListener('abort', onParentAbort, { once: true });
-  const writePromise =
-    cacheStore !== null && toPersist.length > 0
-      ? writeCachedTarballs(cacheStore, toPersist, concurrency, writeController.signal)
-      : Promise.resolve();
+  const largePersist = totalPersistBytes >= CACHE_PUT_BYTES;
+  const flushChain = (async () => {
+    if (cacheStore === null || pendingPersist.length === 0) return;
+    const ws = writeController.signal;
+    if (hitIntegrities.size > 0 && !ws.aborted) {
+      const touch: unknown = Reflect.get(cacheStore, TARBALL_TOUCH);
+      if (typeof touch === 'function') {
+        try {
+          await Reflect.apply(touch, cacheStore, [[...hitIntegrities], ws]);
+        } catch {
+          /* Best-effort LRU refresh before eviction-triggering writes. */
+        }
+      }
+    }
+    let pos = 0;
+    while (pos < pendingPersist.length && !ws.aborted) {
+      const chunk: Array<readonly [string, Uint8Array]> = [];
+      let bytes = 0;
+      while (pos < pendingPersist.length && chunk.length < CACHE_PUT_BATCH) {
+        const entry = pendingPersist[pos]!;
+        if (chunk.length > 0 && bytes + entry[1].byteLength > CACHE_PUT_BYTES) break;
+        chunk.push(entry);
+        bytes += entry[1].byteLength;
+        // Release completed/submitted prefix entries as we stream writes.
+        pendingPersist[pos] = ['', new Uint8Array(0)];
+        pos++;
+      }
+      await writeCachedBatch(cacheStore, chunk, concurrency, ws);
+      chunk.length = 0;
+    }
+    pendingPersist.length = 0;
+  })();
+  flushChain.catch(() => {});
+  let mutated = false;
+  let abortedWrite = false;
   try {
-    await fs.mount(staged);
-    const linkEntries = [...links.entries()];
-    await runBoundedPool(
-      linkEntries,
-      concurrency,
-      signal,
-      async ([filename, target], _index, batchSignal) => {
-        batchSignal.throwIfAborted();
-        // npm makes every bin target executable (bin-links), and the shell now honors
-        // the owner execute bit, so a linked bin must carry it.
-        await Promise.all([
-          fs.chmod(path.resolve(path.dirname(filename), target), 0o755),
-          fs.link(target, filename),
-        ]);
-      },
-    );
-    await writePromise;
+    // Large persists finish before mount/commit structured cloning; small batches
+    // overlap with FS commit as before to hide cold-path storage latency.
+    if (largePersist) {
+      await flushChain;
+      throwIfAborted(signal);
+    }
+    if (fs.commit) {
+      try {
+        await fs.commit(cwd, staged, [...executables], linkEntries);
+      } catch (error) {
+        // Kernel commit is atomic on success/normal reject, but ETIMEDOUT or abort
+        // during RPC can leave a late-completing tree; clear stale partial state.
+        if (signal.aborted || (record(error) && error.code === 'ETIMEDOUT')) mutated = true;
+        throw error;
+      }
+      mutated = true;
+    } else {
+      if (fs.rm) {
+        mutated = true;
+        await fs.rm(nodeModulesPath);
+        throwIfAborted(signal);
+      }
+      if (Object.keys(staged).length > 0 || !fs.rm) {
+        mutated = true;
+        await fs.mount(staged);
+      }
+      await runBoundedPool(
+        linkEntries,
+        concurrency,
+        signal,
+        async ([filename, target], _index, batchSignal) => {
+          throwIfAborted(batchSignal);
+          // npm makes every bin target executable (bin-links), and the shell now honors
+          // the owner execute bit, so a linked bin must carry it.
+          await Promise.all([
+            fs.chmod(path.resolve(path.dirname(filename), target), 0o755),
+            fs.link(target, filename),
+          ]);
+        },
+      );
+    }
+    await flushChain;
+    throwIfAborted(signal);
   } catch (error) {
-    writeController.abort(error);
-    await writePromise;
-    if (signal.aborted) throw signal.reason;
+    abortedWrite = true;
+    writeController.abort(
+      error === undefined ? fault('ABORT_ERR', 'Operation aborted', { kind: 'lifecycle' }) : error,
+    );
+    await flushChain.catch(() => {});
+    if (mutated) await rollback();
+    throwIfAborted(signal);
     throw error;
   } finally {
     signal.removeEventListener('abort', onParentAbort);
+    if (!abortedWrite) await flushChain.catch(() => {});
   }
-  signal.throwIfAborted();
 }
