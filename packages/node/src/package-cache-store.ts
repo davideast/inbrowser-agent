@@ -36,19 +36,24 @@ export type {
 };
 
 const DATABASE = 'inbrowser-node:package-cache:v1';
-const DATABASE_VERSION = 2;
+const DATABASE_VERSION = 3;
 const STORE = 'packages';
 const TARBALL_STORE = 'tarballs';
+const TARBALL_META_STORE = 'tarball-meta';
 const TIMEOUT = () => resourceLimits().timers.storeMs;
 const keyEncoder = new TextEncoder();
+let metaSeq = 0;
+
+/** Internal symbol: install refreshes warm hits' LRU timestamps before cold writes evict. */
+export const TARBALL_TOUCH: unique symbol = Symbol.for('inbrowser-node:tarball-touch');
 
 /**
  * Minimal content-addressed binary store for downloaded package tarballs.
  *
  * Keys are canonical SRI digests (for example `sha512-...`). IndexedDB is the
  * default browser backend; alternative backends such as OPFS only need to
- * implement `get`, `put`, and `delete`, and may optionally expose batch hooks
- * to coalesce storage transactions.
+ * implement `get`, `put`, and `delete`, and may optionally expose batch and
+ * `clear` hooks to coalesce storage transactions or drop persisted blobs.
  */
 export interface PackageCacheStore {
   get(key: string, signal: AbortSignal): Promise<Uint8Array | undefined>;
@@ -60,6 +65,22 @@ export interface PackageCacheStore {
     signal: AbortSignal,
   ): Promise<void>;
   deleteMany?(keys: readonly string[], signal: AbortSignal): Promise<void>;
+  clear?(signal: AbortSignal): Promise<void>;
+}
+
+/**
+ * Aborted signals with `null`/`""`/`0`/false reasons propagate that reason; a
+ * missing `undefined` reason falls back to a standard `ABORT_ERR` fault so
+ * rejections are always observable as an abort.
+ */
+export function abortReason(signal: AbortSignal): unknown {
+  return signal.reason === undefined
+    ? fault('ABORT_ERR', 'Operation aborted', { kind: 'lifecycle' })
+    : signal.reason;
+}
+
+export function throwIfAborted(signal: AbortSignal): void {
+  if (signal.aborted) throw abortReason(signal);
 }
 
 function hasLoneSurrogate(text: string): boolean {
@@ -98,22 +119,51 @@ export function validatePackageCacheStore(value: unknown): PackageCacheStore {
     typeof value.delete !== 'function' ||
     (value.getMany !== undefined && typeof value.getMany !== 'function') ||
     (value.putMany !== undefined && typeof value.putMany !== 'function') ||
-    (value.deleteMany !== undefined && typeof value.deleteMany !== 'function')
+    (value.deleteMany !== undefined && typeof value.deleteMany !== 'function') ||
+    (value.clear !== undefined && typeof value.clear !== 'function')
   ) {
     throw fault('EINVAL', 'Invalid package cache store');
   }
   return value as unknown as PackageCacheStore;
 }
 
-function ownTightBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+function validateKeys(keys: readonly string[]): string[] {
+  if (!Array.isArray(keys)) throw fault('EINVAL', 'Package cache keys must be an array');
+  const unique = new Set<string>();
+  for (const key of keys) unique.add(packageCacheKey(key));
+  return [...unique];
+}
+
+function ownTightBytes(bytes: unknown, archiveLimit: number): Uint8Array<ArrayBuffer> {
+  if (!(bytes instanceof Uint8Array))
+    throw fault('EINVAL', 'Package cache value must be a Uint8Array');
+  const detached = record(bytes.buffer) ? Reflect.get(bytes.buffer, 'detached') : undefined;
+  if (detached === true) throw fault('EINVAL', 'Package cache value buffer is detached');
+  if (bytes.byteLength > archiveLimit)
+    throw fault('E2BIG', `Package archive exceeds ${archiveLimit} bytes`, {
+      limit: archiveLimit,
+      actual: bytes.byteLength,
+    });
   if (
     bytes.buffer instanceof ArrayBuffer &&
     bytes.byteOffset === 0 &&
     bytes.byteLength === bytes.buffer.byteLength
   ) {
-    return bytes as Uint8Array<ArrayBuffer>;
+    return bytes.constructor === Uint8Array
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : new Uint8Array(bytes.buffer, 0, bytes.byteLength);
   }
-  return new Uint8Array(bytes);
+  try {
+    return new Uint8Array(bytes);
+  } catch {
+    throw fault('EINVAL', 'Package cache value must be a readable Uint8Array');
+  }
+}
+
+function wrapIdbError(error: unknown, fallback: string): unknown {
+  if (record(error) && typeof error.code === 'string') return error;
+  const name = record(error) && typeof error.name === 'string' ? error.name : undefined;
+  return fault('EIO', name ? `${fallback}: ${name}` : fallback);
 }
 
 interface OpenedDatabase {
@@ -122,49 +172,162 @@ interface OpenedDatabase {
 }
 
 function openDatabase(signal: AbortSignal): Promise<OpenedDatabase> {
-  if (signal.aborted) return Promise.reject(signal.reason);
+  if (signal.aborted) return Promise.reject(abortReason(signal));
   if (typeof indexedDB === 'undefined')
     return Promise.reject(fault('ENOTSUP', 'IndexedDB is unavailable'));
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DATABASE, DATABASE_VERSION);
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open(DATABASE, DATABASE_VERSION);
+    } catch (error) {
+      reject(wrapIdbError(error, 'Package cache database open failed'));
+      return;
+    }
     let settled = false;
     let createdTarballStore = false;
-    const finish = (error?: unknown, db?: IDBDatabase) => {
-      if (settled) {
-        db?.close();
-        return;
-      }
+    const cleanup = () => {
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
-      if (error) reject(error);
-      else if (db) resolve({ db, createdTarballStore });
     };
-    const abort = () => finish(signal.reason);
+    const fail = (error: unknown) => {
+      if (settled) return;
+      cleanup();
+      reject(error);
+    };
+    const succeed = (db: IDBDatabase) => {
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          /* Ignore secondary close errors after abort/timeout. */
+        }
+        return;
+      }
+      cleanup();
+      resolve({ db, createdTarballStore });
+    };
+    const abort = () => fail(abortReason(signal));
     const timer = setTimeout(
-      () => finish(fault('ETIMEDOUT', 'Package cache database open timed out')),
+      () => fail(fault('ETIMEDOUT', 'Package cache database open timed out')),
       TIMEOUT(),
     );
     signal.addEventListener('abort', abort, { once: true });
-    request.onblocked = () => finish(fault('EBUSY', 'Package cache database upgrade is blocked'));
-    request.onerror = () =>
-      finish(fault('EIO', 'Package cache database open failed: ' + request.error?.name));
+    request.onblocked = () => fail(fault('EBUSY', 'Package cache database upgrade is blocked'));
+    request.onerror = () => fail(wrapIdbError(request.error, 'Package cache database open failed'));
     request.onupgradeneeded = () => {
       if (settled) {
-        request.transaction?.abort();
+        try {
+          request.transaction?.abort();
+        } catch {
+          /* Transaction may already be aborting. */
+        }
         return;
       }
-      if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE);
-      if (!request.result.objectStoreNames.contains(TARBALL_STORE)) {
-        request.result.createObjectStore(TARBALL_STORE);
-        createdTarballStore = true;
+      try {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
+        if (!db.objectStoreNames.contains(TARBALL_STORE)) {
+          db.createObjectStore(TARBALL_STORE);
+          createdTarballStore = true;
+        } else if (!db.objectStoreNames.contains(TARBALL_META_STORE)) {
+          // v2 tarballs lack size/recency metadata; clear the pure-cache blobs so
+          // post-upgrade accounting and eviction start consistent. Named `packages`
+          // user data is untouched.
+          request.transaction!.objectStore(TARBALL_STORE).clear();
+          createdTarballStore = true;
+        }
+        if (!db.objectStoreNames.contains(TARBALL_META_STORE))
+          db.createObjectStore(TARBALL_META_STORE);
+      } catch (error) {
+        try {
+          request.transaction?.abort();
+        } catch {
+          /* Aborted or inactive. */
+        }
+        fail(wrapIdbError(error, 'Package cache database upgrade failed'));
       }
     };
     request.onsuccess = () => {
-      request.result.onversionchange = () => request.result.close();
-      finish(undefined, request.result);
+      try {
+        request.result.onversionchange = () => request.result.close();
+      } catch {
+        /* Proceed even if onversionchange assignment fails. */
+      }
+      succeed(request.result);
     };
   });
+}
+
+async function runTransaction<T>(
+  storeNames: string | readonly string[],
+  mode: IDBTransactionMode,
+  signal: AbortSignal,
+  execute: (tx: IDBTransaction, failTx: (error: unknown) => void) => void,
+  readResult: () => T,
+  skipIfFreshTarballStore = false,
+): Promise<T> {
+  const { db, createdTarballStore } = await openDatabase(signal);
+  try {
+    throwIfAborted(signal);
+    if (skipIfFreshTarballStore && createdTarballStore) return readResult();
+    return await new Promise<T>((resolve, reject) => {
+      let tx: IDBTransaction;
+      try {
+        tx = db.transaction(typeof storeNames === 'string' ? storeNames : [...storeNames], mode);
+      } catch (error) {
+        reject(wrapIdbError(error, 'Package cache storage transaction failed'));
+        return;
+      }
+      let settled = false;
+      const cleanup = () => {
+        settled = true;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+      };
+      const cancel = (error: unknown) => {
+        if (settled) return;
+        cleanup();
+        reject(error);
+        try {
+          tx.abort();
+        } catch {
+          /* A terminal transaction has no remaining work. */
+        }
+      };
+      const abort = () => cancel(abortReason(signal));
+      const timer = setTimeout(
+        () => cancel(fault('ETIMEDOUT', 'Package cache storage transaction timed out')),
+        TIMEOUT(),
+      );
+      signal.addEventListener('abort', abort, { once: true });
+      tx.oncomplete = () => {
+        if (settled) return;
+        cleanup();
+        try {
+          resolve(readResult());
+        } catch (error) {
+          reject(wrapIdbError(error, 'Package cache storage transaction failed'));
+        }
+      };
+      tx.onerror = tx.onabort = () => {
+        if (settled) return;
+        cleanup();
+        reject(wrapIdbError(tx.error, 'Package cache storage transaction failed'));
+      };
+      try {
+        execute(tx, cancel);
+      } catch (error) {
+        cancel(wrapIdbError(error, 'Package cache storage transaction failed'));
+      }
+    });
+  } finally {
+    try {
+      db.close();
+    } catch {
+      /* Ignore secondary close errors. */
+    }
+  }
 }
 
 async function runStoreTransaction<T>(
@@ -173,50 +336,14 @@ async function runStoreTransaction<T>(
   signal: AbortSignal,
   execute: (store: IDBObjectStore) => void,
   readResult: () => T,
-  skipIfFreshTarballStore = false,
 ): Promise<T> {
-  const { db, createdTarballStore } = await openDatabase(signal);
-  try {
-    if (signal.aborted) throw signal.reason;
-    if (skipIfFreshTarballStore && createdTarballStore) return readResult();
-    return await new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(storeName, mode);
-      const store = tx.objectStore(storeName);
-      let settled = false;
-      const finish = (error?: unknown) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal.removeEventListener('abort', abort);
-        if (error) reject(error);
-        else resolve(readResult());
-      };
-      const cancel = (error: unknown) => {
-        try {
-          tx.abort();
-        } catch {
-          /* A terminal transaction has no remaining work. */
-        }
-        finish(error);
-      };
-      const abort = () => cancel(signal.reason);
-      const timer = setTimeout(
-        () => cancel(fault('ETIMEDOUT', 'Package cache storage transaction timed out')),
-        TIMEOUT(),
-      );
-      signal.addEventListener('abort', abort, { once: true });
-      tx.oncomplete = () => finish();
-      tx.onerror = tx.onabort = () =>
-        finish(fault('EIO', 'Package cache storage transaction failed: ' + tx.error?.name));
-      try {
-        execute(store);
-      } catch (error) {
-        cancel(error);
-      }
-    });
-  } finally {
-    db.close();
-  }
+  return await runTransaction(
+    storeName,
+    mode,
+    signal,
+    (tx) => execute(tx.objectStore(storeName)),
+    readResult,
+  );
 }
 
 async function transaction(
@@ -244,59 +371,109 @@ async function transaction(
   );
 }
 
+function tarballTotalCap(): number {
+  const limits = resourceLimits();
+  return Math.max(limits.snapshot.packageCacheBytes, limits.install.archiveBytes);
+}
+
+function tarballReadCap(): number {
+  const limits = resourceLimits();
+  return Math.max(
+    limits.install.packageBytes,
+    limits.snapshot.packageCacheBytes,
+    limits.install.archiveBytes,
+  );
+}
+
 /** Create a stateless IndexedDB-backed tarball store inside the shared package-cache database. */
 export function createIndexedDbPackageCacheStore(): PackageCacheStore {
-  const deleteMany = async (keys: readonly string[], signal: AbortSignal): Promise<void> => {
-    signal.throwIfAborted();
-    const unique = [...new Set(keys)].map((key) => packageCacheKey(key));
+  const deleteValidated = async (unique: readonly string[], signal: AbortSignal): Promise<void> => {
     if (unique.length === 0) return;
-    await runStoreTransaction(
-      TARBALL_STORE,
+    await runTransaction(
+      [TARBALL_STORE, TARBALL_META_STORE],
       'readwrite',
       signal,
-      (store) => {
-        for (const key of unique) store.delete(key);
+      (tx) => {
+        const blobs = tx.objectStore(TARBALL_STORE);
+        const meta = tx.objectStore(TARBALL_META_STORE);
+        for (const key of unique) {
+          blobs.delete(key);
+          meta.delete(key);
+        }
       },
       () => undefined,
     );
+  };
+
+  const deleteMany = async (keys: readonly string[], signal: AbortSignal): Promise<void> => {
+    throwIfAborted(signal);
+    await deleteValidated(validateKeys(keys), signal);
   };
 
   const getMany = async (
     keys: readonly string[],
     signal: AbortSignal,
   ): Promise<Map<string, Uint8Array>> => {
-    signal.throwIfAborted();
-    const unique = [...new Set(keys)].map((key) => packageCacheKey(key));
+    throwIfAborted(signal);
+    const unique = validateKeys(keys);
     const hits = new Map<string, Uint8Array>();
     if (unique.length === 0) return hits;
+    const archiveLimit = resourceLimits().install.archiveBytes;
+    const totalLimit = tarballReadCap();
     const corrupt: string[] = [];
-    await runStoreTransaction(
+    let totalBytes = 0;
+    let index = 0;
+    // Issue gets sequentially (or with bounded lookahead) within the transaction
+    // so an over-budget batch stops deserializing further large blobs into memory.
+    const inflightLimit = 4;
+    let inflight = 0;
+    let truncated = false;
+    await runTransaction(
       TARBALL_STORE,
       'readonly',
       signal,
-      (store) => {
-        for (const key of unique) {
-          const request = store.get(key);
-          request.onsuccess = () => {
-            const raw: unknown = request.result;
-            if (raw === undefined) return;
-            if (raw instanceof Uint8Array) {
-              hits.set(key, raw);
-            } else {
-              corrupt.push(key);
+      (tx, failTx) => {
+        const store = tx.objectStore(TARBALL_STORE);
+        const pump = () => {
+          try {
+            while (!truncated && inflight < inflightLimit && index < unique.length) {
+              const key = unique[index++]!;
+              inflight++;
+              const request = store.get(key);
+              request.onsuccess = () => {
+                inflight--;
+                if (truncated) return;
+                const raw: unknown = request.result;
+                if (raw !== undefined) {
+                  if (raw instanceof Uint8Array && raw.byteLength <= archiveLimit) {
+                    if (totalBytes + raw.byteLength <= totalLimit) {
+                      totalBytes += raw.byteLength;
+                      hits.set(key, raw);
+                    } else {
+                      truncated = true;
+                    }
+                  } else {
+                    corrupt.push(key);
+                  }
+                }
+                pump();
+              };
             }
-          };
-        }
+          } catch (error) {
+            truncated = true;
+            failTx(wrapIdbError(error, 'Package cache storage transaction failed'));
+          }
+        };
+        pump();
       },
       () => undefined,
       true,
     );
     if (corrupt.length > 0) {
       try {
-        await deleteMany(corrupt, signal);
-      } catch (error) {
-        if (signal.aborted) throw signal.reason;
-        void error;
+        await deleteValidated(corrupt, signal);
+      } catch {
+        throwIfAborted(signal);
       }
     }
     return hits;
@@ -306,24 +483,177 @@ export function createIndexedDbPackageCacheStore(): PackageCacheStore {
     entries: ReadonlyArray<readonly [key: string, value: Uint8Array]>,
     signal: AbortSignal,
   ): Promise<void> => {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
+    if (!Array.isArray(entries)) throw fault('EINVAL', 'Package cache entries must be an array');
     if (entries.length === 0) return;
-    const normalized = entries.map(
-      ([key, value]) => [packageCacheKey(key), ownTightBytes(value)] as const,
-    );
-    await runStoreTransaction(
-      TARBALL_STORE,
+    const archiveLimit = resourceLimits().install.archiveBytes;
+    const totalCap = tarballTotalCap();
+    const deduped = new Map<string, Uint8Array<ArrayBuffer>>();
+    for (const pair of entries) {
+      if (!Array.isArray(pair) || pair.length !== 2)
+        throw fault('EINVAL', 'Package cache entry must be a [key, value] tuple');
+      deduped.set(packageCacheKey(pair[0]), ownTightBytes(pair[1], archiveLimit));
+    }
+    let batchBytes = 0;
+    for (const value of deduped.values()) batchBytes += value.byteLength;
+    if (batchBytes > totalCap)
+      throw fault('E2BIG', `Package tarball cache write exceeds ${totalCap} bytes`, {
+        limit: totalCap,
+        actual: batchBytes,
+      });
+    const normalized = [...deduped.entries()];
+    const maxEntries = Math.max(resourceLimits().install.lockedPackages * 4, normalized.length);
+    await runTransaction(
+      [TARBALL_STORE, TARBALL_META_STORE],
       'readwrite',
       signal,
-      (store) => {
-        for (const [key, value] of normalized) store.put(value, key);
+      (tx, failTx) => {
+        const blobs = tx.objectStore(TARBALL_STORE);
+        const meta = tx.objectStore(TARBALL_META_STORE);
+        const blobKeysReq = blobs.getAllKeys();
+        const metaKeysReq = meta.getAllKeys();
+        const metaValsReq = meta.getAll();
+        let remaining = 3;
+        const step = () => {
+          if (--remaining !== 0) return;
+          try {
+            const blobKeys = new Set<string>();
+            for (const raw of blobKeysReq.result as unknown[]) {
+              if (typeof raw === 'string') blobKeys.add(raw);
+              else blobs.delete(raw as IDBValidKey);
+            }
+            const mKeys = metaKeysReq.result as unknown[];
+            const mVals = metaValsReq.result as unknown[];
+            const existing: Array<{ key: string; size: number; at: number; seq: number }> = [];
+            const seenMeta = new Set<string>();
+            let existingBytes = 0;
+            for (let i = 0; i < mKeys.length; i++) {
+              const mk = mKeys[i];
+              if (typeof mk !== 'string') {
+                meta.delete(mk as IDBValidKey);
+                continue;
+              }
+              if (!blobKeys.has(mk)) {
+                meta.delete(mk);
+                continue;
+              }
+              seenMeta.add(mk);
+              if (deduped.has(mk)) continue;
+              const mv = mVals[i];
+              const size =
+                record(mv) &&
+                typeof mv.size === 'number' &&
+                Number.isSafeInteger(mv.size) &&
+                mv.size >= 0 &&
+                mv.size <= archiveLimit
+                  ? mv.size
+                  : -1;
+              if (size < 0) {
+                blobs.delete(mk);
+                meta.delete(mk);
+                continue;
+              }
+              const at =
+                record(mv) && typeof mv.at === 'number' && Number.isFinite(mv.at) ? mv.at : 0;
+              const seq =
+                record(mv) && typeof mv.seq === 'number' && Number.isFinite(mv.seq) ? mv.seq : 0;
+              existingBytes += size;
+              existing.push({ key: mk, size, at, seq });
+            }
+            for (const bk of blobKeys) {
+              if (!seenMeta.has(bk) && !deduped.has(bk)) blobs.delete(bk);
+            }
+            let remainingCount = existing.length;
+            if (
+              existingBytes + batchBytes > totalCap ||
+              remainingCount + normalized.length > maxEntries
+            ) {
+              existing.sort(
+                (a, b) =>
+                  a.at - b.at || a.seq - b.seq || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+              );
+              for (const evict of existing) {
+                if (
+                  existingBytes + batchBytes <= totalCap &&
+                  remainingCount + normalized.length <= maxEntries
+                )
+                  break;
+                blobs.delete(evict.key);
+                meta.delete(evict.key);
+                existingBytes -= evict.size;
+                remainingCount--;
+              }
+            }
+            const now = Date.now();
+            for (const [key, value] of normalized) {
+              blobs.put(value, key);
+              meta.put({ size: value.byteLength, at: now, seq: ++metaSeq }, key);
+            }
+          } catch (error) {
+            failTx(wrapIdbError(error, 'Package cache storage transaction failed'));
+          }
+        };
+        blobKeysReq.onsuccess = step;
+        metaKeysReq.onsuccess = step;
+        metaValsReq.onsuccess = step;
       },
       () => undefined,
     );
   };
 
-  return {
+  const clear = async (signal: AbortSignal): Promise<void> => {
+    throwIfAborted(signal);
+    await runTransaction(
+      [TARBALL_STORE, TARBALL_META_STORE],
+      'readwrite',
+      signal,
+      (tx) => {
+        tx.objectStore(TARBALL_STORE).clear();
+        tx.objectStore(TARBALL_META_STORE).clear();
+      },
+      () => undefined,
+      true,
+    );
+  };
+
+  const touchMany = async (keys: readonly string[], signal: AbortSignal): Promise<void> => {
+    throwIfAborted(signal);
+    const unique = validateKeys(keys);
+    if (unique.length === 0) return;
+    await runTransaction(
+      TARBALL_META_STORE,
+      'readwrite',
+      signal,
+      (tx, failTx) => {
+        const meta = tx.objectStore(TARBALL_META_STORE);
+        const now = Date.now();
+        for (const key of unique) {
+          const req = meta.get(key);
+          req.onsuccess = () => {
+            try {
+              const mv: unknown = req.result;
+              if (
+                record(mv) &&
+                typeof mv.size === 'number' &&
+                Number.isSafeInteger(mv.size) &&
+                mv.size >= 0
+              ) {
+                meta.put({ size: mv.size, at: now, seq: ++metaSeq }, key);
+              }
+            } catch (error) {
+              failTx(wrapIdbError(error, 'Package cache storage transaction failed'));
+            }
+          };
+        }
+      },
+      () => undefined,
+      true,
+    );
+  };
+
+  const store: PackageCacheStore & { [TARBALL_TOUCH]: typeof touchMany } = {
     async get(key: string, signal: AbortSignal): Promise<Uint8Array | undefined> {
+      throwIfAborted(signal);
       const validKey = packageCacheKey(key);
       const hits = await getMany([validKey], signal);
       return hits.get(validKey);
@@ -337,7 +667,10 @@ export function createIndexedDbPackageCacheStore(): PackageCacheStore {
     getMany,
     putMany,
     deleteMany,
+    clear,
+    [TARBALL_TOUCH]: touchMany,
   };
+  return store;
 }
 
 export const defaultPackageCacheStore: PackageCacheStore = createIndexedDbPackageCacheStore();
@@ -366,6 +699,31 @@ export function resolvePackageCacheStore(
     throw fault('EINVAL', "Package cache backend must be 'indexeddb', 'opfs', or 'auto'");
   }
   return validatePackageCacheStore(backend);
+}
+
+/**
+ * Clear the persistent tarball cache for `backend`. An omitted backend or
+ * `'auto'` clears both IndexedDB and OPFS tarball stores (ignoring unavailable
+ * storage APIs) to reclaim disk usage regardless of prior backend choice.
+ * Named caches created by `savePackageCache` are unaffected.
+ */
+export async function clearPackageCache(
+  backend?: PackageCacheBackend,
+  signal?: AbortSignal,
+): Promise<void> {
+  const effective = backend === undefined ? 'auto' : validatePackageCacheBackend(backend);
+  if (signal !== undefined && !(signal instanceof AbortSignal))
+    throw fault('EINVAL', 'Invalid AbortSignal');
+  const sig = signal ?? new AbortController().signal;
+  throwIfAborted(sig);
+  if (effective === 'indexeddb' || effective === 'auto') {
+    if (typeof indexedDB !== 'undefined' || effective === 'indexeddb') {
+      await defaultPackageCacheStore.clear!(sig);
+    }
+  }
+  if (effective === 'opfs' || effective === 'auto') {
+    await clearOpfsPackageCache(sig);
+  }
 }
 
 export async function writePackageCache(

@@ -155,7 +155,15 @@ function isOpfsUnavailableError(error: unknown): boolean {
 function wrapOpfsError(error: unknown, signal: AbortSignal): unknown {
   if (signal.aborted) return signal.reason;
   const code = errorCode(error);
-  if (code === 'ETIMEDOUT' || code === 'EINVAL' || code === 'ENOTSUP' || code === 'EIO') {
+  if (
+    code === 'ETIMEDOUT' ||
+    code === 'EINVAL' ||
+    code === 'ENOTSUP' ||
+    code === 'EIO' ||
+    code === 'E2BIG' ||
+    code === 'ENOSPC' ||
+    code === 'ABORT_ERR'
+  ) {
     return error;
   }
   const name = errorName(error);
@@ -386,6 +394,13 @@ function copyTightBytes(value: unknown): Uint8Array<ArrayBuffer> {
   if (isArrayBufferDetached(value.buffer)) {
     throw fault('EINVAL', 'Package cache value buffer is detached');
   }
+  const archiveLimit = resourceLimits().install.archiveBytes;
+  if (value.byteLength > archiveLimit) {
+    throw fault('E2BIG', `Package archive exceeds ${archiveLimit} bytes`, {
+      limit: archiveLimit,
+      actual: value.byteLength,
+    });
+  }
   // Snapshot into a tight ArrayBuffer-backed copy so caller mutations and
   // SharedArrayBuffer views cannot corrupt or break OPFS writable.write().
   try {
@@ -414,13 +429,29 @@ function validateAndDeduplicateEntries(
   if (!Array.isArray(entries)) {
     throw fault('EINVAL', 'Package cache entries must be an array');
   }
+  const limits = resourceLimits();
+  const totalCap = Math.max(limits.snapshot.packageCacheBytes, limits.install.archiveBytes);
+  let total = 0;
   const deduped = new Map<string, Uint8Array<ArrayBuffer>>();
   for (const pair of entries) {
     if (!Array.isArray(pair) || pair.length !== 2) {
       throw fault('EINVAL', 'Package cache entry must be a [key, value] tuple');
     }
     const validKey = packageCacheKey(pair[0]);
+    const prev = deduped.get(validKey);
+    if (prev) {
+      total -= prev.byteLength;
+      deduped.delete(validKey);
+    }
+    const incomingLen = pair[1] instanceof Uint8Array ? pair[1].byteLength : 0;
+    if (total + incomingLen > totalCap && incomingLen <= limits.install.archiveBytes) {
+      throw fault('E2BIG', `Package tarball cache write exceeds ${totalCap} bytes`, {
+        limit: totalCap,
+        actual: total + incomingLen,
+      });
+    }
     const copy = copyTightBytes(pair[1]);
+    total += copy.byteLength;
     deduped.set(validKey, copy);
   }
   return [...deduped.entries()];
@@ -791,7 +822,9 @@ function createOpfsStoreInternal(
     key: string,
     signal: AbortSignal,
     deadlineAt: number,
+    budget?: { remaining: number; truncated: boolean },
   ): Promise<Uint8Array | undefined> => {
+    if (budget?.truncated) return undefined;
     const filename = await opfsTarballFilename(key, signal, deadlineAt);
     while (true) {
       const pending = fileLocks.get(filename);
@@ -805,6 +838,8 @@ function createOpfsStoreInternal(
     }
     marker.readers += 1;
     const archiveLimit = resourceLimits().install.archiveBytes;
+    let reserved = 0;
+    let kept = false;
     try {
       let fileHandle: OpfsFileLike;
       try {
@@ -858,6 +893,14 @@ function createOpfsStoreInternal(
       if (typeof file.arrayBuffer !== 'function') {
         throw fault('ENOTSUP', 'OPFS file object does not expose arrayBuffer()');
       }
+      if (budget) {
+        if (budget.truncated || reportedSize > budget.remaining) {
+          budget.truncated = true;
+          return undefined;
+        }
+        reserved = Math.ceil(reportedSize);
+        budget.remaining -= reserved;
+      }
       let buffer: ArrayBuffer;
       try {
         buffer = await raceWithDeadline(
@@ -880,11 +923,21 @@ function createOpfsStoreInternal(
         await evictBestEffort(dir, filename, marker, signal, deadlineAt);
         return undefined;
       }
+      if (budget) {
+        if (budget.truncated || byteLength > budget.remaining + reserved) {
+          budget.truncated = true;
+          return undefined;
+        }
+        budget.remaining += reserved - byteLength;
+        reserved = byteLength;
+        kept = true;
+      }
       if (byteLength === 0 && !marker.superseded && !fileLocks.has(filename)) {
         zeroByteFiles.add(filename);
       }
       return new Uint8Array(buffer);
     } finally {
+      if (budget && reserved > 0 && !kept) budget.remaining += reserved;
       marker.readers -= 1;
       maybeDropToken(registry, filename, marker);
     }
@@ -1103,8 +1156,16 @@ function createOpfsStoreInternal(
     }
     if (!dir) return hits;
     const tarballsDir = dir;
+    const limits = resourceLimits();
+    const totalLimit = Math.max(
+      limits.install.packageBytes,
+      limits.snapshot.packageCacheBytes,
+      limits.install.archiveBytes,
+    );
+    const budget = { remaining: totalLimit, truncated: false };
     await runBounded(unique, concurrency, signal, async (key, batchSignal) => {
-      const value = await readOne(tarballsDir, key, batchSignal, deadlineAt);
+      if (budget.truncated) return;
+      const value = await readOne(tarballsDir, key, batchSignal, deadlineAt, budget);
       if (value !== undefined) hits.set(key, value);
     });
     return hits;
@@ -1202,6 +1263,10 @@ function createOpfsStoreInternal(
       getMany,
       putMany,
       deleteMany,
+      async clear(signal: AbortSignal): Promise<void> {
+        signal.throwIfAborted();
+        await clearOpfsPackageCache(signal, explicitProvider);
+      },
     },
   };
 }
@@ -1479,6 +1544,30 @@ export function createAutoPackageCacheStore(
         (deadlineAt) => opfs.deleteUnique(unique, signal, deadlineAt),
         (fallback) => fallbackDeleteMany(fallback, unique, signal),
       );
+    },
+    async clear(signal: AbortSignal): Promise<void> {
+      signal.throwIfAborted();
+      if (latched !== 'fallback') {
+        await clearOpfsPackageCache(signal, explicitProvider);
+      }
+      const fb = resolveFallback();
+      if (
+        typeof fb.clear === 'function' &&
+        (latched !== 'opfs' || explicitFallback === undefined)
+      ) {
+        if (explicitFallback !== undefined || typeof indexedDB !== 'undefined') {
+          await fb.clear(signal);
+        }
+      }
+    },
+    [Symbol.for('inbrowser-node:tarball-touch')]: async (
+      keys: readonly string[],
+      signal: AbortSignal,
+    ): Promise<void> => {
+      if (latched !== 'fallback') return;
+      const fb = resolveFallback();
+      const touch: unknown = Reflect.get(fb, Symbol.for('inbrowser-node:tarball-touch'));
+      if (typeof touch === 'function') await Reflect.apply(touch, fb, [keys, signal]);
     },
   };
 }

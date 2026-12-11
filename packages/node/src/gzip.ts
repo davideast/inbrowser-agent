@@ -29,7 +29,11 @@ export function createGzip(retain: () => () => void) {
         : input instanceof ArrayBuffer
           ? new Uint8Array(input)
           : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-    if (bytes.byteLength > LIMIT) throw fault('E2BIG', 'Gzip input exceeds 32 MiB');
+    if (bytes.byteLength > LIMIT)
+      throw fault('E2BIG', `Gzip input exceeds ${LIMIT} bytes`, {
+        limit: LIMIT,
+        actual: bytes.byteLength,
+      });
     // Blob snapshots caller-owned bytes before asynchronous compression starts.
     const blob = new Blob([Uint8Array.from(bytes)]);
     const release = retain();
@@ -51,7 +55,11 @@ export function createGzip(retain: () => () => void) {
           const chunk = await reader.read();
           if (chunk.done) return Buffer.concat(chunks, total);
           total += chunk.value.byteLength;
-          if (total > LIMIT) throw fault('E2BIG', 'Gzip output exceeds 32 MiB');
+          if (total > LIMIT)
+            throw fault('E2BIG', `Gzip output exceeds ${LIMIT} bytes`, {
+              limit: LIMIT,
+              actual: total,
+            });
           chunks.push(chunk.value);
         }
       };
@@ -73,7 +81,16 @@ export function createGzip(retain: () => () => void) {
       },
       (error: unknown) => {
         try {
-          done(error);
+          done(
+            record(error) && typeof error.code === 'string'
+              ? error
+              : fault(
+                  'EIO',
+                  record(error) && typeof error.message === 'string'
+                    ? error.message
+                    : 'Gzip compression failed',
+                ),
+          );
         } finally {
           release();
         }

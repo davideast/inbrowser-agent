@@ -228,7 +228,7 @@ test('installs with dedup, persists across page reload, upgrades v1->v2 safely, 
   await page.evaluate(
     async ({ sharedKey, parentKey }) => {
       const db = await new Promise<IDBDatabase>((resolve, reject) => {
-        const req = indexedDB.open('inbrowser-node:package-cache:v1', 2);
+        const req = indexedDB.open('inbrowser-node:package-cache:v1');
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error);
       });
@@ -882,4 +882,145 @@ test('SandboxContainer isolates OPFS package cache on the sandbox host origin an
     }
   }, sbOrigin);
   expect(badCode).toBe('EINVAL');
+});
+
+test('reinstall prunes stale packages/bins atomically, rejects symlink ancestors, and aborted sandbox install cleans up for recovery', async ({
+  page,
+}) => {
+  const fixture = makeFixture();
+  const hostPort = Number(process.env.PORT || '4173');
+  const sandboxPort = Number(process.env.SANDBOX_PORT || String(hostPort + 2));
+  const sbOrigin = `http://sandbox.localhost:${sandboxPort}`;
+
+  let hold = false;
+  let heldCount = 0;
+  let releaseHeld: (() => void) | undefined;
+  let requests = 0;
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const body = fixture.tarballs.get(route.request().url());
+    if (!body) return await route.fulfill({ status: 404, body: 'not found' });
+    if (hold) {
+      heldCount++;
+      await new Promise<void>((resolve) => {
+        const prev = releaseHeld;
+        releaseHeld = () => {
+          prev?.();
+          resolve();
+        };
+      });
+    }
+    requests++;
+    await route.fulfill({ status: 200, contentType: 'application/octet-stream', body });
+  });
+
+  await page.goto('/');
+  const pruneResult = await page.evaluate(
+    async ({ manifestText, lockText }) => {
+      const runtimeUrl = '/runtime.js';
+      const { BrowserContainer, clearPackageCache } = (await import(
+        runtimeUrl
+      )) as typeof RuntimeModule;
+      await clearPackageCache();
+      const container = await BrowserContainer.boot();
+      try {
+        await container.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+          '/app/node_modules/stale/index.js': 'old',
+          '/app/node_modules/shared-pkg/dropped.js': 'old',
+        });
+        await container.install({ cwd: '/app' });
+        // Re-install with .bin symlinks already present must not EEXIST.
+        await container.install({ cwd: '/app' });
+        const top = (await container.fs.readdir('/app/node_modules')).sort();
+        let droppedGone = false;
+        try {
+          await container.fs.stat('/app/node_modules/shared-pkg/dropped.js');
+        } catch (err) {
+          droppedGone = (err as { code?: string }).code === 'ENOENT';
+        }
+        // Guest-created symlink at /link pointing to /app must be rejected at commit.
+        await container.fs.writeFile(
+          '/mk.cjs',
+          "require('node:fs').symlinkSync('/app', '/link');\n",
+        );
+        const proc = await container.spawn('node', ['/mk.cjs']);
+        const exitCode = await proc.exit;
+        let symCode = 'none';
+        try {
+          await container.install({ cwd: '/link' });
+        } catch (err) {
+          symCode = (err as { code?: string }).code ?? 'unknown';
+        }
+        // Failed install via symlink did not clobber real tree.
+        const stillThere = await container.fs.readFile(
+          '/app/node_modules/shared-pkg/index.js',
+          'utf8',
+        );
+        await clearPackageCache('indexeddb');
+        return { top, droppedGone, exitCode, symCode, stillThere };
+      } finally {
+        await container.teardown().catch(() => {});
+      }
+    },
+    { manifestText: fixture.manifestText, lockText: fixture.lockText },
+  );
+  expect(pruneResult).toEqual({
+    top: ['.bin', 'parent-pkg', 'shared-pkg'],
+    droppedGone: true,
+    exitCode: 0,
+    symCode: 'ELOOP',
+    stillThere: 'module.exports = "shared-authentic";\n',
+  });
+  expect(requests).toBe(2);
+
+  // Sandbox: low installTimeoutMs triggers rpc timeout + install.abort unblocking retry and no late stale writes.
+  hold = true;
+  const evalPromise = page.evaluate(
+    async ({ sbOrigin, manifestText, lockText }) => {
+      const runtimeUrl = '/runtime.js';
+      const { SandboxContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+      const sandbox = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`, {
+        installTimeoutMs: 250,
+      });
+      try {
+        await sandbox.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        let timeoutCode = 'none';
+        try {
+          await sandbox.install({ cwd: '/app' });
+        } catch (err) {
+          timeoutCode = (err as { code?: string }).code ?? 'unknown';
+        }
+        // Recovery must not EBUSY-wedge on stale installing nor have leftover node_modules.
+        await sandbox.fs.writeFile('/app/marker.txt', 'ok');
+        let nmGone = false;
+        try {
+          await sandbox.fs.stat('/app/node_modules');
+        } catch (err) {
+          nmGone = (err as { code?: string }).code === 'ENOENT';
+        }
+        // Retry with signal abort.
+        const ac = new AbortController();
+        const retry = sandbox.install({ cwd: '/app', signal: ac.signal }).then(
+          () => 'ok',
+          (err: unknown) => (err as { code?: string }).code ?? 'unknown',
+        );
+        await new Promise((r) => setTimeout(r, 30));
+        ac.abort();
+        const abortCode = await retry;
+        return { timeoutCode, nmGone, abortCode };
+      } finally {
+        await sandbox.dispose().catch(() => {});
+      }
+    },
+    { sbOrigin, manifestText: fixture.manifestText, lockText: fixture.lockText },
+  );
+  const sandboxResult = await evalPromise;
+  hold = false;
+  releaseHeld?.();
+  expect(heldCount).toBeGreaterThan(0);
+  expect(sandboxResult).toEqual({ timeoutCode: 'ETIMEDOUT', nmGone: true, abortCode: 'ABORT_ERR' });
 });
