@@ -87,6 +87,10 @@ export function createHttpBuiltins({
       }
     }
 
+    override listen(..._args: unknown[]): this {
+      throw fault('ENOSYS', 'https servers are not implemented');
+    }
+
     override close(callback?: (err?: Error) => void): this {
       return super.close(callback);
     }

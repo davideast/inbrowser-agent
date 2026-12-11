@@ -463,7 +463,7 @@ export class BrowserContainer {
         owner.modules.delete(message.url);
         owner.moduleBytes = Math.max(
           0,
-          owner.moduleBytes - new TextEncoder().encode(source).length,
+          owner.moduleBytes - message.url.length - new TextEncoder().encode(source).length,
         );
       }
       port.postMessage({ source });
@@ -2311,7 +2311,7 @@ export class BrowserContainer {
                 process.modules.delete(p);
                 process.moduleBytes = Math.max(
                   0,
-                  process.moduleBytes - new TextEncoder().encode(src).length,
+                  process.moduleBytes - p.length - new TextEncoder().encode(src).length,
                 );
               }
             }
@@ -2328,6 +2328,7 @@ export class BrowserContainer {
                 this.policy.modules.countPerProcess
               )
                 throw fault('E2BIG', 'Module count exceeds process limit');
+              const prefix = `/__modules__/${this.id}/${pid}/`;
               const entries = new Map<string, string>();
               let mbytes = 0;
               for (const entry of message.modules) {
@@ -2335,13 +2336,35 @@ export class BrowserContainer {
                   !Array.isArray(entry) ||
                   entry.length !== 2 ||
                   typeof entry[0] !== 'string' ||
-                  !entry[0].startsWith(`/__modules__/${this.id}/${pid}/`) ||
                   typeof entry[1] !== 'string'
                 )
                   throw fault('EPROTO', 'Invalid module entry');
                 const [url, source] = entry;
+                // Cheap pre-checks before regex/URL parsing bound hostile lengths.
+                if (
+                  url.length > this.policy.modules.sourceBytes ||
+                  source.length > this.policy.modules.sourceBytes
+                )
+                  throw fault('E2BIG', 'Module entry exceeds process limit');
+                // Canonical fetchable pathname only (no query/fragment/dot collapse):
+                // the service worker forwards `url.pathname`, so non-canonical keys
+                // would be unreachable stranded entries.
+                let canonical = false;
+                if (
+                  url.length > prefix.length &&
+                  url.startsWith(prefix) &&
+                  !/[^A-Za-z0-9_.~!$&'()*+,;=:@/%-]/.test(url) &&
+                  !/%(?![0-9A-Fa-f]{2})/.test(url)
+                ) {
+                  try {
+                    canonical = new URL(url, 'http://localhost').pathname === url;
+                  } catch {
+                    canonical = false;
+                  }
+                }
+                if (!canonical) throw fault('EPROTO', 'Invalid module URL');
                 const size = new TextEncoder().encode(source).length;
-                mbytes += size;
+                mbytes += url.length + size;
                 if (
                   size > this.policy.modules.sourceBytes ||
                   process.moduleBytes + mbytes > this.policy.modules.graphBytes

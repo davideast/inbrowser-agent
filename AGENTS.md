@@ -9,7 +9,7 @@ Eight packages under `packages/`:
 - `@inbrowser/relay` — resumable LLM relay. Depends on `@inbrowser/resumable` and `@inbrowser/model`.
 - `@inbrowser/workspace` — lightweight browser workspace runtime (OPFS/memory files, `esbuild-wasm` compile-and-mount preview, jailed shell, snapshots, local git, package import maps). Independent; no internal deps.
 - `@inbrowser/sandbox` — binds workspace capabilities into agent-facing tools, chronological events, checkpoints, and artifacts. Depends on `@inbrowser/workspace`.
-- `@inbrowser/node` — browser-isolated Node.js `22.18` container runtime (Web Worker kernel and guest processes, POSIX VFS over `SharedArrayBuffer` + `Atomics`, Service Worker HTTP/SSE/WebSocket preview, `node:sqlite`, WASM codecs, and 3-origin `SandboxContainer`). Independent; zero runtime npm dependencies.
+- `@inbrowser/node` - browser-isolated Node.js `24.23` container runtime (Web Worker kernel and guest processes, POSIX VFS over `SharedArrayBuffer` + `Atomics`, Service Worker HTTP/SSE/WebSocket preview, `node:sqlite`, WASM codecs, and 3-origin `SandboxContainer`). Independent; zero runtime npm dependencies.
 - `@inbrowser/driver` — 1-RTT browser UI observation, transactional action execution, silent/GPU visual capture, agent tool surface (`/tools`), and optional real-CDP backend (`/puppeteer`) for live `<iframe>` previews, `MessagePort` channels, and `@inbrowser/node` containers. Independent; zero core runtime npm dependencies.
 - `@inbrowser/agent` — browser-safe agent runtime + Node CLI. Depends on `@inbrowser/model` and `@inbrowser/sandbox`.
 
@@ -18,7 +18,7 @@ Eight packages under `packages/`:
 - **Bun** for install / scripts / workspace orchestration. Workspaces are declared in the root `package.json`.
 - **TypeScript** with shared `tsconfig.base.json`. Per-package `tsconfig.json` extends the base.
 - **Biome** for lint + format. One tool; configured at the root (`biome.json`).
-- **Pre-release.** No backwards-compat shims, no `Legacy*` aliases, no schemaVersion migrations. Pick the cleanest shape and update consumers in lockstep.
+- **Pre-release.** No backwards-compat shims, no `Legacy*` aliases, no schemaVersion migrations for in-flight APIs or artifacts: pick the cleanest shape and update consumers in lockstep. Scoped exception: persisted per-origin browser stores (e.g. `@inbrowser/node` IndexedDB/OPFS caches) may do version-gated self-healing upgrades so reloads on existing browser profiles do not wedge.
 - **Skills** live in `.agents/skills/` at the repo root (dev-facing) and in `packages/<name>/skills/` (bundled into the npm artifact via the package's `files` field).
 
 ## Don't

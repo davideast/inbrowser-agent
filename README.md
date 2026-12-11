@@ -9,7 +9,7 @@ Put a language model in a web app without running an inference backend. It runs 
 1. `@inbrowser/relay` - Add a thin server when you'd rather keep API keys off the client or share one run across devices.
 1. `@inbrowser/workspace` - Run files, shell commands, package installs, git, snapshots, and `esbuild-wasm` compile-and-mount previews in a lightweight client-only browser workspace.
 1. `@inbrowser/sandbox` - Bind workspace capabilities into agent-facing tools, events, checkpoints, and artifacts.
-1. `@inbrowser/node` - Boot an isolated browser Node.js `22.18` kernel and process Workers when you need full-stack servers, `node:sqlite`, HTTP/SSE/WebSocket previews, or 3-origin `SandboxContainer` isolation.
+1. `@inbrowser/node` - Boot an isolated browser Node.js `24.23` kernel and process Workers when you need full-stack servers, `node:sqlite`, HTTP/SSE/WebSocket previews, or 3-origin `SandboxContainer` isolation.
 1. `@inbrowser/driver` - Observe, act on, and capture live `<iframe>` and `@inbrowser/node` previews in 1 RTT with structured agent tools and silent WebP/WebM capture.
 
 
@@ -337,16 +337,16 @@ Any command emits structured output with the global `--output json` (`-o json`) 
 
 ### `@inbrowser/node`
 
-A browser-isolated Node.js `22.18` container runtime. Choose `@inbrowser/workspace` when your app only needs client-side OPFS files, git, and `esbuild-wasm` compile-and-mount previews; choose `@inbrowser/node` when your app needs real Node `22.18` guest processes, HTTP/SSE/WebSocket servers, `node:sqlite`, `worker_threads`, WASM `zlib` (`brotli`/`zstd`), opt-in `AsyncLocalStorage`, or 3-origin `SandboxContainer` isolation.
+A browser-isolated Node.js `24.23` container runtime. Choose `@inbrowser/workspace` when your app only needs client-side OPFS files, git, and `esbuild-wasm` compile-and-mount previews; choose `@inbrowser/node` when your app needs real Node `24.23` guest processes and CJS/ESM/TS-strip loading, HTTP/SSE/WebSocket servers, `node:sqlite`, `worker_threads`, WASM `zlib` (`brotli`/`zstd`), opt-in `AsyncLocalStorage`, or 3-origin `SandboxContainer` isolation.
 
 | Export | Entry | Description |
 |--------|-------|-------------|
-| `BrowserContainer.boot(opts?)` | `.` | Boots a kernel Worker + Service Worker container (`mount`, `spawn`, `preview`, `fs`, `snapshot`, `teardown`) |
-| `SandboxContainer.boot(url, opts?)` | `.` | Runs the container inside a cross-origin sandbox host iframe (`dispose`, `onPreviewClient`) |
-| `installSandboxHost(opts?)` | `.` / `/sandbox-host` | Installs the cross-origin sandbox host receiver |
-| `DEFAULT_RESOURCE_POLICY` / `resolveResourcePolicy` / `UNBOUNDED` | `.` | Resource quota defaults and policy resolution |
+| `BrowserContainer.boot(opts?)` | `.` | Boots a kernel Worker + Service Worker container (`mount`, `spawn`, `preview`/`unpreview`, `install`, `fs`, `snapshot`, `teardown`) |
+| `SandboxContainer.boot(url, opts?)` | `.` | Runs the container inside a cross-origin sandbox host iframe (`dispose`, `onPreviewClient`; requires host `preview.origin` for previews) |
+| `installSandboxHost(opts)` | `.` / `/sandbox-host` | Installs the cross-origin sandbox host receiver (`allowedParentOrigins` required; `SandboxContainer` stays on root `.` only in `/sandbox-host` types) |
+| `DEFAULT_RESOURCE_POLICY` / `resolveResourcePolicy` / `UNBOUNDED` | `.` | Resource quota defaults, maxima/validation, and policy resolution |
 | `RuntimeError` / `LimitError` / `UnsupportedError` / `ChannelError` / `LifecycleError` | `.` | Structured host/kernel error taxonomy |
-| `installRuntimeServiceWorker()` / `isRuntimeRequest(url)` | `/service-worker` | Composes runtime module & preview routing into a host-owned Service Worker |
+| `installRuntimeServiceWorker()` / `isRuntimeRequest(request)` | `/service-worker` | Composes runtime module & preview routing into a host-owned Service Worker |
 
 ### `@inbrowser/driver`
 
@@ -356,7 +356,7 @@ A browser-isolated Node.js `22.18` container runtime. Choose `@inbrowser/workspa
 |--------|-------|-------------|
 | `connectContainerPreview(container, port, opts?)` | `.` | Injects preload, binds preview `MessagePort`s across navigations, and returns `{ previewUrl, driver }` |
 | `connectIframe(iframe, opts?)` / `connectPort(port, opts?)` | `.` | Connects a `PageDriver` (`observe`, `act`, `capture`, `eval`, `dispose`) to a preloaded frame or channel |
-| `DRIVER_PRELOAD_SOURCE` / `DRIVER_PRELOAD_BYTE_LENGTH` | `/preload` | Self-contained minified guest preload bundle (`<= 44 KiB` raw, `<= 16 KiB` gzip) |
+| `DRIVER_PRELOAD_SOURCE` / `DRIVER_PRELOAD_BYTE_LENGTH` | `/preload` | Self-contained minified guest preload bundle (`<= 44 KiB` raw, `<= 20 KiB` gzip) |
 | `createDriverTools(driver, opts?)` | `/tools` | `ui_observe`, `ui_act`, `ui_capture` (+ opt-in `ui_eval`) assignable to `@inbrowser/agent` and `@inbrowser/sandbox` |
 | `connectPuppeteerDriver(opts)` | `/puppeteer` | Optional real-CDP `PageDriver` backend (`puppeteer-core` peer) |
 
@@ -371,7 +371,7 @@ bun add @inbrowser/relay        # LLM relay (depends on resumable + model)
 bun add @inbrowser/agent        # agent runtime + CLI
 bun add @inbrowser/workspace    # lightweight browser workspace: OPFS, shell, compile-and-mount preview, git
 bun add @inbrowser/sandbox      # tools, events, checkpoints, artifacts
-bun add @inbrowser/node         # full-stack browser Node 22.18 kernel, servers, sqlite, 3-origin sandbox
+bun add @inbrowser/node         # full-stack browser Node 24.23 kernel, servers, sqlite, 3-origin sandbox
 bun add @inbrowser/driver       # 1-RTT preview UI observation, transactional actions, and visual capture
 ```
 
@@ -386,9 +386,16 @@ bun add @huggingface/transformers
 ```bash
 bun install
 bun run build          # builds all packages in dependency order
-bun run typecheck      # type-checks all packages
-bun run test           # runs all package tests
+bun run typecheck      # type-checks all packages and site astro check
+bun run test           # runs all package unit tests (excludes Playwright e2e)
 bun run check          # biome lint + format
+bun run smoke          # pack + scratch install + bundle/import smoke
+
+# Browser e2e and node conformance (build first; install chromium once per e2e package):
+(cd packages/node && npx playwright install chromium)
+bun run test:e2e:node
+bun run --cwd packages/node conformance:diff -- --strict   # needs v24.23.0 oracle node
+bun run test:e2e:driver
 ```
 
 Filter to one workspace:

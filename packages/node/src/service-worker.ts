@@ -429,6 +429,8 @@ export function installRuntimeServiceWorker(): void {
           });
         }
         if (route === 'modules') {
+          if (url.pathname.length > limits.moduleSourceBytes)
+            return new Response('Module URL too large', { status: 414 });
           return new Promise<Response>((resolve) => {
             const channel = new MessageChannel();
             const timer = setTimeout(() => {

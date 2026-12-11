@@ -30,6 +30,7 @@ import {
   setOutgoingHeaderUnchecked,
 } from './http-outgoing';
 import { DEFAULT_HTTP_RESPONSE_LIMIT } from './http-response-limit';
+import { validatePort } from './net-address';
 import { invalidArgType, invalidArgValue, nodeError, validateObject } from './node-errors';
 import { PortSocket } from './port-socket';
 import {
@@ -517,6 +518,7 @@ export function createHttp(
     maxHeadersCount: number | null = null;
     maxRequestsPerSocket = 0;
     #listening = false;
+    #listenGen = 0;
     private port = 0;
     activeRequests = 0;
     private closing = false;
@@ -544,18 +546,63 @@ export function createHttp(
     get listening(): boolean {
       return this.#listening;
     }
-    listen(port: number, ...args: unknown[]) {
+    listen(...args: unknown[]) {
       if (this.#listening || this.closing)
         throw fault('ERR_SERVER_ALREADY_LISTEN', 'Server is already listening');
-      const result = sys.call('listen', [port]);
+      let raw: unknown = 0;
+      let label = 'Port';
+      const first = args[0];
+      if (first !== null && typeof first === 'object' && !Array.isArray(first)) {
+        if (Reflect.get(first, 'path') !== undefined || Reflect.get(first, 'fd') !== undefined) {
+          throw fault('ENOSYS', 'UNIX path and fd listen handles are not supported');
+        }
+        const optPort = Reflect.get(first, 'port');
+        if (optPort !== undefined && optPort !== null) {
+          raw = optPort;
+          label = 'options.port';
+        }
+      } else if (typeof first === 'string' && !(Number(first) >= 0)) {
+        throw fault('ENOSYS', 'UNIX path and fd listen handles are not supported');
+      } else if (typeof first === 'number' || typeof first === 'string') {
+        raw = first;
+      } else if (first !== undefined && first !== null && typeof first !== 'function') {
+        throw invalidArgValue('options', first);
+      }
+      const port = validatePort(raw, label);
+      let result: unknown;
+      try {
+        result = sys.call('listen', [port]);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          (Reflect.get(error, 'code') === 'EADDRINUSE' || Reflect.get(error, 'code') === 'EACCES')
+        ) {
+          Object.assign(error, { syscall: 'listen', address: '127.0.0.1', port });
+          const run = captured(() => {
+            this.emit('error', error);
+          });
+          retain();
+          queueMicrotask(() => {
+            try {
+              run();
+            } finally {
+              release();
+            }
+          });
+          return this;
+        }
+        throw error;
+      }
       if (typeof result !== 'number') throw fault('EPROTO', 'Invalid port reply');
       this.port = result;
       this.#listening = true;
       servers.set(result, this);
       this.enter = captured((run: () => void) => run());
+      const gen = ++this.#listenGen;
       retain();
       const callback = args.find((arg) => typeof arg === 'function');
       queueMicrotask(() => {
+        if (this.#listenGen !== gen || !this.#listening) return;
         this.emit('listening');
         if (typeof callback === 'function') callback();
       });
@@ -566,6 +613,7 @@ export function createHttp(
     }
     close(callback?: (err?: Error) => void) {
       if (!this.#listening) throw fault('ERR_SERVER_NOT_RUNNING', 'Server is not running');
+      this.#listenGen++;
       sys.call('closeServer', [this.port]);
       servers.delete(this.port);
       this.#listening = false;
