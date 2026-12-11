@@ -69,4 +69,4 @@ whose limits are explicit.
 
 ## When You Do Need Browser Node
 
-When an application genuinely needs real Node.js `22.18` processes, HTTP/SSE/WebSocket servers, `node:sqlite`, `worker_threads`, or `AsyncLocalStorage` in the browser without a remote container backend, use the sibling `@inbrowser/node` package (`packages/node`), which runs an isolated Web Worker kernel, guest process Workers, Service Worker preview transport, and optional 3-origin `SandboxContainer`.
+When an application genuinely needs real Node.js `24.23` processes, HTTP/SSE/WebSocket servers, `node:sqlite`, `worker_threads`, or `AsyncLocalStorage` in the browser without a remote container backend, use the sibling `@inbrowser/node` package (`packages/node`), which runs an isolated Web Worker kernel, guest process Workers, Service Worker preview transport, and optional 3-origin `SandboxContainer`.

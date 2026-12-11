@@ -10,22 +10,27 @@ It is excluded from the published npm tarball (`package.json` `files` only ships
 - `rows/<surface>/<slug>.json` - One JSON file per conformance row so parallel branches never conflict on a monolithic table.
 - `probes/*.mjs` - Deterministic guest scripts run identically in pinned native Node `v24.23.0` and inside `BrowserContainer` in headless Chromium.
 - `scripts/capture-census.mjs` - Regenerates the static API census from the running Node binary.
-- `scripts/run-diff.mjs` - Validates all row files, runs differential probes live against `NODE_ORACLE_BIN` (default `~/.local/node-v24.23.0/bin/node`) and Chromium, and outputs a JSON scorecard with `conforming_rows`.
+- `scripts/run-diff.mjs` - Validates all row files, runs differential probes live against `NODE_ORACLE_BIN` (defaults to current Node if `v24.23.0`, else `~/.local/node-v24.23.0/bin/node`) and Chromium, and outputs a JSON scorecard with `conforming_rows`. `--strict` (used in `node-e2e` CI) fails non-zero on any mismatch, failure, diverged, or unverified tracked row.
 
 ## Row statuses
 
 - `conforms` - Requires a runnable `probe` under `probes/` whose browser output matches pinned Node `v24.23.0`.
 - `diverged` - Verified behavioral difference against pinned Node `v24.23.0`.
 - `unverified` - Tracked surface that has not yet been proven with a differential probe.
-- `enosys-intentional` - Documented deliberate browser limitation (for example synchronous `require(esm)` in Phase 1, raw `node:tls` sockets, `node:http2` sessions, `node:dgram`, wire `node:dns`, and native C++ addons). Excluded from `tracked_rows` and `conforming_rows`.
+- `enosys-intentional` - Documented deliberate browser limitation (for example synchronous `require(esm)`, raw `node:tls` sockets, `node:http2` sessions, `node:dgram`, wire `node:dns`, wasm32 oversized compression windows, and native C++ addons). Excluded from `tracked_rows` and `conforming_rows`. Currently all tracked rows are conforming.
 
 ## Usage
 
-```bash
-# Validate registry schema only (fast, no browser)
-node conformance/scripts/run-diff.mjs --validate-only
+Build `dist/` and install Playwright Chromium first:
 
-# Run live differential probes against pinned Node v24.23.0 and Chromium
+```bash
+bun run --cwd packages/node build
+(cd packages/node && npx playwright install chromium)
+
+# Validate registry schema only (fast, no browser)
+bun run --cwd packages/node conformance:diff -- --validate-only
+
+# Run live strict differential probes against pinned Node v24.23.0 and Chromium
 PORT=4680 NODE_ORACLE_BIN="$HOME/.local/node-v24.23.0/bin/node" \
-  bun run --cwd packages/node conformance:diff
+  bun run --cwd packages/node conformance:diff -- --strict
 ```

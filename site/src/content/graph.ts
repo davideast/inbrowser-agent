@@ -404,7 +404,7 @@ export const NODES: DocNode[] = [
     route: '/node',
     sourcePath: 'packages/node/README.md',
     summary:
-      'Browser-native Node 22.18 container runtime: dedicated kernel and process Web Workers, SharedArrayBuffer syscalls, Service Worker HTTP/WebSocket preview, node:sqlite, and three-origin SandboxContainer isolation.',
+      'Browser-native Node 24.23 container runtime: dedicated kernel and process Web Workers, SharedArrayBuffer v5 binary syscalls, Service Worker HTTP/WebSocket preview, node:sqlite, and three-origin SandboxContainer isolation.',
   },
   {
     id: 'node/how-to/embedding-and-hosting',
@@ -414,7 +414,7 @@ export const NODES: DocNode[] = [
     route: '/node/how-to/embedding-and-hosting',
     sourcePath: 'packages/node/docs/guide/README.md',
     summary:
-      'Host headers, asset wiring, BrowserContainer and SandboxContainer setup, per-origin preview, and client-channel plumbing.',
+      'Host headers, asset and cache wiring, BrowserContainer and SandboxContainer setup, per-origin preview, and client-channel plumbing.',
   },
   {
     id: 'node/reference/limits',
@@ -424,17 +424,17 @@ export const NODES: DocNode[] = [
     route: '/node/reference/limits',
     sourcePath: 'packages/node/docs/guide/limits.md',
     summary:
-      'Module-by-module Node 22.18 compatibility table, supported APIs, and explicit browser-substrate boundaries.',
+      'High-level Node 24.23 supported runtime surface across vfs/loader/processes/http/codecs/sqlite/crypto and explicit browser-substrate boundaries and divergences.',
   },
   {
     id: 'node/design/architecture',
     package: 'node',
     category: 'design',
-    title: 'Architecture decision: browser kernel POC',
+    title: 'Architecture reference: @inbrowser/node',
     route: '/node/design/architecture',
     sourcePath: 'packages/node/docs/reference/architecture.md',
     summary:
-      'Kernel and process Worker topology, SharedArrayBuffer syscall transport, CJS/ESM loading, and Service Worker preview HTTP.',
+      'Kernel/process/SW/sandbox topology, v5 syscall transport, VFS quotas, flow-controlled stdio and lifecycle, CJS/ESM/TS-strip loading with async context, per-origin preview bridge, install caching, and lazy WASM sidecars.',
   },
   {
     id: 'node/reference/resource-policy',
@@ -444,7 +444,7 @@ export const NODES: DocNode[] = [
     route: '/node/reference/resource-policy',
     sourcePath: 'packages/node/docs/reference/resource-policy.md',
     summary:
-      'Bounded resource limits across processes, filesystem, descriptors, modules, syscalls, and preview HTTP streams.',
+      'Bounded configurable limits, UNBOUNDED preview totals, per-key maxima, HTTP egress, and fixed protocol bounds across processes, filesystem, modules, syscalls, preview streams, and install.',
   },
   {
     id: 'node/explanation/threat-model',
@@ -454,7 +454,7 @@ export const NODES: DocNode[] = [
     route: '/node/explanation/threat-model',
     sourcePath: 'packages/node/docs/reference/threat-model.md',
     summary:
-      'Trust boundaries, same-origin vs three-origin SandboxContainer isolation, COOP/COEP requirements, and explicit non-claims.',
+      'Trust boundaries, guest/preview reachability, unshimmed fetch and unpreempted CPU caveats, same-origin vs three-origin SandboxContainer isolation, and residual gaps.',
   },
   {
     id: 'node/agent-context',
