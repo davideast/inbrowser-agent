@@ -714,17 +714,24 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     stdout: outputStream('stdout'),
     stderr: outputStream('stderr'),
     nextTick: (fn: (...args: unknown[]) => void, ...args: unknown[]) => {
+      if (typeof fn !== 'function') throw invalidArgType('callback', 'of type function', fn);
       // Node drops ticks scheduled once `exit` has been emitted.
       if (process._exiting) return;
-      if (!asyncContext) {
-        queueMicrotask(() => fn(...args));
-        return;
-      }
       // Node's tick is a TickObject resource, announced when it is scheduled.
-      const tick = asyncContext.once(fn, 'TickObject');
-      hostQueueMicrotask(() => {
-        tick(...args);
-      });
+      const invoke = asyncContext ? asyncContext.once(fn, 'TickObject') : fn;
+      const dom = captureDomain();
+      const run = () => {
+        if (exitPosted) return;
+        try {
+          if (dom) dom.enter();
+          invoke(...args);
+          if (dom) dom.exit();
+        } catch (error) {
+          uncaught(error, 'uncaughtException');
+        }
+      };
+      if (nextTickBuffer !== null) nextTickBuffer.push(run);
+      else hostQueueMicrotask(run);
     },
     // True from the moment `exit` is emitted, as in Node.
     _exiting: false,
@@ -764,28 +771,49 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     error: (...args: unknown[]) => consoleOutput('stderr', formatConsole(...args) + '\n'),
     warn: (...args: unknown[]) => consoleOutput('stderr', formatConsole(...args) + '\n'),
   };
+  type CapturedDomain = { enter(): void; exit(): void };
+  const captureDomain = (): CapturedDomain | undefined => {
+    const dom: unknown = Reflect.get(process, 'domain');
+    if (record(dom) && typeof dom.enter === 'function' && typeof dom.exit === 'function')
+      return dom as unknown as CapturedDomain;
+    return undefined;
+  };
+  let nextTickBuffer: Array<() => void> | null = null;
   let active = 0;
   let evaluating = true;
+  let refImmediateCount = 0;
+  let hasOutstandingImmediates = false;
+  let wakeParkedImmediates = () => {};
+  let finishParkedImmediates = () => {};
   const timers = new Map<number, GuestTimeout>();
   const parkedUnrefTimers = new Map<number, GuestTimeout>();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  const isAlive = () => active > 0 || Array.from(timers.values()).some((timer) => timer.hasRef());
+  const isAlive = () =>
+    active > 0 ||
+    refImmediateCount > 0 ||
+    hasOutstandingImmediates ||
+    Array.from(timers.values()).some((timer) => timer.hasRef());
   const cancelIdleTimer = () => {
     if (idleTimer === undefined) return;
     hostClearTimeout(idleTimer);
     idleTimer = undefined;
   };
   const flushParkedTimers = () => {
-    if (parkedUnrefTimers.size === 0 || lifecycle.finishing()) return;
-    const pending = Array.from(parkedUnrefTimers.values());
-    parkedUnrefTimers.clear();
-    for (const timer of pending) timer.resumeParked();
+    if (lifecycle.finishing() || exitPosted) return;
+    if (parkedUnrefTimers.size > 0) {
+      const pending = Array.from(parkedUnrefTimers.values());
+      parkedUnrefTimers.clear();
+      for (const timer of pending) timer.resumeParked();
+    }
+    wakeParkedImmediates();
   };
   const dropParkedTimers = () => {
+    finishParkedImmediates();
     for (const timer of parkedUnrefTimers.values()) timer.dropParked();
     parkedUnrefTimers.clear();
   };
   const idle = () => {
+    if (exitPosted) return;
     if (isAlive()) {
       cancelIdleTimer();
       return;
@@ -795,13 +823,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // two-turn window intact so unreferenced timer churn cannot starve drain,
     // while starting a fresh two-turn window on every alive -> idle transition.
     idleTimer = hostSetTimeout(() => {
-      if (isAlive()) {
+      if (exitPosted || isAlive()) {
         idleTimer = undefined;
         return;
       }
       idleTimer = hostSetTimeout(() => {
         idleTimer = undefined;
-        lifecycle.drain();
+        if (!exitPosted) lifecycle.drain();
       }, 0);
     }, 0);
   };
@@ -811,12 +839,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     aliveCheckQueued = true;
     hostQueueMicrotask(() => {
       aliveCheckQueued = false;
+      if (exitPosted) return;
       if (isAlive()) {
         cancelIdleTimer();
         lifecycle.worked();
+        flushParkedTimers();
       }
     });
   };
+  let sealAllowedImmediates = () => {};
   const retainHandle = () => {
     active++;
     scheduleAliveCheck();
@@ -994,85 +1025,163 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       : undefined;
   if (ipc) getIpcSent = () => ipc.sentCount();
   getListenerCount = (sig) => process.listenerCount(sig);
+  const disposeSymbol: symbol =
+    typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('Symbol.dispose');
+  let warnedNegativeNumber = false;
+  let warnedNotNumber = false;
+  const coerceTimeoutDelay = (after: unknown): number => {
+    // Follows `after *= 1` in node internal/timers: symbols/bigints throw.
+    let coerced = after === undefined ? 1 : Number(after as number);
+    if (typeof after === 'bigint') throw new TypeError('Cannot convert a BigInt value to a number');
+    if (!(coerced >= 1 && coerced <= 2147483647)) {
+      if (coerced > 2147483647) {
+        warnings.emitWarning(
+          `${coerced} does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.`,
+          'TimeoutOverflowWarning',
+        );
+      } else if (coerced < 0 && !warnedNegativeNumber) {
+        warnedNegativeNumber = true;
+        warnings.emitWarning(
+          `${coerced} is a negative number.\nTimeout duration was set to 1.`,
+          'TimeoutNegativeWarning',
+        );
+      } else if (Number.isNaN(coerced) && !warnedNotNumber) {
+        warnedNotNumber = true;
+        warnings.emitWarning(
+          `${coerced} is not a number.\nTimeout duration was set to 1.`,
+          'TimeoutNaNWarning',
+        );
+      }
+      coerced = 1;
+    }
+    return coerced;
+  };
+  type TimerResource = {
+    run(fn: (...args: unknown[]) => unknown, receiver: unknown, args: unknown[]): unknown;
+    destroy(): void;
+  };
+  let nextTimeoutId = 1;
+  let firingTimeout: GuestTimeout | undefined;
   // One handle type for timeouts and intervals, as in Node. A handle is in
   // `timers` exactly while a host timer is armed for it, which is what keeps the
   // process alive; an unreferenced timer whose host delay elapses during drain is
   // disarmed and parked in `parkedUnrefTimers` until referenced work wakes the
-  // loop or natural exit commits. A timeout that has fired stays usable by
-  // refresh() until it is cleared.
+  // loop or natural exit commits. Internal `_idleTimeout`/`_repeat`/`_onTimeout`/
+  // `_destroyed` fields are exposed since upstream code and tests poke at them.
   class GuestTimeout {
     #referenced = true;
-    #cleared = false;
     #timer: ReturnType<typeof setTimeout> | undefined;
-    // Stable across re-arming, so a numeric handle keeps identifying this timer.
-    #id = 0;
-    #callback: (...args: unknown[]) => unknown;
-    #delay: number;
-    #repeat: boolean;
-    #args: unknown[];
-    #type: string;
+    #id = nextTimeoutId++;
+    #domain: CapturedDomain | undefined = captureDomain();
     // Experimental async context: the handle is a resource, so the callback runs
     // in the context that created the timer on every repeat, and hooks see it.
-    #resource:
-      | {
-          run(fn: (...args: unknown[]) => unknown, receiver: unknown, args: unknown[]): unknown;
-          destroy(): void;
-        }
-      | undefined;
+    #resource: TimerResource | undefined;
+    _idleTimeout: number;
+    _idlePrev: unknown = null;
+    _idleNext: unknown = null;
+    _idleStart: number | null = null;
+    _onTimeout: unknown;
+    _timerArgs: unknown[] | undefined;
+    _repeat: number | null;
+    _destroyed = false;
 
-    constructor(
-      fn: (...args: unknown[]) => void,
-      delay: number,
-      args: unknown[],
-      repeat = false,
-      type = 'Timeout',
-    ) {
-      this.#callback = fn;
-      this.#delay = delay;
-      this.#repeat = repeat;
-      this.#args = args;
-      this.#type = type;
+    constructor(fn: (...args: unknown[]) => void, delay: number, args: unknown[], repeat: boolean) {
+      this._idleTimeout = delay;
+      this._onTimeout = fn;
+      this._timerArgs = args.length > 0 ? args : undefined;
+      this._repeat = repeat ? delay : null;
       this.#arm(delay);
     }
 
     #arm(delay: number) {
-      this.#resource ??= asyncContext?.resource(this.#type, this);
-      this.#timer = hostSetTimeout(() => {
-        if (lifecycle.finishing()) {
-          this.#disarm();
-          this.#resource = undefined;
-          return;
-        }
-        // Node runs no unreferenced timer once `beforeExit` has begun without
-        // referenced work waking the loop; park it so ref() or later wakeup still
-        // runs its callback instead of stranding a dead handle in `timers`.
-        if (!this.#referenced && lifecycle.draining()) {
-          this.#disarm();
-          parkedUnrefTimers.set(this.#id, this);
-          return;
-        }
-        // A referenced timer that runs is loop work between two `beforeExit` events.
-        if (this.#referenced) lifecycle.worked();
-        const started = performance.now();
-        this.#disarm();
-        asyncContext?.flushDestroys();
-        try {
-          if (this.#resource) this.#resource.run(this.#callback, this, this.#args);
-          else Reflect.apply(this.#callback, this, this.#args);
-        } finally {
-          // Node schedules the next run from the start of this one. A callback
-          // that cleared or refreshed its own handle has already decided.
-          if (this.#repeat && !this.#cleared && this.#timer === undefined)
-            this.#arm(Math.max(1, this.#delay - (performance.now() - started)));
-          // A timer that will not run again is destroyed; refresh() makes a new one.
-          if (this.#timer === undefined && !this.#cleared && !parkedUnrefTimers.has(this.#id))
-            this.#release();
-          idle();
-        }
-      }, delay);
-      this.#id ||= Number(this.#timer);
+      this._destroyed = false;
+      this.#resource ??= asyncContext?.resource('Timeout', this);
+      this._idleStart = performance.now();
+      const ms = Number.isFinite(delay) && delay >= 0 ? Math.min(2147483647, Math.trunc(delay)) : 0;
+      this.#timer = hostSetTimeout(() => this.#fire(), ms);
       timers.set(this.#id, this);
       if (this.#referenced) scheduleAliveCheck();
+    }
+
+    #fire() {
+      if (exitPosted || lifecycle.finishing()) {
+        this.#disarm();
+        this.#resource = undefined;
+        return;
+      }
+      // Node runs no unreferenced timer once `beforeExit` has begun without
+      // referenced work waking the loop; park it so ref() or later wakeup still
+      // runs its callback instead of stranding a dead handle in `timers`.
+      if (!this.#referenced && lifecycle.draining()) {
+        this.#disarm();
+        parkedUnrefTimers.set(this.#id, this);
+        return;
+      }
+      const cb = this._onTimeout;
+      if (typeof cb !== 'function') {
+        this.#disarm();
+        if (!this._destroyed) {
+          this._destroyed = true;
+          this._onTimeout = undefined;
+          this._timerArgs = undefined;
+          this.#domain = undefined;
+          this.#release();
+        }
+        idle();
+        return;
+      }
+      // A referenced timer that runs is loop work between two `beforeExit` events.
+      if (this.#referenced) {
+        sealAllowedImmediates();
+        lifecycle.worked();
+      }
+      const started = this._repeat ? performance.now() : undefined;
+      this.#disarm();
+      asyncContext?.flushDestroys();
+      const dom = this.#domain;
+      const prevFiring = firingTimeout;
+      firingTimeout = this;
+      let threw = true;
+      let thrownErr: unknown;
+      try {
+        const args = Array.isArray(this._timerArgs) ? Array.from(this._timerArgs) : [];
+        if (dom) dom.enter();
+        if (this.#resource) this.#resource.run(cb as (...a: unknown[]) => unknown, this, args);
+        else Reflect.apply(cb, this, args);
+        if (dom) dom.exit();
+        threw = false;
+      } catch (error) {
+        thrownErr = error;
+      } finally {
+        firingTimeout = prevFiring;
+        // Node schedules the next run from the start of this one when `_repeat`
+        // is set (including a timeout mutated into an interval) and `_idleTimeout`
+        // has not been cleared to -1. A refresh() in the callback already armed.
+        const rep = this._repeat;
+        if (
+          rep &&
+          this._idleTimeout !== -1 &&
+          this.#timer === undefined &&
+          !parkedUnrefTimers.has(this.#id)
+        ) {
+          let rn = typeof rep === 'bigint' ? Number.NaN : Number(rep);
+          if (!(rn >= 1 && rn <= 2147483647)) rn = 1;
+          this._idleTimeout = rn;
+          const elapsed = started !== undefined ? Math.max(0, performance.now() - started) : 0;
+          this.#arm(Math.max(1, Math.trunc(rn) - elapsed));
+        } else if (this.#timer === undefined && !parkedUnrefTimers.has(this.#id)) {
+          if (this._destroyed) {
+            this._onTimeout = undefined;
+            this._timerArgs = undefined;
+          } else {
+            this._destroyed = true;
+          }
+          this.#domain = undefined;
+          this.#release();
+        }
+      }
+      if (threw) uncaught(thrownErr, 'uncaughtException');
+      if (!exitPosted) idle();
     }
 
     #release() {
@@ -1088,7 +1197,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }
 
     resumeParked() {
-      if (this.#cleared || this.#timer !== undefined) return;
+      if (this._destroyed || this.#timer !== undefined) return;
       this.#arm(0);
     }
 
@@ -1097,9 +1206,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }
 
     ref() {
+      if (!(#id in this)) return this;
       if (!this.#referenced) {
         this.#referenced = true;
-        if (!this.#cleared) {
+        if (!this._destroyed) {
           if (parkedUnrefTimers.delete(this.#id)) {
             this.#arm(0);
           } else if (this.#timer !== undefined) {
@@ -1111,56 +1221,105 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }
 
     unref() {
+      if (!(#id in this)) return this;
       if (this.#referenced) {
         this.#referenced = false;
-        idle();
+        if (!this._destroyed) idle();
       }
       return this;
     }
 
     hasRef() {
+      if (!(#id in this)) return false;
       return this.#referenced;
     }
 
-    /** Restarts the full delay without allocating a handle; a cleared timer stays cleared. */
+    /** Restarts `_idleTimeout` without allocating a handle; cleared `_idleTimeout === -1` is ignored. */
     refresh() {
-      if (this.#cleared) return this;
+      if (!(#id in this)) return this;
+      const msecs = this._idleTimeout;
+      if (typeof msecs !== 'number' || !Number.isFinite(msecs) || msecs < 0) return this;
+      if (this._destroyed && typeof this._onTimeout !== 'function') return this;
+      if (this._destroyed) this.#domain = captureDomain();
       parkedUnrefTimers.delete(this.#id);
       this.#disarm();
-      this.#arm(this.#delay);
+      this.#arm(Math.max(1, msecs));
       return this;
     }
 
     close() {
-      this.cancel();
+      guestClearTimeout(this);
       return this;
     }
 
     [Symbol.toPrimitive]() {
+      if (!(#id in this)) return undefined as unknown as number;
       return this.#id;
     }
 
     cancel() {
-      if (this.#cleared) return;
-      this.#cleared = true;
+      if (!(#id in this)) return;
+      const wasEnrolled = this.#timer !== undefined || parkedUnrefTimers.has(this.#id);
       parkedUnrefTimers.delete(this.#id);
+      this.#domain = undefined;
       this.#release();
-      if (this.#timer === undefined) return;
-      this.#disarm();
-      idle();
+      const hadTimer = this.#timer !== undefined;
+      if (hadTimer) this.#disarm();
+      if (this._destroyed) {
+        this._onTimeout = undefined;
+        this._timerArgs = undefined;
+        if (hadTimer) idle();
+        return;
+      }
+      this._onTimeout = null;
+      this._destroyed = true;
+      if (wasEnrolled) {
+        this._onTimeout = undefined;
+        this._timerArgs = undefined;
+      }
+      this._idleTimeout = -1;
+      if (hadTimer) idle();
+    }
+
+    static getId(t: GuestTimeout): number {
+      return t.#id;
     }
   }
   Object.defineProperty(GuestTimeout, 'name', { configurable: true, value: 'Timeout' });
-  const guestSetTimeout = (fn: (...args: unknown[]) => void, delay = 1, ...args: unknown[]) => {
-    if (typeof fn !== 'function')
-      throw fault('ERR_INVALID_ARG_TYPE', 'Callback must be a function');
-    return new GuestTimeout(fn, delay, args);
+  Object.defineProperty(GuestTimeout.prototype, disposeSymbol, {
+    configurable: true,
+    writable: true,
+    value(this: unknown) {
+      guestClearTimeout(this);
+    },
+  });
+  const guestSetTimeout = (
+    fn: (...args: unknown[]) => void,
+    delay?: unknown,
+    ...args: unknown[]
+  ) => {
+    if (typeof fn !== 'function') throw invalidArgType('callback', 'of type function', fn);
+    return new GuestTimeout(fn, coerceTimeoutDelay(delay), args, false);
   };
   const guestClearTimeout = (timer: unknown) => {
-    if (timer instanceof GuestTimeout) timer.cancel();
-    else if (typeof timer === 'number' || typeof timer === 'string') {
+    if (timer instanceof GuestTimeout) {
+      if (timer._onTimeout) timer.cancel();
+      return;
+    }
+    if (record(timer) && timer._onTimeout) {
+      timer._onTimeout = undefined;
+      timer._timerArgs = undefined;
+      timer._destroyed = true;
+      timer._idleTimeout = -1;
+      return;
+    }
+    if (typeof timer === 'number' || typeof timer === 'string') {
       const id = Number(timer);
-      (timers.get(id) ?? parkedUnrefTimers.get(id))?.cancel();
+      const found =
+        timers.get(id) ??
+        parkedUnrefTimers.get(id) ??
+        (firingTimeout && GuestTimeout.getId(firingTimeout) === id ? firingTimeout : undefined);
+      if (found?._onTimeout) found.cancel();
     }
   };
   const guestSetInterval = (
@@ -1168,24 +1327,290 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     delay?: unknown,
     ...args: unknown[]
   ) => {
-    if (typeof fn !== 'function')
-      throw fault('ERR_INVALID_ARG_TYPE', 'Callback must be a function');
-    // Node coerces the repeat delay and uses 1 ms for anything outside 1..2^31-1.
-    const repeat = Number(delay);
-    return new GuestTimeout(fn, repeat >= 1 && repeat <= 2147483647 ? repeat : 1, args, true);
+    if (typeof fn !== 'function') throw invalidArgType('callback', 'of type function', fn);
+    return new GuestTimeout(fn, coerceTimeoutDelay(delay), args, true);
   };
+
+  type ImmBatch = { items: GuestImmediate[]; allowed: boolean };
+  const pendingImmediates: GuestImmediate[] = [];
+  const parkedImmediates: GuestImmediate[] = [];
+  const sealedBatches: ImmBatch[] = [];
+  let activeBatch: ImmBatch | null = null;
+  const immKicks: Array<ReturnType<typeof setTimeout>> = [];
+  const dropKick = () => {
+    const k = immKicks.pop();
+    if (k !== undefined) hostClearTimeout(k);
+  };
+  const syncOutstanding = () => {
+    hasOutstandingImmediates =
+      (activeBatch !== null && activeBatch.items.length > 0) ||
+      sealedBatches.some((b) => b.items.length > 0);
+  };
+  sealAllowedImmediates = () => {
+    if (pendingImmediates.length === 0) return;
+    sealedBatches.push({
+      items: pendingImmediates.splice(0, pendingImmediates.length),
+      allowed: true,
+    });
+    hasOutstandingImmediates = true;
+  };
+  const ensureBatch = (): ImmBatch | null => {
+    if (activeBatch && activeBatch.items.length > 0) return activeBatch;
+    activeBatch = null;
+    while (sealedBatches.length > 0 && sealedBatches[0]!.items.length === 0) sealedBatches.shift();
+    if (sealedBatches.length > 0) {
+      activeBatch = sealedBatches.shift()!;
+      hasOutstandingImmediates = true;
+      return activeBatch;
+    }
+    hasOutstandingImmediates = false;
+    if (pendingImmediates.length === 0) return null;
+    const allowed = isAlive();
+    const items = pendingImmediates.splice(0, pendingImmediates.length);
+    if (!allowed) {
+      for (const im of items) parkedImmediates.push(im);
+      while (immKicks.length > 0) dropKick();
+      idle();
+      return null;
+    }
+    activeBatch = { items, allowed: true };
+    hasOutstandingImmediates = true;
+    return activeBatch;
+  };
+  const runBufferedTicks = (buf: Array<() => void>) => {
+    const prev = nextTickBuffer;
+    nextTickBuffer = buf;
+    try {
+      for (let i = 0; i < buf.length && !exitPosted; i++) buf[i]!();
+    } finally {
+      buf.length = 0;
+      nextTickBuffer = prev;
+    }
+  };
+  const runOneImmediate = (batch: ImmBatch): boolean => {
+    const imm = batch.items.shift()!;
+    if (batch.items.length === 0) {
+      activeBatch = null;
+      syncOutstanding();
+    }
+    if (imm.hasRef()) lifecycle.worked();
+    asyncContext?.flushDestroys();
+    return GuestImmediate.run(imm);
+  };
+  const onImmTick = () => {
+    immKicks.shift();
+    if (exitPosted || lifecycle.finishing()) {
+      hasOutstandingImmediates = false;
+      return;
+    }
+    const batch = ensureBatch();
+    if (!batch) return;
+    // Immediates each run in their own turn for microtask interleaving, but if a
+    // callback throws node resumes outstanding-queue processing and defers queued
+    // ticks until the next successful outstanding callback completes (or batch end).
+    const tickBuf: Array<() => void> = [];
+    const prevBuf = nextTickBuffer;
+    nextTickBuffer = tickBuf;
+    try {
+      let ok = runOneImmediate(batch);
+      while (!ok && !exitPosted && activeBatch === batch && batch.items.length > 0) {
+        dropKick();
+        ok = runOneImmediate(batch);
+      }
+      if (!exitPosted) runBufferedTicks(tickBuf);
+    } finally {
+      tickBuf.length = 0;
+      nextTickBuffer = prevBuf;
+    }
+    if (!exitPosted) {
+      cancelIdleTimer();
+      idle();
+    }
+  };
+  const addKick = () => {
+    immKicks.push(hostSetTimeout(onImmTick, 0));
+  };
+  wakeParkedImmediates = () => {
+    if (parkedImmediates.length === 0) return;
+    const woke = parkedImmediates.splice(0, parkedImmediates.length);
+    // Woken parked immediates were enqueued before any newly pending unbatched ones.
+    pendingImmediates.unshift(...woke);
+    for (let i = 0; i < woke.length; i++) addKick();
+  };
+  finishParkedImmediates = () => {
+    while (immKicks.length > 0) dropKick();
+    for (const list of [
+      pendingImmediates,
+      parkedImmediates,
+      activeBatch?.items ?? [],
+      ...sealedBatches.map((b) => b.items),
+    ]) {
+      for (const im of list) GuestImmediate.drop(im);
+      list.length = 0;
+    }
+    sealedBatches.length = 0;
+    activeBatch = null;
+    hasOutstandingImmediates = false;
+    refImmediateCount = 0;
+  };
+  const removeFrom = (arr: GuestImmediate[], im: GuestImmediate): boolean => {
+    const idx = arr.indexOf(im);
+    if (idx === -1) return false;
+    arr.splice(idx, 1);
+    return true;
+  };
+
+  class GuestImmediate {
+    #refed: boolean | null = true;
+    #domain: CapturedDomain | undefined = captureDomain();
+    #resource: TimerResource | undefined = asyncContext?.resource('Immediate', this);
+    _idleNext: unknown = null;
+    _idlePrev: unknown = null;
+    _onImmediate: unknown;
+    _argv: unknown[] | undefined;
+    _destroyed = false;
+
+    constructor(fn: (...args: unknown[]) => void, args: unknown[]) {
+      this._onImmediate = fn;
+      this._argv = args.length > 0 ? args : undefined;
+      refImmediateCount++;
+      pendingImmediates.push(this);
+      addKick();
+      scheduleAliveCheck();
+    }
+
+    ref() {
+      if (!(#refed in this)) return this;
+      if (this.#refed === false) {
+        this.#refed = true;
+        refImmediateCount++;
+        wakeParkedImmediates();
+        scheduleAliveCheck();
+      }
+      return this;
+    }
+
+    unref() {
+      if (!(#refed in this)) return this;
+      if (this.#refed === true) {
+        this.#refed = false;
+        refImmediateCount--;
+        idle();
+      }
+      return this;
+    }
+
+    hasRef() {
+      if (!(#refed in this)) return false;
+      return this.#refed === true;
+    }
+
+    #release() {
+      this.#resource?.destroy();
+      this.#resource = undefined;
+    }
+
+    cancel() {
+      if (!(#refed in this) || this._destroyed || this.#refed === null) return;
+      this._destroyed = true;
+      const wasRef = this.#refed === true;
+      if (wasRef) refImmediateCount--;
+      this.#refed = null;
+      this.#domain = undefined;
+      this.#release();
+      this._onImmediate = undefined;
+      this._argv = undefined;
+      if (removeFrom(pendingImmediates, this)) dropKick();
+      else if (activeBatch && removeFrom(activeBatch.items, this)) {
+        dropKick();
+        if (activeBatch.items.length === 0) activeBatch = null;
+        syncOutstanding();
+      } else if (sealedBatches.some((b) => removeFrom(b.items, this))) {
+        dropKick();
+        syncOutstanding();
+      } else removeFrom(parkedImmediates, this);
+      if (wasRef || !hasOutstandingImmediates) idle();
+    }
+
+    static run(im: GuestImmediate): boolean {
+      const cb = im._onImmediate;
+      const args = Array.isArray(im._argv) ? Array.from(im._argv) : [];
+      const dom = im.#domain;
+      im._destroyed = true;
+      if (im.#refed === true) refImmediateCount--;
+      im.#refed = null;
+      let threw = true;
+      let thrownErr: unknown;
+      try {
+        if (typeof cb === 'function') {
+          if (dom) dom.enter();
+          if (im.#resource) im.#resource.run(cb as (...a: unknown[]) => unknown, im, args);
+          else Reflect.apply(cb, im, args);
+          if (dom) dom.exit();
+        }
+        threw = false;
+      } catch (error) {
+        thrownErr = error;
+      } finally {
+        im._onImmediate = undefined;
+        im._argv = undefined;
+        im.#domain = undefined;
+        im.#release();
+      }
+      if (threw) {
+        uncaught(thrownErr, 'uncaughtException');
+        return false;
+      }
+      return true;
+    }
+
+    static drop(im: GuestImmediate) {
+      im.#resource = undefined;
+      im.#domain = undefined;
+      im.#refed = null;
+    }
+  }
+  Object.defineProperty(GuestImmediate, 'name', { configurable: true, value: 'Immediate' });
+  Object.defineProperty(GuestImmediate.prototype, disposeSymbol, {
+    configurable: true,
+    writable: true,
+    value(this: unknown) {
+      guestClearImmediate(this);
+    },
+  });
+  const guestSetImmediate = (fn: (...args: unknown[]) => void, ...args: unknown[]) => {
+    if (typeof fn !== 'function') throw invalidArgType('callback', 'of type function', fn);
+    return new GuestImmediate(fn, args);
+  };
+  const guestClearImmediate = (immediate: unknown) => {
+    if (immediate instanceof GuestImmediate) {
+      if (immediate._onImmediate && !immediate._destroyed) immediate.cancel();
+      return;
+    }
+    if (record(immediate) && immediate._onImmediate && !immediate._destroyed) {
+      immediate._destroyed = true;
+      immediate._onImmediate = undefined;
+      immediate._argv = undefined;
+    }
+  };
+  const guestClearInterval = (timer: unknown) => guestClearTimeout(timer);
+  Object.defineProperty(guestSetTimeout, 'name', { configurable: true, value: 'setTimeout' });
+  Object.defineProperty(guestClearTimeout, 'name', { configurable: true, value: 'clearTimeout' });
+  Object.defineProperty(guestSetInterval, 'name', { configurable: true, value: 'setInterval' });
+  Object.defineProperty(guestClearInterval, 'name', { configurable: true, value: 'clearInterval' });
+  Object.defineProperty(guestSetImmediate, 'name', { configurable: true, value: 'setImmediate' });
+  Object.defineProperty(guestClearImmediate, 'name', {
+    configurable: true,
+    value: 'clearImmediate',
+  });
   const guestTimers = {
     setTimeout: guestSetTimeout,
     clearTimeout: guestClearTimeout,
-    setImmediate: (fn: (...args: unknown[]) => void, ...args: unknown[]) => {
-      if (typeof fn !== 'function')
-        throw fault('ERR_INVALID_ARG_TYPE', 'Callback must be a function');
-      return new GuestTimeout(fn, 0, args, false, 'Immediate');
-    },
-    clearImmediate: (timer: unknown) => guestClearTimeout(timer),
+    setImmediate: guestSetImmediate,
+    clearImmediate: guestClearImmediate,
     setInterval: guestSetInterval,
     // Node's clearInterval and clearTimeout accept each other's handles.
-    clearInterval: (timer: unknown) => guestClearTimeout(timer),
+    clearInterval: guestClearInterval,
   };
   const timersBuiltins = createTimersBuiltins({
     guestTimers,
