@@ -239,7 +239,7 @@
     },
     "packages/driver": {
       "name": "@inbrowser/driver",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "devDependencies": {
         "@playwright/test": "1.58.2",
         "@types/node": "22.20.2",
@@ -281,7 +281,7 @@
     },
     "packages/node": {
       "name": "@inbrowser/node",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "devDependencies": {
         "@oneidentity/zstd-js": "1.0.3",
         "@playwright/test": "1.58.2",

@@ -1,6 +1,6 @@
 {
   "name": "@inbrowser/node",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Browser-isolated Node.js 24.23 container runtime: Web Worker kernel and guest processes, VFS, HTTP/SSE/WebSocket preview Service Worker, node:sqlite, WASM codecs, and 3-origin SandboxContainer.",
   "type": "module",
   "main": "./dist/runtime.js",
