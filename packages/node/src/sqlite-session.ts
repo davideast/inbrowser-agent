@@ -10,11 +10,13 @@
  */
 
 const SQLITE_OK = 0;
+const SQLITE_ERROR = 1;
 const SQLITE_ROW = 100;
 const SQLITE_DONE = 101;
 const SQLITE_CORRUPT = 11;
 const SQLITE_CONSTRAINT = 19;
 const SQLITE_MISUSE = 21;
+const SQLITE_AUTH = 23;
 
 const OP_BEFORE_REPLACE = 1;
 const OP_DELETE = 9;
@@ -35,18 +37,21 @@ const CONFLICT_CONSTRAINT = 4;
 const CONFLICT_FOREIGN_KEY = 5;
 
 const INTERNAL_PREFIX = '__inbrowser_sess_';
+const TRIGGER_PREFIX = '__inbrowser_sess_tr_';
 const LOG_TABLE = '__inbrowser_sess_log';
 const FN_ENCODE = '__inbrowser_sess_enc';
 const FN_CONCAT = '__inbrowser_sess_cat';
 const FN_SEQ = '__inbrowser_sess_seq';
 const FN_STMT = '__inbrowser_sess_stmt';
 const APPLY_SAVEPOINT = '__inbrowser_sess_apply_sp';
+const ROW_SAVEPOINT = '__inbrowser_sess_row_sp';
+
+const FTS5_SHADOW_SUFFIXES = ['_data', '_idx', '_content', '_docsize', '_config'] as const;
 
 const MAX_UDF_CHUNK_ARGS = 64;
-const INT64_TWO_POW_63 = 2 ** 63;
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder();
+const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
 
 export type SqlEncodedValue =
   | { readonly tag: 0 }
@@ -63,6 +68,11 @@ export interface SqliteSessionHost {
   isDbOpen(): boolean;
   isReadOnly(): boolean;
   isInTransaction(): boolean;
+  isInAuthorizer(): boolean;
+  withSuppressedAuth<T>(fn: () => T): T;
+  withCallback<T>(fn: () => T): T;
+  hasDeferredFkViolations(): boolean;
+  clearDeferredFkViolations(): void;
   execRaw(sql: string): number;
   errmsg(): string;
   queryPragmaRows(sql: string): Array<Record<string, unknown>>;
@@ -94,12 +104,16 @@ export interface SessionHandle {
 
 interface TableSchema {
   readonly dbName: string;
+  readonly dbLower: string;
   readonly tableName: string;
   readonly lowerName: string;
   readonly cols: readonly string[];
   readonly pkOrder: readonly number[];
   readonly pkColIndices: readonly number[];
+  readonly defaults: ReadonlyArray<string | null>;
+  readonly pkSig: string;
   readonly signature: string;
+  readonly isVirtualOrShadow: boolean;
 }
 
 interface InstalledTriggerSet {
@@ -108,11 +122,12 @@ interface InstalledTriggerSet {
 }
 
 interface ActiveSession {
-  readonly dbName: string;
+  readonly dbLower: string;
   readonly tableFilter: string | null;
   readonly tableFilterLower: string | null;
   readonly startSeq: bigint;
   closed: boolean;
+  invalidated: boolean;
 }
 
 type CoalescedChange =
@@ -125,6 +140,7 @@ interface TableBucket {
   readonly emitName: string;
   readonly pendingBeforeReplace: Map<string, { stmtId: bigint; oldRow: SqlEncodedValue[] }>;
   readonly changes: Map<string, CoalescedChange>;
+  readonly defaultCache: Array<SqlEncodedValue | undefined>;
 }
 
 type ParsedRecord =
@@ -145,6 +161,15 @@ interface ParsedSection {
   readonly records: ParsedRecord[];
 }
 
+function asciiLower(s: string): string {
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    out += c >= 0x41 && c <= 0x5a ? String.fromCharCode(c + 32) : s[i]!;
+  }
+  return out;
+}
+
 function sqliteTypeError(code: string, message: string): TypeError {
   return Object.assign(new TypeError(message), { code });
 }
@@ -153,11 +178,13 @@ function sqliteStateError(message: string): Error {
   return Object.assign(new Error(message), { code: 'ERR_INVALID_STATE' });
 }
 
-function sqliteChangesetError(errcode: number, message: string): Error {
-  return Object.assign(new Error(message), {
+function sqliteChangesetError(errcode: number, message: string, errstr?: string): Error {
+  const err = Object.assign(new Error(message), {
     code: 'ERR_SQLITE_ERROR',
     errcode,
-  });
+  }) as Error & { code: string; errcode: number; errstr?: string };
+  if (errstr !== undefined) err.errstr = errstr;
+  return err;
 }
 
 function corruptError(): Error {
@@ -166,6 +193,10 @@ function corruptError(): Error {
 
 function misuseError(): Error {
   return sqliteChangesetError(SQLITE_MISUSE, 'bad parameter or other API misuse');
+}
+
+function schemaChangedError(): Error {
+  return sqliteChangesetError(SQLITE_OK, 'not an error', 'not an error');
 }
 
 function quoteIdent(name: string): string {
@@ -307,7 +338,7 @@ function decodeValueTupleWithLen(
 ): { vals: SqlEncodedValue[]; rawLen: number } {
   const vals: SqlEncodedValue[] = [];
   let pos = 0;
-  while (pos < buf.byteLength && vals.length < expectedCount) {
+  while (pos < buf.byteLength) {
     const res = readSqlVal(buf, pos, false);
     vals.push(res.val);
     pos = res.next;
@@ -344,33 +375,6 @@ function rowsIdentical(a: readonly SqlEncodedValue[], b: readonly SqlEncodedValu
     if (!sqlValIdentical(a[i]!, b[i]!)) return false;
   }
   return true;
-}
-
-function int64EqualsFloat64(i: bigint, f: number): boolean {
-  if (!Number.isFinite(f) || Math.trunc(f) !== f) return false;
-  if (f < -INT64_TWO_POW_63 || f >= INT64_TWO_POW_63) return false;
-  return BigInt(f) === i;
-}
-
-/**
- * Matches SQLite's `sqlite3MemCompare` equality used during changeset `DATA` conflict checks:
- * NULL equals NULL, integer 1 equals real 1.0, and cross-class text/blob/number never match.
- */
-function sqlValMatchesForApply(expected: SqlEncodedValue, actual: SqlEncodedValue): boolean {
-  if (expected.tag === 5 || actual.tag === 5) {
-    return expected.tag === 5 && actual.tag === 5;
-  }
-  if (expected.tag === 1 && actual.tag === 1) return expected.int64 === actual.int64;
-  if (expected.tag === 2 && actual.tag === 2) return expected.float64 === actual.float64;
-  if (expected.tag === 1 && actual.tag === 2) {
-    return int64EqualsFloat64(expected.int64, actual.float64);
-  }
-  if (expected.tag === 2 && actual.tag === 1) {
-    return int64EqualsFloat64(actual.int64, expected.float64);
-  }
-  if (expected.tag === 3 && actual.tag === 3) return bytesEqual(expected.bytes, actual.bytes);
-  if (expected.tag === 4 && actual.tag === 4) return bytesEqual(expected.bytes, actual.bytes);
-  return false;
 }
 
 function buildPkKey(
@@ -541,29 +545,12 @@ function applyRawInsert(bucket: TableBucket, pk: string, newRow: SqlEncodedValue
   }
 }
 
-function applyRawUpdate(
+function applyRawUpdateSamePk(
   bucket: TableBucket,
+  pk: string,
   oldRow: SqlEncodedValue[],
   newRow: SqlEncodedValue[],
 ): void {
-  const { pkColIndices } = bucket.schema;
-  const oldPk = buildPkKey(oldRow, pkColIndices);
-  const newPk = buildPkKey(newRow, pkColIndices);
-  if (oldPk === null && newPk === null) return;
-  if (oldPk === null && newPk !== null) {
-    applyRawInsert(bucket, newPk, newRow);
-    return;
-  }
-  if (oldPk !== null && newPk === null) {
-    applyRawDelete(bucket, oldPk, oldRow);
-    return;
-  }
-  if (oldPk !== newPk) {
-    applyRawDelete(bucket, oldPk!, oldRow);
-    applyRawInsert(bucket, newPk!, newRow);
-    return;
-  }
-  const pk = oldPk!;
   const existing = bucket.changes.get(pk);
   if (!existing) {
     if (!rowsIdentical(oldRow, newRow)) {
@@ -712,39 +699,58 @@ function parseApplyChangesetOptions(options: unknown): {
   return { filter, onConflict };
 }
 
-function serializeFkRow(row: Record<string, unknown>): string {
-  return `${String(row.table)}|${String(row.rowid)}|${String(row.parent)}|${String(row.fkid)}`;
+function sqlStartsWithAlter(sql: string): boolean {
+  let i = 0;
+  const len = sql.length;
+  while (i < len) {
+    const c = sql.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c || c === 0x3b) {
+      i += 1;
+      continue;
+    }
+    if (c === 0x2d && i + 1 < len && sql.charCodeAt(i + 1) === 0x2d) {
+      i += 2;
+      while (i < len && sql.charCodeAt(i) !== 0x0a) i += 1;
+      continue;
+    }
+    if (c === 0x2f && i + 1 < len && sql.charCodeAt(i + 1) === 0x2a) {
+      i += 2;
+      while (i + 1 < len && !(sql.charCodeAt(i) === 0x2a && sql.charCodeAt(i + 1) === 0x2f)) {
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    break;
+  }
+  return /^alter(?![A-Za-z0-9_$])/i.test(sql.slice(i, i + 6));
 }
 
-function countNewFkViolations(
-  before: ReadonlyArray<Record<string, unknown>>,
-  after: ReadonlyArray<Record<string, unknown>>,
-): number {
-  if (after.length === 0) return 0;
-  if (before.length === 0) return after.length;
-  const counts = new Map<string, number>();
-  for (const r of before) {
-    const k = serializeFkRow(r);
-    counts.set(k, (counts.get(k) ?? 0) + 1);
+function isPkSigCompatible(pkSig: string, schema: TableSchema, rawLen: number): boolean {
+  if (rawLen > schema.cols.length) return false;
+  const parts = pkSig.length === 0 ? [] : pkSig.split(',');
+  if (parts.length !== rawLen) return false;
+  for (let i = 0; i < rawLen; i += 1) {
+    if (Number.parseInt(parts[i]!, 10) !== schema.pkOrder[i]!) return false;
   }
-  let added = 0;
-  for (const r of after) {
-    const k = serializeFkRow(r);
-    const prev = counts.get(k) ?? 0;
-    if (prev > 0) {
-      counts.set(k, prev - 1);
-    } else {
-      added += 1;
-    }
+  for (let i = rawLen; i < schema.cols.length; i += 1) {
+    if (schema.pkOrder[i]! !== 0) return false;
   }
-  return added;
+  return true;
+}
+
+function hasNullPk(vals: readonly SqlEncodedValue[]): boolean {
+  for (let i = 0; i < vals.length; i += 1) {
+    const t = vals[i]!.tag;
+    if (t === 5 || t === 0) return true;
+  }
+  return false;
 }
 
 export class SqliteSessionManager {
   private readonly host: SqliteSessionHost;
   private readonly sessions = new Set<ActiveSession>();
   private readonly installedTriggers = new Map<string, InstalledTriggerSet>();
-  private readonly cachedSchemas = new Map<string, TableSchema>();
   private readonly lastSchemaVersions = new Map<string, number>();
   private lastTempSchemaVersion = -1;
   private lastDbListKey = '';
@@ -754,6 +760,10 @@ export class SqliteSessionManager {
   private currentStmtId = 0n;
   private triggerSeq = 0;
   private disposed = false;
+  private dirtyAfterTxClose = false;
+  private lastOrphanCheckTempVer = -1;
+  private pendingResync = false;
+  private readonly alterStack: boolean[] = [];
 
   constructor(host: SqliteSessionHost) {
     this.host = host;
@@ -763,27 +773,79 @@ export class SqliteSessionManager {
     return this.sessions.size > 0;
   }
 
-  bumpStmtId(): void {
+  needsHooks(): boolean {
+    return this.sessions.size > 0 || this.dirtyAfterTxClose || this.pendingResync;
+  }
+
+  beforeStatement(sql?: string): void {
+    if (this.disposed || !this.host.isDbOpen()) return;
+    if (this.sessions.size === 0) {
+      if (this.dirtyAfterTxClose || this.pendingResync) {
+        this.cleanupOrphansIfNeeded();
+      }
+      if (sql !== undefined) this.alterStack.push(false);
+      return;
+    }
+    if (sql !== undefined && sql.length > 0 && sqlStartsWithAlter(sql)) {
+      // Drop our triggers before ALTER TABLE DROP/RENAME COLUMN/TABLE so trigger re-parse does not abort DDL.
+      this.dropAllTrackedTriggers();
+      this.pendingResync = true;
+      this.alterStack.push(true);
+      this.currentStmtId += 1n;
+      return;
+    }
+    if (sql !== undefined) this.alterStack.push(false);
+    this.syncTriggers(this.pendingResync);
+    this.pendingResync = false;
     this.currentStmtId += 1n;
   }
 
-  beforeStatement(): void {
-    if (this.sessions.size === 0 || this.disposed) return;
-    this.syncTriggers(false);
-    this.currentStmtId += 1n;
+  afterStatement(): void {
+    if (this.disposed || !this.host.isDbOpen()) {
+      this.alterStack.length = 0;
+      return;
+    }
+    const wasAlter = this.alterStack.length > 0 ? this.alterStack.pop()! : false;
+    if (this.sessions.size === 0) {
+      if (this.dirtyAfterTxClose || this.pendingResync) {
+        this.cleanupOrphansIfNeeded();
+      }
+      return;
+    }
+    if ((wasAlter || this.pendingResync) && !this.alterStack.some(Boolean)) {
+      this.syncTriggers(true);
+      this.pendingResync = false;
+    }
   }
 
   createSession(options: unknown): SessionHandle {
     const { dbName, tableFilter } = parseCreateSessionOptions(options);
+    const dbLower = asciiLower(dbName);
+    const tableFilterLower = tableFilter !== null ? asciiLower(tableFilter) : null;
+    if (tableFilterLower !== null) {
+      const attached = this.getAttachedDbMap();
+      const canonical = attached.get(dbLower);
+      if (canonical !== undefined) {
+        const schema = this.loadDbTableSchemas(canonical).get(tableFilterLower);
+        if (schema?.isVirtualOrShadow) {
+          throw sqliteChangesetError(
+            SQLITE_ERROR,
+            'session tracking is not supported for virtual or shadow tables in this runtime',
+          );
+        }
+      }
+    }
     const session: ActiveSession = {
-      dbName,
+      dbLower,
       tableFilter,
-      tableFilterLower: tableFilter !== null ? tableFilter.toLowerCase() : null,
+      tableFilterLower,
       startSeq: this.nextSeq,
       closed: false,
+      invalidated: false,
     };
     this.sessions.add(session);
     this.syncTriggers(true);
+    this.pendingResync = false;
 
     const requireOpenSession = (): void => {
       if (!this.host.isDbOpen()) {
@@ -797,21 +859,34 @@ export class SqliteSessionManager {
     const closeInternal = (): void => {
       session.closed = true;
       this.sessions.delete(session);
-      if (this.sessions.size === 0 && this.host.isDbOpen() && !this.disposed) {
-        this.teardownTempObjects();
-      } else if (this.host.isDbOpen() && !this.disposed) {
-        this.syncTriggers(true);
+      if (!this.host.isDbOpen() || this.disposed) return;
+      if (this.host.isInAuthorizer()) {
+        this.dirtyAfterTxClose = true;
+        this.pendingResync = true;
+        this.lastOrphanCheckTempVer = -1;
+        return;
       }
+      this.host.withSuppressedAuth(() => {
+        if (this.host.isInTransaction()) {
+          this.dirtyAfterTxClose = true;
+          this.lastOrphanCheckTempVer = -1;
+        }
+        if (this.sessions.size === 0) {
+          this.teardownTempObjects();
+        } else {
+          this.syncTriggers(true);
+        }
+      });
     };
 
     return {
       changeset: (): Uint8Array => {
         requireOpenSession();
-        return this.buildBytes(session, false);
+        return this.host.withSuppressedAuth(() => this.buildBytes(session, false));
       },
       patchset: (): Uint8Array => {
         requireOpenSession();
-        return this.buildBytes(session, true);
+        return this.host.withSuppressedAuth(() => this.buildBytes(session, true));
       },
       close: (): void => {
         requireOpenSession();
@@ -828,6 +903,30 @@ export class SqliteSessionManager {
     };
   }
 
+  onDbDeserialize(targetDbName?: string): void {
+    const mainReplaced = targetDbName === undefined;
+    const targetLower = targetDbName !== undefined ? asciiLower(targetDbName) : 'main';
+    for (const s of this.sessions) {
+      if (mainReplaced || s.dbLower === targetLower) s.invalidated = true;
+    }
+    if (mainReplaced) {
+      this.installedTriggers.clear();
+      this.lastSchemaVersions.clear();
+      this.lastTempSchemaVersion = -1;
+      this.lastDbListKey = '';
+      this.logTableCreated = false;
+      this.dirtyAfterTxClose = false;
+      this.pendingResync = this.sessions.size > 0;
+      for (const slot of this.internalFnSlots) {
+        this.host.removeInternalFnSlot(slot);
+      }
+      this.internalFnSlots = [];
+    } else {
+      this.dropAllTrackedTriggers();
+      this.pendingResync = this.sessions.size > 0;
+    }
+  }
+
   onDbClose(): void {
     this.disposed = true;
     for (const s of this.sessions) {
@@ -835,9 +934,11 @@ export class SqliteSessionManager {
     }
     this.sessions.clear();
     this.installedTriggers.clear();
-    this.cachedSchemas.clear();
     this.lastSchemaVersions.clear();
     this.logTableCreated = false;
+    this.dirtyAfterTxClose = false;
+    this.pendingResync = false;
+    this.alterStack.length = 0;
     for (const slot of this.internalFnSlots) {
       this.host.removeInternalFnSlot(slot);
     }
@@ -861,42 +962,37 @@ export class SqliteSessionManager {
       return true;
     }
 
-    if (this.sessions.size > 0) {
-      this.syncTriggers(false);
-    }
+    this.host.withSuppressedAuth(() => {
+      if (this.sessions.size > 0) {
+        this.syncTriggers(this.pendingResync);
+        this.pendingResync = false;
+      } else if (this.dirtyAfterTxClose || this.pendingResync) {
+        this.cleanupOrphansIfNeeded();
+      }
+    });
 
     const fkRows = this.host.queryPragmaRows('PRAGMA foreign_keys');
     const fkWasOn = Number(fkRows[0]?.foreign_keys ?? 0) === 1;
-    const inTx = this.host.isInTransaction();
     let deferWasOn = false;
-    let preExistingFk: Array<Record<string, unknown>> = [];
-
     if (fkWasOn) {
-      preExistingFk = this.host.queryPragmaRows('PRAGMA foreign_key_check');
-      if (!inTx) {
-        this.host.execRaw('PRAGMA foreign_keys = OFF;');
-      } else {
-        const dRows = this.host.queryPragmaRows('PRAGMA defer_foreign_keys');
-        deferWasOn = Number(dRows[0]?.defer_foreign_keys ?? 0) === 1;
-        if (!deferWasOn) {
-          this.host.execRaw('PRAGMA defer_foreign_keys = ON;');
-        }
-      }
+      const dRows = this.host.queryPragmaRows('PRAGMA defer_foreign_keys');
+      deferWasOn = Number(dRows[0]?.defer_foreign_keys ?? 0) === 1;
     }
 
     const spRc = this.host.execRaw(`SAVEPOINT ${quoteIdent(APPLY_SAVEPOINT)};`);
     if (spRc !== SQLITE_OK) {
-      this.restoreFkSettings(fkWasOn, inTx, deferWasOn);
-      throw sqliteChangesetError(spRc, this.host.errmsg() || 'SQL logic error');
+      throw this.applyError(spRc);
     }
 
     let rolledBack = false;
     const rollbackSp = (): void => {
-      if (rolledBack) return;
+      if (rolledBack || !this.host.isDbOpen()) return;
       rolledBack = true;
-      this.host.execRaw(
-        `ROLLBACK TO ${quoteIdent(APPLY_SAVEPOINT)}; RELEASE ${quoteIdent(APPLY_SAVEPOINT)};`,
-      );
+      this.host.withSuppressedAuth(() => {
+        this.host.execRaw(
+          `ROLLBACK TO ${quoteIdent(APPLY_SAVEPOINT)}; RELEASE ${quoteIdent(APPLY_SAVEPOINT)};`,
+        );
+      });
     };
 
     const resolveConflict = (kind: number, allowReplace: boolean): number => {
@@ -906,7 +1002,10 @@ export class SqliteSessionManager {
         }
         return CHANGESET_ABORT;
       }
-      const res = onConflict(kind);
+      const res = this.host.withCallback(() => onConflict(kind));
+      if (!this.host.isDbOpen()) {
+        throw sqliteStateError('database is not open');
+      }
       if (kind === CONFLICT_FOREIGN_KEY) {
         if (res === CHANGESET_OMIT) return CHANGESET_OMIT;
         throw sqliteChangesetError(SQLITE_CONSTRAINT, 'constraint failed');
@@ -917,76 +1016,72 @@ export class SqliteSessionManager {
       throw misuseError();
     };
 
-    const filterDecisions = new Map<string, boolean>();
-    const mainSchemas = this.loadDbTableSchemas('main');
-
     try {
+      if (fkWasOn && !deferWasOn) {
+        const drc = this.host.execRaw('PRAGMA defer_foreign_keys = 1;');
+        if (drc !== SQLITE_OK) throw this.applyError(drc);
+      }
+
+      const filterDecisions = new Map<string, boolean>();
+      const mainSchemas = this.loadDbTableSchemas('main');
+
       for (const section of sections) {
         if (filter !== null) {
-          const cacheKey = section.tableName.toLowerCase();
+          const cacheKey = asciiLower(section.tableName);
           let allowed = filterDecisions.get(cacheKey);
           if (allowed === undefined) {
-            allowed = Boolean(filter(section.tableName));
+            allowed = Boolean(this.host.withCallback(() => filter(section.tableName)));
+            if (!this.host.isDbOpen()) {
+              throw sqliteStateError('database is not open');
+            }
             filterDecisions.set(cacheKey, allowed);
           }
           if (!allowed) continue;
         }
 
-        const target = mainSchemas.get(section.tableName.toLowerCase());
+        const target = mainSchemas.get(asciiLower(section.tableName));
         if (!target || !isCompatibleTargetSchema(section, target)) {
           continue;
         }
 
         const qTable = `main.${quoteIdent(target.tableName)}`;
         const pkWhere = target.pkColIndices
-          .map((idx) => `${quoteIdent(target.cols[idx]!)} IS ?`)
+          .map((idx) => `${quoteIdent(target.cols[idx]!)} = ?`)
           .join(' AND ');
         const selectCols = target.cols
           .slice(0, section.nCol)
           .map((c) => quoteIdent(c))
           .join(', ');
-        const selectSql = `SELECT ${selectCols} FROM ${qTable} WHERE ${pkWhere}`;
+        const existsSql = `SELECT 1 FROM ${qTable} WHERE ${pkWhere}`;
+        const delSql = `DELETE FROM ${qTable} WHERE ${pkWhere}`;
+        const placeholders = new Array<string>(section.nCol).fill('?').join(', ');
+        const insSql = `INSERT INTO ${qTable} (${selectCols}) VALUES (${placeholders})`;
 
         for (const rec of section.records) {
           this.currentStmtId += 1n;
           if (rec.op === OP_INSERT) {
             const pkVals = target.pkColIndices.map((idx) => rec.newVals[idx]!);
-            const existing = this.fetchSingleRow(selectSql, pkVals, section.nCol);
-            if (existing !== null) {
+            const exists = !hasNullPk(pkVals) && this.rowExists(existsSql, pkVals);
+            if (exists) {
               const action = resolveConflict(CONFLICT_CONFLICT, true);
               if (action === CHANGESET_ABORT) {
                 rollbackSp();
                 return false;
               }
               if (action === CHANGESET_OMIT) continue;
-              // REPLACE existing row's non-PK columns
-              const setCols: string[] = [];
-              const bindVals: SqlEncodedValue[] = [];
-              for (let i = 0; i < section.nCol; i += 1) {
-                if (section.abPK[i]! === 0) {
-                  setCols.push(`${quoteIdent(target.cols[i]!)} = ?`);
-                  bindVals.push(rec.newVals[i]!);
+              // REPLACE via DELETE+INSERT restores defaults on extra target columns,
+              // updates NOCASE PK spelling, and fires delete/insert triggers and cascades.
+              const rc = this.execReplace(delSql, pkVals, insSql, rec.newVals);
+              if ((rc & 0xff) === SQLITE_CONSTRAINT) {
+                const ca = resolveConflict(CONFLICT_CONSTRAINT, false);
+                if (ca === CHANGESET_ABORT) {
+                  rollbackSp();
+                  return false;
                 }
+                continue;
               }
-              if (setCols.length > 0) {
-                for (const pv of pkVals) bindVals.push(pv);
-                const updSql = `UPDATE ${qTable} SET ${setCols.join(', ')} WHERE ${pkWhere}`;
-                const rc = this.execBoundMutation(updSql, bindVals);
-                if ((rc & 0xff) === SQLITE_CONSTRAINT) {
-                  const ca = resolveConflict(CONFLICT_CONSTRAINT, false);
-                  if (ca === CHANGESET_ABORT) {
-                    rollbackSp();
-                    return false;
-                  }
-                  continue;
-                }
-                if (rc !== SQLITE_OK) {
-                  throw sqliteChangesetError(rc, this.host.errmsg() || 'SQL logic error');
-                }
-              }
+              if (rc !== SQLITE_OK) throw this.applyError(rc);
             } else {
-              const placeholders = new Array<string>(section.nCol).fill('?').join(', ');
-              const insSql = `INSERT INTO ${qTable} (${selectCols}) VALUES (${placeholders})`;
               const rc = this.execBoundMutation(insSql, rec.newVals);
               if ((rc & 0xff) === SQLITE_CONSTRAINT) {
                 const ca = resolveConflict(CONFLICT_CONSTRAINT, false);
@@ -996,14 +1091,12 @@ export class SqliteSessionManager {
                 }
                 continue;
               }
-              if (rc !== SQLITE_OK) {
-                throw sqliteChangesetError(rc, this.host.errmsg() || 'SQL logic error');
-              }
+              if (rc !== SQLITE_OK) throw this.applyError(rc);
             }
           } else if (rec.op === OP_DELETE) {
             const pkVals = target.pkColIndices.map((idx) => rec.oldVals[idx]!);
-            const existing = this.fetchSingleRow(selectSql, pkVals, section.nCol);
-            if (existing === null) {
+            const exists = !hasNullPk(pkVals) && this.rowExists(existsSql, pkVals);
+            if (!exists) {
               const action = resolveConflict(CONFLICT_NOTFOUND, false);
               if (action === CHANGESET_ABORT) {
                 rollbackSp();
@@ -1011,24 +1104,17 @@ export class SqliteSessionManager {
               }
               continue;
             }
-            if (!section.isPatchset) {
-              let dataConflict = false;
-              for (let i = 0; i < section.nCol; i += 1) {
-                if (!sqlValMatchesForApply(rec.oldVals[i]!, existing[i]!)) {
-                  dataConflict = true;
-                  break;
-                }
+            if (
+              !section.isPatchset &&
+              !this.dataMatches(qTable, target, section, pkVals, rec.oldVals)
+            ) {
+              const action = resolveConflict(CONFLICT_DATA, true);
+              if (action === CHANGESET_ABORT) {
+                rollbackSp();
+                return false;
               }
-              if (dataConflict) {
-                const action = resolveConflict(CONFLICT_DATA, true);
-                if (action === CHANGESET_ABORT) {
-                  rollbackSp();
-                  return false;
-                }
-                if (action === CHANGESET_OMIT) continue;
-              }
+              if (action === CHANGESET_OMIT) continue;
             }
-            const delSql = `DELETE FROM ${qTable} WHERE ${pkWhere}`;
             const rc = this.execBoundMutation(delSql, pkVals);
             if ((rc & 0xff) === SQLITE_CONSTRAINT) {
               const ca = resolveConflict(CONFLICT_CONSTRAINT, false);
@@ -1038,15 +1124,12 @@ export class SqliteSessionManager {
               }
               continue;
             }
-            if (rc !== SQLITE_OK) {
-              throw sqliteChangesetError(rc, this.host.errmsg() || 'SQL logic error');
-            }
+            if (rc !== SQLITE_OK) throw this.applyError(rc);
           } else {
-            // OP_UPDATE
             const pkSource = section.isPatchset ? rec.newVals : rec.oldVals!;
             const pkVals = target.pkColIndices.map((idx) => pkSource[idx]!);
-            const existing = this.fetchSingleRow(selectSql, pkVals, section.nCol);
-            if (existing === null) {
+            const exists = !hasNullPk(pkVals) && this.rowExists(existsSql, pkVals);
+            if (!exists) {
               const action = resolveConflict(CONFLICT_NOTFOUND, false);
               if (action === CHANGESET_ABORT) {
                 rollbackSp();
@@ -1054,23 +1137,17 @@ export class SqliteSessionManager {
               }
               continue;
             }
-            if (!section.isPatchset && rec.oldVals !== null) {
-              let dataConflict = false;
-              for (let i = 0; i < section.nCol; i += 1) {
-                const exp = rec.oldVals[i]!;
-                if (exp.tag !== 0 && !sqlValMatchesForApply(exp, existing[i]!)) {
-                  dataConflict = true;
-                  break;
-                }
+            if (
+              !section.isPatchset &&
+              rec.oldVals !== null &&
+              !this.dataMatches(qTable, target, section, pkVals, rec.oldVals)
+            ) {
+              const action = resolveConflict(CONFLICT_DATA, true);
+              if (action === CHANGESET_ABORT) {
+                rollbackSp();
+                return false;
               }
-              if (dataConflict) {
-                const action = resolveConflict(CONFLICT_DATA, true);
-                if (action === CHANGESET_ABORT) {
-                  rollbackSp();
-                  return false;
-                }
-                if (action === CHANGESET_OMIT) continue;
-              }
+              if (action === CHANGESET_OMIT) continue;
             }
             const setCols: string[] = [];
             const bindVals: SqlEncodedValue[] = [];
@@ -1092,41 +1169,107 @@ export class SqliteSessionManager {
                 }
                 continue;
               }
-              if (rc !== SQLITE_OK) {
-                throw sqliteChangesetError(rc, this.host.errmsg() || 'SQL logic error');
-              }
+              if (rc !== SQLITE_OK) throw this.applyError(rc);
             }
           }
         }
       }
 
-      if (fkWasOn) {
-        const afterFk = this.host.queryPragmaRows('PRAGMA foreign_key_check');
-        if (countNewFkViolations(preExistingFk, afterFk) > 0) {
-          resolveConflict(CONFLICT_FOREIGN_KEY, false);
-        }
+      if (fkWasOn && this.host.hasDeferredFkViolations()) {
+        resolveConflict(CONFLICT_FOREIGN_KEY, false);
+        this.host.clearDeferredFkViolations();
+      }
+
+      if (fkWasOn && !deferWasOn) {
+        const drc = this.host.execRaw('PRAGMA defer_foreign_keys = 0;');
+        if (drc !== SQLITE_OK) throw this.applyError(drc);
       }
 
       const relRc = this.host.execRaw(`RELEASE ${quoteIdent(APPLY_SAVEPOINT)};`);
-      if (relRc !== SQLITE_OK) {
-        throw sqliteChangesetError(relRc, this.host.errmsg() || 'SQL logic error');
-      }
+      if (relRc !== SQLITE_OK) throw this.applyError(relRc);
+      rolledBack = true;
       return true;
     } catch (err) {
       rollbackSp();
       throw err;
     } finally {
-      this.restoreFkSettings(fkWasOn, inTx, deferWasOn);
+      if (fkWasOn && !deferWasOn && this.host.isDbOpen()) {
+        this.host.withSuppressedAuth(() => {
+          this.host.execRaw('PRAGMA defer_foreign_keys = 0;');
+        });
+      }
     }
   }
 
-  private restoreFkSettings(fkWasOn: boolean, inTx: boolean, deferWasOn: boolean): void {
-    if (!fkWasOn) return;
-    if (!inTx) {
-      this.host.execRaw('PRAGMA foreign_keys = ON;');
-    } else if (!deferWasOn) {
-      this.host.execRaw('PRAGMA defer_foreign_keys = OFF;');
+  private applyError(rc: number): Error {
+    const base = rc & 0xff;
+    if (base === SQLITE_AUTH) {
+      return sqliteChangesetError(SQLITE_AUTH, 'authorization denied', 'authorization denied');
     }
+    return sqliteChangesetError(rc, this.host.errmsg() || 'SQL logic error');
+  }
+
+  private dataMatches(
+    qTable: string,
+    target: TableSchema,
+    section: ParsedSection,
+    pkVals: readonly SqlEncodedValue[],
+    oldVals: readonly SqlEncodedValue[],
+  ): boolean {
+    const clauses: string[] = [];
+    const binds: SqlEncodedValue[] = [];
+    for (let k = 0; k < target.pkColIndices.length; k += 1) {
+      clauses.push(`${quoteIdent(target.cols[target.pkColIndices[k]!]!)} = ?`);
+      binds.push(pkVals[k]!);
+    }
+    let hasNonPk = false;
+    for (let i = 0; i < section.nCol; i += 1) {
+      if (section.abPK[i]! !== 0) continue;
+      const exp = oldVals[i]!;
+      if (exp.tag === 0) continue;
+      hasNonPk = true;
+      clauses.push(`${quoteIdent(target.cols[i]!)} IS ?`);
+      binds.push(exp);
+    }
+    if (!hasNonPk) return true;
+    return this.rowExists(`SELECT 1 FROM ${qTable} WHERE ${clauses.join(' AND ')}`, binds);
+  }
+
+  private execReplace(
+    delSql: string,
+    pkVals: readonly SqlEncodedValue[],
+    insSql: string,
+    newVals: readonly SqlEncodedValue[],
+  ): number {
+    const spRc = this.host.withSuppressedAuth(() =>
+      this.host.execRaw(`SAVEPOINT ${quoteIdent(ROW_SAVEPOINT)};`),
+    );
+    if (spRc !== SQLITE_OK) return spRc;
+    const drc = this.execBoundMutation(delSql, pkVals);
+    if (drc !== SQLITE_OK) {
+      const err = (drc & 0xff) === SQLITE_CONSTRAINT ? null : this.applyError(drc);
+      this.host.withSuppressedAuth(() =>
+        this.host.execRaw(
+          `ROLLBACK TO ${quoteIdent(ROW_SAVEPOINT)}; RELEASE ${quoteIdent(ROW_SAVEPOINT)};`,
+        ),
+      );
+      if (err) throw err;
+      return drc;
+    }
+    const irc = this.execBoundMutation(insSql, newVals);
+    if (irc !== SQLITE_OK) {
+      const err = (irc & 0xff) === SQLITE_CONSTRAINT ? null : this.applyError(irc);
+      this.host.withSuppressedAuth(() =>
+        this.host.execRaw(
+          `ROLLBACK TO ${quoteIdent(ROW_SAVEPOINT)}; RELEASE ${quoteIdent(ROW_SAVEPOINT)};`,
+        ),
+      );
+      if (err) throw err;
+      return irc;
+    }
+    return this.host.withSuppressedAuth(() =>
+      this.host.execRaw(`RELEASE ${quoteIdent(ROW_SAVEPOINT)};`),
+    );
   }
 
   private ensureInternalFunctions(): void {
@@ -1164,7 +1307,6 @@ export class SqliteSessionManager {
         `SELECT 1 AS ok FROM temp.sqlite_master WHERE type = 'table' AND name = ${quoteLiteral(LOG_TABLE)}`,
       );
       if (rows.length > 0) return true;
-      // Transaction rollback removed the temp log table and triggers.
       this.logTableCreated = false;
       this.installedTriggers.clear();
     }
@@ -1175,6 +1317,7 @@ export class SqliteSessionManager {
         'db_name TEXT NOT NULL, ' +
         'tbl_name TEXT NOT NULL, ' +
         'op INTEGER NOT NULL, ' +
+        'pk_sig TEXT NOT NULL, ' +
         'old_vals BLOB, ' +
         'new_vals BLOB' +
         ');',
@@ -1184,20 +1327,55 @@ export class SqliteSessionManager {
     return true;
   }
 
-  private teardownTempObjects(): void {
-    for (const entry of this.installedTriggers.values()) {
-      for (const name of entry.triggerNames) {
-        this.host.execRaw(`DROP TRIGGER IF EXISTS temp.${quoteIdent(name)};`);
+  private queryExistingInternalTriggers(): Set<string> {
+    const out = new Set<string>();
+    const rows = this.host.queryPragmaRows(
+      `SELECT name FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE ${quoteLiteral(`${TRIGGER_PREFIX}%`)}`,
+    );
+    for (const r of rows) {
+      if (typeof r.name === 'string' && r.name.startsWith(TRIGGER_PREFIX)) {
+        out.add(r.name);
       }
     }
-    this.installedTriggers.clear();
-    if (this.logTableCreated) {
-      this.host.execRaw(`DROP TABLE IF EXISTS temp.${quoteIdent(LOG_TABLE)};`);
-      this.logTableCreated = false;
+    return out;
+  }
+
+  private dropAllTrackedTriggers(): void {
+    const live = this.queryExistingInternalTriggers();
+    for (const name of live) {
+      this.host.execRaw(`DROP TRIGGER IF EXISTS temp.${quoteIdent(name)};`);
     }
+    this.installedTriggers.clear();
     this.lastSchemaVersions.clear();
     this.lastTempSchemaVersion = -1;
     this.lastDbListKey = '';
+  }
+
+  private teardownTempObjects(): void {
+    this.dropAllTrackedTriggers();
+    this.host.execRaw(`DROP TABLE IF EXISTS temp.${quoteIdent(LOG_TABLE)};`);
+    this.logTableCreated = false;
+    this.lastOrphanCheckTempVer = this.getSchemaVersion('temp');
+    if (!this.host.isInTransaction()) {
+      this.dirtyAfterTxClose = false;
+      this.pendingResync = false;
+    }
+  }
+
+  private cleanupOrphansIfNeeded(): void {
+    const inTx = this.host.isInTransaction();
+    const tempVer = this.getSchemaVersion('temp');
+    if (
+      this.pendingResync ||
+      tempVer !== this.lastOrphanCheckTempVer ||
+      this.installedTriggers.size > 0
+    ) {
+      this.teardownTempObjects();
+    }
+    if (!inTx) {
+      this.dirtyAfterTxClose = false;
+      this.pendingResync = false;
+    }
   }
 
   private getSchemaVersion(dbName: string): number {
@@ -1206,47 +1384,48 @@ export class SqliteSessionManager {
     return typeof v === 'number' ? v : -1;
   }
 
-  private getAttachedDbNames(): Set<string> {
+  private getAttachedDbMap(): Map<string, string> {
     const rows = this.host.queryPragmaRows('PRAGMA database_list');
-    const names = new Set<string>();
+    const map = new Map<string, string>();
     for (const r of rows) {
-      if (typeof r.name === 'string') names.add(r.name);
+      if (typeof r.name === 'string') map.set(asciiLower(r.name), r.name);
     }
-    return names;
+    return map;
   }
 
   private syncTriggers(force: boolean): void {
     if (this.sessions.size === 0 || this.disposed || !this.host.isDbOpen()) return;
     if (this.host.isReadOnly()) {
-      // Read-only main database cannot receive writes; still allow attached writable DBs.
-      const onlyMain = [...this.sessions].every((s) => s.dbName === 'main');
+      const onlyMain = [...this.sessions].every((s) => s.dbLower === 'main');
       if (onlyMain) return;
     }
 
-    const attached = this.getAttachedDbNames();
-    const dbListKey = [...attached].sort().join('\0');
+    const attached = this.getAttachedDbMap();
+    const dbListKey = [...attached.keys()].sort().join('\0');
     const tempVer = this.getSchemaVersion('temp');
 
-    // Collect tracked DBs and per-DB table filter sets (null = track all tables).
-    const wantedByDb = new Map<string, Set<string> | null>();
+    // Collect tracked DBs (canonical name) and per-DB table filter sets (null = all tables).
+    const wantedByDb = new Map<string, { canonical: string; filters: Set<string> | null }>();
     for (const s of this.sessions) {
-      if (!attached.has(s.dbName)) continue;
-      if (this.host.isReadOnly() && s.dbName === 'main') continue;
-      const cur = wantedByDb.get(s.dbName);
+      if (s.invalidated) continue;
+      const canonical = attached.get(s.dbLower);
+      if (canonical === undefined) continue;
+      if (this.host.isReadOnly() && s.dbLower === 'main') continue;
+      const cur = wantedByDb.get(s.dbLower);
       if (s.tableFilterLower === null) {
-        wantedByDb.set(s.dbName, null);
+        wantedByDb.set(s.dbLower, { canonical, filters: null });
       } else if (cur === undefined) {
-        wantedByDb.set(s.dbName, new Set([s.tableFilterLower]));
-      } else if (cur !== null) {
-        cur.add(s.tableFilterLower);
+        wantedByDb.set(s.dbLower, { canonical, filters: new Set([s.tableFilterLower]) });
+      } else if (cur.filters !== null) {
+        cur.filters.add(s.tableFilterLower);
       }
     }
 
     let changed =
       force || dbListKey !== this.lastDbListKey || tempVer !== this.lastTempSchemaVersion;
     if (!changed) {
-      for (const dbName of wantedByDb.keys()) {
-        if (this.getSchemaVersion(dbName) !== this.lastSchemaVersions.get(dbName)) {
+      for (const [lower, info] of wantedByDb.entries()) {
+        if (this.getSchemaVersion(info.canonical) !== this.lastSchemaVersions.get(lower)) {
           changed = true;
           break;
         }
@@ -1254,9 +1433,38 @@ export class SqliteSessionManager {
     }
     if (!changed) return;
 
+    // Reconcile against actual temp.sqlite_master so rolled-back installs or closes are corrected.
+    const liveTriggers = this.queryExistingInternalTriggers();
+    const claimedTriggers = new Set<string>();
+    for (const [key, entry] of [...this.installedTriggers.entries()]) {
+      let complete = true;
+      for (const name of entry.triggerNames) {
+        if (!liveTriggers.has(name)) {
+          complete = false;
+          break;
+        }
+      }
+      if (complete) {
+        for (const name of entry.triggerNames) claimedTriggers.add(name);
+      } else {
+        this.installedTriggers.delete(key);
+      }
+    }
+    for (const name of liveTriggers) {
+      if (!claimedTriggers.has(name)) {
+        this.host.execRaw(`DROP TRIGGER IF EXISTS temp.${quoteIdent(name)};`);
+      }
+    }
+
     if (wantedByDb.size === 0) {
+      for (const entry of this.installedTriggers.values()) {
+        for (const name of entry.triggerNames) {
+          this.host.execRaw(`DROP TRIGGER IF EXISTS temp.${quoteIdent(name)};`);
+        }
+      }
+      this.installedTriggers.clear();
       this.lastDbListKey = dbListKey;
-      this.lastTempSchemaVersion = tempVer;
+      this.lastTempSchemaVersion = this.getSchemaVersion('temp');
       return;
     }
 
@@ -1265,13 +1473,14 @@ export class SqliteSessionManager {
 
     const neededKeys = new Set<string>();
 
-    for (const [dbName, filterSet] of wantedByDb.entries()) {
-      const schemas = this.loadDbTableSchemas(dbName);
+    for (const [dbLower, info] of wantedByDb.entries()) {
+      const schemas = this.loadDbTableSchemas(info.canonical);
       for (const [lowerName, schema] of schemas.entries()) {
-        if (filterSet !== null && !filterSet.has(lowerName)) continue;
-        const key = `${dbName}\0${lowerName}`;
+        if (info.filters !== null && !info.filters.has(lowerName)) continue;
+        // Installing temp triggers on FTS5 shadow tables corrupts sqlite internals and traps wasm.
+        if (schema.isVirtualOrShadow) continue;
+        const key = `${dbLower}\0${lowerName}`;
         neededKeys.add(key);
-        this.cachedSchemas.set(key, schema);
 
         const existing = this.installedTriggers.get(key);
         if (existing && existing.signature === schema.signature) continue;
@@ -1287,10 +1496,10 @@ export class SqliteSessionManager {
           this.installedTriggers.set(key, installed);
         }
       }
-      this.lastSchemaVersions.set(dbName, this.getSchemaVersion(dbName));
+      this.lastSchemaVersions.set(dbLower, this.getSchemaVersion(info.canonical));
     }
 
-    for (const [key, entry] of this.installedTriggers.entries()) {
+    for (const [key, entry] of [...this.installedTriggers.entries()]) {
       if (!neededKeys.has(key)) {
         for (const trName of entry.triggerNames) {
           this.host.execRaw(`DROP TRIGGER IF EXISTS temp.${quoteIdent(trName)};`);
@@ -1305,15 +1514,33 @@ export class SqliteSessionManager {
 
   private loadDbTableSchemas(dbName: string): Map<string, TableSchema> {
     const result = new Map<string, TableSchema>();
+    const dbLower = asciiLower(dbName);
     const masterTable =
-      dbName === 'temp' ? 'temp.sqlite_master' : `${quoteIdent(dbName)}.sqlite_master`;
+      dbLower === 'temp' ? 'temp.sqlite_master' : `${quoteIdent(dbName)}.sqlite_master`;
     const tables = this.host.queryPragmaRows(
-      `SELECT name FROM ${masterTable} WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
+      `SELECT name, sql FROM ${masterTable} WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'`,
     );
+    const vtabs = new Set<string>();
+    for (const row of tables) {
+      if (
+        typeof row.name === 'string' &&
+        typeof row.sql === 'string' &&
+        /^\s*create\s+virtual\s+table\b/i.test(row.sql)
+      ) {
+        vtabs.add(asciiLower(row.name));
+      }
+    }
+    const isShadow = (lower: string): boolean => {
+      for (const suf of FTS5_SHADOW_SUFFIXES) {
+        if (lower.endsWith(suf) && vtabs.has(lower.slice(0, -suf.length))) return true;
+      }
+      return false;
+    };
+
     for (const row of tables) {
       const tableName = row.name;
       if (typeof tableName !== 'string') continue;
-      if (dbName === 'temp' && tableName.startsWith(INTERNAL_PREFIX)) continue;
+      if (dbLower === 'temp' && tableName.startsWith(INTERNAL_PREFIX)) continue;
 
       const info = this.host.queryPragmaRows(
         `PRAGMA ${quoteIdent(dbName)}.table_info(${quoteIdent(tableName)})`,
@@ -1322,6 +1549,7 @@ export class SqliteSessionManager {
 
       const cols: string[] = [];
       const pkOrder: number[] = [];
+      const defaults: Array<string | null> = [];
       const pkPairs: Array<{ idx: number; order: number }> = [];
       for (let i = 0; i < info.length; i += 1) {
         const colName = info[i]!.name;
@@ -1329,37 +1557,48 @@ export class SqliteSessionManager {
         if (typeof colName !== 'string') continue;
         cols.push(colName);
         pkOrder.push(pk);
+        const dv = info[i]!.dflt_value;
+        defaults.push(typeof dv === 'string' ? dv : null);
         if (pk > 0) pkPairs.push({ idx: cols.length - 1, order: pk });
       }
-      if (pkPairs.length === 0) continue;
+      const lowerName = asciiLower(tableName);
+      const isVirtualOrShadow = vtabs.has(lowerName) || isShadow(lowerName);
+      if (pkPairs.length === 0 && !vtabs.has(lowerName)) continue;
       pkPairs.sort((a, b) => a.order - b.order);
       const pkColIndices = pkPairs.map((p) => p.idx);
-      const signature = `${tableName}\0${cols.join('\x1f')}\0${pkOrder.join(',')}`;
-      const lowerName = tableName.toLowerCase();
+      const pkSig = pkOrder.join(',');
+      const signature = `${tableName}\0${cols.join('\x1f')}\0${pkSig}`;
       result.set(lowerName, {
         dbName,
+        dbLower,
         tableName,
         lowerName,
         cols,
         pkOrder,
         pkColIndices,
+        defaults,
+        pkSig,
         signature,
+        isVirtualOrShadow,
       });
     }
     return result;
   }
 
   private installTableTriggers(schema: TableSchema): InstalledTriggerSet | null {
+    if (schema.pkColIndices.length === 0) return null;
     const id = ++this.triggerSeq;
-    const trBi = `${INTERNAL_PREFIX}tr_${id}_bi`;
-    const trAi = `${INTERNAL_PREFIX}tr_${id}_ai`;
-    const trAd = `${INTERNAL_PREFIX}tr_${id}_ad`;
-    const trAu = `${INTERNAL_PREFIX}tr_${id}_au`;
+    const trBi = `${TRIGGER_PREFIX}${id}_bi`;
+    const trBu = `${TRIGGER_PREFIX}${id}_bu`;
+    const trAi = `${TRIGGER_PREFIX}${id}_ai`;
+    const trAd = `${TRIGGER_PREFIX}${id}_ad`;
+    const trAu = `${TRIGGER_PREFIX}${id}_au`;
 
     const qTarget = `${quoteIdent(schema.dbName)}.${quoteIdent(schema.tableName)}`;
     const qLog = `temp.${quoteIdent(LOG_TABLE)}`;
-    const dbLit = quoteLiteral(schema.dbName);
+    const dbLit = quoteLiteral(schema.dbLower);
     const tblLit = quoteLiteral(schema.tableName);
+    const pkSigLit = quoteLiteral(schema.pkSig);
     const seqExpr = `${quoteIdent(FN_SEQ)}()`;
     const stmtExpr = `${quoteIdent(FN_STMT)}()`;
     const bareEnc = buildEncodeExpr(schema.cols, '');
@@ -1372,25 +1611,39 @@ export class SqliteSessionManager {
     const pkMatchWhere = schema.pkColIndices
       .map((idx) => `${quoteIdent(schema.cols[idx]!)} IS NEW.${quoteIdent(schema.cols[idx]!)}`)
       .join(' AND ');
+    const pkChangedWhen = schema.pkColIndices
+      .map(
+        (idx) => `NEW.${quoteIdent(schema.cols[idx]!)} IS NOT OLD.${quoteIdent(schema.cols[idx]!)}`,
+      )
+      .join(' OR ');
+    const pkIsOldWhere = schema.pkColIndices
+      .map((idx) => `${quoteIdent(schema.cols[idx]!)} IS OLD.${quoteIdent(schema.cols[idx]!)}`)
+      .join(' AND ');
+    const pkColList = schema.pkColIndices.map((idx) => quoteIdent(schema.cols[idx]!)).join(', ');
 
+    const logCols = '(seq, stmt_id, db_name, tbl_name, op, pk_sig, old_vals, new_vals)';
     const stmts = [
       `CREATE TEMP TRIGGER ${quoteIdent(trBi)} BEFORE INSERT ON ${qTarget} WHEN ${pkNotNullWhen} BEGIN ` +
-        `INSERT INTO ${qLog}(seq, stmt_id, db_name, tbl_name, op, old_vals, new_vals) ` +
-        `SELECT ${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_BEFORE_REPLACE}, ${bareEnc}, NULL ` +
+        `INSERT INTO ${qLog}${logCols} ` +
+        `SELECT ${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_BEFORE_REPLACE}, ${pkSigLit}, ${bareEnc}, NULL ` +
         `FROM ${qTarget} WHERE ${pkMatchWhere}; END;`,
+      `CREATE TEMP TRIGGER ${quoteIdent(trBu)} BEFORE UPDATE OF ${pkColList} ON ${qTarget} WHEN (${pkNotNullWhen}) AND (${pkChangedWhen}) BEGIN ` +
+        `INSERT INTO ${qLog}${logCols} ` +
+        `SELECT ${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_BEFORE_REPLACE}, ${pkSigLit}, ${bareEnc}, NULL ` +
+        `FROM ${qTarget} WHERE (${pkMatchWhere}) AND NOT (${pkIsOldWhere}); END;`,
       `CREATE TEMP TRIGGER ${quoteIdent(trAi)} AFTER INSERT ON ${qTarget} BEGIN ` +
-        `INSERT INTO ${qLog}(seq, stmt_id, db_name, tbl_name, op, old_vals, new_vals) ` +
-        `VALUES (${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_INSERT}, NULL, ${newEnc}); END;`,
+        `INSERT INTO ${qLog}${logCols} ` +
+        `VALUES (${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_INSERT}, ${pkSigLit}, NULL, ${newEnc}); END;`,
       `CREATE TEMP TRIGGER ${quoteIdent(trAd)} AFTER DELETE ON ${qTarget} BEGIN ` +
-        `INSERT INTO ${qLog}(seq, stmt_id, db_name, tbl_name, op, old_vals, new_vals) ` +
-        `VALUES (${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_DELETE}, ${oldEnc}, NULL); END;`,
+        `INSERT INTO ${qLog}${logCols} ` +
+        `VALUES (${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_DELETE}, ${pkSigLit}, ${oldEnc}, NULL); END;`,
       `CREATE TEMP TRIGGER ${quoteIdent(trAu)} AFTER UPDATE ON ${qTarget} BEGIN ` +
-        `INSERT INTO ${qLog}(seq, stmt_id, db_name, tbl_name, op, old_vals, new_vals) ` +
-        `VALUES (${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_UPDATE}, ${oldEnc}, ${newEnc}); END;`,
+        `INSERT INTO ${qLog}${logCols} ` +
+        `VALUES (${seqExpr}, ${stmtExpr}, ${dbLit}, ${tblLit}, ${OP_UPDATE}, ${pkSigLit}, ${oldEnc}, ${newEnc}); END;`,
     ];
 
     const created: string[] = [];
-    const names = [trBi, trAi, trAd, trAu];
+    const names = [trBi, trBu, trAi, trAd, trAu];
     for (let i = 0; i < stmts.length; i += 1) {
       const rc = this.host.execRaw(stmts[i]!);
       if (rc !== SQLITE_OK) {
@@ -1404,41 +1657,70 @@ export class SqliteSessionManager {
     return { signature: schema.signature, triggerNames: created };
   }
 
+  private evalDefault(bucket: TableBucket, colIdx: number): SqlEncodedValue {
+    const cached = bucket.defaultCache[colIdx];
+    if (cached !== undefined) return cached;
+    const expr = bucket.schema.defaults[colIdx];
+    let val: SqlEncodedValue = SQL_VAL_NULL;
+    if (expr !== null && expr !== undefined) {
+      const { stmtPtr, rc } = this.host.prepareRaw(`SELECT ${expr}`);
+      if (rc === SQLITE_OK && stmtPtr !== 0) {
+        try {
+          if (this.host.stepRaw(stmtPtr) === SQLITE_ROW) {
+            val = this.host.readColumnSqlVal(stmtPtr, 0);
+          }
+        } finally {
+          this.host.finalizeRaw(stmtPtr);
+        }
+      } else if (stmtPtr !== 0) {
+        this.host.finalizeRaw(stmtPtr);
+      }
+    }
+    bucket.defaultCache[colIdx] = val;
+    return val;
+  }
+
   private buildBytes(session: ActiveSession, isPatchset: boolean): Uint8Array {
+    if (session.invalidated) throw schemaChangedError();
     if (!this.logTableCreated) return new Uint8Array(0);
     const exists = this.host.queryPragmaRows(
       `SELECT 1 AS ok FROM temp.sqlite_master WHERE type = 'table' AND name = ${quoteLiteral(LOG_TABLE)}`,
     );
     if (exists.length === 0) return new Uint8Array(0);
 
-    const attached = this.getAttachedDbNames();
-    const liveSchemas = attached.has(session.dbName)
-      ? this.loadDbTableSchemas(session.dbName)
-      : new Map<string, TableSchema>();
+    const attached = this.getAttachedDbMap();
+    const canonical = attached.get(session.dbLower);
+    const liveSchemas =
+      canonical !== undefined ? this.loadDbTableSchemas(canonical) : new Map<string, TableSchema>();
 
     const sql =
-      `SELECT stmt_id, tbl_name, op, old_vals, new_vals FROM temp.${quoteIdent(LOG_TABLE)} ` +
+      `SELECT stmt_id, tbl_name, op, pk_sig, old_vals, new_vals FROM temp.${quoteIdent(LOG_TABLE)} ` +
       `WHERE seq > ? AND db_name = ? ORDER BY seq ASC`;
     const { stmtPtr, rc: prepRc } = this.host.prepareRaw(sql);
     if (prepRc !== SQLITE_OK || stmtPtr === 0) {
+      if (stmtPtr !== 0) this.host.finalizeRaw(stmtPtr);
       return new Uint8Array(0);
     }
 
     const buckets = new Map<string, TableBucket>();
     try {
       this.host.bindSqlVal(stmtPtr, 1, { tag: 1, int64: session.startSeq });
-      this.host.bindSqlVal(stmtPtr, 2, { tag: 3, bytes: utf8Encoder.encode(session.dbName) });
+      this.host.bindSqlVal(stmtPtr, 2, { tag: 3, bytes: utf8Encoder.encode(session.dbLower) });
 
       while (this.host.stepRaw(stmtPtr) === SQLITE_ROW) {
         const stmtId = this.host.readColumnInt64(stmtPtr, 0);
         const tblName = this.host.readColumnText(stmtPtr, 1);
-        const lowerName = tblName.toLowerCase();
+        const lowerName = asciiLower(tblName);
         if (session.tableFilterLower !== null && lowerName !== session.tableFilterLower) {
           continue;
         }
-        const schema =
-          liveSchemas.get(lowerName) ?? this.cachedSchemas.get(`${session.dbName}\0${lowerName}`);
-        if (!schema) continue;
+        const op = Number(this.host.readColumnInt64(stmtPtr, 2));
+        const schema = liveSchemas.get(lowerName);
+        if (!schema || schema.pkColIndices.length === 0) {
+          if (op === OP_BEFORE_REPLACE) continue;
+          throw schemaChangedError();
+        }
+        const pkSig = this.host.readColumnText(stmtPtr, 3);
 
         let bucket = buckets.get(lowerName);
         if (!bucket) {
@@ -1447,37 +1729,27 @@ export class SqliteSessionManager {
             emitName: session.tableFilter !== null ? session.tableFilter : schema.tableName,
             pendingBeforeReplace: new Map(),
             changes: new Map(),
+            defaultCache: new Array<SqlEncodedValue | undefined>(schema.cols.length),
           };
           buckets.set(lowerName, bucket);
         }
 
-        const op = Number(this.host.readColumnInt64(stmtPtr, 2));
         const nCol = schema.cols.length;
         const fillAddedCols = (row: SqlEncodedValue[], rawLen: number): void => {
-          if (rawLen >= nCol || !liveSchemas.has(lowerName)) return;
-          const pkVals = schema.pkColIndices.map((idx) => row[idx]!);
-          if (pkVals.some((v) => v.tag === 5 || v.tag === 0)) return;
-          const qTable = `${quoteIdent(schema.dbName)}.${quoteIdent(schema.tableName)}`;
-          const pkWhere = schema.pkColIndices
-            .map((idx) => `${quoteIdent(schema.cols[idx]!)} IS ?`)
-            .join(' AND ');
-          const selCols = schema.cols.map((c) => quoteIdent(c)).join(', ');
-          const live = this.fetchSingleRow(
-            `SELECT ${selCols} FROM ${qTable} WHERE ${pkWhere}`,
-            pkVals,
-            nCol,
-          );
-          if (live) {
-            for (let i = rawLen; i < nCol; i += 1) {
-              row[i] = live[i]!;
-            }
+          if (!isPkSigCompatible(pkSig, schema, rawLen)) {
+            throw schemaChangedError();
+          }
+          for (let i = rawLen; i < nCol; i += 1) {
+            row[i] = this.evalDefault(bucket!, i);
           }
         };
+
         if (op === OP_BEFORE_REPLACE) {
           const { vals: oldRow, rawLen } = decodeValueTupleWithLen(
-            this.host.readColumnBlob(stmtPtr, 3),
+            this.host.readColumnBlob(stmtPtr, 4),
             nCol,
           );
+          if (!isPkSigCompatible(pkSig, schema, rawLen)) continue;
           fillAddedCols(oldRow, rawLen);
           const pk = buildPkKey(oldRow, schema.pkColIndices);
           if (pk !== null) {
@@ -1485,7 +1757,7 @@ export class SqliteSessionManager {
           }
         } else if (op === OP_INSERT) {
           const { vals: newRow, rawLen } = decodeValueTupleWithLen(
-            this.host.readColumnBlob(stmtPtr, 4),
+            this.host.readColumnBlob(stmtPtr, 5),
             nCol,
           );
           fillAddedCols(newRow, rawLen);
@@ -1499,10 +1771,11 @@ export class SqliteSessionManager {
             applyRawInsert(bucket, pk, newRow);
           }
         } else if (op === OP_DELETE) {
-          const { vals: oldRow } = decodeValueTupleWithLen(
-            this.host.readColumnBlob(stmtPtr, 3),
+          const { vals: oldRow, rawLen } = decodeValueTupleWithLen(
+            this.host.readColumnBlob(stmtPtr, 4),
             nCol,
           );
+          fillAddedCols(oldRow, rawLen);
           const pk = buildPkKey(oldRow, schema.pkColIndices);
           if (pk !== null) {
             bucket.pendingBeforeReplace.delete(pk);
@@ -1510,11 +1783,11 @@ export class SqliteSessionManager {
           }
         } else if (op === OP_UPDATE) {
           const { vals: oldRow, rawLen: oldRawLen } = decodeValueTupleWithLen(
-            this.host.readColumnBlob(stmtPtr, 3),
+            this.host.readColumnBlob(stmtPtr, 4),
             nCol,
           );
           const { vals: newRow, rawLen: newRawLen } = decodeValueTupleWithLen(
-            this.host.readColumnBlob(stmtPtr, 4),
+            this.host.readColumnBlob(stmtPtr, 5),
             nCol,
           );
           fillAddedCols(oldRow, oldRawLen);
@@ -1522,8 +1795,22 @@ export class SqliteSessionManager {
           const oldPk = buildPkKey(oldRow, schema.pkColIndices);
           const newPk = buildPkKey(newRow, schema.pkColIndices);
           if (oldPk !== null) bucket.pendingBeforeReplace.delete(oldPk);
-          if (newPk !== null) bucket.pendingBeforeReplace.delete(newPk);
-          applyRawUpdate(bucket, oldRow, newRow);
+          if (oldPk === null && newPk === null) continue;
+          if (oldPk !== null && newPk !== null && oldPk === newPk) {
+            applyRawUpdateSamePk(bucket, oldPk, oldRow, newRow);
+            continue;
+          }
+          if (oldPk !== null) {
+            applyRawDelete(bucket, oldPk, oldRow);
+          }
+          if (newPk !== null) {
+            const br = bucket.pendingBeforeReplace.get(newPk);
+            bucket.pendingBeforeReplace.delete(newPk);
+            if (br && br.stmtId === stmtId) {
+              applyRawDelete(bucket, newPk, br.oldRow);
+            }
+            applyRawInsert(bucket, newPk, newRow);
+          }
         }
       }
     } finally {
@@ -1537,32 +1824,21 @@ export class SqliteSessionManager {
     return Uint8Array.from(out);
   }
 
-  private fetchSingleRow(
-    sql: string,
-    pkVals: readonly SqlEncodedValue[],
-    nCol: number,
-  ): SqlEncodedValue[] | null {
+  private rowExists(sql: string, vals: readonly SqlEncodedValue[]): boolean {
     const { stmtPtr, rc } = this.host.prepareRaw(sql);
     if (rc !== SQLITE_OK || stmtPtr === 0) {
-      throw sqliteChangesetError(rc, this.host.errmsg() || 'SQL logic error');
+      if (stmtPtr !== 0) this.host.finalizeRaw(stmtPtr);
+      throw this.applyError(rc || SQLITE_ERROR);
     }
     try {
-      for (let i = 0; i < pkVals.length; i += 1) {
-        const brc = this.host.bindSqlVal(stmtPtr, i + 1, pkVals[i]!);
-        if (brc !== SQLITE_OK) {
-          throw sqliteChangesetError(brc, this.host.errmsg() || 'SQL logic error');
-        }
+      for (let i = 0; i < vals.length; i += 1) {
+        const brc = this.host.bindSqlVal(stmtPtr, i + 1, vals[i]!);
+        if (brc !== SQLITE_OK) throw this.applyError(brc);
       }
       const src = this.host.stepRaw(stmtPtr);
-      if (src === SQLITE_DONE) return null;
-      if (src !== SQLITE_ROW) {
-        throw sqliteChangesetError(src, this.host.errmsg() || 'SQL logic error');
-      }
-      const row = new Array<SqlEncodedValue>(nCol);
-      for (let i = 0; i < nCol; i += 1) {
-        row[i] = this.host.readColumnSqlVal(stmtPtr, i);
-      }
-      return row;
+      if (src === SQLITE_ROW) return true;
+      if (src === SQLITE_DONE) return false;
+      throw this.applyError(src);
     } finally {
       this.host.finalizeRaw(stmtPtr);
     }
@@ -1570,7 +1846,10 @@ export class SqliteSessionManager {
 
   private execBoundMutation(sql: string, vals: readonly SqlEncodedValue[]): number {
     const { stmtPtr, rc } = this.host.prepareRaw(sql);
-    if (rc !== SQLITE_OK || stmtPtr === 0) return rc;
+    if (rc !== SQLITE_OK || stmtPtr === 0) {
+      if (stmtPtr !== 0) this.host.finalizeRaw(stmtPtr);
+      return rc || SQLITE_ERROR;
+    }
     try {
       for (let i = 0; i < vals.length; i += 1) {
         const brc = this.host.bindSqlVal(stmtPtr, i + 1, vals[i]!);
@@ -1585,6 +1864,7 @@ export class SqliteSessionManager {
 }
 
 function isCompatibleTargetSchema(section: ParsedSection, target: TableSchema): boolean {
+  if (target.pkColIndices.length === 0) return false;
   if (target.cols.length < section.nCol) return false;
   for (let i = 0; i < section.nCol; i += 1) {
     if (target.pkOrder[i]! !== section.abPK[i]!) return false;
