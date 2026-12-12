@@ -44,7 +44,10 @@ export function createNodeInternalPlugin(projectRoot = defaultPkgRoot) {
       });
 
       pluginBuild.onResolve(
-        { filter: /^(assert|buffer|async_hooks|string_decoder|timers|readline\/promises)$/ },
+        {
+          filter:
+            /^(assert|buffer|async_hooks|string_decoder|timers|readline\/promises|querystring)$/,
+        },
         (args) => {
           const normalizedImporter = args.importer.replaceAll('\\', '/');
           const normalizedUpstream = upstreamNodeLibRoot.replaceAll('\\', '/');
@@ -53,6 +56,9 @@ export function createNodeInternalPlugin(projectRoot = defaultPkgRoot) {
           }
           if (args.path === 'assert') {
             return { path: path.join(upstreamNodeLibRoot, 'assert.js') };
+          }
+          if (args.path === 'querystring') {
+            return { path: path.join(upstreamNodeLibRoot, 'querystring.js') };
           }
           if (args.path === 'buffer') {
             return { path: path.join(nodeInternalRoot, 'buffer.ts') };

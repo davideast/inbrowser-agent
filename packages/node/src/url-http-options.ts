@@ -1,14 +1,11 @@
-// url.urlToHttpOptions, ported from Node.js v22.18.0 lib/internal/url.js.
+// url.urlToHttpOptions, ported from Node.js v24.23.0 lib/internal/url.js.
 // Copyright Joyent, Inc. and other Node contributors. Released under the MIT
-// license (see LICENSE in the Node.js repository). The `url` 0.11.4 polyfill
-// predates it.
+// license (see LICENSE in the Node.js repository).
+import { validateObject } from './node-errors';
 
 /** Converts a WHATWG URL (or URL-like object) into an http.request options object. */
 export function urlToHttpOptions(url: Record<string, unknown>): Record<string, unknown> {
-  // V8 words the destructuring failure with the parameter's source name, but the
-  // bundler renames `url` (it collides with the `url` module import), so say it here.
-  if (url == null)
-    throw new TypeError(`Cannot destructure property 'hostname' of 'url' as it is ${url}.`);
+  validateObject(url, 'url');
   const { hostname, pathname, port, username, password, search } = url as {
     hostname: string;
     pathname: string;
@@ -33,3 +30,4 @@ export function urlToHttpOptions(url: Record<string, unknown>): Record<string, u
     options.auth = `${decodeURIComponent(username)}:${decodeURIComponent(password)}`;
   return options;
 }
+Object.defineProperty(urlToHttpOptions, 'name', { value: 'urlToHttpOptions', configurable: true });

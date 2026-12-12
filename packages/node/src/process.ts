@@ -22,7 +22,6 @@ import { fault, record, unwrap } from './value-guards';
 // This module is the process Worker entry: every error it builds may reach guest
 // code, which expects Node's plain Error shape. See errors.ts.
 markGuestRealm();
-import type * as UrlModule from 'url/';
 import { isBuiltin } from './builtin-modules';
 import { createAssertBuiltins } from './builtins/assert';
 import { createBufferBuiltin } from './builtins/buffer';
@@ -59,7 +58,7 @@ import { type PrepareSyncChild, installSyncWaitHelper } from './child-process';
 import { installSubtleCryptoKeyCapture } from './crypto-keys';
 import { parseEnv } from './env-file';
 import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from './exec-argv';
-import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from './file-url';
+import { fileURLToPath } from './file-url';
 import { createFs } from './fs';
 import { ERRNO, nodeError } from './fs-errors';
 import { validateHttpHeaderPolicy } from './http-header-policy';
@@ -68,6 +67,7 @@ import { runInteractiveShell } from './interactive-shell';
 import { createLoader, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
 import { setGuestProcess } from './node-internal/process-ref';
+import { installGuestWhatwg } from './node-internal/url';
 import {
   acquireOutput,
   checkOutputPipe,
@@ -88,15 +88,13 @@ import { runShell } from './shell-runner';
 import { createStdin } from './stdin';
 import { type TerminalDimensions, terminalDimensions } from './terminal';
 import { installUncaughtOffer } from './uncaught-hook';
-import { domainToASCII, domainToUnicode } from './url-domain';
-import { formatWhatwgUrl } from './url-format';
-import { urlToHttpOptions } from './url-http-options';
 import { formatWithOptions } from './util-format';
 import { setLoweredFunctionKind } from './util-inspect';
 import { kCustomPromisifiedSymbol } from './util-promisify';
 import { createWasiClass, isWasmBinary } from './wasi';
 
 installBufferOutputEncodings();
+installGuestWhatwg();
 
 // Preserve host timers before the loader installs guest globals in this realm.
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
@@ -1511,22 +1509,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   );
   const getDnsBuiltins = memoizeOnce(() => createDnsBuiltins(getNetBuiltin().isIP));
   const getUrlBuiltin = memoizeOnce(() => {
-    const legacyUrl = require('url/') as typeof UrlModule;
+    const mod = require('internal/nodelib/url') as Record<string, unknown>;
     return {
-      ...legacyUrl,
-      URL,
+      ...mod,
+      URL: globalThis.URL,
       URLPattern: Reflect.get(globalThis, 'URLPattern'),
-      URLSearchParams,
-      fileURLToPath,
-      fileURLToPathBuffer,
-      format(urlObject: unknown, options?: unknown): string {
-        if (urlObject instanceof URL) return formatWhatwgUrl(urlObject, options);
-        return legacyUrl.format(urlObject as Parameters<typeof UrlModule.format>[0]);
-      },
-      pathToFileURL: (value: string) => pathToFileURL(value, cwd),
-      urlToHttpOptions,
-      domainToASCII,
-      domainToUnicode,
+      URLSearchParams: globalThis.URLSearchParams,
     };
   });
   const builtins = {
