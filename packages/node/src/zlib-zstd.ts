@@ -579,6 +579,7 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     #wasm: ZstdWasmExports | null = null;
     #ctx = 0;
     #frameStarted = false;
+    #frameHasOutput = false;
     #awaitingHeader = false;
     #wlOverridden = false;
     #outQueue: Uint8Array | null = null;
@@ -747,6 +748,7 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
         }
       }
       this.#frameStarted = false;
+      this.#frameHasOutput = false;
       this.#awaitingHeader = false;
       this.#wlOverridden = false;
       this.#outQueue = null;
@@ -934,6 +936,7 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
 
           let availOutAfter = baseOutLen;
           if (dstPos > 0) {
+            this.#frameHasOutput = true;
             const rawView = new Uint8Array(wasm.memory.buffer).subarray(
               outPtr,
               (outPtr + dstPos) >>> 0,
@@ -965,6 +968,7 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
               return { ...SRC_SIZE_WRONG_ERR };
             }
             this.#frameStarted = false;
+            this.#frameHasOutput = false;
             this.#awaitingHeader = false;
             this.#consumedBytes = 0;
             // Like ZSTD_compressStream2, pledge reverts to unknown after frame end until reset().
@@ -1024,6 +1028,18 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
                 this.#headerLen,
               );
               this.#headerLen += toCopy;
+            }
+            // Bundled zstd 1.4.4 buffers 1-3 byte bad first-frame prefixes and
+            // would defer to EOF Z_BUF_ERROR; v24's zstd 1.5.7 rejects eagerly.
+            if (
+              !this.#decompressSawFrameEnd &&
+              !isValidMagicPrefix(this.#headerBuf, Math.min(4, this.#headerLen))
+            ) {
+              return {
+                message: 'Unknown frame descriptor',
+                code: 'ZSTD_error_prefix_unknown',
+                errno: 10,
+              };
             }
             if (this.#windowLogMax > 0) {
               const winCheck = checkWindowLogMax(
@@ -1170,9 +1186,19 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     override reset(): void {
       this.guardReset();
       if (this.#poisoned) throw zstdInitFailed();
+      const incomplete =
+        this.#mode === ZSTD_COMPRESS && (this.#frameHasOutput || this.#outQueue !== null);
       // Constructor params, windowLogMax and pledgedSrcSize persist on reset per Node v24.
       this.destroyNativeState();
       this.#activePledge = this.#pledgedSrcSize;
+      if (incomplete) {
+        const message =
+          'Cannot reset a zstd stream with an incomplete frame; end the frame or discard the output produced so far';
+        const owner = this.owner;
+        if (owner) zlibOnError(owner, message, 60, 'ERR_ZLIB_INCOMPLETE_FRAME');
+        else
+          throw Object.assign(new Error(message), { errno: 60, code: 'ERR_ZLIB_INCOMPLETE_FRAME' });
+      }
     }
   }
 

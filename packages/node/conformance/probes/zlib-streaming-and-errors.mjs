@@ -202,6 +202,53 @@ const badOrder = await new Promise((resolve) => {
 });
 const badFlush = catchCode(() => zlib.createZstdCompress().flush(3, () => {}));
 
+// 10. incomplete zstd frame reset guard + eager 1-3 byte prefix rejection
+const resetCases = await Promise.all([
+  new Promise((resolve) => {
+    const c = zlib.createZstdCompress();
+    let dataBytes = 0;
+    c.on('data', (d) => (dataBytes += d.length));
+    c.on('error', (e) => resolve({ code: e.code, errno: e.errno, hasData: dataBytes > 0 }));
+    c.write('hello');
+    c.flush(() => c.reset());
+  }),
+  new Promise((resolve, reject) => {
+    const c = zlib.createZstdCompress();
+    const ch = [];
+    c.on('data', (d) => ch.push(d));
+    c.on('error', reject);
+    c.on('end', () => resolve(zlib.zstdDecompressSync(Buffer.concat(ch)).toString()));
+    c.write('hello', () => {
+      c.reset();
+      c.end('ok');
+    });
+  }),
+  new Promise((resolve) => {
+    const c = zlib.createZstdCompress({ chunkSize: 64 });
+    c.on('data', () => {
+      if (!c.destroyed) c.reset();
+    });
+    c.on('error', (e) => resolve(e.code));
+    c.end(Buffer.alloc(200).map((_, i) => (i * 37) & 0xff));
+  }),
+]);
+const shortPrefixes = [
+  Buffer.from('bad'),
+  Buffer.from([0x28, 0x00]),
+  Buffer.from([0x28, 0xb5, 0x00]),
+  Buffer.from([0x28, 0xb5, 0x2f]),
+].map((b) => catchCode(() => zlib.zstdDecompressSync(b)));
+const shortNoEnd = await new Promise((resolve) => {
+  const ev = [];
+  const d = zlib.createZstdDecompress();
+  d.on('error', (e) => ev.push('err:' + e.code + ':' + e.errno));
+  d.on('close', () => resolve(ev));
+  d.write(Buffer.from([0x28]), () => {
+    ev.push('first-ok');
+    d.write(Buffer.from([0x00]), (e) => ev.push('second:' + (e ? e.code : 'ok')));
+  });
+});
+
 console.log(
   JSON.stringify({
     streams: {
@@ -242,6 +289,9 @@ console.log(
       pledgeFlushed,
       badOrder,
       badFlush,
+      resetCases,
+      shortPrefixes,
+      shortNoEnd,
     },
   }),
 );

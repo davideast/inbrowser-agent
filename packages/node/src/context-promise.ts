@@ -11,6 +11,8 @@ export interface PromiseTracker<Owner> {
   create(promise: object, parent?: Owner): Owner;
   /** Runs a reaction or adoption job as the promise's resource. */
   run(owner: Owner, fn: Callback, args: unknown[]): unknown;
+  /** Rebinds `owner` to the continuation that called resolve(thenable). */
+  adopt?(owner: Owner): Owner;
   /** The promise was fulfilled or rejected. */
   settled(owner: Owner): void;
 }
@@ -95,8 +97,9 @@ export function installContextPromise<Owner>(
                   }
                 }
               };
+              const adoptOwner = tracker.adopt ? tracker.adopt(owner) : owner;
               enqueue(() => {
-                tracker.run(owner, task, []);
+                tracker.run(adoptOwner, task, []);
               });
               return;
             }
