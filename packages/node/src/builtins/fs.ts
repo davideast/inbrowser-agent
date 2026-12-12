@@ -82,7 +82,14 @@ export function createFsBuiltins({
       code: string,
     ) => F,
   });
-  const WriteStream = createWriteStreamClass(fs, retain, release);
+  const WriteStream = createWriteStreamClass(fs, retain, release, {
+    getFs: () => fsBox.current ?? (fs as unknown as Record<string, unknown>),
+    deprecate: deprecate as <F extends (...args: unknown[]) => unknown>(
+      fn: F,
+      msg: string,
+      code: string,
+    ) => F,
+  });
   const rawConstants = sys.call('fs.constants', []);
   if (
     !record(rawConstants) ||
@@ -140,7 +147,10 @@ export function createFsBuiltins({
     cwd,
     worked,
     (target) => Boolean(fs.throughFile(target)),
-    { createReadStream: (options) => new ReadStream(undefined, options) },
+    {
+      createReadStream: (options) => new ReadStream(undefined, options),
+      createWriteStream: (options) => new WriteStream(null, options),
+    },
   );
 
   const promiseWrite = async (
