@@ -67,6 +67,7 @@ import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
 import { createLoader, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
+import { installNullProtoCtorTracking } from './node-internal/internal-binding';
 import { setGuestProcess } from './node-internal/process-ref';
 import {
   acquireOutput,
@@ -846,7 +847,41 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const warnings = createWarnings({
     process,
     print: !warningFlag.noWarnings && process.env.NODE_NO_WARNINGS !== '1',
-    diagnostic,
+    diagnostic: (text: string) => {
+      const se: unknown = Reflect.get(process, 'stderr');
+      const wr: unknown = record(se) ? se.write : undefined;
+      if (Reflect.get(process, '_exiting') === true || typeof wr !== 'function') {
+        diagnostic(text);
+        return;
+      }
+      const noop = () => {};
+      try {
+        if (record(se) && typeof se.once === 'function')
+          Reflect.apply(se.once, se, ['error', noop]);
+        Reflect.apply(wr, se, [
+          text,
+          (err?: unknown) => {
+            if (err != null && record(se) && typeof se.once === 'function') {
+              Reflect.apply(se.once, se, ['error', noop]);
+              queueMicrotask(() => {
+                if (typeof se.removeListener === 'function')
+                  Reflect.apply(se.removeListener, se, ['error', noop]);
+              });
+            }
+          },
+        ]);
+      } catch {
+        // Best-effort per upstream writeOut via ignoreErrors console.error.
+      } finally {
+        if (record(se) && typeof se.removeListener === 'function') {
+          try {
+            Reflect.apply(se.removeListener, se, ['error', noop]);
+          } catch {
+            /* noop */
+          }
+        }
+      }
+    },
   });
   Object.assign(process, {
     emitWarning: warnings.emitWarning,
@@ -1229,6 +1264,24 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return generator ? 'AsyncGeneratorFunction' : 'AsyncFunction';
     });
   setGuestProcess(process);
+  installNullProtoCtorTracking();
+  if (!Object.prototype.hasOwnProperty.call(process, Symbol.toStringTag)) {
+    Object.defineProperty(process, Symbol.toStringTag, {
+      value: 'process',
+      writable: true,
+      enumerable: false,
+      configurable: false,
+    });
+  }
+  const gtDesc = Object.getOwnPropertyDescriptor(globalThis, Symbol.toStringTag);
+  if (!gtDesc || gtDesc.configurable) {
+    Object.defineProperty(globalThis, Symbol.toStringTag, {
+      value: 'global',
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   const processBootNow = globalThis.performance.now();
   const httpAgentMode = boot.httpAgentMode;
   const httpOmitHeaders = boot.httpOmitHeaders;

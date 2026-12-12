@@ -486,12 +486,22 @@ export function createVm(host: VmHost) {
       if (!isObject(object)) throw invalidType('object', 'of type object', object);
       return contexts.has(object);
     },
-    runInThisContext: (code: unknown, options?: unknown): unknown => evaluateHere(code, options),
-    runInContext(code: unknown, contextifiedObject: unknown, options?: unknown): unknown {
+    runInThisContext: function runInThisContext(code: unknown, options?: unknown): unknown {
+      return evaluateHere(code, options);
+    },
+    runInContext: function runInContext(
+      code: unknown,
+      contextifiedObject: unknown,
+      options?: unknown,
+    ): unknown {
       const context = requireContext(contextifiedObject);
       return evaluateIn(context, prepareVmContextSource(coerce(code), options));
     },
-    runInNewContext(code: unknown, contextObject?: unknown, options?: unknown): unknown {
+    runInNewContext: function runInNewContext(
+      code: unknown,
+      contextObject?: unknown,
+      options?: unknown,
+    ): unknown {
       const { context, script } = splitNewContext(options);
       const created = contextify(contextObject, context, NEW_CONTEXT);
       return evaluateIn(created, prepareVmContextSource(coerce(code), script));

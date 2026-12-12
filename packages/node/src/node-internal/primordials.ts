@@ -790,6 +790,26 @@ primordialsRecord.SafeStringPrototypeSearch = (str: string, regexp: RegExp): num
   return match ? match.index : -1;
 };
 
+// Without native getProxyDetails target unwrapping for `new Proxy(fn, ...)`,
+// Function.prototype.toString on a callable proxy throws during inspect().
+const origFnToString = primordialsRecord.FunctionPrototypeToString as AnyFunction;
+ReflectDefineProperty(
+  primordialsRecord,
+  'FunctionPrototypeToString',
+  nullProtoDescriptor({
+    configurable: true,
+    writable: true,
+    value: (fn: unknown): string => {
+      try {
+        return origFnToString(fn) as string;
+      } catch (err) {
+        if (typeof fn === 'function') return 'function () { [native code] }';
+        throw err;
+      }
+    },
+  }),
+);
+
 ObjectSetPrototypeOf(primordialsRecord, null);
 ObjectFreeze(primordialsRecord);
 
