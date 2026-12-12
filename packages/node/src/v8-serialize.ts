@@ -71,8 +71,94 @@ const ABV_BIGINT64 = 0x71; // 'q'
 const ABV_BIGUINT64 = 0x51; // 'Q'
 const ABV_DATAVIEW = 0x3f; // '?'
 
-const UTF8_DECODER = new TextDecoder('utf-8');
+const UTF8_DECODER = new TextDecoder('utf-8', { ignoreBOM: true });
 const OBJECT_TO_STRING = Object.prototype.toString;
+const NativePromise = globalThis.Promise;
+const nativeIsError = (Error as unknown as { isError?: (v: unknown) => boolean }).isError;
+
+type AnyGetter = (this: unknown, ...args: never[]) => unknown;
+const getGetter = (proto: object, prop: string | symbol): AnyGetter | undefined =>
+  Object.getOwnPropertyDescriptor(proto, prop)?.get;
+
+const getAbByteLength = getGetter(ArrayBuffer.prototype, 'byteLength')!;
+const getAbDetached = getGetter(ArrayBuffer.prototype, 'detached');
+const getAbResizable = getGetter(ArrayBuffer.prototype, 'resizable');
+const getAbMaxByteLength = getGetter(ArrayBuffer.prototype, 'maxByteLength');
+const abResize = Reflect.get(ArrayBuffer.prototype, 'resize') as
+  | ((this: ArrayBuffer, len: number) => void)
+  | undefined;
+const hasSAB = typeof SharedArrayBuffer === 'function';
+const getSabByteLength = hasSAB ? getGetter(SharedArrayBuffer.prototype, 'byteLength') : undefined;
+const getSabGrowable = hasSAB ? getGetter(SharedArrayBuffer.prototype, 'growable') : undefined;
+const getSabMaxByteLength = hasSAB
+  ? getGetter(SharedArrayBuffer.prototype, 'maxByteLength')
+  : undefined;
+const TAProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const getTaTag = getGetter(TAProto, Symbol.toStringTag)!;
+const getTaBuffer = getGetter(TAProto, 'buffer')!;
+const getTaByteOffset = getGetter(TAProto, 'byteOffset')!;
+const getTaByteLength = getGetter(TAProto, 'byteLength')!;
+const taEntries = Reflect.get(TAProto, 'entries') as AnyGetter;
+const getDvBuffer = getGetter(DataView.prototype, 'buffer')!;
+const getDvByteOffset = getGetter(DataView.prototype, 'byteOffset')!;
+const getDvByteLength = getGetter(DataView.prototype, 'byteLength')!;
+const dateGetTime = Date.prototype.getTime;
+const reSource = getGetter(RegExp.prototype, 'source')!;
+const reFlagGetters: Array<[AnyGetter | undefined, number]> = [
+  [getGetter(RegExp.prototype, 'global'), 1],
+  [getGetter(RegExp.prototype, 'ignoreCase'), 2],
+  [getGetter(RegExp.prototype, 'multiline'), 4],
+  [getGetter(RegExp.prototype, 'sticky'), 8],
+  [getGetter(RegExp.prototype, 'unicode'), 16],
+  [getGetter(RegExp.prototype, 'dotAll'), 32],
+  [getGetter(RegExp.prototype, 'hasIndices'), 128],
+  [getGetter(RegExp.prototype, 'unicodeSets'), 256],
+];
+const mapSize = getGetter(Map.prototype, 'size')!;
+const mapForEach = Map.prototype.forEach;
+const setSize = getGetter(Set.prototype, 'size')!;
+const setForEach = Set.prototype.forEach;
+const boolValueOf = Boolean.prototype.valueOf;
+const numValueOf = Number.prototype.valueOf;
+const strValueOf = String.prototype.valueOf;
+const bigValueOf = BigInt.prototype.valueOf;
+const symValueOf = Symbol.prototype.valueOf;
+const wmHas = WeakMap.prototype.has;
+const wsHas = WeakSet.prototype.has;
+const wrDeref = typeof WeakRef === 'function' ? WeakRef.prototype.deref : undefined;
+const frUnreg =
+  typeof FinalizationRegistry === 'function'
+    ? FinalizationRegistry.prototype.unregister
+    : undefined;
+const probeObj = Object.freeze({});
+const NO_BRAND = Symbol('noBrand');
+
+function probe(fn: AnyGetter | undefined, target: object, args: readonly unknown[] = []): unknown {
+  if (!fn) return NO_BRAND;
+  try {
+    return Reflect.apply(fn, target, args);
+  } catch {
+    return NO_BRAND;
+  }
+}
+
+function isSAB(v: unknown): v is SharedArrayBuffer {
+  return typeof v === 'object' && v !== null && typeof probe(getSabByteLength, v) === 'number';
+}
+
+function isAB(v: unknown): v is ArrayBuffer {
+  return typeof v === 'object' && v !== null && typeof probe(getAbByteLength, v) === 'number';
+}
+
+function isDetached(ab: ArrayBuffer): boolean {
+  if (getAbDetached) return probe(getAbDetached, ab) === true;
+  try {
+    new Uint8Array(ab, 0, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 function varintByteLength(n: number): number {
   let v = n >>> 0;
@@ -91,21 +177,12 @@ function isArrayIndexKey(key: string): number {
   return n;
 }
 
-function encodeRegExpFlags(flags: string): number {
-  let mask = 0;
-  if (flags.includes('g')) mask |= 1;
-  if (flags.includes('i')) mask |= 2;
-  if (flags.includes('m')) mask |= 4;
-  if (flags.includes('y')) mask |= 8;
-  if (flags.includes('u')) mask |= 16;
-  if (flags.includes('s')) mask |= 32;
-  // Bit 6 (64) is V8's internal kLinear flag; hasIndices ('d') is bit 7 (128), unicodeSets ('v') is bit 8 (256).
-  if (flags.includes('d')) mask |= 128;
-  if (flags.includes('v')) mask |= 256;
-  return mask;
-}
+const VALID_RE_MASK = 1 | 2 | 4 | 8 | 16 | 32 | 128 | 256;
 
 function decodeRegExpFlags(mask: number): string {
+  if ((mask & ~VALID_RE_MASK) !== 0 || (mask & (16 | 256)) === (16 | 256)) {
+    throw new Error('Unable to deserialize cloned data.');
+  }
   let flags = '';
   if (mask & 128) flags += 'd';
   if (mask & 1) flags += 'g';
@@ -118,37 +195,69 @@ function decodeRegExpFlags(mask: number): string {
   return flags;
 }
 
-function viewTagOf(view: ArrayBufferView): number {
-  const tag = OBJECT_TO_STRING.call(view);
-  switch (tag) {
-    case '[object Int8Array]':
-      return ABV_INT8;
-    case '[object Uint8Array]':
-      return ABV_UINT8;
-    case '[object Uint8ClampedArray]':
-      return ABV_UINT8_CLAMPED;
-    case '[object Int16Array]':
-      return ABV_INT16;
-    case '[object Uint16Array]':
-      return ABV_UINT16;
-    case '[object Int32Array]':
-      return ABV_INT32;
-    case '[object Uint32Array]':
-      return ABV_UINT32;
-    case '[object Float16Array]':
-      return ABV_FLOAT16;
-    case '[object Float32Array]':
-      return ABV_FLOAT32;
-    case '[object Float64Array]':
-      return ABV_FLOAT64;
-    case '[object BigInt64Array]':
-      return ABV_BIGINT64;
-    case '[object BigUint64Array]':
-      return ABV_BIGUINT64;
-    case '[object DataView]':
-      return ABV_DATAVIEW;
+const TA_TAG_TO_ABV: Record<string, number> = {
+  Int8Array: ABV_INT8,
+  Uint8Array: ABV_UINT8,
+  Uint8ClampedArray: ABV_UINT8_CLAMPED,
+  Int16Array: ABV_INT16,
+  Uint16Array: ABV_UINT16,
+  Int32Array: ABV_INT32,
+  Uint32Array: ABV_UINT32,
+  Float16Array: ABV_FLOAT16,
+  Float32Array: ABV_FLOAT32,
+  Float64Array: ABV_FLOAT64,
+  BigInt64Array: ABV_BIGINT64,
+  BigUint64Array: ABV_BIGUINT64,
+};
+
+function elemBytesForSubtag(subtag: number): number {
+  if (
+    subtag === ABV_INT8 ||
+    subtag === ABV_UINT8 ||
+    subtag === ABV_UINT8_CLAMPED ||
+    subtag === ABV_DATAVIEW
+  )
+    return 1;
+  if (subtag === ABV_INT16 || subtag === ABV_UINT16 || subtag === ABV_FLOAT16) return 2;
+  if (subtag === ABV_INT32 || subtag === ABV_UINT32 || subtag === ABV_FLOAT32) return 4;
+  if (subtag === ABV_FLOAT64 || subtag === ABV_BIGINT64 || subtag === ABV_BIGUINT64) return 8;
+  return 0;
+}
+
+type ViewCtor = new (buf: ArrayBufferLike, offset: number, length?: number) => ArrayBufferView;
+
+function ctorForSubtag(subtag: number): ViewCtor | undefined {
+  switch (subtag) {
+    case ABV_INT8:
+      return Int8Array;
+    case ABV_UINT8:
+      return Uint8Array;
+    case ABV_UINT8_CLAMPED:
+      return Uint8ClampedArray;
+    case ABV_INT16:
+      return Int16Array;
+    case ABV_UINT16:
+      return Uint16Array;
+    case ABV_INT32:
+      return Int32Array;
+    case ABV_UINT32:
+      return Uint32Array;
+    case ABV_FLOAT16: {
+      const C = (globalThis as { Float16Array?: ViewCtor }).Float16Array;
+      return typeof C === 'function' ? C : undefined;
+    }
+    case ABV_FLOAT32:
+      return Float32Array;
+    case ABV_FLOAT64:
+      return Float64Array;
+    case ABV_BIGINT64:
+      return BigInt64Array;
+    case ABV_BIGUINT64:
+      return BigUint64Array;
+    case ABV_DATAVIEW:
+      return DataView;
     default:
-      return -1;
+      return undefined;
   }
 }
 
@@ -157,70 +266,32 @@ function constructBareView(
   ab: ArrayBufferLike,
   byteOffset: number,
   byteLength: number,
+  tracking = false,
 ): ArrayBufferView {
-  const elemBytes =
-    subtag === ABV_INT8 ||
-    subtag === ABV_UINT8 ||
-    subtag === ABV_UINT8_CLAMPED ||
-    subtag === ABV_DATAVIEW
-      ? 1
-      : subtag === ABV_INT16 || subtag === ABV_UINT16 || subtag === ABV_FLOAT16
-        ? 2
-        : subtag === ABV_INT32 || subtag === ABV_UINT32 || subtag === ABV_FLOAT32
-          ? 4
-          : subtag === ABV_FLOAT64 || subtag === ABV_BIGINT64 || subtag === ABV_BIGUINT64
-            ? 8
-            : 0;
-  if (elemBytes === 0 || byteLength % elemBytes !== 0 || byteOffset % elemBytes !== 0) {
+  const elemBytes = elemBytesForSubtag(subtag);
+  const abLen = ab.byteLength;
+  const Ctor = ctorForSubtag(subtag);
+  if (
+    elemBytes === 0 ||
+    !Ctor ||
+    byteOffset % elemBytes !== 0 ||
+    byteLength % elemBytes !== 0 ||
+    byteOffset > abLen ||
+    (!tracking && byteOffset + byteLength > abLen)
+  ) {
     throw new Error('Unable to deserialize cloned data.');
   }
-  switch (subtag) {
-    case ABV_INT8:
-      return new Int8Array(ab, byteOffset, byteLength);
-    case ABV_UINT8:
-      return new Uint8Array(ab, byteOffset, byteLength);
-    case ABV_UINT8_CLAMPED:
-      return new Uint8ClampedArray(ab, byteOffset, byteLength);
-    case ABV_INT16:
-      return new Int16Array(ab, byteOffset, byteLength / 2);
-    case ABV_UINT16:
-      return new Uint16Array(ab, byteOffset, byteLength / 2);
-    case ABV_INT32:
-      return new Int32Array(ab, byteOffset, byteLength / 4);
-    case ABV_UINT32:
-      return new Uint32Array(ab, byteOffset, byteLength / 4);
-    case ABV_FLOAT16: {
-      const Ctor = (
-        globalThis as {
-          Float16Array?: new (
-            buf: ArrayBufferLike,
-            offset: number,
-            length: number,
-          ) => ArrayBufferView;
-        }
-      ).Float16Array;
-      if (typeof Ctor !== 'function') {
-        throw new Error('Unable to deserialize cloned data.');
-      }
-      return new Ctor(ab, byteOffset, byteLength / 2);
-    }
-    case ABV_FLOAT32:
-      return new Float32Array(ab, byteOffset, byteLength / 4);
-    case ABV_FLOAT64:
-      return new Float64Array(ab, byteOffset, byteLength / 8);
-    case ABV_BIGINT64:
-      return new BigInt64Array(ab, byteOffset, byteLength / 8);
-    case ABV_BIGUINT64:
-      return new BigUint64Array(ab, byteOffset, byteLength / 8);
-    case ABV_DATAVIEW:
-      return new DataView(ab, byteOffset, byteLength);
-    default:
-      throw new Error('Unable to deserialize cloned data.');
+  try {
+    return tracking ? new Ctor(ab, byteOffset) : new Ctor(ab, byteOffset, byteLength / elemBytes);
+  } catch {
+    throw new Error('Unable to deserialize cloned data.');
   }
 }
 
 function defaultHostTypeIndex(view: ArrayBufferView): number {
   if (Buffer.isBuffer(view)) return 10;
+  // v24's JS DefaultSerializer uses `instanceof` / `isFoo` un-hardened checks
+  // and `objectToString`-equivalent dispatch which observes spoofing; keep parity.
   const tag = OBJECT_TO_STRING.call(view);
   switch (tag) {
     case '[object Int8Array]':
@@ -254,6 +325,22 @@ function defaultHostTypeIndex(view: ArrayBufferView): number {
   }
 }
 
+const HOST_TO_SUBTAG: Record<number, number> = {
+  0: ABV_INT8,
+  1: ABV_UINT8,
+  2: ABV_UINT8_CLAMPED,
+  3: ABV_INT16,
+  4: ABV_UINT16,
+  5: ABV_INT32,
+  6: ABV_UINT32,
+  7: ABV_FLOAT32,
+  8: ABV_FLOAT64,
+  9: ABV_DATAVIEW,
+  11: ABV_BIGINT64,
+  12: ABV_BIGUINT64,
+  13: ABV_FLOAT16,
+};
+
 function constructHostView(
   typeIndex: number,
   backing: ArrayBufferLike,
@@ -261,83 +348,83 @@ function constructHostView(
   byteLength: number,
 ): ArrayBufferView {
   if (typeIndex === 10) {
-    // Buffer.from(ArrayBuffer, offset, length) creates a zero-copy Buffer slice; narrowed to ArrayBuffer via copy fallback if SAB.
     if (backing instanceof ArrayBuffer) return Buffer.from(backing, byteOffset, byteLength);
     const copy = Buffer.allocUnsafe(byteLength);
     copy.set(new Uint8Array(backing, byteOffset, byteLength));
     return copy;
   }
-  const elemBytes =
-    typeIndex === 0 || typeIndex === 1 || typeIndex === 2 || typeIndex === 9
-      ? 1
-      : typeIndex === 3 || typeIndex === 4 || typeIndex === 13
-        ? 2
-        : typeIndex === 5 || typeIndex === 6 || typeIndex === 7
-          ? 4
-          : typeIndex === 8 || typeIndex === 11 || typeIndex === 12
-            ? 8
-            : 0;
-  if (elemBytes === 0) {
-    throw new Error('Unable to deserialize cloned data.');
-  }
-  const elemCount = Math.floor(byteLength / elemBytes);
+  const subtag = HOST_TO_SUBTAG[typeIndex];
+  if (subtag === undefined) throw new Error('Unable to deserialize cloned data.');
+  const elemBytes = elemBytesForSubtag(subtag);
+  // Host typed-array reconstruction truncates `byteLength / bpe` via JS integer coercion.
+  const alignedLen = byteLength - (byteLength % elemBytes);
   let targetBuf: ArrayBufferLike = backing;
   let targetOffset = byteOffset;
-  if (targetOffset % elemBytes !== 0) {
-    const aligned = new ArrayBuffer(byteLength);
-    new Uint8Array(aligned).set(new Uint8Array(backing, byteOffset, byteLength));
-    targetBuf = aligned;
+  if (byteOffset % elemBytes !== 0) {
+    const ab = new ArrayBuffer(byteLength);
+    new Uint8Array(ab).set(new Uint8Array(backing, byteOffset, byteLength));
+    targetBuf = ab;
     targetOffset = 0;
   }
-  switch (typeIndex) {
-    case 0:
-      return new Int8Array(targetBuf, targetOffset, byteLength);
-    case 1:
-      return new Uint8Array(targetBuf, targetOffset, byteLength);
-    case 2:
-      return new Uint8ClampedArray(targetBuf, targetOffset, byteLength);
-    case 3:
-      return new Int16Array(targetBuf, targetOffset, elemCount);
-    case 4:
-      return new Uint16Array(targetBuf, targetOffset, elemCount);
-    case 5:
-      return new Int32Array(targetBuf, targetOffset, elemCount);
-    case 6:
-      return new Uint32Array(targetBuf, targetOffset, elemCount);
-    case 7:
-      return new Float32Array(targetBuf, targetOffset, elemCount);
-    case 8:
-      return new Float64Array(targetBuf, targetOffset, elemCount);
-    case 9:
-      return new DataView(targetBuf, targetOffset, byteLength);
-    case 11:
-      return new BigInt64Array(targetBuf, targetOffset, elemCount);
-    case 12:
-      return new BigUint64Array(targetBuf, targetOffset, elemCount);
-    case 13: {
-      const Ctor = (
-        globalThis as {
-          Float16Array?: new (
-            buf: ArrayBufferLike,
-            offset: number,
-            length: number,
-          ) => ArrayBufferView;
-        }
-      ).Float16Array;
-      if (typeof Ctor !== 'function') {
-        throw new Error('Unable to deserialize cloned data.');
+  return constructBareView(subtag, targetBuf, targetOffset, alignedLen);
+}
+
+function isViewOob(view: object, isDv: boolean): boolean {
+  return probe(isDv ? getDvByteLength : taEntries, view) === NO_BRAND;
+}
+
+/** Detect length-tracking vs fixed on unshared RAB via a reversible in-place resize probe. */
+function isRabLengthTracking(
+  view: ArrayBufferView,
+  isDv: boolean,
+  buf: ArrayBuffer,
+  byteOffset: number,
+  byteLength: number,
+  bufLen: number,
+  maxLen: number,
+  elem: number,
+): boolean {
+  if (typeof abResize !== 'function') return false;
+  try {
+    if (maxLen - byteOffset >= byteLength + elem) {
+      Reflect.apply(abResize, buf, [byteOffset + byteLength + elem]);
+      try {
+        const gl = probe(isDv ? getDvByteLength : getTaByteLength, view);
+        return typeof gl === 'number' && gl > byteLength;
+      } finally {
+        Reflect.apply(abResize, buf, [bufLen]);
       }
-      return new Ctor(targetBuf, targetOffset, elemCount);
     }
-    default:
-      throw new Error('Unable to deserialize cloned data.');
+    if (byteLength > 0) {
+      const target = byteOffset + byteLength - 1;
+      const saved = Uint8Array.from(new Uint8Array(buf, target, bufLen - target));
+      Reflect.apply(abResize, buf, [target]);
+      try {
+        return !isViewOob(view, isDv);
+      } finally {
+        Reflect.apply(abResize, buf, [bufLen]);
+        new Uint8Array(buf).set(saved, target);
+      }
+    }
+    // 0-length where no legal resize can give >=1 element: indistinguishable from outside.
+    return true;
+  } catch {
+    return false;
   }
 }
+
+const ERR_NAME_TO_SUB: Record<string, number> = {
+  EvalError: ERR_EVAL,
+  RangeError: ERR_RANGE,
+  ReferenceError: ERR_REFERENCE,
+  SyntaxError: ERR_SYNTAX,
+  TypeError: ERR_TYPE,
+  URIError: ERR_URI,
+};
 
 export class Serializer {
   #buf = new Uint8Array(256);
   #len = 0;
-  #released = false;
   #treatViewsAsHost = false;
   #objectIds = new Map<object, number>();
   #transferredBuffers = new Map<ArrayBuffer, number>();
@@ -345,18 +432,13 @@ export class Serializer {
   #f64View = new DataView(this.#f64Scratch);
   #f64Bytes = new Uint8Array(this.#f64Scratch);
 
-  declare _getDataCloneError: ErrorConstructor;
+  _getDataCloneError(message?: string): unknown {
+    return new Error(message);
+  }
   _writeHostObject?(object: object): void;
   _getSharedArrayBufferId?(sharedArrayBuffer: SharedArrayBuffer): number;
 
-  #ensureOpen(): void {
-    if (this.#released) {
-      throw new Error('Serializer buffer has already been released');
-    }
-  }
-
   #reserve(extra: number): void {
-    this.#ensureOpen();
     const needed = this.#len + extra;
     if (needed <= this.#buf.length) return;
     let nextCap = this.#buf.length * 2;
@@ -381,8 +463,9 @@ export class Serializer {
   }
 
   #throwCloneError(message: string): never {
-    const Ctor = typeof this._getDataCloneError === 'function' ? this._getDataCloneError : Error;
-    throw new Ctor(message);
+    throw typeof this._getDataCloneError === 'function'
+      ? this._getDataCloneError(message)
+      : new Error(message);
   }
 
   writeHeader(): void {
@@ -391,14 +474,8 @@ export class Serializer {
   }
 
   writeUint32(value: number): void {
-    if (typeof value !== 'number') {
-      throw nodeError(
-        TypeError,
-        'ERR_INVALID_ARG_TYPE',
-        'The "value" argument must be of type number.',
-      );
-    }
-    let v = value >>> 0;
+    // Native binding coerces via ToUint32; Symbol/BigInt still throw TypeError from Number().
+    let v = Number(value) >>> 0;
     this.#reserve(5);
     while (v >= 0x80) {
       this.#buf[this.#len++] = (v & 0x7f) | 0x80;
@@ -408,26 +485,12 @@ export class Serializer {
   }
 
   writeUint64(hi: number, lo: number): void {
-    if (typeof hi !== 'number' || typeof lo !== 'number') {
-      throw nodeError(
-        TypeError,
-        'ERR_INVALID_ARG_TYPE',
-        'The "hi" and "lo" arguments must be of type number.',
-      );
-    }
-    const combined = (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+    const combined = (BigInt(Number(hi) >>> 0) << 32n) | BigInt(Number(lo) >>> 0);
     this.#writeVarintBig(combined);
   }
 
   writeDouble(value: number): void {
-    if (typeof value !== 'number') {
-      throw nodeError(
-        TypeError,
-        'ERR_INVALID_ARG_TYPE',
-        'The "value" argument must be of type number.',
-      );
-    }
-    this.#f64View.setFloat64(0, value, true);
+    this.#f64View.setFloat64(0, Number(value), true);
     this.#reserve(8);
     this.#buf.set(this.#f64Bytes, this.#len);
     this.#len += 8;
@@ -441,6 +504,7 @@ export class Serializer {
         'The "buffer" argument must be an instance of Buffer, TypedArray, or DataView.',
       );
     }
+    if (buffer.byteLength === 0) return;
     const bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
     this.#reserve(bytes.byteLength);
     this.#buf.set(bytes, this.#len);
@@ -448,22 +512,24 @@ export class Serializer {
   }
 
   releaseBuffer(): Buffer {
-    this.#ensureOpen();
-    this.#released = true;
     const out = Buffer.allocUnsafe(this.#len);
     out.set(this.#buf.subarray(0, this.#len));
+    // Further writes go to a fresh buffer; object backref table persists as in v24.
+    this.#buf = new Uint8Array(256);
+    this.#len = 0;
     return out;
   }
 
   transferArrayBuffer(id: number, arrayBuffer: ArrayBuffer): void {
-    if (!(arrayBuffer instanceof ArrayBuffer)) {
+    const uid = Number(id) >>> 0;
+    if (!isAB(arrayBuffer)) {
       throw nodeError(
         TypeError,
         'ERR_INVALID_ARG_TYPE',
         'The "arrayBuffer" argument must be an instance of ArrayBuffer.',
       );
     }
-    this.#transferredBuffers.set(arrayBuffer, id >>> 0);
+    this.#transferredBuffers.set(arrayBuffer, uid);
   }
 
   _setTreatArrayBufferViewsAsHostObjects(flag: boolean): void {
@@ -471,7 +537,6 @@ export class Serializer {
   }
 
   writeValue(value: unknown): boolean {
-    this.#ensureOpen();
     this.#writeAny(value);
     return true;
   }
@@ -559,23 +624,26 @@ export class Serializer {
   }
 
   #writeArrayBufferOrRef(ab: ArrayBufferLike): void {
+    const sab = isSAB(ab);
+    if (!sab && isDetached(ab as ArrayBuffer) && !this.#transferredBuffers.has(ab as ArrayBuffer)) {
+      this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
+    }
     const existing = this.#objectIds.get(ab);
     if (existing !== undefined) {
       this.#writeByte(TAG_OBJECT_REF);
       this.writeUint32(existing);
       return;
     }
-    if (typeof SharedArrayBuffer === 'function' && ab instanceof SharedArrayBuffer) {
+    if (sab) {
       if (typeof this._getSharedArrayBufferId !== 'function') {
         this.#throwCloneError('#<SharedArrayBuffer> could not be cloned.');
       }
-      const sabId = this._getSharedArrayBufferId(ab);
+      const sabId = Number(this._getSharedArrayBufferId(ab)) >>> 0;
       this.#registerObject(ab);
       this.#writeByte(TAG_SHARED_ARRAY_BUFFER);
-      this.writeUint32(sabId >>> 0);
+      this.writeUint32(sabId);
       return;
     }
-    // Narrowed: ab is ArrayBufferLike and not SharedArrayBuffer, so it is an ArrayBuffer.
     const arrayBuf = ab as ArrayBuffer;
     this.#registerObject(arrayBuf);
     const xferId = this.#transferredBuffers.get(arrayBuf);
@@ -584,15 +652,16 @@ export class Serializer {
       this.writeUint32(xferId);
       return;
     }
-    const resizable = Reflect.get(arrayBuf, 'resizable') === true;
-    const maxLen = Reflect.get(arrayBuf, 'maxByteLength');
+    const blen = Reflect.apply(getAbByteLength, arrayBuf, []) as number;
+    const resizable = probe(getAbResizable, arrayBuf) === true;
+    const maxLen = resizable ? probe(getAbMaxByteLength, arrayBuf) : NO_BRAND;
     if (resizable && typeof maxLen === 'number') {
       this.#writeByte(TAG_RESIZABLE_ARRAY_BUFFER);
-      this.writeUint32(arrayBuf.byteLength);
+      this.writeUint32(blen);
       this.writeUint32(maxLen);
     } else {
       this.#writeByte(TAG_ARRAY_BUFFER);
-      this.writeUint32(arrayBuf.byteLength);
+      this.writeUint32(blen);
     }
     const bytes = new Uint8Array(arrayBuf);
     this.#reserve(bytes.byteLength);
@@ -643,19 +712,31 @@ export class Serializer {
       this.#throwCloneError(`${value.name || 'function'} could not be cloned.`);
     }
 
-    // Narrowed: all JS primitives, symbols, and functions returned or threw above; value is a non-null object.
+    // Narrowed: non-null object.
     const obj = value as object;
     const prevId = this.#objectIds.get(obj);
     if (prevId !== undefined) {
+      // A shared view's AB may be detached after first write (in bare object form or if reused);
+      // validate top-level direct detached re-refs per v24/structured-clone expectations.
+      if (isAB(obj) && isDetached(obj) && !this.#transferredBuffers.has(obj)) {
+        this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
+      }
+      if (ArrayBuffer.isView(obj) && !this.#treatViewsAsHost) {
+        const isDv = probe(getDvBuffer, obj) !== NO_BRAND;
+        const vb = Reflect.apply(isDv ? getDvBuffer : getTaBuffer, obj, []) as ArrayBufferLike;
+        if (!isSAB(vb) && isDetached(vb as ArrayBuffer)) {
+          this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
+        }
+        if (isViewOob(obj, isDv)) {
+          this.#throwCloneError('An ArrayBufferView is out of bounds and could not be cloned.');
+        }
+      }
       this.#writeByte(TAG_OBJECT_REF);
       this.writeUint32(prevId);
       return;
     }
 
-    if (
-      obj instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer === 'function' && obj instanceof SharedArrayBuffer)
-    ) {
+    if (isAB(obj) || isSAB(obj)) {
       this.#writeArrayBufferOrRef(obj);
       return;
     }
@@ -670,115 +751,201 @@ export class Serializer {
         this._writeHostObject(obj);
         return;
       }
-      const subtag = viewTagOf(obj);
-      if (subtag === -1) {
-        this.#throwCloneError('Unserializable ArrayBufferView');
+      const dvBuf = probe(getDvBuffer, obj);
+      const isDv = dvBuf !== NO_BRAND;
+      let subtag = -1;
+      if (isDv) {
+        subtag = ABV_DATAVIEW;
+      } else {
+        const tag = probe(getTaTag, obj);
+        if (typeof tag === 'string' && Object.hasOwn(TA_TAG_TO_ABV, tag))
+          subtag = TA_TAG_TO_ABV[tag]!;
       }
-      this.#writeArrayBufferOrRef(obj.buffer);
+      if (subtag === -1) this.#throwCloneError('Unserializable ArrayBufferView');
+      const vb = (isDv ? dvBuf : Reflect.apply(getTaBuffer, obj, [])) as ArrayBufferLike;
+      const sab = isSAB(vb);
+      if (!sab && isDetached(vb as ArrayBuffer)) {
+        this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
+      }
+      if (isViewOob(obj, isDv)) {
+        this.#throwCloneError('An ArrayBufferView is out of bounds and could not be cloned.');
+      }
+      const byteLength = Reflect.apply(isDv ? getDvByteLength : getTaByteLength, obj, []) as number;
+      const byteOffset = Reflect.apply(isDv ? getDvByteOffset : getTaByteOffset, obj, []) as number;
+      const resizable = !sab && probe(getAbResizable, vb) === true;
+      const growable = sab && probe(getSabGrowable, vb) === true;
+      const bufLen = Reflect.apply(sab ? getSabByteLength! : getAbByteLength, vb, []) as number;
+      let flags = 0;
+      let tracking = false;
+      if (resizable) {
+        flags |= 2;
+        const elem = elemBytesForSubtag(subtag);
+        const wouldTrackLen = bufLen - byteOffset - ((bufLen - byteOffset) % elem);
+        const maxL = probe(getAbMaxByteLength, vb);
+        if (
+          byteLength === wouldTrackLen &&
+          typeof maxL === 'number' &&
+          isRabLengthTracking(
+            obj,
+            isDv,
+            vb as ArrayBuffer,
+            byteOffset,
+            byteLength,
+            bufLen,
+            maxL,
+            elem,
+          )
+        ) {
+          tracking = true;
+          flags |= 1;
+        }
+      } else if (growable) {
+        // Pure JS cannot safely grow or structuredClone a shared-growable tracking probe;
+        // default to tracking when byte geometry matches (most common / safer for forwarded growth).
+        const elem = elemBytesForSubtag(subtag);
+        const wouldTrackLen = bufLen - byteOffset - ((bufLen - byteOffset) % elem);
+        if (byteLength === wouldTrackLen) {
+          tracking = true;
+          flags |= 1;
+        }
+      }
+      this.#writeArrayBufferOrRef(vb);
       this.#registerObject(obj);
       this.#writeByte(TAG_ARRAY_BUFFER_VIEW);
       this.#writeByte(subtag);
-      this.writeUint32(obj.byteOffset);
-      this.writeUint32(obj.byteLength);
-      this.writeUint32(0); // V8 wire v15 ArrayBufferView flags
+      this.writeUint32(byteOffset);
+      this.writeUint32(tracking ? 0 : byteLength);
+      this.writeUint32(flags);
       return;
     }
 
-    if (obj instanceof Date) {
+    const dt = probe(dateGetTime, obj);
+    if (typeof dt === 'number') {
       this.#registerObject(obj);
       this.#writeByte(TAG_DATE);
-      this.writeDouble(obj.getTime());
+      this.writeDouble(dt);
       return;
     }
 
-    if (obj instanceof RegExp) {
-      this.#registerObject(obj);
-      this.#writeByte(TAG_REGEXP);
-      this.#writeString(obj.source);
-      this.writeUint32(encodeRegExpFlags(obj.flags));
-      return;
+    if (obj !== RegExp.prototype) {
+      const src = probe(reSource, obj);
+      if (typeof src === 'string') {
+        let mask = 0;
+        for (const [getter, bit] of reFlagGetters) {
+          if (getter && probe(getter, obj) === true) mask |= bit;
+        }
+        this.#registerObject(obj);
+        this.#writeByte(TAG_REGEXP);
+        this.#writeString(src);
+        this.writeUint32(mask);
+        return;
+      }
     }
 
-    const strTag = OBJECT_TO_STRING.call(obj);
-    if (strTag === '[object Boolean]') {
+    const bv = probe(boolValueOf, obj);
+    if (typeof bv === 'boolean') {
       this.#registerObject(obj);
-      this.#writeByte(Boolean.prototype.valueOf.call(obj) ? TAG_TRUE_OBJECT : TAG_FALSE_OBJECT);
+      this.#writeByte(bv ? TAG_TRUE_OBJECT : TAG_FALSE_OBJECT);
       return;
     }
-    if (strTag === '[object Number]') {
+    const nv = probe(numValueOf, obj);
+    if (typeof nv === 'number') {
       this.#registerObject(obj);
       this.#writeByte(TAG_NUMBER_OBJECT);
-      this.writeDouble(Number.prototype.valueOf.call(obj));
+      this.writeDouble(nv);
       return;
     }
-    if (strTag === '[object String]') {
+    const sv = probe(strValueOf, obj);
+    if (typeof sv === 'string') {
       this.#registerObject(obj);
       this.#writeByte(TAG_STRING_OBJECT);
-      this.#writeString(String.prototype.valueOf.call(obj));
+      this.#writeString(sv);
       return;
     }
-    if (strTag === '[object BigInt]') {
+    const biv = probe(bigValueOf, obj);
+    if (typeof biv === 'bigint') {
       this.#registerObject(obj);
       this.#writeByte(TAG_BIGINT_OBJECT);
-      this.#writeBigIntPayload(BigInt.prototype.valueOf.call(obj));
+      this.#writeBigIntPayload(biv);
       return;
     }
+    if (probe(symValueOf, obj) !== NO_BRAND) {
+      this.#throwCloneError('[object Symbol] could not be cloned.');
+    }
 
-    if (obj instanceof Map) {
+    if (typeof probe(mapSize, obj) === 'number') {
       this.#registerObject(obj);
       this.#writeByte(TAG_BEGIN_MAP);
-      let count = 0;
-      for (const [k, v] of obj.entries()) {
-        this.#writeAny(k);
-        this.#writeAny(v);
-        count += 2;
-      }
+      // Snapshot entries up front to match ordered-table capture and insulate from reentrant mutation.
+      const flat: unknown[] = [];
+      Reflect.apply(mapForEach, obj, [
+        (v: unknown, k: unknown) => {
+          flat.push(k, v);
+        },
+      ]);
+      for (const item of flat) this.#writeAny(item);
       this.#writeByte(TAG_END_MAP);
-      this.writeUint32(count);
+      this.writeUint32(flat.length);
       return;
     }
 
-    if (obj instanceof Set) {
+    if (typeof probe(setSize, obj) === 'number') {
       this.#registerObject(obj);
       this.#writeByte(TAG_BEGIN_SET);
-      let count = 0;
-      for (const item of obj.values()) {
-        this.#writeAny(item);
-        count++;
-      }
+      const items: unknown[] = [];
+      Reflect.apply(setForEach, obj, [
+        (v: unknown) => {
+          items.push(v);
+        },
+      ]);
+      for (const item of items) this.#writeAny(item);
       this.#writeByte(TAG_END_SET);
-      this.writeUint32(count);
+      this.writeUint32(items.length);
       return;
     }
 
-    if (obj instanceof WeakMap || obj instanceof WeakSet || obj instanceof Promise) {
-      this.#throwCloneError(`${strTag} could not be cloned.`);
+    if (probe(wmHas, obj, [probeObj]) !== NO_BRAND)
+      this.#throwCloneError('#<WeakMap> could not be cloned.');
+    if (probe(wsHas, obj, [probeObj]) !== NO_BRAND)
+      this.#throwCloneError('#<WeakSet> could not be cloned.');
+    if (wrDeref && probe(wrDeref, obj) !== NO_BRAND)
+      this.#throwCloneError('#<WeakRef> could not be cloned.');
+    if (frUnreg && probe(frUnreg, obj, [probeObj]) !== NO_BRAND)
+      this.#throwCloneError('#<FinalizationRegistry> could not be cloned.');
+    if (
+      obj instanceof NativePromise ||
+      (typeof globalThis.Promise === 'function' && obj instanceof globalThis.Promise)
+    ) {
+      this.#throwCloneError('#<Promise> could not be cloned.');
     }
 
-    if (obj instanceof Error) {
+    const isErr =
+      typeof nativeIsError === 'function'
+        ? nativeIsError(obj)
+        : obj instanceof Error ||
+          (typeof DOMException === 'function' && obj instanceof DOMException);
+    if (isErr) {
       this.#registerObject(obj);
       this.#writeByte(TAG_ERROR);
-      if (obj instanceof EvalError) this.#writeByte(ERR_EVAL);
-      else if (obj instanceof RangeError) this.#writeByte(ERR_RANGE);
-      else if (obj instanceof ReferenceError) this.#writeByte(ERR_REFERENCE);
-      else if (obj instanceof SyntaxError) this.#writeByte(ERR_SYNTAX);
-      else if (obj instanceof TypeError) this.#writeByte(ERR_TYPE);
-      else if (obj instanceof URIError) this.#writeByte(ERR_URI);
-
-      if (obj.message !== '') {
-        this.#writeByte(ERR_MESSAGE);
-        this.#writeString(String(obj.message));
-      } else if (Object.prototype.hasOwnProperty.call(obj, 'message')) {
-        this.#writeByte(ERR_MESSAGE);
-        this.#writeString('');
+      const name: unknown = Reflect.get(obj, 'name');
+      if (typeof name === 'string' && Object.hasOwn(ERR_NAME_TO_SUB, name)) {
+        this.#writeByte(ERR_NAME_TO_SUB[name]!);
       }
-      if (typeof obj.stack === 'string') {
+      const msgDesc = Object.getOwnPropertyDescriptor(obj, 'message');
+      if (msgDesc && 'value' in msgDesc) {
+        this.#writeByte(ERR_MESSAGE);
+        // `${...}` mirrors ToString and throws TypeError on Symbol (unlike String(sym)).
+        this.#writeString(`${msgDesc.value as string}`);
+      }
+      const stack: unknown = Reflect.get(obj, 'stack');
+      if (typeof stack === 'string') {
         this.#writeByte(ERR_STACK);
-        this.#writeString(obj.stack);
+        this.#writeString(stack);
       }
-      if ('cause' in obj) {
+      const causeDesc = Object.getOwnPropertyDescriptor(obj, 'cause');
+      if (causeDesc && 'value' in causeDesc) {
         this.#writeByte(ERR_CAUSE);
-        this.#writeAny(Reflect.get(obj, 'cause'));
+        this.#writeAny(causeDesc.value);
       }
       this.#writeByte(ERR_END);
       return;
@@ -786,25 +953,29 @@ export class Serializer {
 
     if (Array.isArray(obj)) {
       this.#registerObject(obj);
-      const len = obj.length;
-      let dense = true;
-      for (let i = 0; i < len; i++) {
-        if (!(i in obj)) {
-          dense = false;
-          break;
+      const len = obj.length >>> 0;
+      const keys = Object.keys(obj);
+      let dense = keys.length >= len;
+      if (dense) {
+        for (let i = 0; i < len; i++) {
+          if (!Object.prototype.propertyIsEnumerable.call(obj, i)) {
+            dense = false;
+            break;
+          }
         }
       }
-      const keys = Object.keys(obj);
       if (dense) {
         this.#writeByte(TAG_BEGIN_DENSE_ARRAY);
         this.writeUint32(len);
         for (let i = 0; i < len; i++) {
-          this.#writeAny(obj[i]);
+          if (Object.hasOwn(obj, i)) this.#writeAny((obj as unknown[])[i]);
+          else this.#writeByte(TAG_THE_HOLE);
         }
         let extra = 0;
         for (const k of keys) {
           const idx = isArrayIndexKey(k);
           if (idx >= 0 && idx < len) continue;
+          if (!Object.hasOwn(obj, k)) continue;
           this.#writePropertyKey(k);
           this.#writeAny(Reflect.get(obj, k));
           extra++;
@@ -817,6 +988,9 @@ export class Serializer {
         this.writeUint32(len);
         let written = 0;
         for (const k of keys) {
+          if (!Object.hasOwn(obj, k)) continue;
+          const idx = isArrayIndexKey(k);
+          if (idx >= len) continue;
           this.#writePropertyKey(k);
           this.#writeAny(Reflect.get(obj, k));
           written++;
@@ -831,23 +1005,36 @@ export class Serializer {
     this.#registerObject(obj);
     this.#writeByte(TAG_BEGIN_JS_OBJECT);
     const keys = Object.keys(obj);
+    let written = 0;
     for (const k of keys) {
+      if (!Object.hasOwn(obj, k)) continue;
       this.#writePropertyKey(k);
-      // Narrowed: k is an own enumerable key on obj.
-      this.#writeAny((obj as Record<string, unknown>)[k]);
+      this.#writeAny(Reflect.get(obj, k));
+      written++;
     }
     this.#writeByte(TAG_END_JS_OBJECT);
-    this.writeUint32(keys.length);
+    this.writeUint32(written);
   }
 }
 
-Serializer.prototype._getDataCloneError = Error;
+Object.defineProperty(Serializer.prototype, '_getDataCloneError', {
+  value: Error,
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
+
+const HOLE_SENTINEL = Symbol('v8.hole');
+const UNRESOLVED_HOST = Symbol('v8.unresolvedHost');
+const MAX_DESER_DEPTH = 2000;
 
 export class Deserializer {
   buffer: ArrayBufferView;
   #bytes: Uint8Array;
   #view: DataView;
+  #shared: boolean;
   #pos = 0;
+  #depth = 0;
   #version: number | undefined = undefined;
   #objects: unknown[] = [];
   #transferredBuffers = new Map<number, ArrayBufferLike>();
@@ -863,8 +1050,14 @@ export class Deserializer {
       );
     }
     this.buffer = buffer;
-    this.#bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-    this.#view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    this.#shared = isSAB(buffer.buffer);
+    if (!this.#shared && isDetached(buffer.buffer as ArrayBuffer)) {
+      this.#bytes = new Uint8Array(0);
+      this.#view = new DataView(new ArrayBuffer(0));
+    } else {
+      this.#bytes = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+      this.#view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+    }
   }
 
   #ensureAvailable(count: number): void {
@@ -875,12 +1068,12 @@ export class Deserializer {
 
   #readByte(): number {
     this.#ensureAvailable(1);
-    return this.#bytes[this.#pos++];
+    return this.#bytes[this.#pos++]!;
   }
 
   #peekByte(): number {
     this.#ensureAvailable(1);
-    return this.#bytes[this.#pos];
+    return this.#bytes[this.#pos]!;
   }
 
   #readVarintBig(): bigint {
@@ -891,7 +1084,7 @@ export class Deserializer {
       result |= BigInt(byte & 0x7f) << shift;
       if ((byte & 0x80) === 0) return result;
       shift += 7n;
-      if (shift > 70n) {
+      if (shift > 63n) {
         throw new Error('Unable to deserialize cloned data.');
       }
     }
@@ -905,7 +1098,12 @@ export class Deserializer {
     if (tag !== TAG_VERSION) {
       throw new Error('Unable to deserialize cloned data due to invalid or unsupported version.');
     }
-    const version = this.readUint32();
+    let version: number;
+    try {
+      version = this.readUint32();
+    } catch {
+      throw new Error('Unable to deserialize cloned data due to invalid or unsupported version.');
+    }
     if (version < 13 || version > WIRE_VERSION) {
       throw new Error('Unable to deserialize cloned data due to invalid or unsupported version.');
     }
@@ -927,6 +1125,9 @@ export class Deserializer {
 
   readUint64(): [number, number] {
     const v = this.#readVarintBig();
+    if (v > 0xffffffffffffffffn) {
+      throw new Error('Unable to deserialize cloned data.');
+    }
     const lo = Number(v & 0xffffffffn) >>> 0;
     const hi = Number((v >> 32n) & 0xffffffffn) >>> 0;
     return [hi, lo];
@@ -951,26 +1152,28 @@ export class Deserializer {
 
   readRawBytes(length: number): Buffer {
     const relOffset = this._readRawBytes(length);
-    if (this.buffer.buffer instanceof ArrayBuffer) {
-      return Buffer.from(this.buffer.buffer, this.buffer.byteOffset + relOffset, length);
+    if (!this.#shared && !isDetached(this.#bytes.buffer as ArrayBuffer)) {
+      return Buffer.from(
+        this.#bytes.buffer as ArrayBuffer,
+        this.#bytes.byteOffset + relOffset,
+        length,
+      );
     }
     const copy = Buffer.allocUnsafe(length);
-    copy.set(new Uint8Array(this.buffer.buffer, this.buffer.byteOffset + relOffset, length));
+    copy.set(this.#bytes.subarray(relOffset, relOffset + length));
     return copy;
   }
 
   transferArrayBuffer(id: number, arrayBuffer: ArrayBufferLike): void {
-    const isAb =
-      arrayBuffer instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer === 'function' && arrayBuffer instanceof SharedArrayBuffer);
-    if (!isAb) {
+    const uid = Number(id) >>> 0;
+    if (!isAB(arrayBuffer) && !isSAB(arrayBuffer)) {
       throw nodeError(
         TypeError,
         'ERR_INVALID_ARG_TYPE',
         'The "arrayBuffer" argument must be an instance of ArrayBuffer or SharedArrayBuffer.',
       );
     }
-    this.#transferredBuffers.set(id >>> 0, arrayBuffer);
+    this.#transferredBuffers.set(uid, arrayBuffer);
   }
 
   readValue(): unknown {
@@ -996,7 +1199,7 @@ export class Deserializer {
     let out = '';
     const end = start + len;
     for (let i = start; i < end; i++) {
-      out += String.fromCharCode(this.#bytes[i]);
+      out += String.fromCharCode(this.#bytes[i]!);
     }
     return out;
   }
@@ -1004,7 +1207,9 @@ export class Deserializer {
   #readUtf8String(): string {
     const byteLen = this.readUint32();
     const start = this._readRawBytes(byteLen);
-    return UTF8_DECODER.decode(this.#bytes.subarray(start, start + byteLen));
+    const sub = this.#bytes.subarray(start, start + byteLen);
+    // Chromium's TextDecoder rejects SAB-backed views.
+    return UTF8_DECODER.decode(this.#shared ? sub.slice() : sub);
   }
 
   #readTwoByteString(): string {
@@ -1015,7 +1220,7 @@ export class Deserializer {
     const start = this._readRawBytes(byteLen);
     let out = '';
     for (let i = 0; i < byteLen; i += 2) {
-      const code = this.#bytes[start + i] | (this.#bytes[start + i + 1] << 8);
+      const code = this.#bytes[start + i]! | (this.#bytes[start + i + 1]! << 8);
       out += String.fromCharCode(code);
     }
     return out;
@@ -1029,15 +1234,32 @@ export class Deserializer {
     throw new Error('Unable to deserialize cloned data.');
   }
 
+  #readPropertyKey(): string {
+    const tag = this.#readNextTag();
+    if (tag === TAG_ONE_BYTE_STRING) return this.#readOneByteString();
+    if (tag === TAG_UTF8_STRING) return this.#readUtf8String();
+    if (tag === TAG_TWO_BYTE_STRING) return this.#readTwoByteString();
+    if (tag === TAG_UINT32) return String(this.readUint32());
+    if (tag === TAG_INT32) {
+      const zz = this.readUint32();
+      const v = (zz >>> 1) ^ -(zz & 1);
+      if (v < 0) throw new Error('Unable to deserialize cloned data.');
+      return String(v);
+    }
+    throw new Error('Unable to deserialize cloned data.');
+  }
+
   #readBigIntPayload(): bigint {
     const bitfield = this.#readVarintBig();
     const neg = (bitfield & 1n) !== 0n;
-    const byteLen = Number(bitfield >> 1n);
+    const blenBig = bitfield >> 1n;
+    if (blenBig > 0xffffffffn) throw new Error('Unable to deserialize cloned data.');
+    const byteLen = Number(blenBig);
     if (byteLen === 0) return 0n;
     const start = this._readRawBytes(byteLen);
     let mag = 0n;
     for (let i = byteLen - 1; i >= 0; i--) {
-      mag = (mag << 8n) | BigInt(this.#bytes[start + i]);
+      mag = (mag << 8n) | BigInt(this.#bytes[start + i]!);
     }
     return neg ? -mag : mag;
   }
@@ -1047,14 +1269,28 @@ export class Deserializer {
       this.#pos++;
     }
     if (this.#pos < this.#bytes.byteLength && this.#bytes[this.#pos] === TAG_ARRAY_BUFFER_VIEW) {
-      this.#pos++; // consume TAG_ARRAY_BUFFER_VIEW
+      this.#pos++;
       const subtag = this.#readByte();
       const byteOffset = this.readUint32();
       const byteLength = this.readUint32();
-      if ((this.#version ?? WIRE_VERSION) >= 14) {
-        this.readUint32(); // consume flags
+      let tracking = false;
+      if ((this.#version ?? 0) >= 14) {
+        const flags = this.readUint32();
+        if ((flags & ~3) !== 0) throw new Error('Unable to deserialize cloned data.');
+        tracking = (flags & 1) !== 0;
+        const isRabFlag = (flags & 2) !== 0;
+        const sab = isSAB(ab);
+        const resizable = !sab && probe(getAbResizable, ab) === true;
+        const growable = sab && probe(getSabGrowable, ab) === true;
+        if (isRabFlag !== resizable) throw new Error('Unable to deserialize cloned data.');
+        if (tracking && (byteLength !== 0 || (!resizable && !growable))) {
+          throw new Error('Unable to deserialize cloned data.');
+        }
       }
-      const view = constructBareView(subtag, ab, byteOffset, byteLength);
+      if (!isSAB(ab) && isDetached(ab as ArrayBuffer)) {
+        throw new Error('Unable to deserialize cloned data.');
+      }
+      const view = constructBareView(subtag, ab, byteOffset, byteLength, tracking);
       return this.#register(view);
     }
     return ab;
@@ -1084,27 +1320,38 @@ export class Deserializer {
     }
 
     const err = new Ctor();
-    Reflect.deleteProperty(err, 'stack');
+    Object.defineProperty(err, 'stack', {
+      value: undefined,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
     this.#register(err);
 
+    let seenMsg = false;
+    let seenStack = false;
+    let seenCause = false;
     for (;;) {
       const sub = this.#readByte();
       if (sub === ERR_END) break;
-      if (sub === ERR_MESSAGE) {
+      if (sub === ERR_MESSAGE && !seenMsg && !seenStack && !seenCause) {
+        seenMsg = true;
         Object.defineProperty(err, 'message', {
           value: this.#readStringValue(),
           writable: true,
           enumerable: false,
           configurable: true,
         });
-      } else if (sub === ERR_STACK) {
+      } else if (sub === ERR_STACK && !seenStack && !seenCause) {
+        seenStack = true;
         Object.defineProperty(err, 'stack', {
           value: this.#readStringValue(),
           writable: true,
           enumerable: false,
           configurable: true,
         });
-      } else if (sub === ERR_CAUSE) {
+      } else if (sub === ERR_CAUSE && !seenCause) {
+        seenCause = true;
         const cause = this.#readAny(false);
         Object.defineProperty(err, 'cause', {
           value: cause,
@@ -1120,6 +1367,18 @@ export class Deserializer {
   }
 
   #readAny(allowHole: boolean): unknown {
+    if (this.#depth >= MAX_DESER_DEPTH) {
+      throw new Error('Unable to deserialize cloned data.');
+    }
+    this.#depth++;
+    try {
+      return this.#readAnyInner(allowHole);
+    } finally {
+      this.#depth--;
+    }
+  }
+
+  #readAnyInner(allowHole: boolean): unknown {
     const tag = this.#readNextTag();
     switch (tag) {
       case TAG_UNDEFINED:
@@ -1151,22 +1410,21 @@ export class Deserializer {
         return this.#readTwoByteString();
       case TAG_OBJECT_REF: {
         const id = this.readUint32();
-        if (id >= this.#objects.length) {
-          throw new Error('Unable to deserialize cloned data.');
-        }
+        if (id >= this.#objects.length) throw new Error('Unable to deserialize cloned data.');
         const target = this.#objects[id];
-        if (
-          target instanceof ArrayBuffer ||
-          (typeof SharedArrayBuffer === 'function' && target instanceof SharedArrayBuffer)
-        ) {
-          return this.#maybeWrapView(target);
-        }
+        if (target === UNRESOLVED_HOST) throw new Error('Unable to deserialize cloned data.');
+        if (isAB(target) || isSAB(target)) return this.#maybeWrapView(target);
         return target;
       }
       case TAG_ARRAY_BUFFER: {
         const byteLen = this.readUint32();
         const start = this._readRawBytes(byteLen);
-        const ab = new ArrayBuffer(byteLen);
+        let ab: ArrayBuffer;
+        try {
+          ab = new ArrayBuffer(byteLen);
+        } catch {
+          throw new Error('Unable to deserialize cloned data.');
+        }
         new Uint8Array(ab).set(this.#bytes.subarray(start, start + byteLen));
         this.#register(ab);
         return this.#maybeWrapView(ab);
@@ -1174,12 +1432,17 @@ export class Deserializer {
       case TAG_RESIZABLE_ARRAY_BUFFER: {
         const byteLen = this.readUint32();
         const maxByteLen = this.readUint32();
+        if (byteLen > maxByteLen) throw new Error('Unable to deserialize cloned data.');
         const start = this._readRawBytes(byteLen);
-        // ES2024 ArrayBuffer(length, { maxByteLength }) is constructed via Reflect.construct for ES2022 lib target compatibility; returns ArrayBuffer.
-        const ab = Reflect.construct(ArrayBuffer, [
-          byteLen,
-          { maxByteLength: maxByteLen },
-        ]) as ArrayBuffer;
+        let ab: ArrayBuffer;
+        try {
+          ab = Reflect.construct(ArrayBuffer, [
+            byteLen,
+            { maxByteLength: maxByteLen },
+          ]) as ArrayBuffer;
+        } catch {
+          throw new Error('Unable to deserialize cloned data.');
+        }
         new Uint8Array(ab).set(this.#bytes.subarray(start, start + byteLen));
         this.#register(ab);
         return this.#maybeWrapView(ab);
@@ -1188,7 +1451,8 @@ export class Deserializer {
       case TAG_SHARED_ARRAY_BUFFER: {
         const xferId = this.readUint32();
         const ab = this.#transferredBuffers.get(xferId);
-        if (!ab) {
+        if (!ab) throw new Error('Unable to deserialize cloned data.');
+        if (tag === TAG_SHARED_ARRAY_BUFFER ? !isSAB(ab) : isSAB(ab)) {
           throw new Error('Unable to deserialize cloned data.');
         }
         this.#register(ab);
@@ -1198,8 +1462,12 @@ export class Deserializer {
         if (typeof this._readHostObject !== 'function') {
           throw new Error('Unable to deserialize host object.');
         }
+        // Reserve slot before nested readValue() to match serializer registration order.
+        const idx = this.#objects.length;
+        this.#objects.push(UNRESOLVED_HOST);
         const hostVal = this._readHostObject();
-        return this.#register(hostVal);
+        this.#objects[idx] = hostVal;
+        return hostVal;
       }
       case TAG_DATE:
         return this.#register(new Date(this.readDouble()));
@@ -1215,15 +1483,22 @@ export class Deserializer {
         return this.#register(Object(this.#readBigIntPayload()));
       case TAG_REGEXP: {
         const source = this.#readStringValue();
-        const flagsMask = this.readUint32();
-        return this.#register(new RegExp(source, decodeRegExpFlags(flagsMask)));
+        const flags = decodeRegExpFlags(this.readUint32());
+        let re: RegExp;
+        try {
+          re = new RegExp(source, flags);
+        } catch {
+          throw new Error('Unable to deserialize cloned data.');
+        }
+        return this.#register(re);
       }
       case TAG_BEGIN_JS_OBJECT: {
         const obj: Record<string, unknown> = {};
         this.#register(obj);
         let count = 0;
         while (this.#peekByteAfterPadding() !== TAG_END_JS_OBJECT) {
-          const key = String(this.#readAny(false));
+          const key = this.#readPropertyKey();
+          if (Object.hasOwn(obj, key)) throw new Error('Unable to deserialize cloned data.');
           const val = this.#readAny(false);
           Object.defineProperty(obj, key, {
             value: val,
@@ -1233,26 +1508,35 @@ export class Deserializer {
           });
           count++;
         }
-        this.#readNextTag(); // TAG_END_JS_OBJECT
-        const expected = this.readUint32();
-        if (expected !== count) {
-          throw new Error('Unable to deserialize cloned data.');
-        }
+        this.#readNextTag();
+        if (this.readUint32() !== count) throw new Error('Unable to deserialize cloned data.');
         return obj;
       }
       case TAG_BEGIN_DENSE_ARRAY: {
         const len = this.readUint32();
+        if (len > this.#bytes.byteLength - this.#pos) {
+          throw new Error('Unable to deserialize cloned data.');
+        }
         const arr = new Array<unknown>(len);
         this.#register(arr);
         for (let i = 0; i < len; i++) {
           const elem = this.#readAny(true);
           if (elem !== HOLE_SENTINEL) {
-            arr[i] = elem;
+            Object.defineProperty(arr, i, {
+              value: elem,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
           }
         }
         let extra = 0;
         while (this.#peekByteAfterPadding() !== TAG_END_DENSE_ARRAY) {
-          const key = String(this.#readAny(false));
+          const key = this.#readPropertyKey();
+          const ki = isArrayIndexKey(key);
+          if (key === 'length' || (ki >= 0 && ki < len) || Object.hasOwn(arr, key)) {
+            throw new Error('Unable to deserialize cloned data.');
+          }
           const val = this.#readAny(false);
           Object.defineProperty(arr, key, {
             value: val,
@@ -1262,7 +1546,7 @@ export class Deserializer {
           });
           extra++;
         }
-        this.#readNextTag(); // TAG_END_DENSE_ARRAY
+        this.#readNextTag();
         const expectedExtra = this.readUint32();
         const expectedLen = this.readUint32();
         if (expectedExtra !== extra || expectedLen !== len) {
@@ -1276,7 +1560,10 @@ export class Deserializer {
         this.#register(arr);
         let props = 0;
         while (this.#peekByteAfterPadding() !== TAG_END_SPARSE_ARRAY) {
-          const key = String(this.#readAny(false));
+          const key = this.#readPropertyKey();
+          if (key === 'length' || Object.hasOwn(arr, key)) {
+            throw new Error('Unable to deserialize cloned data.');
+          }
           const val = this.#readAny(false);
           Object.defineProperty(arr, key, {
             value: val,
@@ -1286,7 +1573,7 @@ export class Deserializer {
           });
           props++;
         }
-        this.#readNextTag(); // TAG_END_SPARSE_ARRAY
+        this.#readNextTag();
         const expectedProps = this.readUint32();
         const expectedLen = this.readUint32();
         if (expectedProps !== props || expectedLen !== len) {
@@ -1304,11 +1591,8 @@ export class Deserializer {
           map.set(k, v);
           entries += 2;
         }
-        this.#readNextTag(); // TAG_END_MAP
-        const expected = this.readUint32();
-        if (expected !== entries) {
-          throw new Error('Unable to deserialize cloned data.');
-        }
+        this.#readNextTag();
+        if (this.readUint32() !== entries) throw new Error('Unable to deserialize cloned data.');
         return map;
       }
       case TAG_BEGIN_SET: {
@@ -1319,11 +1603,8 @@ export class Deserializer {
           set.add(this.#readAny(false));
           items++;
         }
-        this.#readNextTag(); // TAG_END_SET
-        const expected = this.readUint32();
-        if (expected !== items) {
-          throw new Error('Unable to deserialize cloned data.');
-        }
+        this.#readNextTag();
+        if (this.readUint32() !== items) throw new Error('Unable to deserialize cloned data.');
         return set;
       }
       case TAG_ERROR:
@@ -1341,8 +1622,6 @@ export class Deserializer {
   }
 }
 
-const HOLE_SENTINEL = Symbol('v8.hole');
-
 export class DefaultSerializer extends Serializer {
   constructor() {
     super();
@@ -1350,15 +1629,13 @@ export class DefaultSerializer extends Serializer {
   }
 
   override _writeHostObject(abView: object): void {
-    if (!ArrayBuffer.isView(abView)) {
-      const Ctor = typeof this._getDataCloneError === 'function' ? this._getDataCloneError : Error;
-      throw new Ctor('Unserializable host object');
-    }
+    const mkErr = () =>
+      typeof this._getDataCloneError === 'function'
+        ? this._getDataCloneError('Unserializable host object')
+        : new Error('Unserializable host object');
+    if (!ArrayBuffer.isView(abView)) throw mkErr();
     const idx = defaultHostTypeIndex(abView);
-    if (idx === -1) {
-      const Ctor = typeof this._getDataCloneError === 'function' ? this._getDataCloneError : Error;
-      throw new Ctor('Unserializable host object');
-    }
+    if (idx === -1) throw mkErr();
     this.writeUint32(idx);
     this.writeUint32(abView.byteLength);
     this.writeRawBytes(new Uint8Array(abView.buffer, abView.byteOffset, abView.byteLength));
@@ -1369,13 +1646,8 @@ export class DefaultDeserializer extends Deserializer {
   override _readHostObject(): unknown {
     const typeIndex = this.readUint32();
     const byteLength = this.readUint32();
-    const relOffset = this._readRawBytes(byteLength);
-    return constructHostView(
-      typeIndex,
-      this.buffer.buffer,
-      this.buffer.byteOffset + relOffset,
-      byteLength,
-    );
+    const buf = this.readRawBytes(byteLength);
+    return constructHostView(typeIndex, buf.buffer, buf.byteOffset, byteLength);
   }
 }
 
