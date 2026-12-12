@@ -656,8 +656,11 @@ export function createAsyncContext() {
     root: (fn: () => void) => enter(initial, fn),
     /** The frame `error` escaped from, if a timer, tick or host callback threw it. */
     thrown(error: unknown, fn: () => void) {
-      if (escaped && escaped.error === error) enter(escaped.frame, fn);
-      else fn();
+      if (escaped && escaped.error === error) {
+        const frame = escaped.frame;
+        escaped = undefined;
+        enter(frame, fn);
+      } else fn();
     },
     /** A rejection is reported as the promise's async ID with settlement-time stores. */
     promise(native: object) {
