@@ -71,7 +71,7 @@ describe('crypto symmetric/hash/random defect fixes', () => {
 
     const ab = new ArrayBuffer(4);
     const view = new Uint8Array(ab);
-    ab.transfer();
+    structuredClone(ab, { transfer: [ab] });
     expect(c.timingSafeEqual(view, ab)).toBe(true);
     expect(c.hash('sha256', view)).toBe(c.hash('sha256', ''));
     const dec = c.createDecipheriv('aes-128-ctr', Buffer.alloc(16), Buffer.alloc(16)) as {
