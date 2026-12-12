@@ -52,8 +52,21 @@ export function createFsBuiltins({
   setInterval,
   clearInterval,
 }: FsBuiltinsDeps) {
+  const deprecate = createDeprecate(() =>
+    guestProcess && typeof Reflect.get(guestProcess, 'emitWarning') === 'function'
+      ? guestProcess
+      : { noDeprecation: true },
+  );
+  const fsBox: { current?: Record<string, unknown> } = {};
   const ReadStream = createReadStreamClass(fs, retain, release);
-  const WriteStream = createWriteStreamClass(fs, retain, release);
+  const WriteStream = createWriteStreamClass(fs, retain, release, {
+    getFs: () => fsBox.current ?? (fs as unknown as Record<string, unknown>),
+    deprecate: deprecate as <F extends (...args: unknown[]) => unknown>(
+      fn: F,
+      msg: string,
+      code: string,
+    ) => F,
+  });
   const fsConstants = sys.call('fs.constants', []);
   if (
     !record(fsConstants) ||
@@ -97,8 +110,13 @@ export function createFsBuiltins({
 
   const fsPromises = {
     constants: fsConstants,
-    open: createOpen(fs, numericConstants, cwd, worked, (target) =>
-      Boolean(fs.throughFile(target)),
+    open: createOpen(
+      fs,
+      numericConstants,
+      cwd,
+      worked,
+      (target) => Boolean(fs.throughFile(target)),
+      { createWriteStream: (options) => new WriteStream(null, options) },
     ),
     ...Object.fromEntries(
       [
@@ -200,12 +218,8 @@ export function createFsBuiltins({
     WriteStream,
     createWriteStream: (path: unknown, options?: unknown) => new WriteStream(path, options),
   };
+  fsBox.current = fsModule;
 
-  const deprecate = createDeprecate(() =>
-    guestProcess && typeof Reflect.get(guestProcess, 'emitWarning') === 'function'
-      ? guestProcess
-      : { noDeprecation: true },
-  );
   const deprecatedAccessConstant = (name: 'F_OK' | 'R_OK' | 'W_OK' | 'X_OK', fallback: number) => ({
     enumerable: false,
     configurable: false,
