@@ -443,20 +443,40 @@ describe('regression guards', () => {
   });
 
   it('bounds async-engine inflate unconsumed and still injects non-redirect 300 navigate', async () => {
-    const gz = new Uint8Array(gzipSync(Buffer.alloc(2 * 1024 * 1024)));
-    let credits = 0;
+    const gz = new Uint8Array(gzipSync(Buffer.alloc(16 * 1024 * 1024)));
+    expect(gz.byteLength).toBeGreaterThan(16_000);
+    const window = 2048;
+    let sent = 0;
+    let inflight = 0;
+    let ended = false;
     let openPort: MessagePort | undefined;
+    const pump = () => {
+      if (!openPort) return;
+      while (sent < gz.byteLength && inflight < window) {
+        const next = Math.min(gz.byteLength, sent + (window - inflight));
+        openPort.postMessage({ version: VERSION, type: 'data', bytes: gz.slice(sent, next) });
+        inflight += next - sent;
+        sent = next;
+      }
+      if (sent >= gz.byteLength && !ended) {
+        ended = true;
+        openPort.postMessage({ version: VERSION, type: 'end' });
+      }
+    };
     const resp = await previewFetch(new Request('http://localhost/'), {
       containerId: 'c',
       port: 3000,
       url: '/',
       assetBaseURL: 'http://localhost/',
-      policy: resolveResourcePolicy({ preview: { responseWindowBytes: 65536 } }),
+      policy: resolveResourcePolicy({ preview: { responseWindowBytes: window } }),
       alive: async () => true,
       send(_msg, transfer) {
         openPort = transfer[0] as MessagePort;
         openPort.onmessage = (ev: MessageEvent) => {
-          if (ev.data.type === 'credit') credits += ev.data.bytes;
+          if (ev.data.type === 'credit') {
+            inflight -= ev.data.bytes;
+            pump();
+          }
         };
         openPort.postMessage({
           version: VERSION,
@@ -464,14 +484,24 @@ describe('regression guards', () => {
           status: 200,
           headers: { 'content-encoding': 'gzip' },
         });
-        openPort.postMessage({ version: VERSION, type: 'data', bytes: gz.slice() });
-        // More bytes sit in queue uncredited once unconsumed caps feeding.
-        openPort.postMessage({ version: VERSION, type: 'data', bytes: new Uint8Array(8192) });
+        pump();
       },
     });
-    await new Promise((r) => setTimeout(r, 80));
-    expect(credits).toBeLessThan(gz.byteLength + 8192);
-    await resp.body?.cancel();
+    // Without pulling the body, gated startRead plus withheld over-window
+    // credits stall well before end-of-stream even on loaded async inflate.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(ended).toBe(false);
+    expect(sent).toBeLessThan(gz.byteLength);
+    // Draining unblocks decode and credits through to clean completion.
+    const reader = resp.body!.getReader();
+    let total = 0;
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      total += next.value.byteLength;
+    }
+    expect(total).toBe(16 * 1024 * 1024);
+    expect(ended).toBe(true);
     openPort?.close();
 
     const nav = new Request('http://localhost/redir');
@@ -501,7 +531,7 @@ describe('regression guards', () => {
       },
     });
     expect(await resp300.text()).toContain('preview-socket.js');
-  });
+  }, 30_000);
 
   it('passes through UTF-16 BOM and incrementally scans trickled prelude linearly', () => {
     const u16 = new HeadInjector('<script></script>');

@@ -567,21 +567,47 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
               uncredited += slice.byteLength;
               // Drain inflate output produced by this write so unconsumedDecoded
               // reflects amplification before feeding/crediting further slices.
-              // Microtasks suffice on Chromium; a macrotask fallback catches async
-              // inflate (Node/Bun or future threaded) ahead of stream backpressure.
+              // Microtasks suffice on Chromium; bounded macrotask polling covers
+              // async inflate under load (Node's threaded/deferred zlib, or a
+              // future worker-offloaded engine) ahead of `dw.write` backpressure
+              // from the gated `startRead`. Bounded per silent run so unbuffered
+              // no-output input (e.g. fextra or unstarted blocks) cannot stall.
               await settleReads();
               if (readCount !== before) silentFed = 0;
-              else if ((silentFed += slice.byteLength) >= 4096 && !closed && !failed) {
-                await tick();
-                await settleReads();
-                if (readCount !== before) silentFed = 0;
+              else if ((silentFed += slice.byteLength) >= 2048 && !closed && !failed) {
+                for (let spin = 0; spin < 25 && !closed && !failed; spin++) {
+                  if (readCount !== before || unconsumedDecoded >= limits.responseWindowBytes)
+                    break;
+                  await new Promise<void>((r) => setTimeout(r, spin < 3 ? 0 : 2));
+                  await settleReads();
+                }
+                let extra = 8;
+                let seen = before;
+                while (
+                  readCount !== seen &&
+                  unconsumedDecoded < limits.responseWindowBytes &&
+                  extra-- > 0 &&
+                  !closed &&
+                  !failed
+                ) {
+                  seen = readCount;
+                  await tick();
+                  await settleReads();
+                }
+                silentFed = 0;
               }
               // Coalesce credits per transport frame rather than per 1 KiB slice
               // so a window-blocked streaming guest resumes in larger chunks.
-              if (offset === 0 || uncredited >= 65536) flushCredit();
+              // Withhold while over window so deferred async overshoot plus
+              // queued input stay bounded by a single inbound `responseWindowBytes`.
+              if (
+                unconsumedDecoded < limits.responseWindowBytes &&
+                (offset === 0 || uncredited >= 65536)
+              )
+                flushCredit();
               continue;
             }
-            flushCredit();
+            if (unconsumedDecoded < limits.responseWindowBytes) flushCredit();
             if (ended && !queue.length) {
               await dw.close();
               return;
