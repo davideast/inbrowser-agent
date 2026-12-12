@@ -898,6 +898,19 @@ function formatValue(ctx, value, recurseTimes, typedArray) {
       // infinite recursion.
       if (ret !== context) {
         if (typeof ret !== 'string') {
+          if (typeof ret === 'object' && ret !== null) {
+            ctx._customChain = ctx._customChain || [];
+            const entry = { v: context, r: recurseTimes };
+            if (ctx._customChain.some((e) => e.v === context && e.r === recurseTimes) || ctx._customChain.length > 512) {
+              return ctx.stylize('[Circular]', 'special');
+            }
+            ctx._customChain.push(entry);
+            try {
+              return formatValue(ctx, ret, recurseTimes);
+            } finally {
+              ctx._customChain.pop();
+            }
+          }
           return formatValue(ctx, ret, recurseTimes);
         }
         return StringPrototypeReplaceAll(ret, '\n', `\n${StringPrototypeRepeat(' ', ctx.indentationLvl)}`);
@@ -1143,6 +1156,16 @@ function formatRaw(ctx, value, recurseTimes, typedArray) {
       constructorName = `[${constructorName}]`;
     return ctx.stylize(constructorName, 'special');
   }
+  // Browser adaptation: unbundled C++ internals / uncurry wrappers add per-frame
+  // overhead, and browser worker stacks and heaps are tighter than native Node's.
+  // Bound recursion depth (avoids repeated expensive RangeError recovery) and
+  // total visited nodes in addition to the byte budget below.
+  ctx._visited = (ctx._visited || 0) + 1;
+  if (ctx._visited > 200000) ctx.depth = -1;
+  if (recurseTimes > 256) {
+    const constructorName = StringPrototypeSlice(getCtxStyle(value, constructor, tag), 0, -1);
+    return ctx.stylize(`[${constructorName}: Inspection interrupted prematurely. Maximum call stack size exceeded.]`, 'special');
+  }
   recurseTimes += 1;
 
   ctx.seen.push(value);
@@ -1214,7 +1237,7 @@ function formatRaw(ctx, value, recurseTimes, typedArray) {
   // exactly 2 ** 27 but a bit higher. This depends on the object shape.
   // This limit also makes sure that huge objects don't block the event loop
   // significantly.
-  if (newLength > 2 ** 27) {
+  if (newLength > 2 ** 22) {
     ctx.depth = -1;
   }
   return res;

@@ -61,6 +61,7 @@ export function getCallSites(frameCount: unknown = 10, options?: unknown): CallS
   if (typeof ErrorCtor.captureStackTrace !== 'function') {
     return [];
   }
+  const hadPrepare = Object.prototype.hasOwnProperty.call(ErrorCtor, 'prepareStackTrace');
   const prevPrepare = ErrorCtor.prepareStackTrace;
   const prevLimit = ErrorCtor.stackTraceLimit;
   let captured: V8CallSite[] = [];
@@ -74,7 +75,8 @@ export function getCallSites(frameCount: unknown = 10, options?: unknown): CallS
     ErrorCtor.captureStackTrace(holder, getCallSites);
     void holder.stack;
   } finally {
-    ErrorCtor.prepareStackTrace = prevPrepare;
+    if (hadPrepare) ErrorCtor.prepareStackTrace = prevPrepare;
+    else Reflect.deleteProperty(ErrorCtor, 'prepareStackTrace');
     ErrorCtor.stackTraceLimit = prevLimit;
   }
 
@@ -83,11 +85,32 @@ export function getCallSites(frameCount: unknown = 10, options?: unknown): CallS
     const site = captured[i];
     const columnNumber = site.getColumnNumber?.() ?? 0;
     const rawScriptId = site.getScriptId?.();
+    let scriptName = site.getScriptNameOrSourceURL?.() ?? site.getFileName?.() ?? '';
+    let lineNumber = site.getLineNumber?.() ?? 0;
+    if (scriptName.startsWith('guest:')) {
+      // CJS guest modules are wrapped via new Function with a 2-line prologue
+      // and `//# sourceURL=guest:<encoded path>`; expose plain `__filename` paths.
+      try {
+        scriptName = decodeURI(scriptName.slice(6));
+      } catch {
+        scriptName = scriptName.slice(6);
+      }
+      if (lineNumber > 2) lineNumber -= 2;
+    } else if (scriptName.includes('/__modules__/')) {
+      const encodedIdx = scriptName.indexOf('file%3A%2F%2F');
+      if (encodedIdx !== -1) {
+        try {
+          scriptName = decodeURIComponent(scriptName.slice(encodedIdx));
+        } catch {
+          // leave raw on bad encoding
+        }
+      }
+    }
     const entry = Object.create(null) as CallSiteObject;
     entry.functionName = site.getFunctionName?.() ?? '';
     entry.scriptId = rawScriptId === undefined ? '' : String(rawScriptId);
-    entry.scriptName = site.getScriptNameOrSourceURL?.() ?? site.getFileName?.() ?? '';
-    entry.lineNumber = site.getLineNumber?.() ?? 0;
+    entry.scriptName = scriptName;
+    entry.lineNumber = lineNumber;
     entry.columnNumber = columnNumber;
     entry.column = columnNumber;
     frames.push(entry);
