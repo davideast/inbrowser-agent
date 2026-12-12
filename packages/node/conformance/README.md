@@ -34,3 +34,12 @@ bun run --cwd packages/node conformance:diff -- --validate-only
 PORT=4680 NODE_ORACLE_BIN="$HOME/.local/node-v24.23.0/bin/node" \
   bun run --cwd packages/node conformance:diff -- --strict
 ```
+
+## Upstream `test/parallel` burn-down
+
+`upstream/run-upstream.mjs` fetches `node-v24.23.0.tar.gz` (SHA-256 pinned, cached under `~/.cache/inbrowser-upstream/` and not committed), injects a tiny `test/common` adapter prelude, and executes a frozen `suite-v1.json` subset of real upstream `test/parallel/*.js` cases (fixture-free, no internals/`// Flags:`/raw-socket/https, every entry passes non-skipped on pinned Linux `v24.23.0`) each in a fresh `BrowserContainer` with `pr.kill()` + crash/hard-timeout recovery. `baseline-v1.json` records which pass on main; a test counts as `ok` iff exit 0 and no `1..0 # Skipped`. Not wired into CI (downloads ~113 MB on cold cache and runs ~2.5 min headless).
+
+```bash
+bun run --cwd packages/node conformance:upstream -- --strict-no-regress
+bun run --cwd packages/node conformance:upstream -- --filter "^test-url-" --verbose
+```
