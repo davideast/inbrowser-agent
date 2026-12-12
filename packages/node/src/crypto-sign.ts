@@ -78,10 +78,8 @@ const DEFAULT_CIPHER_LIST =
   'ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA';
 
 export function createCryptoConstants(): Record<string, number | string> {
-  let cipherList = DEFAULT_CIPHER_LIST;
-  // Safe: Object.create(null) constructs a clean dictionary populated exclusively with number | string values.
-  const constants = Object.assign(Object.create(null) as Record<string, number | string>, {
-    OPENSSL_VERSION_NUMBER: 805306624,
+  const fixed: Record<string, number | string> = {
+    OPENSSL_VERSION_NUMBER: 810549392,
     SSL_OP_ALL: 2147485776,
     SSL_OP_ALLOW_NO_DHE_KEX: 1024,
     SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION: 262144,
@@ -121,6 +119,7 @@ export function createCryptoConstants(): Record<string, number | string> {
     DH_UNABLE_TO_CHECK_GENERATOR: 4,
     DH_NOT_SUITABLE_GENERATOR: 8,
     RSA_PKCS1_PADDING,
+    RSA_SSLV23_PADDING: 2,
     RSA_NO_PADDING,
     RSA_PKCS1_OAEP_PADDING,
     RSA_X931_PADDING,
@@ -136,7 +135,12 @@ export function createCryptoConstants(): Record<string, number | string> {
     POINT_CONVERSION_COMPRESSED: 2,
     POINT_CONVERSION_UNCOMPRESSED: 4,
     POINT_CONVERSION_HYBRID: 6,
-  });
+  };
+  const constants = Object.create(null) as Record<string, number | string>;
+  for (const key of Object.keys(fixed)) {
+    Object.defineProperty(constants, key, { value: fixed[key], enumerable: true });
+  }
+  let cipherList = DEFAULT_CIPHER_LIST;
   Object.defineProperty(constants, 'defaultCipherList', {
     get() {
       return cipherList;

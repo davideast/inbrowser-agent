@@ -1,56 +1,69 @@
 import { Buffer } from 'buffer';
 import type { Transform } from 'stream';
-import createHash from 'sha.js';
 import {
+  type TextName,
   decodeText,
   encodeText,
   invalidArgType,
+  isAnyArrayBuffer,
   received,
   resolveDigest,
   stringBytes,
+  stripStreamEncoding,
   textEncoding,
   typeList,
   validateString,
   viewBytes,
 } from './crypto-args';
+import { makeDigestHandle } from './crypto-digest';
 import { fipsDigestError, fipsEnabled } from './crypto-fips';
 import { KeyObject, extractSecretKeyBytes } from './crypto-keys';
 import { fault } from './protocol';
 
-// HMAC (RFC 2104) over the pinned sha.js digests, and the Node `Hmac` class.
+// HMAC (RFC 2104) over the supported digests, and the Node `Hmac` class.
 
 type DigestInfo = ReturnType<typeof resolveDigest>;
 
 export interface HmacCore {
+  readonly finished: boolean;
   update(data: Uint8Array): void;
   /** The MAC; every later call returns an empty Buffer, as Node's handle does. */
   digest(): Buffer;
 }
 
-const asBuffer = (bytes: Uint8Array) =>
-  Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+function updateFailed(): Error {
+  return Object.assign(new Error('Hash update failed'), {
+    code: 'ERR_CRYPTO_HASH_UPDATE_FAILED',
+  });
+}
 
 export function createHmacCore(digest: DigestInfo, key: Uint8Array): HmacCore {
   // A key longer than the block is replaced by its digest; a shorter one is
   // zero-padded. Both then XOR into the inner and outer pads.
   const reduced =
-    key.length > digest.block ? createHash(digest.name).update(asBuffer(key)).digest() : key;
-  const inner = Buffer.alloc(digest.block, 0x36);
-  const outer = Buffer.alloc(digest.block, 0x5c);
-  for (let index = 0; index < reduced.length; index++) {
-    inner[index] ^= reduced[index];
-    outer[index] ^= reduced[index];
+    key.byteLength > digest.block ? makeDigestHandle(digest.name).update(key).digest() : key;
+  const inner = new Uint8Array(digest.block);
+  const outer = new Uint8Array(digest.block);
+  inner.fill(0x36);
+  outer.fill(0x5c);
+  for (let index = 0; index < reduced.byteLength; index++) {
+    inner[index] ^= reduced[index]!;
+    outer[index] ^= reduced[index]!;
   }
-  const hash = createHash(digest.name).update(inner);
+  const hash = makeDigestHandle(digest.name).update(inner);
   let finished = false;
   return {
+    get finished() {
+      return finished;
+    },
     update: (data) => {
-      hash.update(asBuffer(data));
+      if (finished) throw updateFailed();
+      hash.update(data);
     },
     digest: () => {
       if (finished) return Buffer.alloc(0);
       finished = true;
-      return Buffer.from(createHash(digest.name).update(outer).update(hash.digest()).digest());
+      return makeDigestHandle(digest.name).update(outer).update(hash.digest()).digest();
     },
   };
 }
@@ -84,29 +97,38 @@ function finalized() {
   return Object.assign(new Error('Digest already called'), { code: 'ERR_CRYPTO_HASH_FINALIZED' });
 }
 
+function oddHexError(length: number, encoding: unknown): TypeError {
+  return Object.assign(
+    new TypeError(
+      `The argument 'encoding' is invalid for data of length ${length}. Received '${String(encoding)}'`,
+    ),
+    { code: 'ERR_INVALID_ARG_VALUE' },
+  );
+}
+
 function updateBytes(data: unknown, encoding: unknown): Uint8Array {
   if (typeof data === 'string') {
     const name = textEncoding(encoding);
-    if (name === 'hex' && data.length % 2 !== 0)
-      throw Object.assign(
-        new TypeError(
-          `The argument 'encoding' is invalid for data of length ${data.length}. Received '${String(encoding)}'`,
-        ),
-        { code: 'ERR_INVALID_ARG_VALUE' },
-      );
+    if (name === 'hex' && data.length % 2 !== 0) throw oddHexError(data.length, encoding);
     // An unrecognized encoding name silently means UTF-8 in Node's native update.
     return decodeText(data, name ?? 'utf8');
   }
   if (!ArrayBuffer.isView(data)) throw invalidArgType('data', dataTypes, data);
-  return viewBytes(data) as Uint8Array;
+  return viewBytes(data) ?? new Uint8Array(0);
+}
+
+/** Coerces/validates before digest() consumes state (throws for Symbol / bad toString). */
+export function validateOutputEncoding(encoding: unknown): Exclude<TextName, 'buffer'> | undefined {
+  const name = textEncoding(
+    encoding === undefined || encoding === null ? undefined : `${encoding as string}`,
+  );
+  return name === undefined || name === 'buffer' ? undefined : name;
 }
 
 /** Output as Node's digest(): a Buffer unless a known text encoding is named. */
 export function encodeOutput(bytes: Buffer, encoding: unknown): Buffer | string {
-  const name = textEncoding(
-    encoding === undefined || encoding === null ? undefined : `${encoding as string}`,
-  );
-  return name === undefined || name === 'buffer' ? bytes : encodeText(bytes, name);
+  const name = validateOutputEncoding(encoding);
+  return name === undefined ? bytes : encodeText(bytes, name);
 }
 
 interface HmacState {
@@ -114,15 +136,31 @@ interface HmacState {
   finalized: boolean;
 }
 
-export function createHmacClass(TransformClass: typeof Transform) {
+export function createHmacClass(TransformClass: typeof Transform, onDeprecatedCtor?: () => void) {
+  let internalCall = false;
   const states = new WeakMap<object, HmacState>();
-  const stateOf = (self: object) => states.get(self) as HmacState;
+  const stateOf = (self: object): HmacState => {
+    const s = states.get(self);
+    if (!s)
+      throw Object.assign(new TypeError('The "this" argument must be an instance of Hmac'), {
+        code: 'ERR_INVALID_THIS',
+      });
+    return s;
+  };
 
   // A plain function (not an ES class) because Node's Hmac is callable
   // without `new`.
   const Hmac = function Hmac(this: unknown, algorithm: unknown, key: unknown, options?: unknown) {
-    if (!(this instanceof Hmac))
-      return new (Hmac as unknown as new (...args: unknown[]) => object)(algorithm, key, options);
+    if (!internalCall) onDeprecatedCtor?.();
+    if (!(this instanceof Hmac)) {
+      const prev = internalCall;
+      internalCall = true;
+      try {
+        return new (Hmac as unknown as new (...args: unknown[]) => object)(algorithm, key, options);
+      } finally {
+        internalCall = prev;
+      }
+    }
     const algorithmName = validateString(algorithm, 'hmac');
     const keyEncoding = stringOption(options, 'encoding');
     const bytes = secretKeyBytes(key, keyEncoding);
@@ -133,8 +171,7 @@ export function createHmacClass(TransformClass: typeof Transform) {
     // constructor that initializes `this` when applied.
     (TransformClass as unknown as (this: object, options?: unknown) => void).call(
       this as object,
-      // The bundled StringDecoder rejects the pseudo-encoding 'buffer' that Node accepts.
-      keyEncoding === 'buffer' ? { ...(options as object), encoding: undefined } : options,
+      stripStreamEncoding(options),
     );
     // Node writes strings through undecoded and defaults their encoding to 'buffer'.
     const writable = (
@@ -172,17 +209,26 @@ export function createHmacClass(TransformClass: typeof Transform) {
           // Node returns '' for any named text encoding and an empty Buffer otherwise.
           return outputEncoding && outputEncoding !== 'buffer' ? '' : Buffer.alloc(0);
         }
+        const enc = validateOutputEncoding(outputEncoding || undefined);
         const bytes = state.core.digest();
         state.finalized = true;
-        return encodeOutput(bytes, outputEncoding || undefined);
+        return enc === undefined ? bytes : encodeText(bytes, enc);
       },
     },
     _flush: {
       writable: true,
       configurable: true,
-      value: function _flush(this: { push(chunk: Buffer): void }, callback: () => void) {
-        this.push(stateOf(this).core.digest());
-        callback();
+      value: function _flush(
+        this: { push(chunk: Buffer): void },
+        callback: (err?: Error | null) => void,
+      ) {
+        try {
+          // If finished, digest() is empty and push ignores it, matching end-after-digest.
+          this.push(stateOf(this).core.digest());
+          callback();
+        } catch (err) {
+          callback(err instanceof Error ? err : new Error(String(err)));
+        }
       },
     },
     _transform: {
@@ -192,20 +238,31 @@ export function createHmacClass(TransformClass: typeof Transform) {
         this: object,
         chunk: unknown,
         encoding: unknown,
-        callback: () => void,
+        callback: (err?: Error | null) => void,
       ) {
-        stateOf(this).core.update(
-          typeof chunk === 'string'
-            ? stringBytes(chunk, encoding)
-            : (viewBytes(chunk) as Uint8Array),
-        );
-        callback();
+        try {
+          const state = stateOf(this);
+          const buf =
+            typeof chunk === 'string'
+              ? stringBytes(chunk, encoding)
+              : updateBytes(chunk, undefined);
+          state.core.update(buf);
+          callback();
+        } catch (err) {
+          callback(err instanceof Error ? err : new Error(String(err)));
+        }
       },
     },
   });
 
   const createHmac = function createHmac(algorithm: unknown, key: unknown, options?: unknown) {
-    return new Hmac(algorithm, key, options);
+    const prev = internalCall;
+    internalCall = true;
+    try {
+      return new Hmac(algorithm, key, options);
+    } finally {
+      internalCall = prev;
+    }
   };
   return { Hmac, createHmac };
 }
@@ -234,9 +291,42 @@ function extractMacKeyBytes(key: unknown): Uint8Array {
     if (key.type !== 'secret') throw invalidArgType('key', macKeyTypes, key);
     return extractSecretKeyBytes(key, undefined);
   }
-  if (key instanceof ArrayBuffer) return new Uint8Array(key);
-  if (ArrayBuffer.isView(key)) return viewBytes(key) as Uint8Array;
+  if (ArrayBuffer.isView(key) || isAnyArrayBuffer(key)) {
+    const vb = viewBytes(key);
+    if (vb) return vb;
+  }
   throw invalidArgType('key', macKeyTypes, key);
+}
+
+function invalidArgValueQuoted(argName: string, value: string): TypeError {
+  const shown = !value.includes("'")
+    ? `'${value}'`
+    : !value.includes('"')
+      ? `"${value}"`
+      : `'${value.replace(/'/g, "\\'")}'`;
+  return Object.assign(new TypeError(`The argument '${argName}' is invalid. Received ${shown}`), {
+    code: 'ERR_INVALID_ARG_VALUE',
+  });
+}
+
+function macUpdateBytes(data: unknown, encoding: unknown): Uint8Array {
+  if (typeof data === 'string') {
+    let name: Exclude<TextName, 'buffer'> = 'utf8';
+    if (encoding !== undefined) {
+      if (typeof encoding !== 'string')
+        throw invalidArgType('inputEncoding', 'of type string', encoding);
+      if (encoding !== '') {
+        const parsed = textEncoding(encoding);
+        if (parsed === undefined || parsed === 'buffer')
+          throw invalidArgValueQuoted('inputEncoding', encoding);
+        name = parsed;
+      }
+    }
+    if (name === 'hex' && data.length % 2 !== 0) throw oddHexError(data.length, encoding);
+    return decodeText(data, name);
+  }
+  if (!ArrayBuffer.isView(data)) throw invalidArgType('data', dataTypes, data);
+  return viewBytes(data) ?? new Uint8Array(0);
 }
 
 export function getMacs(): string[] {
@@ -245,7 +335,14 @@ export function getMacs(): string[] {
 
 export function createMacExports(TransformClass: typeof Transform) {
   const states = new WeakMap<object, HmacState>();
-  const stateOf = (self: object) => states.get(self) as HmacState;
+  const stateOf = (self: object): HmacState => {
+    const s = states.get(self);
+    if (!s)
+      throw Object.assign(new TypeError('The "this" argument must be an instance of Mac'), {
+        code: 'ERR_INVALID_THIS',
+      });
+    return s;
+  };
 
   const Mac = function Mac(this: unknown, algorithm: unknown, key: unknown, options?: unknown) {
     const algorithmName = validateString(algorithm, 'algorithm');
@@ -304,6 +401,8 @@ export function createMacExports(TransformClass: typeof Transform) {
     }
     let digest: DigestInfo;
     try {
+      const ld = rawDigest.toLowerCase();
+      if (ld === 'dss1' || ld.includes('rsa')) throw new Error('unsupported alias');
       digest = resolveDigest(rawDigest);
     } catch (err) {
       if (err instanceof Error && (err as { code?: unknown }).code === 'ENOSYS') {
@@ -317,7 +416,7 @@ export function createMacExports(TransformClass: typeof Transform) {
     states.set(this as object, { core: createHmacCore(digest, keyBytes), finalized: false });
     (TransformClass as unknown as (this: object, options?: unknown) => void).call(
       this as object,
-      options,
+      stripStreamEncoding(options),
     );
     const writable = (
       this as { _writableState: { decodeStrings: boolean; defaultEncoding: string } }
@@ -343,7 +442,7 @@ export function createMacExports(TransformClass: typeof Transform) {
       value: function update(this: object, data: unknown, encoding?: unknown) {
         const state = stateOf(this);
         if (state.finalized) throw macFinalizedError();
-        state.core.update(updateBytes(data, encoding));
+        state.core.update(macUpdateBytes(data, encoding));
         return this;
       },
     },
@@ -353,7 +452,7 @@ export function createMacExports(TransformClass: typeof Transform) {
       value: function final(this: object, outputEncoding?: unknown) {
         const state = stateOf(this);
         if (state.finalized) throw macFinalizedError();
-        let resolvedEncoding: BufferEncoding | 'buffer' | undefined;
+        let resolvedEncoding: Exclude<TextName, 'buffer'> | undefined;
         if (outputEncoding !== undefined) {
           if (typeof outputEncoding !== 'string') {
             throw invalidArgType('outputEncoding', 'of type string', outputEncoding);
@@ -362,22 +461,15 @@ export function createMacExports(TransformClass: typeof Transform) {
             resolvedEncoding = 'utf8';
           } else {
             const normalizedEnc = textEncoding(outputEncoding);
-            if (normalizedEnc === undefined && outputEncoding.toLowerCase() !== 'buffer') {
-              throw Object.assign(
-                new TypeError(
-                  `The argument 'outputEncoding' is invalid. Received '${outputEncoding}'`,
-                ),
-                { code: 'ERR_INVALID_ARG_VALUE' },
-              );
+            if (normalizedEnc === undefined) {
+              throw invalidArgValueQuoted('outputEncoding', outputEncoding);
             }
-            resolvedEncoding = outputEncoding.toLowerCase() === 'buffer' ? 'buffer' : normalizedEnc;
+            if (normalizedEnc !== 'buffer') resolvedEncoding = normalizedEnc;
           }
         }
         const bytes = state.core.digest();
         state.finalized = true;
-        return resolvedEncoding === undefined || resolvedEncoding === 'buffer'
-          ? bytes
-          : encodeText(bytes, resolvedEncoding);
+        return resolvedEncoding === undefined ? bytes : encodeText(bytes, resolvedEncoding);
       },
     },
     _flush: {
@@ -387,14 +479,15 @@ export function createMacExports(TransformClass: typeof Transform) {
         this: { push(chunk: Buffer): void },
         callback: (err?: Error | null) => void,
       ) {
-        const state = stateOf(this);
-        if (state.finalized) {
-          callback(macFinalizedError());
-          return;
+        try {
+          const state = stateOf(this);
+          if (state.finalized) throw macFinalizedError();
+          state.finalized = true;
+          this.push(state.core.digest());
+          callback();
+        } catch (err) {
+          callback(err instanceof Error ? err : new Error(String(err)));
         }
-        state.finalized = true;
-        this.push(state.core.digest());
-        callback();
       },
     },
     _transform: {
@@ -406,17 +499,18 @@ export function createMacExports(TransformClass: typeof Transform) {
         encoding: unknown,
         callback: (err?: Error | null) => void,
       ) {
-        const state = stateOf(this);
-        if (state.finalized) {
-          callback(macFinalizedError());
-          return;
+        try {
+          const state = stateOf(this);
+          if (state.finalized) throw macFinalizedError();
+          state.core.update(
+            typeof chunk === 'string'
+              ? stringBytes(chunk, encoding)
+              : updateBytes(chunk, undefined),
+          );
+          callback();
+        } catch (err) {
+          callback(err instanceof Error ? err : new Error(String(err)));
         }
-        state.core.update(
-          typeof chunk === 'string'
-            ? stringBytes(chunk, encoding)
-            : (viewBytes(chunk) as Uint8Array),
-        );
-        callback();
       },
     },
   });
