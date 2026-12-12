@@ -224,7 +224,9 @@ export function createHmacClass(TransformClass: typeof Transform, onDeprecatedCt
       ) {
         try {
           // If finished, digest() is empty and push ignores it, matching end-after-digest.
-          this.push(stateOf(this).core.digest());
+          const state = stateOf(this);
+          this.push(state.core.digest());
+          state.finalized = true;
           callback();
         } catch (err) {
           callback(err instanceof Error ? err : new Error(String(err)));

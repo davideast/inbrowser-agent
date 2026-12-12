@@ -121,13 +121,19 @@ describe('crypto symmetric/hash/random defect fixes', () => {
     const h = c.createHmac('sha256', 'k') as unknown as {
       end(cb: () => void): void;
       update(d: string): unknown;
+      digest(enc?: string): string | Buffer;
       resume(): void;
     };
     h.resume();
     await new Promise<void>((res) => h.end(res));
     expect(() => h.update('more')).toThrowError(
-      expect.objectContaining({ code: 'ERR_CRYPTO_HASH_UPDATE_FAILED' }),
+      expect.objectContaining({ code: 'ERR_CRYPTO_HASH_FINALIZED' }),
     );
+    expect(() => h.update('')).toThrowError(
+      expect.objectContaining({ code: 'ERR_CRYPTO_HASH_FINALIZED' }),
+    );
+    expect(h.digest('bogus')).toBe('');
+    expect(Buffer.isBuffer(h.digest())).toBe(true);
     expect(c.getCipherInfo('aes-256-ecb')).toBeUndefined();
     expect(c.constants.OPENSSL_VERSION_NUMBER).toBe(810549392);
     expect(() => c.argon2Sync()).toThrowError(expect.objectContaining({ code: 'ENOSYS' }));
