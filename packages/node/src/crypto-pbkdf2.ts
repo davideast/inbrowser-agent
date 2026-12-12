@@ -1,5 +1,4 @@
 import { Buffer } from 'buffer';
-import { captured } from './context-hook';
 import {
   invalidArgType,
   resolveDigest,
@@ -8,6 +7,7 @@ import {
   validateInteger,
   validateString,
   viewBytes,
+  wrapCallback,
 } from './crypto-args';
 import { fipsEnabled } from './crypto-fips';
 import { hmac } from './crypto-hmac';
@@ -18,6 +18,7 @@ import { fault } from './protocol';
 // keys, and RFC 8018 HMAC iteration over sha.js for pbkdf2Sync, SHA-224, and
 // zero-length passwords (which Chromium WebCrypto importKey rejects).
 
+const browserSubtle = globalThis.crypto.subtle;
 const INT32_MAX = 2147483647;
 // WebCrypto deriveBits bit length must fit signed 31-bit integer (<= 0x7fff_ffff bits)
 // and avoid WebIDL ToUint32 wrap at 2^29 bytes (keylen * 8 === 2^32 -> 0).
@@ -147,7 +148,7 @@ export function createPbkdf2(retain: () => () => void, schedule: (callback: () =
     }
 
     // Checked `typeof actualCallback === 'function'` above.
-    const done = captured(
+    const done = wrapCallback(
       actualCallback as (this: object, err: Error | null, derivedKey?: Buffer) => void,
     );
     const passwordCopy = Uint8Array.from(params.password);
@@ -172,7 +173,7 @@ export function createPbkdf2(retain: () => () => void, schedule: (callback: () =
       passwordCopy.byteLength > 0 &&
       params.keylen * 8 <= 0x7fff_ffff
     ) {
-      const subtle = globalThis.crypto.subtle;
+      const subtle = browserSubtle;
       subtle
         .importKey('raw', passwordCopy, 'PBKDF2', false, ['deriveBits'])
         .then((baseKey) =>

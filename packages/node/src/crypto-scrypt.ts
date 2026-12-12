@@ -1,7 +1,13 @@
 import { Buffer } from 'buffer';
 import createShaHash from 'sha.js';
-import { captured } from './context-hook';
-import { invalidArgType, stringBytes, typeList, validateInteger, viewBytes } from './crypto-args';
+import {
+  invalidArgType,
+  stringBytes,
+  typeList,
+  validateInteger,
+  viewBytes,
+  wrapCallback,
+} from './crypto-args';
 import { fipsEnabled } from './crypto-fips';
 
 // RFC 7914 scrypt (Salsa20/8 + PBKDF2-HMAC-SHA256) matching Node 22.18.0
@@ -114,22 +120,17 @@ function validateScryptJobParams(N: number, r: number, p: number, maxmem: number
   }
   // OpenSSL 3 scrypt_alg checks: N > 1 power of 2, p * 128 * r <= (2^32 - 1) * 32,
   // log2(N) < 16 * r, and B + XY + V <= maxmem (128*r*p + 256*r + 128*r*N <= maxmem).
-  if (N <= 1 || (N & (N - 1)) !== 0 || r < 1 || p < 1) {
-    throw invalidScryptParams();
-  }
-  if (p > Math.floor((UINT32_MAX * 32) / (128 * r))) {
-    throw invalidScryptParams();
-  }
-  if (16 * r <= 52 && N >= 2 ** (16 * r)) {
-    throw invalidScryptParams();
-  }
+  // OpenSSL reports all of the p/r/N bound violations as memory limit exceeded;
+  // do those before non-power-of-two so huge unaligned N still gives the mem detail.
+  const memErr = 'error:030000AC:digital envelope routines::memory limit exceeded';
+  if (r < 1 || p < 1) throw invalidScryptParams();
+  if (p > Math.floor((UINT32_MAX * 32) / (128 * r))) throw invalidScryptParams(memErr);
+  if (16 * r <= 52 && N >= 2 ** (16 * r)) throw invalidScryptParams(memErr);
+  const bN = BigInt(N);
   const requiredMem =
-    BigInt(128) * BigInt(r) * BigInt(N) +
-    BigInt(256) * BigInt(r) +
-    BigInt(128) * BigInt(r) * BigInt(p);
-  if (requiredMem > BigInt(maxmem)) {
-    throw invalidScryptParams('error:030000AC:digital envelope routines::memory limit exceeded');
-  }
+    BigInt(128) * BigInt(r) * bN + BigInt(256) * BigInt(r) + BigInt(128) * BigInt(r) * BigInt(p);
+  if (requiredMem > BigInt(maxmem)) throw invalidScryptParams(memErr);
+  if (N <= 1 || (bN & (bN - 1n)) !== 0n) throw invalidScryptParams();
 }
 
 /** Single-iteration PBKDF2-HMAC-SHA256 (c = 1) used at the start and end of RFC 7914 scrypt. */
@@ -392,7 +393,7 @@ export function createScrypt(retain: () => () => void, schedule: (callback: () =
     validateScryptJobParams(params.N, params.r, params.p, params.maxmem);
 
     // Invariant: typeof actualCallback === 'function' was verified immediately above.
-    const done = captured(
+    const done = wrapCallback(
       actualCallback as (this: object, err: Error | null, derivedKey?: Buffer) => void,
     );
     const passwordCopy = Uint8Array.from(params.password);

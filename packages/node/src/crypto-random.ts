@@ -1,6 +1,13 @@
 import { Buffer } from 'buffer';
-import { captured } from './context-hook';
-import { invalidArgType, outOfRange } from './crypto-args';
+import {
+  getViewInfo,
+  invalidArgType,
+  isDetachedBuffer,
+  isSharedBuffer,
+  outOfRange,
+  typeList,
+  wrapCallback,
+} from './crypto-args';
 import { fault } from './protocol';
 import { resourceLimits } from './resource-policy';
 
@@ -9,16 +16,11 @@ const RAND_MAX = 0xffff_ffff_ffff;
 
 export function createRandomBytes(retain: () => () => void) {
   return function randomBytes(size: unknown, callback?: unknown) {
-    if (typeof size !== 'number')
-      throw Object.assign(new TypeError('size must be a number'), { code: 'ERR_INVALID_ARG_TYPE' });
+    if (typeof size !== 'number') throw invalidArgType('size', 'of type number', size);
     if (!Number.isFinite(size) || size < 0 || size > 0x7fffffff)
-      throw Object.assign(new RangeError('size is outside the byte allocation range'), {
-        code: 'ERR_OUT_OF_RANGE',
-      });
+      throw outOfRange('size', '>= 0 && <= 2147483647', size);
     if (callback !== undefined && typeof callback !== 'function')
-      throw Object.assign(new TypeError('callback must be a function'), {
-        code: 'ERR_INVALID_ARG_TYPE',
-      });
+      throw invalidArgType('callback', 'of type function', callback);
     const length = Math.floor(size);
     if (length > resourceLimits().child.randomAllocationBytes)
       throw fault('E2BIG', 'Random byte allocation exceeds 32 MiB');
@@ -30,7 +32,7 @@ export function createRandomBytes(retain: () => () => void) {
     };
     if (callback === undefined) return generate();
     // Invariant: typeof callback === 'function' was validated above when callback !== undefined.
-    const done = captured(callback as (err: Error | null, buf?: Buffer) => void);
+    const done = wrapCallback(callback as (err: Error | null, buf?: Buffer) => void);
     if (length === 0) {
       done(null, Buffer.alloc(0));
       return;
@@ -108,7 +110,7 @@ export function createRandomInt(retain: () => () => void) {
     }
 
     // Invariant: !isSync verified typeof callback === 'function' above.
-    const done = captured(callback as (err: Error | undefined, value: number) => void);
+    const done = wrapCallback(callback as (err: Error | undefined, value: number) => void);
     const release = retain();
     queueMicrotask(() => {
       try {
@@ -120,64 +122,76 @@ export function createRandomInt(retain: () => () => void) {
   };
 }
 
-const typeError = (message: string) =>
-  Object.assign(new TypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
 const rangeError = (message: string) =>
   Object.assign(new RangeError(message), { code: 'ERR_OUT_OF_RANGE' });
 
+const fillBufTypes = typeList([], ['ArrayBuffer', 'Buffer', 'TypedArray', 'DataView']);
+
 /** The target as bytes, or a TypeError for anything but an ArrayBuffer or view. */
-function targetBytes(target: unknown): { bytes: Uint8Array; elementSize: number } {
-  if (target instanceof ArrayBuffer || target instanceof SharedArrayBuffer)
-    return { bytes: new Uint8Array(target), elementSize: 1 };
-  if (ArrayBuffer.isView(target)) {
-    const perElement = (target as { BYTES_PER_ELEMENT?: unknown }).BYTES_PER_ELEMENT;
-    return {
-      bytes: new Uint8Array(target.buffer, target.byteOffset, target.byteLength),
-      elementSize: typeof perElement === 'number' ? perElement : 1,
-    };
+function targetBytes(target: unknown): { bytes: Uint8Array; elementSize: number; shared: boolean } {
+  const info = getViewInfo(target);
+  if (!info) throw invalidArgType('buf', fillBufTypes, target);
+  if (info.byteLength === 0 || isDetachedBuffer(info.buffer)) {
+    return { bytes: new Uint8Array(0), elementSize: info.bytesPerElement, shared: false };
   }
-  throw typeError(
-    'The "buf" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.',
-  );
+  return {
+    bytes: new Uint8Array(info.buffer, info.byteOffset, info.byteLength),
+    elementSize: info.bytesPerElement,
+    shared: isSharedBuffer(info.buffer),
+  };
 }
 
 // Node's assertOffset and assertSize (lib/internal/crypto/random.js): counts are in
 // elements of the view, converted to bytes, then truncated to an unsigned integer.
 function byteOffset(offset: unknown, elementSize: number, length: number) {
-  if (typeof offset !== 'number') throw typeError('The "offset" argument must be of type number');
+  if (typeof offset !== 'number') throw invalidArgType('offset', 'of type number', offset);
   const bytes = offset * elementSize;
   if (Number.isNaN(bytes) || bytes > length || bytes < 0)
     throw rangeError('The value of "offset" is out of range');
   return bytes >>> 0;
 }
 function byteSize(size: unknown, elementSize: number, offset: number, length: number) {
-  if (typeof size !== 'number') throw typeError('The "size" argument must be of type number');
+  if (typeof size !== 'number') throw invalidArgType('size', 'of type number', size);
   const bytes = size * elementSize;
   if (Number.isNaN(bytes) || bytes > 0x7fffffff || bytes < 0 || bytes + offset > length)
     throw rangeError('The value of "size" is out of range');
   return bytes >>> 0;
 }
-function fillRange(bytes: Uint8Array, offset: number, size: number) {
+function fillRange(bytes: Uint8Array, offset: number, size: number, shared: boolean) {
   if (size > resourceLimits().child.randomAllocationBytes)
     throw fault('E2BIG', 'Random byte allocation exceeds 32 MiB');
-  for (let start = offset; start < offset + size; start += 65536)
-    fill(bytes.subarray(start, Math.min(start + 65536, offset + size)));
+  if (size === 0) return;
+  if (offset + size > bytes.byteLength)
+    throw rangeError('The value of "size" is out of range (buffer detached or shrunk)');
+  if (shared) {
+    // WHATWG / Chromium getRandomValues rejects shared buffers, but node randomFill accepts SABs.
+    const scratch = new Uint8Array(Math.min(65536, size));
+    for (let start = offset, end = offset + size; start < end; start += 65536) {
+      const chunk = Math.min(65536, end - start);
+      const view = chunk === scratch.byteLength ? scratch : scratch.subarray(0, chunk);
+      fill(view);
+      bytes.set(view, start);
+    }
+    return;
+  }
+  for (let start = offset, end = offset + size; start < end; start += 65536)
+    fill(bytes.subarray(start, Math.min(start + 65536, end)));
 }
 
 /** crypto.randomFillSync and crypto.randomFill over the browser's CSPRNG. */
 export function createRandomFill(retain: () => () => void) {
   const randomFillSync = (target: unknown, offset: unknown = 0, size?: unknown) => {
-    const { bytes, elementSize } = targetBytes(target);
+    const { bytes, elementSize, shared } = targetBytes(target);
     const start = byteOffset(offset, elementSize, bytes.byteLength);
     const length =
       size === undefined
         ? bytes.byteLength - start
         : byteSize(size, elementSize, start, bytes.byteLength);
-    fillRange(bytes, start, length);
+    fillRange(bytes, start, length, shared);
     return target;
   };
   const randomFill = (target: unknown, offset?: unknown, size?: unknown, callback?: unknown) => {
-    const { bytes, elementSize } = targetBytes(target);
+    const { bytes, elementSize, shared } = targetBytes(target);
     let done = callback;
     let start = 0;
     let length = bytes.byteLength;
@@ -187,21 +201,22 @@ export function createRandomFill(retain: () => () => void) {
       start = byteOffset(offset, elementSize, bytes.byteLength);
       length = bytes.byteLength - start;
     } else {
-      if (typeof done !== 'function')
-        throw typeError('The "callback" argument must be of type function');
+      if (typeof done !== 'function') throw invalidArgType('callback', 'of type function', done);
       start = byteOffset(offset, elementSize, bytes.byteLength);
       length =
         size === undefined
           ? bytes.byteLength - start
           : byteSize(size, elementSize, start, bytes.byteLength);
     }
+    if (length > resourceLimits().child.randomAllocationBytes)
+      throw fault('E2BIG', 'Random byte allocation exceeds 32 MiB');
     // Invariant: each branch above leaves a function in `done` or has thrown.
-    const callbackFunction = captured(done as (error: Error | null, value?: unknown) => void);
+    const callbackFunction = wrapCallback(done as (error: Error | null, value?: unknown) => void);
     const release = retain();
     queueMicrotask(() => {
       let error: Error | null = null;
       try {
-        fillRange(bytes, start, length);
+        fillRange(bytes, start, length, shared);
       } catch (cause) {
         error = cause instanceof Error ? cause : fault('EIO', String(cause));
       }

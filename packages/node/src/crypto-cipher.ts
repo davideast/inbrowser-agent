@@ -6,6 +6,7 @@ import {
   invalidArgType,
   received,
   stringBytes,
+  stripStreamEncoding,
   textEncoding,
   typeList,
   unknownEncoding,
@@ -187,14 +188,16 @@ const NATIVE_ONLY_CIPHERS = new Set(
     'id-smime-alg-cms3deswrap idea idea-cbc idea-cfb idea-ecb idea-ofb ' +
     'rc2 rc2-128 rc2-40 rc2-40-cbc rc2-64 rc2-64-cbc rc2-cbc rc2-cfb rc2-ecb rc2-ofb ' +
     'rc4 rc4-40 rc4-hmac-md5 seed seed-cbc seed-cfb seed-ecb seed-ofb ' +
-    'sm4 sm4-cbc sm4-cfb sm4-cfb1 sm4-cfb8 sm4-ctr sm4-ecb sm4-gcm sm4-ccm sm4-ofb'
+    'sm4 sm4-cbc sm4-cfb sm4-cfb1 sm4-cfb8 sm4-ctr sm4-ecb sm4-gcm sm4-ccm sm4-ofb sm4-xts ' +
+    'aes-128-cbc-cts aes-128-gcm-siv aes-128-siv aes-192-cbc-cts aes-192-gcm-siv aes-192-siv ' +
+    'aes-256-cbc-cts aes-256-gcm-siv aes-256-siv camellia-128-cbc-cts camellia-192-cbc-cts camellia-256-cbc-cts'
   ).split(' '),
 );
 
 const GCM_TAG_LENGTHS = new Set([4, 8, 12, 13, 14, 15, 16]);
 
 export function getCiphers(): string[] {
-  return CANONICAL_SPECS.map((s) => s.canonical);
+  return [...BY_NAME.keys()].sort();
 }
 
 export function getCipherInfo(
@@ -211,24 +214,23 @@ export function getCipherInfo(
   let reqIvLength: number | undefined;
   if (options !== undefined) {
     validateObject(options, 'options');
-    if (options.keyLength !== undefined) {
-      nodeValidateInteger(options.keyLength, 'options.keyLength', INT32_MIN, INT32_MAX);
-      if (typeof options.keyLength === 'number') reqKeyLength = options.keyLength;
+    const kl: unknown = options.keyLength;
+    if (kl !== undefined) {
+      nodeValidateInteger(kl, 'options.keyLength', INT32_MIN, INT32_MAX);
+      if (typeof kl === 'number') reqKeyLength = kl === 0 ? 0 : kl;
     }
-    if (options.ivLength !== undefined) {
-      nodeValidateInteger(options.ivLength, 'options.ivLength', INT32_MIN, INT32_MAX);
-      if (typeof options.ivLength === 'number') reqIvLength = options.ivLength;
+    const il: unknown = options.ivLength;
+    if (il !== undefined) {
+      nodeValidateInteger(il, 'options.ivLength', INT32_MIN, INT32_MAX);
+      if (typeof il === 'number') reqIvLength = il === 0 ? 0 : il;
     }
   }
 
+  // getCipherInfo is a capability probe: unavailable or unknown names/NIDs are
+  // undefined (createCipheriv still throws ENOSYS/UNKNOWN_CIPHER on actual use).
   const spec =
     typeof nameOrNid === 'number' ? BY_NID.get(nameOrNid) : BY_NAME.get(nameOrNid.toLowerCase());
-  if (!spec) {
-    if (typeof nameOrNid === 'string' && NATIVE_ONLY_CIPHERS.has(nameOrNid.toLowerCase())) {
-      throw fault('ENOSYS', `Cipher ${nameOrNid} is outside the supported cipher set`);
-    }
-    return undefined;
-  }
+  if (!spec) return undefined;
 
   if (reqKeyLength !== undefined && reqKeyLength !== spec.keyLength) {
     return undefined;
@@ -707,12 +709,18 @@ function invalidAuthTagLengthError(len: number): TypeError {
 
 function wrongFinalBlockLengthError(): Error {
   return Object.assign(new Error('error:1C80006B:Provider routines::wrong final block length'), {
+    opensslErrorStack: ['error:1C80006B:Provider routines::wrong final block length'],
+    library: 'Provider routines',
+    reason: 'wrong final block length',
     code: 'ERR_OSSL_WRONG_FINAL_BLOCK_LENGTH',
   });
 }
 
 function badDecryptError(): Error {
   return Object.assign(new Error('error:1C800064:Provider routines::bad decrypt'), {
+    opensslErrorStack: ['error:1C800064:Provider routines::bad decrypt'],
+    library: 'Provider routines',
+    reason: 'bad decrypt',
     code: 'ERR_OSSL_BAD_DECRYPT',
   });
 }
@@ -844,7 +852,7 @@ function createCbcEngine(key: Uint8Array, iv: Uint8Array, encrypt: boolean): Cip
         return out;
       }
 
-      if (blockLen !== 16) throw badDecryptError();
+      if (blockLen !== 16) throw wrongFinalBlockLengthError();
       const plain = new Uint8Array(16);
       aesDecryptBlock(sched, blockBuf, plain);
       for (let i = 0; i < 16; i++) plain[i] ^= prev[i];
@@ -1026,10 +1034,11 @@ function createGcmEngine(
       return true;
     },
     getAuthTag() {
-      return encrypt && finalized ? computedTag : undefined;
+      return encrypt && finalized && computedTag ? Buffer.from(computedTag) : undefined;
     },
     update(data) {
       if (finalized) throw new Error('Trying to add data in unsupported state');
+      if (data.byteLength === 0) return Buffer.alloc(0);
       dataStarted = true;
       flushAad();
       const out = Buffer.alloc(data.byteLength);
@@ -1192,10 +1201,11 @@ function createChaCha20Poly1305Engine(
       return true;
     },
     getAuthTag() {
-      return encrypt && finalized ? computedTag : undefined;
+      return encrypt && finalized && computedTag ? Buffer.from(computedTag) : undefined;
     },
     update(data) {
       if (finalized) throw new Error('Trying to add data in unsupported state');
+      if (data.byteLength === 0) return Buffer.alloc(0);
       dataStarted = true;
       flushAad();
       const out = Buffer.alloc(data.byteLength);
@@ -1274,7 +1284,7 @@ function getUIntOption(options: unknown, key: string): number {
       if (typeof value !== 'number' || value >>> 0 !== value) {
         throw invalidArgValue(`options.${key}`, value);
       }
-      return value;
+      return value >>> 0;
     }
   }
   return -1;
@@ -1301,7 +1311,7 @@ function updateInputBytes(data: unknown, inputEncoding: unknown): Uint8Array {
     return decodeText(data, name ?? 'utf8');
   }
   if (!ArrayBuffer.isView(data)) throw invalidArgType('data', dataTypes, data);
-  return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return viewBytes(data) ?? new Uint8Array(0);
 }
 
 interface DecoderHandle {
@@ -1354,11 +1364,10 @@ function resolveOutputDecoder(
   const canonical = canonicalizeOutputEncoding(normalized);
   if (existing !== null) {
     if (existing.encoding !== canonical) {
-      throw Object.assign(
-        new Error(
-          'Cannot change encoding\nThis is caused by either a bug in Node.js or incorrect usage of Node.js internals.\nPlease open an issue with this stack trace at https://github.com/nodejs/node/issues\n',
-        ),
-        { code: 'ERR_INTERNAL_ASSERTION' },
+      throw invalidArgValue(
+        'outputEncoding',
+        outputEncoding,
+        `cannot be changed from '${existing.encoding}'`,
       );
     }
     return existing;
@@ -1453,9 +1462,22 @@ function initCipherEngine(
 interface CipherInstanceState {
   engine: CipherEngine;
   decoder: DecoderHandle | null;
+  warnShortGcmTag: boolean;
 }
 
-export function createCipherClasses(TransformClass: typeof Transform) {
+const VALID_CTS_MODES = new Set(['CS1', 'CS2', 'CS3']);
+const VALID_XTS_STANDARDS = new Set(['GB', 'IEEE']);
+
+function unsupportedOption(cipherName: string, opt: string): Error {
+  return Object.assign(new Error(`${cipherName} does not support the ${opt} option`), {
+    code: 'ERR_CRYPTO_UNSUPPORTED_OPERATION',
+  });
+}
+
+export function createCipherClasses(
+  TransformClass: typeof Transform,
+  onImplicitShortTag?: () => void,
+) {
   const states = new WeakMap<object, CipherInstanceState>();
   const stateOf = (self: unknown): CipherInstanceState => {
     const st = typeof self === 'object' && self !== null ? states.get(self) : undefined;
@@ -1480,16 +1502,33 @@ export function createCipherClasses(TransformClass: typeof Transform) {
     const keyBytes = extractSecretKeyBytes(key, encoding);
     const ivBytes = iv === null ? null : arrayBufferOrViewBytes(iv, 'iv');
     const authTagLength = getUIntOption(options, 'authTagLength');
+    const ctsMode = getStringOption(options, 'ctsMode');
+    const xtsStandard = getStringOption(options, 'xtsStandard');
+    if (ctsMode !== undefined && !VALID_CTS_MODES.has(ctsMode)) {
+      throw invalidArgValue('options.ctsMode', ctsMode, "must be one of: 'CS1', 'CS2', 'CS3'");
+    }
+    if (xtsStandard !== undefined && !VALID_XTS_STANDARDS.has(xtsStandard)) {
+      throw invalidArgValue('options.xtsStandard', xtsStandard, "must be one of: 'GB', 'IEEE'");
+    }
+    if (ctsMode !== undefined || xtsStandard !== undefined) {
+      // Probe name/ENOSYS first (unknown cipher beats unsupported option), then
+      // reject since no shipped mode accepts ctsMode/xtsStandard.
+      const probeIv = new Uint8Array(16);
+      const spec = BY_NAME.get(cipherName.toLowerCase());
+      if (!spec || fipsEnabled()) initCipherEngine(cipherName, keyBytes, probeIv, -1, encrypt);
+      throw unsupportedOption(cipherName, ctsMode !== undefined ? 'ctsMode' : 'xtsStandard');
+    }
     const engine = initCipherEngine(cipherName, keyBytes, ivBytes, authTagLength, encrypt);
+    const warnShortGcmTag =
+      !encrypt && authTagLength === -1 && BY_NAME.get(cipherName.toLowerCase())?.mode === 'gcm';
 
-    states.set(self, { engine, decoder: null });
+    states.set(self, { engine, decoder: null, warnShortGcmTag });
 
-    const streamOptions =
-      encoding === 'buffer' && typeof options === 'object' && options !== null
-        ? Object.assign({}, options, { encoding: undefined })
-        : options;
     // Invariant: TransformClass is the bundled stream.Transform constructor, which initializes `self` in place.
-    (TransformClass as unknown as (this: object, opts?: unknown) => void).call(self, streamOptions);
+    (TransformClass as unknown as (this: object, opts?: unknown) => void).call(
+      self,
+      stripStreamEncoding(options),
+    );
     const writable: unknown = Reflect.get(self, '_writableState');
     if (typeof writable === 'object' && writable !== null) {
       Reflect.set(writable, 'decodeStrings', false);
@@ -1580,7 +1619,7 @@ export function createCipherClasses(TransformClass: typeof Transform) {
     setAutoPadding: {
       writable: true,
       configurable: true,
-      value: function setAutoPadding(this: unknown, autoPadding: unknown = true) {
+      value: function setAutoPadding(this: unknown, autoPadding?: unknown) {
         const st = stateOf(this);
         if (!st.engine.setAutoPadding(Boolean(autoPadding))) {
           throw invalidStateError('setAutoPadding');
@@ -1667,6 +1706,7 @@ export function createCipherClasses(TransformClass: typeof Transform) {
         if (!st.engine.setAuthTag(tagBytes)) {
           throw invalidStateError('setAuthTag');
         }
+        if (st.warnShortGcmTag && tagBytes.byteLength < 16) onImplicitShortTag?.();
         return this;
       },
     },

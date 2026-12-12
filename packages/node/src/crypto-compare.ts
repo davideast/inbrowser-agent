@@ -1,3 +1,4 @@
+import { invalidArgType, typeList, viewBytes } from './crypto-args';
 import { fault } from './protocol';
 import { resourceLimits } from './resource-policy';
 
@@ -71,22 +72,17 @@ function getVerifier(): CryptoVerifier {
   return verifier;
 }
 
-function bytes(value: unknown): Uint8Array {
-  if (ArrayBuffer.isView(value))
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  if (
-    value instanceof ArrayBuffer ||
-    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)
-  )
-    return new Uint8Array(value);
-  throw Object.assign(new TypeError('Expected an ArrayBuffer or binary view'), {
-    code: 'ERR_INVALID_ARG_TYPE',
-  });
+const bufTypes = typeList([], ['ArrayBuffer', 'Buffer', 'TypedArray', 'DataView']);
+
+function bytes(value: unknown, name: string): Uint8Array {
+  const vb = viewBytes(value);
+  if (vb) return vb;
+  throw invalidArgType(name, bufTypes, value);
 }
 
 export function timingSafeEqual(a: unknown, b: unknown): boolean {
-  const left = bytes(a);
-  const right = bytes(b);
+  const left = bytes(a, 'buf1');
+  const right = bytes(b, 'buf2');
   if (left.length !== right.length)
     throw Object.assign(new RangeError('Input buffers must have the same byte length'), {
       code: 'ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH',

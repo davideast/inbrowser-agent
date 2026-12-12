@@ -1,6 +1,6 @@
 import type { EventEmitter } from 'events';
 import * as stream from 'readable-stream/lib/stream.js';
-import { invalidArgType, received } from '../crypto-args';
+import { invalidArgType, received, setCryptoProcess } from '../crypto-args';
 import { createCipherClasses } from '../crypto-cipher';
 import { timingSafeEqual } from '../crypto-compare';
 import { createDiffieHellmanExports } from '../crypto-dh';
@@ -25,31 +25,41 @@ import { createCryptoConstants, createSignVerify } from '../crypto-sign';
 import { Certificate, X509Certificate } from '../crypto-x509';
 import { fault } from '../protocol';
 
-const browserRandomUUID = globalThis.crypto.randomUUID.bind(globalThis.crypto);
+const browserCrypto = globalThis.crypto;
+const browserRandomUUID = browserCrypto.randomUUID.bind(browserCrypto);
+const browserGetRandomValues = browserCrypto.getRandomValues.bind(browserCrypto);
 
 function getRandomValues<T extends ArrayBufferView>(array: T): T {
-  return globalThis.crypto.getRandomValues(array);
+  return browserGetRandomValues(array);
 }
 
 const HEX_BYTES = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
-function randomUUIDv7(options?: unknown): string {
-  if (options !== undefined) {
-    if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-      throw invalidArgType('options', 'of type object', options);
-    }
-    const disableEntropyCache = (options as Record<string, unknown>).disableEntropyCache;
-    if (disableEntropyCache !== undefined && typeof disableEntropyCache !== 'boolean') {
-      throw Object.assign(
-        new TypeError(
-          `The "options.disableEntropyCache" property must be of type boolean. ${received(disableEntropyCache)}`,
-        ),
-        { code: 'ERR_INVALID_ARG_TYPE' },
-      );
-    }
+function validateUuidOptions(options: unknown): void {
+  if (options === undefined) return;
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    throw invalidArgType('options', 'of type object', options);
   }
+  const disableEntropyCache = (options as Record<string, unknown>).disableEntropyCache;
+  if (disableEntropyCache !== undefined && typeof disableEntropyCache !== 'boolean') {
+    throw Object.assign(
+      new TypeError(
+        `The "options.disableEntropyCache" property must be of type boolean. ${received(disableEntropyCache)}`,
+      ),
+      { code: 'ERR_INVALID_ARG_TYPE' },
+    );
+  }
+}
+
+function randomUUID(options?: unknown): string {
+  validateUuidOptions(options);
+  return browserRandomUUID();
+}
+
+function randomUUIDv7(options?: unknown): string {
+  validateUuidOptions(options);
   const bytes = new Uint8Array(16);
-  globalThis.crypto.getRandomValues(bytes);
+  browserGetRandomValues(bytes);
   const ts = BigInt(Date.now());
   bytes[0] = Number((ts >> 40n) & 0xffn);
   bytes[1] = Number((ts >> 32n) & 0xffn);
@@ -68,6 +78,27 @@ function randomUUIDv7(options?: unknown): string {
   );
 }
 
+function enosysStub(name: string, length: number, msg: string): (...args: unknown[]) => never {
+  const fn = (..._args: unknown[]): never => {
+    throw fault('ENOSYS', msg);
+  };
+  Object.defineProperties(fn, {
+    name: { value: name, configurable: true },
+    length: { value: length, configurable: true },
+  });
+  return fn;
+}
+
+const argon2 = enosysStub('argon2', 3, 'crypto.argon2 is unsupported in browser Workers');
+const argon2Sync = enosysStub(
+  'argon2Sync',
+  2,
+  'crypto.argon2Sync is unsupported in browser Workers',
+);
+const encapsulate = enosysStub('encapsulate', 2, 'crypto.encapsulate (KEM/PQC) is unsupported');
+const decapsulate = enosysStub('decapsulate', 3, 'crypto.decapsulate (KEM/PQC) is unsupported');
+const parsePKCS12 = enosysStub('parsePKCS12', 1, 'crypto.parsePKCS12 is unsupported');
+
 export interface CryptoBuiltinDeps {
   retain: () => () => void;
   setImmediate: (callback: () => void) => unknown;
@@ -82,23 +113,33 @@ export function createCryptoBuiltin({
   schedule,
   process,
 }: CryptoBuiltinDeps) {
+  setCryptoProcess(process);
   installSubtleCryptoKeyCapture(retain);
-  let hashWarned = false;
-  const { Hash, createHash } = createHashClass(stream.Transform, () => {
-    if (hashWarned || !process) return;
-    hashWarned = true;
+  const warned = new Set<string>();
+  const warnOnce = (code: string, msg: string) => () => {
+    if (warned.has(code) || !process) return;
+    warned.add(code);
     const emitWarning = Reflect.get(process, 'emitWarning');
     if (typeof emitWarning === 'function') {
-      Reflect.apply(emitWarning, process, [
-        'crypto.Hash constructor is deprecated.',
-        'DeprecationWarning',
-        'DEP0179',
-      ]);
+      Reflect.apply(emitWarning, process, [msg, 'DeprecationWarning', code]);
     }
-  });
-  const { Hmac, createHmac } = createHmacClass(stream.Transform);
+  };
+  const { Hash, createHash } = createHashClass(
+    stream.Transform,
+    warnOnce('DEP0179', 'crypto.Hash constructor is deprecated.'),
+  );
+  const { Hmac, createHmac } = createHmacClass(
+    stream.Transform,
+    warnOnce('DEP0181', 'crypto.Hmac constructor is deprecated.'),
+  );
   const { createMac, getMacs } = createMacExports(stream.Transform);
-  const ciphers = createCipherClasses(stream.Transform);
+  const ciphers = createCipherClasses(
+    stream.Transform,
+    warnOnce(
+      'DEP0182',
+      'Using AES-GCM authentication tags of less than 128 bits without specifying the authTagLength option when initializing decryption is deprecated.',
+    ),
+  );
   const streamingSignVerify = createStreamingSignVerify(stream.Writable);
   const rsaCipher = createRsaCipher();
   const dhExports = createDiffieHellmanExports();
@@ -139,12 +180,13 @@ export function createCryptoBuiltin({
     randomInt,
     ...createPrimes(retain),
     ...createRandomFill(retain),
-    randomUUID: (options?: unknown) => {
-      if (options !== undefined)
-        throw fault('ENOSYS', 'UUID entropy-cache options are unsupported');
-      return browserRandomUUID();
-    },
+    randomUUID,
     randomUUIDv7,
+    argon2,
+    argon2Sync,
+    encapsulate,
+    decapsulate,
+    parsePKCS12,
     // Invariant: Object.defineProperties below defines webcrypto, subtle, getRandomValues, prng, pseudoRandomBytes, and rng.
   } as {
     readonly webcrypto: Crypto;
@@ -170,6 +212,11 @@ export function createCryptoBuiltin({
     randomInt: typeof randomInt;
     randomUUID: (options?: unknown) => string;
     randomUUIDv7: typeof randomUUIDv7;
+    argon2: typeof argon2;
+    argon2Sync: typeof argon2Sync;
+    encapsulate: typeof encapsulate;
+    decapsulate: typeof decapsulate;
+    parsePKCS12: typeof parsePKCS12;
     prng: typeof randomBytes;
     pseudoRandomBytes: typeof randomBytes;
     rng: typeof randomBytes;
@@ -188,7 +235,7 @@ export function createCryptoBuiltin({
   Object.defineProperties(base, {
     webcrypto: {
       get() {
-        return globalThis.crypto;
+        return browserCrypto;
       },
       set: undefined,
       enumerable: true,
@@ -196,7 +243,7 @@ export function createCryptoBuiltin({
     },
     subtle: {
       get() {
-        return globalThis.crypto.subtle;
+        return browserCrypto.subtle;
       },
       set: undefined,
       enumerable: true,

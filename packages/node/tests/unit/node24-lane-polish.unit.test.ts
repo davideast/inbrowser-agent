@@ -71,7 +71,7 @@ describe('Node v24.23.0 lane census parity (crypto, zlib, stream, v8)', () => {
     expect(() => crypto.createMac('unknown-mac', key)).toThrowError(
       expect.objectContaining({ code: 'ERR_CRYPTO_INVALID_MAC' }),
     );
-    expect(() => crypto.createMac('hmac', key, { digest: 'md5' })).toThrowError(
+    expect(() => crypto.createMac('hmac', key, { digest: 'ripemd160' })).toThrowError(
       expect.objectContaining({ code: 'ENOSYS' }),
     );
     expect(() => crypto.createMac('', key, { digest: 'sha256' })).toThrowError(
