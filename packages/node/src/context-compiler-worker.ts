@@ -13,6 +13,16 @@ import { encoder, record } from './protocol';
 
 let ready: Promise<void> | undefined;
 
+const TRANSFORM_TARGET = 'esnext';
+const TRANSFORM_SUPPORTED = {
+  'async-await': false,
+  'async-generator': false,
+  'for-await': false,
+  'import-attributes': true,
+  'import-meta': true,
+  'arbitrary-module-namespace-names': true,
+} as const;
+
 async function initAndVerify(targetUrl: string): Promise<void> {
   if (esbuildVersion !== CONTEXT_ESBUILD_WASM_VERSION) {
     throw new Error(
@@ -64,7 +74,11 @@ async function initAndVerify(targetUrl: string): Promise<void> {
   try {
     const work = (async () => {
       await initialize({ wasmURL: targetUrl, worker: false });
-      await transform('', { loader: 'js', target: 'es2016' });
+      await transform('', {
+        loader: 'js',
+        target: TRANSFORM_TARGET,
+        supported: TRANSFORM_SUPPORTED,
+      });
     })();
     void work.catch(() => {});
     await Promise.race([work, failed]);
@@ -128,11 +142,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     await ready;
     text = (
       await transform(message.source, {
-        target: 'es2016',
-        // The loader substitutes import.meta; ES2016 would otherwise empty it.
-        // String export/import names are module linking syntax the engine
-        // handles natively; ES2016 would otherwise reject the module.
-        supported: { 'import-meta': true, 'arbitrary-module-namespace-names': true },
+        // Target esnext with only async constructs unsupported so `with { ... }`
+        // attributes (static and `import(spec, opts)`), import.meta, using, and
+        // other modern v24 syntax are preserved for the loader/engine regardless
+        // of whether async presence routes a file through esbuild lowering.
+        target: TRANSFORM_TARGET,
+        supported: TRANSFORM_SUPPORTED,
         sourcefile: message.filename,
         sourcemap: 'inline',
       })

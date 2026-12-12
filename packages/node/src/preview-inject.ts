@@ -6,128 +6,28 @@
 // searching or late <head> would corrupt `<script>t="<head>"</script>` or
 // inject into `<!-- <head> -->`. The held prefix is bounded; at the bound, at
 // EOF, or when an implicit-head element appears, injection falls back to after
-// the doctype (or html tag), else the start of content after any BOM.
-//
-// Matching is done on a one-byte-per-character view, so positions are byte
-// offsets and non-ASCII content is never decoded or re-encoded.
+// the doctype (or html tag), else the start of content after any UTF-8 BOM.
+// Scanning is incremental on bytes so chunked trickles are linear and
+// non-ASCII content is never decoded or re-encoded.
 
 /** Leading bytes held while the insertion point is undecided. */
 export const HEAD_HOLD_BYTES = 65536;
 
-type Scan =
-  | { kind: 'head'; at: number }
-  | { kind: 'fallback'; at: number }
-  | { kind: 'undecided'; at: number };
+type TagMode = {
+  k: 'tag';
+  kind: 'doctype' | 'html' | 'head';
+  quote: number;
+  afterEq: boolean;
+  afterWs: boolean;
+};
 
-const WS = /[\t\n\f\r ]/;
-
-/**
- * Scans `>` of a tag, skipping `>` inside single- or double-quoted attribute
- * values so `<html data-x=">">` or a complex doctype is not truncated.
- */
-function tagEnd(source: string, from: number, doctype: boolean): number {
-  let quote = 0;
-  let afterEq = false;
-  let afterWs = true;
-  for (let i = from; i < source.length; i++) {
-    const ch = source.charCodeAt(i);
-    if (quote) {
-      if (ch === quote) quote = 0;
-      continue;
-    }
-    const ws = ch === 32 || ch === 9 || ch === 10 || ch === 12 || ch === 13;
-    if ((ch === 34 || ch === 39) && (afterEq || (doctype && afterWs))) {
-      quote = ch;
-      afterEq = false;
-      afterWs = false;
-      continue;
-    }
-    if (ch === 62) return i + 1;
-    if (ch === 61) afterEq = true;
-    else if (!ws) afterEq = false;
-    afterWs = ws;
-  }
-  return -1;
-}
-
-/** Abrupt `<!-->` / `<!--->` and bogus `--!>` close per WHATWG tokenization. */
-function commentEnd(source: string, from: number): number {
-  if (source.startsWith('<!-->', from)) return from + 5;
-  if (source.startsWith('<!--->', from)) return from + 6;
-  const a = source.indexOf('-->', from + 4);
-  const b = source.indexOf('--!>', from + 4);
-  if (a < 0) return b < 0 ? -1 : b + 4;
-  return b >= 0 && b < a ? b + 4 : a + 3;
-}
-
-function startsTag(lower: string, pos: number, tag: string): boolean {
-  if (!lower.startsWith(tag, pos)) return false;
-  const next = pos + tag.length;
-  if (next >= lower.length) return true;
-  const ch = lower[next];
-  return ch === '>' || ch === '/' || WS.test(ch);
-}
-
-function scan(source: string): Scan {
-  const lower = source.toLowerCase();
-  let pos = 0;
-  let fallback = 0;
-  let sawDoctype = false;
-  let sawHtml = false;
-  while (pos < lower.length) {
-    if (WS.test(lower[pos])) {
-      pos++;
-      continue;
-    }
-    if (lower[pos] !== '<') return { kind: 'fallback', at: fallback };
-    const rem = lower.length - pos;
-    if (lower.startsWith('<!--', pos)) {
-      // Avoid `<!---` or `<!--` at end being treated as fully parsed.
-      if (rem < 5 || (rem === 5 && lower[pos + 4] === '-'))
-        return { kind: 'undecided', at: fallback };
-      const end = commentEnd(source, pos);
-      if (end < 0) return { kind: 'undecided', at: fallback };
-      pos = end;
-      continue;
-    }
-    const remStr = rem < 10 ? lower.slice(pos) : '';
-    const possible =
-      rem < 10 &&
-      ('<!--'.startsWith(remStr) ||
-        (!sawDoctype && !sawHtml && '<!doctype'.startsWith(remStr)) ||
-        (!sawHtml && '<html'.startsWith(remStr)) ||
-        '<head'.startsWith(remStr));
-    if (!sawDoctype && !sawHtml && startsTag(lower, pos, '<!doctype')) {
-      if (pos + 9 >= lower.length) return { kind: 'undecided', at: fallback };
-      const end = tagEnd(source, pos + 9, true);
-      if (end < 0) return { kind: 'undecided', at: fallback };
-      pos = end;
-      fallback = end;
-      sawDoctype = true;
-      continue;
-    }
-    if (!sawHtml && startsTag(lower, pos, '<html')) {
-      if (pos + 5 >= lower.length) return { kind: 'undecided', at: fallback };
-      const end = tagEnd(source, pos + 5, false);
-      if (end < 0) return { kind: 'undecided', at: fallback };
-      pos = end;
-      fallback = end;
-      sawHtml = true;
-      continue;
-    }
-    if (startsTag(lower, pos, '<head')) {
-      if (pos + 5 >= lower.length) return { kind: 'undecided', at: fallback };
-      const end = tagEnd(source, pos + 5, false);
-      if (end < 0) return { kind: 'undecided', at: fallback };
-      return { kind: 'head', at: end };
-    }
-    if (possible) return { kind: 'undecided', at: fallback };
-    return { kind: 'fallback', at: fallback };
-  }
-  return { kind: 'undecided', at: fallback };
-}
+type Mode =
+  | { k: 'outside'; pending: string }
+  | { k: 'comment'; len: number; dashes: number; bang: boolean }
+  | TagMode;
 
 function concat(parts: Uint8Array[], size: number): Uint8Array {
+  if (parts.length === 1 && parts[0].length === size) return parts[0];
   const bytes = new Uint8Array(size);
   let offset = 0;
   for (const part of parts) {
@@ -141,6 +41,14 @@ export class HeadInjector {
   #parts: Uint8Array[] = [];
   #held = 0;
   #decided = false;
+  #bomDone = false;
+  #mark = 0;
+  #passthrough = false;
+  #bodyPos = 0;
+  #fallback = 0;
+  #sawDoctype = false;
+  #sawHtml = false;
+  #mode: Mode = { k: 'outside', pending: '' };
   readonly #script: Uint8Array;
   constructor(
     script: string,
@@ -152,38 +60,164 @@ export class HeadInjector {
   get held(): number {
     return this.#held;
   }
+  #byteAt(index: number): number {
+    let off = index;
+    for (const part of this.#parts) {
+      if (off < part.length) return part[off];
+      off -= part.length;
+    }
+    return 0;
+  }
   /** Returns the bytes that may be delivered now, possibly none. */
   write(bytes: Uint8Array): Uint8Array[] {
     if (this.#decided) return [bytes];
     if (bytes.length === 0) return [];
+    const startHeld = this.#held;
     this.#parts.push(bytes);
     this.#held += bytes.length;
-    return this.#decide(this.#held >= this.holdBytes);
+    if (!this.#bomDone) {
+      // Hold 1-2 bytes of a potential UTF-8/UTF-16 BOM until disambiguated.
+      const b0 = this.#byteAt(0);
+      if (b0 === 0xff || b0 === 0xfe) {
+        if (this.#held < 2 && this.#held < this.holdBytes) return [];
+        if (this.#held >= 2) {
+          const b1 = this.#byteAt(1);
+          if ((b0 === 0xff && b1 === 0xfe) || (b0 === 0xfe && b1 === 0xff)) {
+            // Uncharsetted text/html with a UTF-16 BOM: prepending ASCII UTF-8
+            // would corrupt decoding, so pass through unmodified.
+            this.#bomDone = true;
+            this.#passthrough = true;
+            return this.#emit();
+          }
+        }
+      } else if (b0 === 0xef) {
+        if (this.#held === 1 && this.#held < this.holdBytes) return [];
+        if (this.#held >= 2 && this.#byteAt(1) === 0xbb) {
+          if (this.#held === 2 && this.#held < this.holdBytes) return [];
+          // A UTF-8 byte order mark stays in front of everything, as bytes.
+          if (this.#held >= 3 && this.#byteAt(2) === 0xbf) this.#mark = 3;
+        }
+      }
+      this.#bomDone = true;
+      for (let i = this.#mark; i < startHeld; i++) {
+        const res = this.#feed(this.#byteAt(i));
+        this.#bodyPos++;
+        if (res !== 'none') return this.#emit();
+      }
+    }
+    const skip = startHeld < this.#mark ? this.#mark - startHeld : 0;
+    for (let i = skip; i < bytes.length; i++) {
+      const res = this.#feed(bytes[i]);
+      this.#bodyPos++;
+      if (res !== 'none') return this.#emit();
+    }
+    if (this.#held >= this.holdBytes) return this.#emit();
+    return [];
   }
   /** Returns whatever is still held, with the script at the fallback position. */
   end(): Uint8Array[] {
-    return this.#decided ? [] : this.#decide(true);
+    return this.#decided ? [] : this.#emit();
   }
-  #decide(final: boolean): Uint8Array[] {
+  #feed(b: number): 'head' | 'fallback' | 'none' {
+    const m = this.#mode;
+    if (m.k === 'comment') {
+      // Abrupt `<!-->` / `<!--->` and bogus `--!>` close per WHATWG tokenization.
+      m.len++;
+      if ((m.len === 5 && b === 62) || (m.len === 6 && b === 62 && m.dashes === 1 && !m.bang)) {
+        this.#mode = { k: 'outside', pending: '' };
+        return 'none';
+      }
+      if (m.bang) {
+        if (b === 62) {
+          this.#mode = { k: 'outside', pending: '' };
+          return 'none';
+        }
+        m.bang = false;
+        m.dashes = b === 45 ? 1 : 0;
+        return 'none';
+      }
+      if (b === 45) m.dashes++;
+      else if (b === 62 && m.dashes >= 2) this.#mode = { k: 'outside', pending: '' };
+      else if (b === 33 && m.dashes >= 2) {
+        m.bang = true;
+        m.dashes = 0;
+      } else m.dashes = 0;
+      return 'none';
+    }
+    if (m.k === 'tag') return this.#feedTag(m, b);
+    const ws = b === 32 || b === 9 || b === 10 || b === 12 || b === 13;
+    if (m.pending === '') {
+      if (ws) return 'none';
+      if (b !== 60) return 'fallback';
+      m.pending = '<';
+      return 'none';
+    }
+    const term = b === 62 || b === 47 || ws;
+    if (m.pending === '<!doctype' && !this.#sawDoctype && !this.#sawHtml) {
+      if (!term) return 'fallback';
+      this.#mode = { k: 'tag', kind: 'doctype', quote: 0, afterEq: false, afterWs: true };
+      return this.#feedTag(this.#mode, b);
+    }
+    if (m.pending === '<html' && !this.#sawHtml) {
+      if (!term) return 'fallback';
+      this.#mode = { k: 'tag', kind: 'html', quote: 0, afterEq: false, afterWs: true };
+      return this.#feedTag(this.#mode, b);
+    }
+    if (m.pending === '<head') {
+      if (!term) return 'fallback';
+      this.#mode = { k: 'tag', kind: 'head', quote: 0, afterEq: false, afterWs: true };
+      return this.#feedTag(this.#mode, b);
+    }
+    const lc = b >= 65 && b <= 90 ? b + 32 : b;
+    const np = m.pending + String.fromCharCode(lc);
+    if (np === '<!--') {
+      this.#mode = { k: 'comment', len: 4, dashes: 0, bang: false };
+      return 'none';
+    }
+    const possible =
+      '<!--'.startsWith(np) ||
+      (!this.#sawDoctype && !this.#sawHtml && '<!doctype'.startsWith(np)) ||
+      (!this.#sawHtml && '<html'.startsWith(np)) ||
+      '<head'.startsWith(np);
+    if (!possible) return 'fallback';
+    m.pending = np;
+    return 'none';
+  }
+  /** Skips `>` inside quoted attribute values so `<html data-x=">">` is intact. */
+  #feedTag(m: TagMode, ch: number): 'head' | 'fallback' | 'none' {
+    if (m.quote) {
+      if (ch === m.quote) m.quote = 0;
+      return 'none';
+    }
+    const ws = ch === 32 || ch === 9 || ch === 10 || ch === 12 || ch === 13;
+    if ((ch === 34 || ch === 39) && (m.afterEq || (m.kind === 'doctype' && m.afterWs))) {
+      m.quote = ch;
+      m.afterEq = false;
+      m.afterWs = false;
+      return 'none';
+    }
+    if (ch === 62) {
+      const end = this.#bodyPos + 1;
+      this.#fallback = end;
+      this.#mode = { k: 'outside', pending: '' };
+      if (m.kind === 'head') return 'head';
+      if (m.kind === 'doctype') this.#sawDoctype = true;
+      else this.#sawHtml = true;
+      return 'none';
+    }
+    if (ch === 61) m.afterEq = true;
+    else if (!ws) m.afterEq = false;
+    m.afterWs = ws;
+    return 'none';
+  }
+  #emit(): Uint8Array[] {
     const prefix = concat(this.#parts, this.#held);
-    this.#parts = [prefix];
-    // Hold 1-2 bytes of a potential UTF-8 BOM until disambiguated; otherwise a
-    // split BOM would look like non-whitespace content and inject before it.
-    if (
-      !final &&
-      ((prefix.length === 1 && prefix[0] === 0xef) ||
-        (prefix.length === 2 && prefix[0] === 0xef && prefix[1] === 0xbb))
-    )
-      return [];
-    // A UTF-8 byte order mark stays in front of everything, as bytes.
-    const mark = prefix[0] === 0xef && prefix[1] === 0xbb && prefix[2] === 0xbf ? 3 : 0;
-    const source = new TextDecoder('latin1').decode(prefix.subarray(mark));
-    const result = scan(source);
-    if (!final && result.kind === 'undecided') return [];
-    const at = mark + result.at;
     this.#decided = true;
+    this.#bomDone = true;
     this.#parts = [];
     this.#held = 0;
+    if (this.#passthrough) return prefix.length ? [prefix] : [];
+    const at = this.#mark + this.#fallback;
     const output = new Uint8Array(prefix.length + this.#script.length);
     output.set(prefix.subarray(0, at), 0);
     output.set(this.#script, at);

@@ -185,10 +185,30 @@ class BrowserResponse extends IncomingMessage {
     this.rawTrailers = [];
   }
 
+  /** @internal */ _reqAborted = false;
+
+  override emit(event: string | symbol, ...args: unknown[]): boolean {
+    if ((event === 'end' || event === 'data') && (this.aborted || this.destroyed)) return false;
+    return super.emit(event, ...args);
+  }
+
   override _read() {}
 
   override _destroy(error: Error | null, done: (error?: Error | null) => void) {
-    if (!this.complete) this.aborted = true;
+    if (!this.complete) {
+      this.aborted = true;
+      const fromReq = this._reqAborted;
+      process.nextTick(() => {
+        this.emit('aborted');
+        const next =
+          error ??
+          (fromReq && this.listenerCount('error') > 0
+            ? Object.assign(new Error('aborted'), { code: 'ECONNRESET' })
+            : null);
+        done(next);
+      });
+      return;
+    }
     done(error);
   }
 }
@@ -209,6 +229,8 @@ export class BrowserRequest extends BaseClientRequest {
   #timer?: ReturnType<typeof setTimeout>;
   #reader?: ReadableStreamDefaultReader<Uint8Array>;
   #response?: BrowserResponse;
+  #responseEnded = false;
+  readonly #release: () => void;
 
   constructor(
     private readonly url: URL,
@@ -232,7 +254,13 @@ export class BrowserRequest extends BaseClientRequest {
     if (callback) this.once('response', callback);
     this.#timer = this.#scheduleTimeout(this.#timeout);
     // The stream's error/close delivery is asynchronous and still owns the process.
-    this.once('close', release);
+    let released = false;
+    this.#release = () => {
+      if (released) return;
+      released = true;
+      release();
+    };
+    this.once('close', this.#release);
   }
 
   get origin() {
@@ -244,8 +272,10 @@ export class BrowserRequest extends BaseClientRequest {
   }
 
   #onReady?: () => void;
-  /** @internal */ bindOnReady(fn: () => void) {
+  #onSettled?: () => void;
+  /** @internal */ bindOnReady(fn: () => void, settled?: () => void) {
     this.#onReady = fn;
+    this.#onSettled = settled;
     if (this.#ready) queueMicrotask(fn);
   }
 
@@ -313,16 +343,17 @@ export class BrowserRequest extends BaseClientRequest {
     }
     if (FORBIDDEN_HEADERS.has(lower) || lower.startsWith('sec-') || lower.startsWith('proxy-'))
       throw fault('ENOSYS', `Browser-owned header ${validName} cannot be overridden`);
-    this.#storedHeaders.set(lower, { name: validName, value: storedValue });
     if (!this.omitHeaders.includes(lower)) {
       // Request-guard probe so forbidden headers outside the static list fail
-      // at setHeader time instead of being silently dropped by fetch.
+      // at setHeader time instead of being silently dropped by fetch. Validate
+      // before mutating stored headers so a rejected set leaves getters in sync.
       const probe = new Request('http://localhost/');
       probe.headers.set(validName, wireValue);
       if (probe.headers.get(validName) === null)
         throw fault('ENOSYS', `Browser-owned header ${validName} cannot be overridden`);
       this.#headers.set(validName, wireValue);
     }
+    this.#storedHeaders.set(lower, { name: validName, value: storedValue });
     return this;
   }
 
@@ -556,9 +587,11 @@ export class BrowserRequest extends BaseClientRequest {
     const statusText = result.statusText || statusMessages[result.status] || '';
     const response = new BrowserResponse(result.status, statusText, { ...headers }, rawHeaders);
     this.#response = response;
-    // Decoded body is fully buffered: disarm the timeout and close out request/
-    // pool/retain lifetime after emit+push, so an unconsumed or status-only
-    // response callback does not leave a 20s spurious ETIMEDOUT or a held slot.
+    // Decoded body is fully buffered: disarm the timeout and settle agent/retain
+    // at response delivery so status-only or slow consumers do not hold a slot or
+    // see a spurious deadline error, while deferring req destroy until response
+    // end so req.abort()/destroy(err)/signal abort in data handlers still tear
+    // the stream down before end is delivered.
     if (this.#timer !== undefined) {
       cancel(this.#timer);
       this.#timer = undefined;
@@ -567,30 +600,93 @@ export class BrowserRequest extends BaseClientRequest {
     // rejection handler. They are not recoverable transport failures.
     queueMicrotask(() => {
       if (this.destroyed) return;
+      this.#onSettled?.();
+      this.#onSettled = undefined;
+      let consumed = false;
+      response.on('newListener', (ev) => {
+        if (ev === 'data' || ev === 'readable') consumed = true;
+      });
+      let threw = true;
       try {
         this.emit('response', response);
         // Preserve bounded delivery chunks for consumers such as npm's cache
         // writer. A complete archive must not become one oversized fs.write.
         for (const chunk of chunks) {
           for (let offset = 0; offset < chunk.length; offset += 65536) {
-            if (this.destroyed || response.destroyed) return;
+            if (this.destroyed || response.destroyed) break;
             response.push(chunk.subarray(offset, offset + 65536));
           }
+          if (this.destroyed || response.destroyed) break;
         }
-        if (this.destroyed || response.destroyed) return;
-        response.complete = true;
-        response.push(null);
+        if (!this.destroyed && !response.destroyed) {
+          const finish = () => {
+            if (!this.destroyed) this.destroy();
+          };
+          response.prependOnceListener('end', () => {
+            this.#responseEnded = true;
+            if (!response.aborted) response.complete = true;
+            finish();
+          });
+          response.once('close', finish);
+          response.push(null);
+          schedule(
+            () =>
+              schedule(() => {
+                if (
+                  !this.destroyed &&
+                  !response.destroyed &&
+                  !this.#responseEnded &&
+                  !consumed &&
+                  response.readableFlowing === null &&
+                  !response.readableDidRead &&
+                  !response.readableEnded
+                ) {
+                  // Unconsumed status-only callback: close req/signal wiring and
+                  // leave buffered bytes for any later detached read or GC.
+                  response.complete = true;
+                  this.destroy();
+                }
+                // Release retain even if paused mid-stream: underlying work is
+                // done and any pending `on data`/end or req-close ticks are owned
+                // by nextTick or fall before this nested release.
+                process.nextTick(() => process.nextTick(this.#release));
+              }, 0),
+            0,
+          );
+        }
+        threw = false;
       } finally {
-        if (!response.destroyed) response.complete = true;
-        if (!this.destroyed) this.destroy();
+        if ((threw || response.destroyed) && !this.destroyed) this.destroy();
       }
     });
   }
 
+  #abortResponse(response: BrowserResponse) {
+    if (response.destroyed || this.#responseEnded) return;
+    response.complete = false;
+    response.aborted = true;
+    response._reqAborted = true;
+    response.pause();
+    response.destroy();
+  }
+
+  override destroy(error?: Error): this {
+    if (this.destroyed && this.#response && !this.#responseEnded && !this.#response.destroyed) {
+      this.#abortResponse(this.#response);
+      if (error) process.nextTick(() => this.emit('error', error));
+      return this;
+    }
+    super.destroy(error);
+    return this;
+  }
+
   abort() {
-    if (!this.aborted && !this.#response?.complete) {
+    const live =
+      this.#response &&
+      (!this.#response.complete || (!this.#responseEnded && !this.#response.destroyed));
+    if (!this.aborted && (!this.#response || live)) {
       this.aborted = true;
-      if (this.#response && !this.#response.complete) this.#response.aborted = true;
+      if (live && this.#response) this.#response.aborted = true;
       this.emit('abort');
     }
     this.destroy();
@@ -604,7 +700,8 @@ export class BrowserRequest extends BaseClientRequest {
     this.#body.length = 0;
     this.#controller.abort();
     void this.#reader?.cancel().catch(() => {});
-    if (this.#response && (!this.#response.complete || error)) this.#response.destroy();
+    if (this.#response && (!this.#response.complete || (error && !this.#responseEnded)))
+      this.#abortResponse(this.#response);
     done(error);
   }
 }

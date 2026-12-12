@@ -741,3 +741,319 @@ describe('finalization validation and listener cleanup', () => {
     expect(hits).toBe(3);
   });
 });
+
+describe('v0.7.1 fs/watch/wasi regression fixes', () => {
+  it('recursive withFileTypes keeps verbatim top parent and joins descendants', () => {
+    const proc = attachProc();
+    let cwdVal = '/';
+    const fs = createFs(proc.sys, () => cwdVal);
+    fs.mkdirSync('/sub/inner', { recursive: true });
+    fs.writeFileSync('/sub/inner/f', '');
+    const run = (p: string) =>
+      (
+        fs.readdirSync(p, { withFileTypes: true, recursive: true }) as Array<{
+          name: string;
+          parentPath: string;
+        }>
+      ).map((e) => [e.name, e.parentPath]);
+    expect(run('.')).toEqual([
+      ['sub', '.'],
+      ['inner', 'sub'],
+      ['f', 'sub/inner'],
+    ]);
+    expect(run('./sub')).toEqual([
+      ['inner', './sub'],
+      ['f', 'sub/inner'],
+    ]);
+    expect(run('sub//')).toEqual([
+      ['inner', 'sub//'],
+      ['f', 'sub/inner'],
+    ]);
+    expect(run('//sub')).toEqual([
+      ['inner', '//sub'],
+      ['f', '/sub/inner'],
+    ]);
+    cwdVal = '/sub';
+    expect(run('../sub')).toEqual([
+      ['inner', '../sub'],
+      ['f', '../sub/inner'],
+    ]);
+  });
+
+  it('proc watch coalesces large bursts, promotes to tail, batches ack flush', () => {
+    const proc = attachProc();
+    proc.sys.call('watch', [1, '/', true, 'utf8']);
+    const mount: Record<string, string> = {};
+    for (let i = 0; i < 400; i++) mount[`/f${i}`] = 'x';
+    rpc({ op: 'mount', files: mount });
+    // Now inflight=64 and queue has the rest plus re-touch 200 then unlink 100 then change 200:
+    kfs('writeFileSync', '/f200', 'y');
+    kfs('unlinkSync', '/f100');
+    expect(proc.outbound.length).toBe(64);
+    proc.sys.call('watch.ack', [1, 64]);
+    while (proc.outbound.length % 64 === 0 && proc.outbound.length < 1000) {
+      const before = proc.outbound.length;
+      proc.sys.call('watch.ack', [1, 64]);
+      if (proc.outbound.length === before) break;
+    }
+    const evs = proc.outbound.map((m) => {
+      const r = m as { event: string; filename: string };
+      return `${r.event}:${r.filename}`;
+    });
+    expect(evs.at(-2)).toBe('rename:f200');
+    expect(evs.at(-1)).toBe('rename:f100');
+    // no rename+change duplicates outside inflight for same tail path
+    expect(evs.filter((e) => e.endsWith(':f200')).length).toBe(1);
+    proc.sys.call('unwatch', [1]);
+  });
+
+  it('watch checks canRead, uses last segment as selfName, single dst rename on overwrite, bumps ctime', () => {
+    kfs('mkdirSync', '/a/b', { recursive: true });
+    kfs('mkdirSync', '/z', 0);
+    const proc = attachProc();
+    expect(codeOf(() => proc.sys.call('watch', [1, '/z', false, 'utf8']))).toBe('EACCES');
+    proc.sys.call('watch', [2, '/a/b/..', false, 'utf8']);
+    kfs('chmodSync', '/a', 0o750);
+    expect(proc.outbound).toContainEqual(
+      expect.objectContaining({ type: 'watch', id: 2, filename: '..' }),
+    );
+    proc.sys.call('watch.ack', [2, proc.outbound.length]);
+    proc.outbound.length = 0;
+    kfs('writeFileSync', '/a/x', '1');
+    kfs('writeFileSync', '/a/y', '2');
+    kfs('linkSync', '/a/y', '/yl');
+    proc.sys.call('watch.ack', [2, proc.outbound.length]);
+    proc.outbound.length = 0;
+    const cx = (kfs('statSync', '/a/x') as { ctimeMs: number }).ctimeMs;
+    const cy = (kfs('statSync', '/yl') as { ctimeMs: number }).ctimeMs;
+    const deadline = Date.now() + 5;
+    while (Date.now() < deadline) {
+      // advance ms past cx/cy
+    }
+    kfs('renameSync', '/a/x', '/a/y');
+    const names = proc.outbound.map((m) => (m as { filename: string }).filename);
+    expect(names).toEqual(['x', 'y']);
+    expect((kfs('statSync', '/a/y') as { ctimeMs: number }).ctimeMs).toBeGreaterThan(cx);
+    expect((kfs('statSync', '/yl') as { ctimeMs: number }).ctimeMs).toBeGreaterThan(cy);
+  });
+
+  it('mkdirRecursive accumulates hops; compact small truncates; shrink unzeroes; readFile/readdir hex checked', () => {
+    kfs('symlinkSync', '/', '/loop');
+    const longPath = '/loop'.repeat(50) + '/new';
+    expect(codeOf(() => kfs('mkdirSync', longPath, { recursive: true }))).toBe('ELOOP');
+    expect(kfs('existsSync', '/new')).toBe(false);
+
+    const proc = attachProc();
+    proc.fs.writeFileSync('/big', new Uint8Array(4097).fill(0x41));
+    proc.fs.truncateSync('/big', 1);
+    proc.fs.truncateSync('/big', 10);
+    const got = proc.fs.readFileSync('/big') as Uint8Array;
+    expect(got[0]).toBe(0x41);
+    expect(got[1]).toBe(0);
+
+    kfs('writeFileSync', '/hex', new Uint8Array(1500 * 1024));
+    installResourcePolicy(
+      policyWith({
+        filesystem: {
+          fileReadBytes: 2 * 1024 * 1024,
+          descriptorWriteBytes: 2 * 1024 * 1024,
+          descriptorReadBytes: 1024 * 1024,
+        },
+      }),
+    );
+    expect(codeOf(() => proc.sys.call('fs.readFileSync', ['/hex', 'hex']))).toBe('E2BIG');
+  });
+
+  it('accepts bigint positions, null mode/flags, and empty fd ops; rejects bad buf encoding uniformly', () => {
+    const proc = attachProc();
+    proc.fs.writeFileSync('/f', 'abcde', { mode: null });
+    const fd = proc.fs.openSync('/f', null) as number;
+    const buf = Buffer.alloc(3);
+    expect(proc.fs.readSync(fd, buf, 0, 3, 2n)).toBe(3);
+    expect(buf.toString()).toBe('cde');
+    expect(proc.fs.readSync(fd, buf, 0, 1, -1n)).toBe(1);
+    expect(buf[0]).toBe(0x61);
+    expect(codeOf(() => proc.fs.readSync(fd, buf, 0, 1, -2n))).toBe('EINVAL');
+    proc.fs.writeFileSync(fd, '');
+    proc.fs.writeFileSync(999, '');
+    proc.fs.closeSync(fd);
+    const dfd = proc.fs.openSync('/', 'r') as number;
+    expect(proc.fs.readSync(dfd, Buffer.alloc(0), 0, 0, null)).toBe(0);
+    proc.fs.closeSync(dfd);
+    const wfd = proc.fs.openSync('/f', 'r+') as number;
+    expect(proc.fs.writeSync(wfd, Buffer.from('XY'), 0, 2, 2n)).toBe(2);
+    proc.fs.closeSync(wfd);
+    expect(proc.fs.readFileSync('/f', 'utf8')).toBe('abXYe');
+    expect(
+      codeOf(() => proc.fs.writeFileSync('/f', new Uint8Array(70000), { encoding: 'bogus' })),
+    ).toBe('ERR_INVALID_ARG_VALUE');
+  });
+
+  it('finalization drains re-entrant registrations in the same emission', () => {
+    const ee = new EventEmitter();
+    const fin = createFinalization({
+      on: (n, f) => ee.on(n, f),
+      removeListener: (n, f) => ee.removeListener(n, f),
+    });
+    const a = {};
+    const b = {};
+    const order: string[] = [];
+    fin.register(a, () => {
+      order.push('a');
+      fin.register(b, () => order.push('b'));
+    });
+    ee.emit('exit');
+    expect(order).toEqual(['a', 'b']);
+    expect(ee.listenerCount('exit')).toBe(0);
+  });
+
+  it('cp reports ENOTDIR on dangling-through-file symlink, nested collisions, and dereference loops', async () => {
+    const proc = attachProc();
+    proc.fs.writeFileSync('/f', 'x');
+    proc.fs.symlinkSync('/f/nope', '/l');
+    try {
+      proc.fs.cpSync('/l', '/out');
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(record(err) && err.code).toBe('ENOTDIR');
+      expect(record(err) && err.syscall).toBe('lstat');
+    }
+    proc.fs.mkdirSync('/src/sub', { recursive: true });
+    proc.fs.mkdirSync('/dst');
+    proc.fs.writeFileSync('/dst/sub', 'file');
+    expect(codeOf(() => proc.fs.cpSync('/src', '/dst', { recursive: true }))).toBe(
+      'ERR_FS_CP_DIR_TO_NON_DIR',
+    );
+    expect(codeOf(() => proc.fs.cpSync('/dst', '/src', { recursive: true }))).toBe(
+      'ERR_FS_CP_NON_DIR_TO_DIR',
+    );
+    proc.fs.symlinkSync('/src', '/src/loop');
+    expect(
+      codeOf(() => proc.fs.cpSync('/src', '/out2', { recursive: true, dereference: true })),
+    ).toBe('ELOOP');
+    const cpAsync = (proc.fs.promiseForms as unknown as { cp: (...a: unknown[]) => Promise<void> })
+      .cp;
+    await expect(cpAsync('/f', '/l', { dereference: true })).rejects.toMatchObject({
+      code: 'ENOTDIR',
+    });
+  });
+
+  it('WASI: read-only creat on 444, noexec dotdot, unreadable dir, start validation ordering and partial writes', () => {
+    kfs('mkdirSync', '/sb/noexec', { recursive: true });
+    kfs('writeFileSync', '/sb/ro', 'hello', { mode: 0o444 });
+    kfs('chmodSync', '/sb/noexec', 0);
+    const proc = attachProc();
+    const WASI = createWasiClass({
+      fs: proc.fs,
+      sys: proc.sys,
+      cwd: () => '/',
+      hrtimeNs: () => 0n,
+      exit: () => {
+        throw new Error('exit');
+      },
+    });
+    expect(codeOf(() => new WASI({ version: 'preview1', preopens: { '/': '/sb/noexec' } }))).toBe(
+      'UVWASI_EACCES',
+    );
+    const wasi = new WASI({ version: 'preview1', preopens: { '/': '/sb' }, returnOnExit: true });
+    expect(codeOf(() => wasi.start({}))).toBe('ERR_INVALID_ARG_TYPE');
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    const u8 = new Uint8Array(mem.buffer);
+    const dv = new DataView(mem.buffer);
+    const enc = new TextEncoder();
+    const put = (off: number, s: string) => {
+      const b = enc.encode(s);
+      u8.set(b, off);
+      return b.byteLength;
+    };
+    const rc = wasi.start({
+      exports: {
+        memory: mem,
+        _start() {
+          const imp = wasi.wasiImport;
+          expect(imp.path_open(3, 1, 0, put(0, 'ro'), 1, 2n, 0xfffffffn, 0, 500)).toBe(0);
+          const roFd = dv.getUint32(500, true);
+          expect(imp.fd_fdstat_get(roFd, 600)).toBe(0);
+          expect(dv.getBigUint64(608, true)).toBe(2n);
+          expect(dv.getBigUint64(616, true)).toBe(0n);
+          expect(imp.path_filestat_get(3, 0, 0, put(0, 'noexec/../ro'), 600)).toBe(2);
+          expect(imp.path_filestat_get(3, 0, 0, put(0, 'noexec/.'), 600)).toBe(2);
+          expect(imp.path_open(3, 0, 0, put(0, 'noexec'), 2, 1n << 14n, 0n, 0, 500)).toBe(2);
+          // Rename with unreadable descendant should still succeed (not blocked by validation).
+          kfs('mkdirSync', '/sb/a/b/locked', { recursive: true });
+          kfs('chmodSync', '/sb/a/b/locked', 0);
+          expect(imp.path_rename(3, 0, put(0, 'a/b'), 3, 100, put(100, 'b'))).toBe(0);
+        },
+      },
+    });
+    expect(rc).toBe(0);
+    // memory and stdio survive start return, opened file closed:
+    expect(wasi.wasiImport.fd_fdstat_get(1, 600)).toBe(0);
+    expect((rpc({ op: 'resources' }) as { descriptors: number }).descriptors).toBe(0);
+  });
+
+  it('WASI partial write on ENOSPC, append vs pwrite, and poll on empty pipe', () => {
+    kfs('mkdirSync', '/sb');
+    const proc = attachProc({ piped: true });
+    const WASI = createWasiClass({
+      fs: proc.fs,
+      sys: proc.sys,
+      cwd: () => '/',
+      hrtimeNs: () => 0n,
+      exit: () => {
+        throw new Error('exit');
+      },
+    });
+    const wasi = new WASI({ version: 'preview1', preopens: { '/': '/sb' } });
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    wasi.finalizeBindings({ exports: { memory: mem } });
+    const u8 = new Uint8Array(mem.buffer);
+    const dv = new DataView(mem.buffer);
+    const imp = wasi.wasiImport;
+    // Poll stdin (empty, not ended) plus 0-timeout clock: only clock fires.
+    dv.setBigUint64(0, 11n, true);
+    u8[8] = 1;
+    dv.setUint32(16, 0, true);
+    dv.setBigUint64(48, 22n, true);
+    u8[56] = 0;
+    dv.setUint32(64, 1, true);
+    dv.setBigUint64(72, 0n, true);
+    expect(imp.poll_oneoff(0, 200, 2, 500)).toBe(0);
+    expect(dv.getUint32(500, true)).toBe(1);
+    expect(dv.getBigUint64(200, true)).toBe(22n);
+    // Feed data: now stdin is ready.
+    rpc({ op: 'stdin', pid: proc.pid, bytes: new Uint8Array([1, 2, 3]) });
+    expect(imp.poll_oneoff(0, 200, 1, 500)).toBe(0);
+    expect(dv.getBigUint64(216, true)).toBe(3n);
+
+    u8[0] = 0x66; // f
+    const rw = 0xfffffffn;
+    expect(imp.path_open(3, 1, 0, 1, 1, rw, 0n, 1, 500)).toBe(0); // append
+    const fd = dv.getUint32(500, true);
+    u8.set(new TextEncoder().encode('AAAABBBB'), 10);
+    dv.setUint32(100, 10, true);
+    dv.setUint32(104, 8, true);
+    expect(imp.fd_write(fd, 100, 1, 500)).toBe(0);
+    // pwrite at 0 ignores append:
+    u8[10] = 0x5a;
+    dv.setUint32(104, 1, true);
+    expect(imp.fd_pwrite(fd, 100, 1, 0n, 500)).toBe(0);
+    // write appends and ignores seek 0:
+    expect(imp.fd_seek(fd, 0n, 0, 500)).toBe(0);
+    expect(imp.fd_write(fd, 100, 1, 500)).toBe(0);
+    expect(kfs('readFileSync', '/sb/f', 'utf8')).toBe('ZAAABBBBZ');
+
+    // partial non-append write via tight quota:
+    expect(imp.fd_fdstat_set_flags(fd, 0)).toBe(0);
+    expect(imp.fd_seek(fd, 9n, 0, 500)).toBe(0);
+    installResourcePolicy(policyWith({ filesystem: { maxTotalBytes: 20 } }));
+    dv.setUint32(100, 10, true);
+    dv.setUint32(104, 8, true);
+    dv.setUint32(108, 10, true);
+    dv.setUint32(112, 8, true);
+    expect(imp.fd_write(fd, 100, 2, 500)).toBe(0);
+    expect(dv.getUint32(500, true)).toBe(8);
+    expect(imp.fd_write(fd, 100, 1, 500)).toBe(51);
+    expect(imp.fd_close(fd)).toBe(0);
+  });
+});

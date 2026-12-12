@@ -1,5 +1,5 @@
 import { fault } from './protocol';
-import { resourceLimits } from './resource-policy';
+import { type ResourcePolicy, resourceLimits } from './resource-policy';
 import { parseSnapshot } from './snapshot';
 import {
   type CheckpointReceipt,
@@ -8,7 +8,7 @@ import {
   parseManifest,
 } from './workspace-checkpoint';
 
-function openDatabase(signal: AbortSignal): Promise<IDBDatabase> {
+function openDatabase(signal: AbortSignal, timeoutMs: number): Promise<IDBDatabase> {
   if (signal.aborted) return Promise.reject(signal.reason);
   if (typeof indexedDB === 'undefined')
     return Promise.reject(fault('ENOTSUP', 'IndexedDB is unavailable'));
@@ -29,7 +29,7 @@ function openDatabase(signal: AbortSignal): Promise<IDBDatabase> {
     const abort = () => finish(signal.reason);
     const timer = setTimeout(
       () => finish(fault('ETIMEDOUT', 'Workspace database open timed out')),
-      resourceLimits().timers.storeMs,
+      timeoutMs,
     );
     signal.addEventListener('abort', abort, { once: true });
     request.onblocked = () => finish(fault('EBUSY', 'Workspace database upgrade is blocked'));
@@ -54,9 +54,10 @@ function openDatabase(signal: AbortSignal): Promise<IDBDatabase> {
 async function transact<T>(
   signal: AbortSignal,
   mode: IDBTransactionMode,
+  timeoutMs: number,
   work: (tx: IDBTransaction, done: (value: T) => void, fail: (error: unknown) => void) => void,
 ): Promise<T> {
-  const db = await openDatabase(signal);
+  const db = await openDatabase(signal, timeoutMs);
   try {
     signal.throwIfAborted();
     return await new Promise<T>((resolve, reject) => {
@@ -83,7 +84,7 @@ async function transact<T>(
       const abort = () => fail(signal.reason);
       const timer = setTimeout(
         () => fail(fault('ETIMEDOUT', 'Workspace transaction timed out')),
-        resourceLimits().timers.storeMs,
+        timeoutMs,
       );
       signal.addEventListener('abort', abort, { once: true });
       tx.oncomplete = () => finish();
@@ -116,14 +117,16 @@ export async function commitWorkspace(
   manifest: WorkspaceManifest,
   blobs: Map<string, Uint8Array>,
   signal: AbortSignal,
+  policy: ResourcePolicy = resourceLimits(),
 ): Promise<CheckpointReceipt> {
-  return transact(signal, 'readwrite', (tx, done, fail) => {
+  return transact(signal, 'readwrite', policy.timers.storeMs, (tx, done, fail) => {
     const heads = tx.objectStore('heads');
     const contents = tx.objectStore('blobs');
     const request = heads.get(name);
     request.onsuccess = () => {
       try {
-        const previous = request.result === undefined ? undefined : parseManifest(request.result);
+        const previous =
+          request.result === undefined ? undefined : parseManifest(request.result, policy);
         const oldHashes = new Set(Object.values(previous?.hashes ?? {}));
         const revision = (previous?.revision ?? 0) + 1;
         if (!Number.isSafeInteger(revision))
@@ -165,17 +168,22 @@ export async function commitWorkspace(
   });
 }
 
-export async function loadWorkspace(name: string, signal: AbortSignal) {
+export async function loadWorkspace(
+  name: string,
+  signal: AbortSignal,
+  policy: ResourcePolicy = resourceLimits(),
+) {
   const stored = await transact<{ manifest: WorkspaceManifest; blobs: Map<string, Uint8Array> }>(
     signal,
     'readonly',
+    policy.timers.storeMs,
     (tx, done, fail) => {
       const request = tx.objectStore('heads').get(name);
       request.onsuccess = () => {
         try {
           if (request.result === undefined)
             throw fault('ENOENT', 'Workspace checkpoint does not exist');
-          const manifest = parseManifest(request.result);
+          const manifest = parseManifest(request.result, policy);
           const references = new Map<string, number>();
           for (const hash of Object.values(manifest.hashes))
             references.set(hash, (references.get(hash) ?? 0) + 1);
@@ -198,7 +206,7 @@ export async function loadWorkspace(name: string, signal: AbortSignal) {
                 return;
               }
               logicalBytes += body.result.byteLength * references.get(hash)!;
-              if (logicalBytes > resourceLimits().snapshot.bytes) {
+              if (logicalBytes > policy.snapshot.bytes) {
                 fail(fault('E2BIG', 'Checkpoint exceeds 128 MiB'));
                 return;
               }
@@ -229,8 +237,8 @@ export async function loadWorkspace(name: string, signal: AbortSignal) {
     startup: stored.manifest.startup,
     snapshot: parseSnapshot(
       { version: 1, entries },
-      resourceLimits().snapshot.entries,
-      resourceLimits().snapshot.bytes,
+      policy.snapshot.entries,
+      policy.snapshot.bytes,
     ),
   };
 }

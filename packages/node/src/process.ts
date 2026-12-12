@@ -61,6 +61,7 @@ import { parseEnv } from './env-file';
 import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from './exec-argv';
 import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from './file-url';
 import { createFs } from './fs';
+import { ERRNO, nodeError } from './fs-errors';
 import { validateHttpHeaderPolicy } from './http-header-policy';
 import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
@@ -73,6 +74,7 @@ import {
   isFlowBuffer,
   isOutputPipes,
   outputChunkSize,
+  outputCost,
   outputWindow,
 } from './output-pipe';
 import { requestPageHeap } from './page-memory';
@@ -238,43 +240,62 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       if (isMutatingFsSyscall(op, args)) fsVersion++;
     }
   };
-  let cwd = typeof boot.options.cwd === 'string' ? boot.options.cwd : '/';
+  let cwd =
+    typeof boot.options.cwd === 'string' &&
+    boot.options.cwd.startsWith('/') &&
+    !boot.options.cwd.includes('\0')
+      ? boot.options.cwd
+      : '/';
   const outputPipes = boot.outputPipes;
   const fileStdio = boot.fileStdio;
   const closedStdio = new Set<number>();
   // Counted so a forked child's IPC messages can be ordered after its output.
   let emittedOutputs = 0;
-  let blockedSignalSince = 0;
-  let blockedSignalKey = '';
+  const outputBlockState = { since: 0, key: '' };
+  const immediateBlockState = { since: 0, key: '' };
   let allowImmediateSignalExit = false;
   let fatalOutput = false;
-  const onBlocked = (isOutput: boolean): 'wait' | 'drop' => {
+  const resetBlock = (state: { since: number; key: string }) => {
+    state.since = 0;
+    state.key = '';
+  };
+  const onBlocked = (
+    isOutput: boolean,
+    state: { since: number; key: string } = isOutput ? outputBlockState : immediateBlockState,
+  ): 'wait' | 'drop' => {
     const termVal = Atomics.load(flow, 3);
     const intVal = Atomics.load(flow, 4);
     const termPending = termVal > handledSigterm;
     const intPending = intVal > handledSigint;
     const fatal = isOutput && fatalOutput;
     if (!termPending && !intPending && !fatal) {
-      blockedSignalSince = 0;
-      blockedSignalKey = '';
+      resetBlock(state);
       return 'wait';
     }
     const key = `${handledSigterm}:${handledSigint}:${fatal ? 1 : 0}`;
-    if (blockedSignalSince === 0 || blockedSignalKey !== key) {
-      blockedSignalSince = Date.now();
-      blockedSignalKey = key;
+    if (state.since === 0 || state.key !== key) {
+      state.since = Date.now();
+      state.key = key;
     }
     if (termPending || intPending) {
-      const sig: 'SIGTERM' | 'SIGINT' = termPending ? 'SIGTERM' : 'SIGINT';
       // A default-handled signal can terminate inline so unconsumed backpressure
       // or blocked sync stdin does not wedge shutdown. The short non-wasm grace
       // lets a racing stdin/ack unblock setup that installs a handler afterwards.
-      const noHandler = !getListenerCount || getListenerCount(sig) === 0;
-      if (noHandler && (allowImmediateSignalExit || Date.now() - blockedSignalSince > 250))
+      // Prefer whichever pending signal lacks a handler so handled SIGTERM does
+      // not mask unhandled SIGINT.
+      const unhandled = (sig: 'SIGTERM' | 'SIGINT') =>
+        !getListenerCount || getListenerCount(sig) === 0;
+      const sig: 'SIGTERM' | 'SIGINT' | undefined =
+        termPending && unhandled('SIGTERM')
+          ? 'SIGTERM'
+          : intPending && unhandled('SIGINT')
+            ? 'SIGINT'
+            : undefined;
+      if (sig && (allowImmediateSignalExit || Date.now() - state.since > 250))
         terminate(sig === 'SIGINT' ? 130 : 143, sig);
     }
     if (!isOutput) return 'wait';
-    return Date.now() - blockedSignalSince > (fatalOutput ? 500 : 1500) ? 'drop' : 'wait';
+    return Date.now() - state.since > (fatalOutput ? 500 : 1500) ? 'drop' : 'wait';
   };
   const onOutputBlocked = () => onBlocked(true);
   const emitOutput = (
@@ -286,11 +307,14 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     if (bytes.byteLength === 0) return true;
     for (let off = 0; off < bytes.byteLength; off += outChunk) {
       const end = Math.min(off + outChunk, bytes.byteLength);
-      const len = end - off;
-      if (!acquireOutput(flow, len, outWindow, pipe, onOutputBlocked)) {
+      const cost = outputCost(end - off, outWindow);
+      if (!acquireOutput(flow, cost, outWindow, pipe, onOutputBlocked)) {
         if (Atomics.load(flow, 1) !== 0) terminate(137);
         return true;
       }
+      // Forward progress: measure drop/terminate deadlines per stall, not since
+      // the first brief backpressure after a handled signal arrived.
+      if (outputBlockState.since !== 0) resetBlock(outputBlockState);
       const chunk = new Uint8Array(bytes.subarray(off, end));
       emittedOutputs++;
       self.postMessage({ type: 'output', stream: name, bytes: chunk }, [chunk.buffer]);
@@ -313,11 +337,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         if (fd === 0) input.closeDescriptor();
       },
       loadStdinEpoch: () => Atomics.load(flow, 2),
-      waitStdin: (epoch) => {
+      waitStdin: (epoch, state, maxMs) => {
         if (Atomics.load(flow, 1) !== 0) terminate(137);
-        const res = Atomics.wait(flow, 2, epoch, 50);
+        const ms = maxMs !== undefined && maxMs >= 0 && maxMs < 50 ? Math.trunc(maxMs) : 50;
+        const res = Atomics.wait(flow, 2, epoch, ms);
         if (Atomics.load(flow, 1) !== 0) terminate(137);
-        if (res === 'timed-out') onBlocked(false);
+        if (res === 'timed-out') onBlocked(false, state ?? immediateBlockState);
       },
       isAsyncStdin: (fd) => fd === 0 && !fileStdio.includes(0) && !closedStdio.has(0),
       asyncRead: (buf, off, len, cb) => input.read(buf, off, len, null, cb),
@@ -386,6 +411,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         void writeError;
       } finally {
         fatalOutput = false;
+        resetBlock(outputBlockState);
       }
     }
   };
@@ -652,12 +678,35 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return 0;
     },
     cwd: () => cwd,
-    chdir: (value: string) => {
-      const next = path.resolve(cwd, value);
-      const stat = fs.statSync(next);
-      if (!record(stat) || typeof stat.isDirectory !== 'function' || !stat.isDirectory())
-        throw fault('ENOTDIR', next);
-      cwd = next;
+    chdir: (value: unknown) => {
+      if (typeof value !== 'string') throw invalidArgType('directory', 'of type string', value);
+      if (value.length === 0) throw nodeError('ENOENT', 'chdir', cwd, '');
+      if (value.includes('\0'))
+        throw Object.assign(
+          new TypeError("The argument 'directory' must be a string without null bytes"),
+          { code: 'ERR_INVALID_ARG_VALUE' },
+        );
+      // Do not path.resolve: let the kernel follow intermediates and `..` in order.
+      const joined = value.startsWith('/') ? value : cwd === '/' ? '/' + value : cwd + '/' + value;
+      try {
+        const stat = fs.statSync(joined);
+        if (!record(stat) || typeof stat.isDirectory !== 'function' || !stat.isDirectory())
+          throw nodeError('ENOTDIR', 'chdir', cwd, value);
+        fs.accessSync(joined, 1);
+        const resolved = fs.realpathSync(joined);
+        if (typeof resolved !== 'string' || !resolved.startsWith('/'))
+          throw fault('EPROTO', 'Invalid realpath');
+        cwd = resolved;
+      } catch (error) {
+        if (
+          record(error) &&
+          typeof error.code === 'string' &&
+          error.syscall !== 'chdir' &&
+          Object.prototype.hasOwnProperty.call(ERRNO, error.code)
+        )
+          throw nodeError(error.code, 'chdir', cwd, value);
+        throw error;
+      }
     },
     // Node begins unset; guest assignment can subsequently supply a numeric status.
     exitCode: undefined as number | undefined,
@@ -1564,6 +1613,20 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     return target;
   };
   try {
+    if (cwd !== '/') {
+      try {
+        const st = fs.statSync(cwd);
+        if (record(st) && typeof st.isDirectory === 'function' && st.isDirectory()) {
+          const rp = fs.realpathSync(cwd);
+          if (typeof rp === 'string' && rp.startsWith('/')) cwd = rp;
+        } else {
+          cwd = path.resolve('/', cwd);
+        }
+      } catch {
+        // Defer missing-cwd failure to entry resolution to preserve prior -e/spawn behavior.
+        cwd = path.resolve('/', cwd);
+      }
+    }
     if (boot.command === 'sh' && boot.argv.length === 1 && boot.argv[0] === '-i') {
       if (!process.stdin.isTTY || !process.stderr.isTTY)
         throw fault('ENOTTY', 'Interactive shell requires terminal input and stderr');
@@ -1669,16 +1732,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         stderr: 2,
         returnOnExit: true,
       });
+      resetBlock(immediateBlockState);
       allowImmediateSignalExit = true;
       onBlocked(false);
       const wasmModule = new WebAssembly.Module(wasmBytes);
       const wasmInstance = new WebAssembly.Instance(wasmModule, wasi.getImportObject());
       try {
         process.exitCode = wasi.start(wasmInstance);
+        onBlocked(false);
       } finally {
         allowImmediateSignalExit = false;
+        resetBlock(immediateBlockState);
       }
-      onBlocked(false);
       evaluating = false;
       ipc?.ready();
       threads.ready();

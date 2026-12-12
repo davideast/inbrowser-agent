@@ -1,11 +1,13 @@
 import {
   type PackageCacheStore,
+  currentCacheLimits,
   defaultPackageCacheStore,
   packageCacheKey,
   validatePackageCacheStore,
+  withCacheLimits,
 } from './package-cache-store';
 import { fault, record } from './protocol';
-import { resourceLimits } from './resource-policy';
+import type { ResourcePolicy } from './resource-policy';
 
 const OPFS_NAMESPACE_SEGMENTS = ['inbrowser-node', 'package-cache', 'v1'] as const;
 const OPFS_TARBALLS_DIR = 'tarballs';
@@ -175,25 +177,25 @@ function wrapOpfsError(error: unknown, signal: AbortSignal): unknown {
   });
 }
 
-function computeDeadlineAt(): number {
-  const timeoutMs = resourceLimits().timers.storeMs;
+function computeDeadlineAt(limits: ResourcePolicy): number {
+  const timeoutMs = limits.timers.storeMs;
   return Number.isFinite(timeoutMs) ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
 }
 
-function cleanupGraceMs(): number {
-  const timeoutMs = resourceLimits().timers.storeMs;
+function cleanupGraceMs(limits: ResourcePolicy): number {
+  const timeoutMs = limits.timers.storeMs;
   if (!Number.isFinite(timeoutMs)) return CLEANUP_GRACE_MS;
   return Math.min(CLEANUP_GRACE_MS, Math.max(10, timeoutMs));
 }
 
-function waitForCleanup(task: Promise<void>): Promise<void> {
+function waitForCleanup(task: Promise<void>, limits: ResourcePolicy): Promise<void> {
   return new Promise<void>((resolve) => {
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
       resolve();
-    }, cleanupGraceMs());
+    }, cleanupGraceMs(limits));
     const finish = () => {
       if (done) return;
       done = true;
@@ -387,14 +389,14 @@ function nextProbeFilename(): string {
   return `.opfs-probe-${Date.now().toString(36)}-${fallbackProbeSeq.toString(36)}`;
 }
 
-function copyTightBytes(value: unknown): Uint8Array<ArrayBuffer> {
+function copyTightBytes(value: unknown, limits: ResourcePolicy): Uint8Array<ArrayBuffer> {
   if (!(value instanceof Uint8Array)) {
     throw fault('EINVAL', 'Package cache value must be a Uint8Array');
   }
   if (isArrayBufferDetached(value.buffer)) {
     throw fault('EINVAL', 'Package cache value buffer is detached');
   }
-  const archiveLimit = resourceLimits().install.archiveBytes;
+  const archiveLimit = limits.install.archiveBytes;
   if (value.byteLength > archiveLimit) {
     throw fault('E2BIG', `Package archive exceeds ${archiveLimit} bytes`, {
       limit: archiveLimit,
@@ -425,11 +427,11 @@ function validateAndDeduplicateKeys(keys: readonly string[]): string[] {
 
 function validateAndDeduplicateEntries(
   entries: ReadonlyArray<readonly [key: string, value: Uint8Array]>,
+  limits: ResourcePolicy,
 ): Array<readonly [string, Uint8Array<ArrayBuffer>]> {
   if (!Array.isArray(entries)) {
     throw fault('EINVAL', 'Package cache entries must be an array');
   }
-  const limits = resourceLimits();
   const totalCap = Math.max(limits.snapshot.packageCacheBytes, limits.install.archiveBytes);
   let total = 0;
   const deduped = new Map<string, Uint8Array<ArrayBuffer>>();
@@ -450,7 +452,7 @@ function validateAndDeduplicateEntries(
         actual: total + incomingLen,
       });
     }
-    const copy = copyTightBytes(pair[1]);
+    const copy = copyTightBytes(pair[1], limits);
     total += copy.byteLength;
     deduped.set(validKey, copy);
   }
@@ -656,11 +658,13 @@ interface InternalOpfsStore {
     unique: readonly string[],
     signal: AbortSignal,
     deadlineAt: number,
+    limits: ResourcePolicy,
   ): Promise<Map<string, Uint8Array>>;
   putNormalized(
     normalized: ReadonlyArray<readonly [string, Uint8Array<ArrayBuffer>]>,
     signal: AbortSignal,
     deadlineAt: number,
+    limits: ResourcePolicy,
   ): Promise<void>;
   deleteUnique(unique: readonly string[], signal: AbortSignal, deadlineAt: number): Promise<void>;
 }
@@ -822,6 +826,7 @@ function createOpfsStoreInternal(
     key: string,
     signal: AbortSignal,
     deadlineAt: number,
+    archiveLimit: number,
     budget?: { remaining: number; truncated: boolean },
   ): Promise<Uint8Array | undefined> => {
     if (budget?.truncated) return undefined;
@@ -837,7 +842,6 @@ function createOpfsStoreInternal(
       latestOp.set(filename, marker);
     }
     marker.readers += 1;
-    const archiveLimit = resourceLimits().install.archiveBytes;
     let reserved = 0;
     let kept = false;
     try {
@@ -894,7 +898,7 @@ function createOpfsStoreInternal(
         throw fault('ENOTSUP', 'OPFS file object does not expose arrayBuffer()');
       }
       if (budget) {
-        if (budget.truncated || reportedSize > budget.remaining) {
+        if (reportedSize > budget.remaining) {
           budget.truncated = true;
           return undefined;
         }
@@ -924,7 +928,9 @@ function createOpfsStoreInternal(
         return undefined;
       }
       if (budget) {
-        if (budget.truncated || byteLength > budget.remaining + reserved) {
+        // Peer overflow may flip budget.truncated while arrayBuffer() awaits, but
+        // this read's reservation already guarantees it fits inside totalLimit.
+        if (byteLength > budget.remaining + reserved) {
           budget.truncated = true;
           return undefined;
         }
@@ -949,6 +955,7 @@ function createOpfsStoreInternal(
     bytes: Uint8Array<ArrayBuffer>,
     signal: AbortSignal,
     deadlineAt: number,
+    limits: ResourcePolicy,
   ): Promise<void> => {
     const filename = await opfsTarballFilename(key, signal, deadlineAt);
     await withFileLock(filename, signal, deadlineAt, async (op) => {
@@ -1117,7 +1124,7 @@ function createOpfsStoreInternal(
       } catch (error) {
         const cleanupTask = startCleanup(error);
         op.holdUntil = cleanupTask;
-        await waitForCleanup(cleanupTask);
+        await waitForCleanup(cleanupTask, limits);
         throw wrapOpfsError(error, signal);
       }
     });
@@ -1144,6 +1151,7 @@ function createOpfsStoreInternal(
     unique: readonly string[],
     signal: AbortSignal,
     deadlineAt: number,
+    limits: ResourcePolicy,
   ): Promise<Map<string, Uint8Array>> => {
     const hits = new Map<string, Uint8Array>();
     if (unique.length === 0) return hits;
@@ -1156,16 +1164,16 @@ function createOpfsStoreInternal(
     }
     if (!dir) return hits;
     const tarballsDir = dir;
-    const limits = resourceLimits();
+    const archiveLimit = limits.install.archiveBytes;
     const totalLimit = Math.max(
       limits.install.packageBytes,
       limits.snapshot.packageCacheBytes,
-      limits.install.archiveBytes,
+      archiveLimit,
     );
     const budget = { remaining: totalLimit, truncated: false };
     await runBounded(unique, concurrency, signal, async (key, batchSignal) => {
       if (budget.truncated) return;
-      const value = await readOne(tarballsDir, key, batchSignal, deadlineAt, budget);
+      const value = await readOne(tarballsDir, key, batchSignal, deadlineAt, archiveLimit, budget);
       if (value !== undefined) hits.set(key, value);
     });
     return hits;
@@ -1175,6 +1183,7 @@ function createOpfsStoreInternal(
     normalized: ReadonlyArray<readonly [string, Uint8Array<ArrayBuffer>]>,
     signal: AbortSignal,
     deadlineAt: number,
+    limits: ResourcePolicy,
   ): Promise<void> => {
     if (normalized.length === 0) return;
     const provider = requireProvider(signal);
@@ -1187,7 +1196,7 @@ function createOpfsStoreInternal(
     if (!dir) throw fault('EIO', 'OPFS package cache directory open failed');
     const tarballsDir = dir;
     await runBounded(normalized, concurrency, signal, async ([key, bytes], batchSignal) => {
-      await writeOne(tarballsDir, key, bytes, batchSignal, deadlineAt);
+      await writeOne(tarballsDir, key, bytes, batchSignal, deadlineAt, limits);
     });
   };
 
@@ -1215,27 +1224,30 @@ function createOpfsStoreInternal(
     keys: readonly string[],
     signal: AbortSignal,
   ): Promise<Map<string, Uint8Array>> => {
+    const limits = currentCacheLimits();
     signal.throwIfAborted();
     const unique = validateAndDeduplicateKeys(keys);
     if (unique.length === 0) return new Map();
-    return await getUnique(unique, signal, computeDeadlineAt());
+    return await getUnique(unique, signal, computeDeadlineAt(limits), limits);
   };
 
   const putMany = async (
     entries: ReadonlyArray<readonly [key: string, value: Uint8Array]>,
     signal: AbortSignal,
   ): Promise<void> => {
+    const limits = currentCacheLimits();
     signal.throwIfAborted();
-    const normalized = validateAndDeduplicateEntries(entries);
+    const normalized = validateAndDeduplicateEntries(entries, limits);
     if (normalized.length === 0) return;
-    await putNormalized(normalized, signal, computeDeadlineAt());
+    await putNormalized(normalized, signal, computeDeadlineAt(limits), limits);
   };
 
   const deleteMany = async (keys: readonly string[], signal: AbortSignal): Promise<void> => {
+    const limits = currentCacheLimits();
     signal.throwIfAborted();
     const unique = validateAndDeduplicateKeys(keys);
     if (unique.length === 0) return;
-    await deleteUnique(unique, signal, computeDeadlineAt());
+    await deleteUnique(unique, signal, computeDeadlineAt(limits));
   };
 
   return {
@@ -1244,28 +1256,32 @@ function createOpfsStoreInternal(
     deleteUnique,
     store: {
       async get(key: string, signal: AbortSignal): Promise<Uint8Array | undefined> {
+        const limits = currentCacheLimits();
         signal.throwIfAborted();
         const validKey = packageCacheKey(key);
-        const hits = await getUnique([validKey], signal, computeDeadlineAt());
+        const hits = await getUnique([validKey], signal, computeDeadlineAt(limits), limits);
         return hits.get(validKey);
       },
       async put(key: string, value: Uint8Array, signal: AbortSignal): Promise<void> {
+        const limits = currentCacheLimits();
         signal.throwIfAborted();
         const validKey = packageCacheKey(key);
-        const copy = copyTightBytes(value);
-        await putNormalized([[validKey, copy]], signal, computeDeadlineAt());
+        const copy = copyTightBytes(value, limits);
+        await putNormalized([[validKey, copy]], signal, computeDeadlineAt(limits), limits);
       },
       async delete(key: string, signal: AbortSignal): Promise<void> {
+        const limits = currentCacheLimits();
         signal.throwIfAborted();
         const validKey = packageCacheKey(key);
-        await deleteUnique([validKey], signal, computeDeadlineAt());
+        await deleteUnique([validKey], signal, computeDeadlineAt(limits));
       },
       getMany,
       putMany,
       deleteMany,
       async clear(signal: AbortSignal): Promise<void> {
+        const limits = currentCacheLimits();
         signal.throwIfAborted();
-        await clearOpfsPackageCache(signal, explicitProvider);
+        await withCacheLimits(limits, () => clearOpfsPackageCache(signal, explicitProvider));
       },
     },
   };
@@ -1274,6 +1290,8 @@ function createOpfsStoreInternal(
 /**
  * Create a host-thread async OPFS-backed tarball store storing content-addressed
  * binaries under `inbrowser-node/package-cache/v1/tarballs/t-<sha256>.bin`.
+ * Unlike IndexedDB v3, cross-write LRU eviction is not performed because
+ * `OpfsDirectoryLike` is iteration-free; per-write caps and `clear()` bound use.
  */
 export function createOpfsPackageCacheStore(
   options?: OpfsPackageCacheStoreOptions,
@@ -1309,7 +1327,10 @@ export function createAutoPackageCacheStore(
   let latched: 'opfs' | 'fallback' | undefined;
   let activeProbe: PendingProbe | undefined;
 
-  const runProbe = async (probeSignal: AbortSignal): Promise<'opfs' | 'fallback'> => {
+  const runProbe = async (
+    probeSignal: AbortSignal,
+    limits: ResourcePolicy,
+  ): Promise<'opfs' | 'fallback'> => {
     try {
       const status = globalFileHandleCreateWritableStatus();
       if (status === 'unsupported') return 'fallback';
@@ -1353,7 +1374,7 @@ export function createAutoPackageCacheStore(
         return record(handle) && typeof handle.createWritable === 'function' ? 'opfs' : 'fallback';
       } finally {
         if (created) {
-          await waitForCleanup(removeProbe());
+          await waitForCleanup(removeProbe(), limits);
         }
       }
     } catch (error) {
@@ -1366,6 +1387,7 @@ export function createAutoPackageCacheStore(
   const ensureMode = async (
     signal: AbortSignal,
     deadlineAt: number,
+    limits: ResourcePolicy,
   ): Promise<'opfs' | 'fallback'> => {
     signal.throwIfAborted();
     if (latched !== undefined) return latched;
@@ -1375,7 +1397,7 @@ export function createAutoPackageCacheStore(
       const created: PendingProbe = {
         controller,
         waiters: 0,
-        promise: runProbe(controller.signal).then(
+        promise: runProbe(controller.signal, limits).then(
           (mode) => {
             if (activeProbe === created) activeProbe = undefined;
             if (latched === undefined) latched = mode;
@@ -1421,13 +1443,14 @@ export function createAutoPackageCacheStore(
 
   const runWithFallback = async <T>(
     signal: AbortSignal,
+    limits: ResourcePolicy,
     runOpfs: (deadlineAt: number) => Promise<T>,
     runFallback: (store: PackageCacheStore) => Promise<T>,
   ): Promise<T> => {
-    const deadlineAt = computeDeadlineAt();
-    const mode = await ensureMode(signal, deadlineAt);
+    const deadlineAt = computeDeadlineAt(limits);
+    const mode = await ensureMode(signal, deadlineAt, limits);
     if (mode === 'fallback') {
-      return await runFallback(resolveFallback());
+      return await withCacheLimits(limits, () => runFallback(resolveFallback()));
     }
     try {
       return await runOpfs(deadlineAt);
@@ -1435,7 +1458,7 @@ export function createAutoPackageCacheStore(
       if (signal.aborted) throw signal.reason;
       if (isOpfsUnavailableError(error)) {
         latched = 'fallback';
-        return await runFallback(resolveFallback());
+        return await withCacheLimits(limits, () => runFallback(resolveFallback()));
       }
       throw error;
     }
@@ -1445,11 +1468,13 @@ export function createAutoPackageCacheStore(
     store: PackageCacheStore,
     uniqueKeys: readonly string[],
     signal: AbortSignal,
+    limits: ResourcePolicy,
   ): Promise<Map<string, Uint8Array>> => {
-    if (store.getMany) return await store.getMany(uniqueKeys, signal);
+    if (store.getMany)
+      return await withCacheLimits(limits, () => store.getMany!(uniqueKeys, signal));
     const hits = new Map<string, Uint8Array>();
     await runBounded(uniqueKeys, concurrency, signal, async (key, batchSignal) => {
-      const value = await store.get(key, batchSignal);
+      const value = await withCacheLimits(limits, () => store.get(key, batchSignal));
       if (value !== undefined) hits.set(key, value);
     });
     return hits;
@@ -1459,13 +1484,14 @@ export function createAutoPackageCacheStore(
     store: PackageCacheStore,
     entries: ReadonlyArray<readonly [string, Uint8Array<ArrayBuffer>]>,
     signal: AbortSignal,
+    limits: ResourcePolicy,
   ): Promise<void> => {
     if (store.putMany) {
-      await store.putMany(entries, signal);
+      await withCacheLimits(limits, () => store.putMany!(entries, signal));
       return;
     }
     await runBounded(entries, concurrency, signal, async ([key, value], batchSignal) => {
-      await store.put(key, value, batchSignal);
+      await withCacheLimits(limits, () => store.put(key, value, batchSignal));
     });
   };
 
@@ -1473,82 +1499,97 @@ export function createAutoPackageCacheStore(
     store: PackageCacheStore,
     uniqueKeys: readonly string[],
     signal: AbortSignal,
+    limits: ResourcePolicy,
   ): Promise<void> => {
     if (store.deleteMany) {
-      await store.deleteMany(uniqueKeys, signal);
+      await withCacheLimits(limits, () => store.deleteMany!(uniqueKeys, signal));
       return;
     }
     await runBounded(uniqueKeys, concurrency, signal, async (key, batchSignal) => {
-      await store.delete(key, batchSignal);
+      await withCacheLimits(limits, () => store.delete(key, batchSignal));
     });
   };
 
   return {
     async get(key: string, signal: AbortSignal): Promise<Uint8Array | undefined> {
+      const limits = currentCacheLimits();
       signal.throwIfAborted();
       const validKey = packageCacheKey(key);
       return await runWithFallback(
         signal,
-        async (deadlineAt) => (await opfs.getUnique([validKey], signal, deadlineAt)).get(validKey),
+        limits,
+        async (deadlineAt) =>
+          (await opfs.getUnique([validKey], signal, deadlineAt, limits)).get(validKey),
         (fallback) => fallback.get(validKey, signal),
       );
     },
     async put(key: string, value: Uint8Array, signal: AbortSignal): Promise<void> {
+      const limits = currentCacheLimits();
       signal.throwIfAborted();
       const validKey = packageCacheKey(key);
-      const copy = copyTightBytes(value);
+      const copy = copyTightBytes(value, limits);
       await runWithFallback(
         signal,
-        (deadlineAt) => opfs.putNormalized([[validKey, copy]], signal, deadlineAt),
+        limits,
+        (deadlineAt) => opfs.putNormalized([[validKey, copy]], signal, deadlineAt, limits),
         (fallback) => fallback.put(validKey, copy, signal),
       );
     },
     async delete(key: string, signal: AbortSignal): Promise<void> {
+      const limits = currentCacheLimits();
       signal.throwIfAborted();
       const validKey = packageCacheKey(key);
       await runWithFallback(
         signal,
+        limits,
         (deadlineAt) => opfs.deleteUnique([validKey], signal, deadlineAt),
         (fallback) => fallback.delete(validKey, signal),
       );
     },
     async getMany(keys: readonly string[], signal: AbortSignal): Promise<Map<string, Uint8Array>> {
+      const limits = currentCacheLimits();
       signal.throwIfAborted();
       const unique = validateAndDeduplicateKeys(keys);
       if (unique.length === 0) return new Map();
       return await runWithFallback(
         signal,
-        (deadlineAt) => opfs.getUnique(unique, signal, deadlineAt),
-        (fallback) => fallbackGetMany(fallback, unique, signal),
+        limits,
+        (deadlineAt) => opfs.getUnique(unique, signal, deadlineAt, limits),
+        (fallback) => fallbackGetMany(fallback, unique, signal, limits),
       );
     },
     async putMany(
       entries: ReadonlyArray<readonly [key: string, value: Uint8Array]>,
       signal: AbortSignal,
     ): Promise<void> {
+      const limits = currentCacheLimits();
       signal.throwIfAborted();
-      const normalized = validateAndDeduplicateEntries(entries);
+      const normalized = validateAndDeduplicateEntries(entries, limits);
       if (normalized.length === 0) return;
       await runWithFallback(
         signal,
-        (deadlineAt) => opfs.putNormalized(normalized, signal, deadlineAt),
-        (fallback) => fallbackPutMany(fallback, normalized, signal),
+        limits,
+        (deadlineAt) => opfs.putNormalized(normalized, signal, deadlineAt, limits),
+        (fallback) => fallbackPutMany(fallback, normalized, signal, limits),
       );
     },
     async deleteMany(keys: readonly string[], signal: AbortSignal): Promise<void> {
+      const limits = currentCacheLimits();
       signal.throwIfAborted();
       const unique = validateAndDeduplicateKeys(keys);
       if (unique.length === 0) return;
       await runWithFallback(
         signal,
+        limits,
         (deadlineAt) => opfs.deleteUnique(unique, signal, deadlineAt),
-        (fallback) => fallbackDeleteMany(fallback, unique, signal),
+        (fallback) => fallbackDeleteMany(fallback, unique, signal, limits),
       );
     },
     async clear(signal: AbortSignal): Promise<void> {
+      const limits = currentCacheLimits();
       signal.throwIfAborted();
       if (latched !== 'fallback') {
-        await clearOpfsPackageCache(signal, explicitProvider);
+        await withCacheLimits(limits, () => clearOpfsPackageCache(signal, explicitProvider));
       }
       const fb = resolveFallback();
       if (
@@ -1556,7 +1597,7 @@ export function createAutoPackageCacheStore(
         (latched !== 'opfs' || explicitFallback === undefined)
       ) {
         if (explicitFallback !== undefined || typeof indexedDB !== 'undefined') {
-          await fb.clear(signal);
+          await withCacheLimits(limits, () => fb.clear!(signal));
         }
       }
     },
@@ -1565,9 +1606,11 @@ export function createAutoPackageCacheStore(
       signal: AbortSignal,
     ): Promise<void> => {
       if (latched !== 'fallback') return;
+      const limits = currentCacheLimits();
       const fb = resolveFallback();
       const touch: unknown = Reflect.get(fb, Symbol.for('inbrowser-node:tarball-touch'));
-      if (typeof touch === 'function') await Reflect.apply(touch, fb, [keys, signal]);
+      if (typeof touch === 'function')
+        await withCacheLimits(limits, () => Reflect.apply(touch, fb, [keys, signal]));
     },
   };
 }
@@ -1580,10 +1623,11 @@ export async function clearOpfsPackageCache(
   signal?: AbortSignal,
   provider?: OpfsStorageProvider,
 ): Promise<void> {
+  const limits = currentCacheLimits();
   const effectiveSignal = signal ?? new AbortController().signal;
   effectiveSignal.throwIfAborted();
   const explicitProvider = provider !== undefined ? validateProvider(provider) : undefined;
-  const deadlineAt = computeDeadlineAt();
+  const deadlineAt = computeDeadlineAt(limits);
   let resolvedProvider: OpfsStorageProvider | undefined;
   try {
     resolvedProvider = explicitProvider ?? defaultBrowserOpfsProvider();

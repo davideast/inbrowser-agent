@@ -30,6 +30,7 @@ export class PortSocket extends Duplex {
   private received = 0;
   private wanting = false;
   private inbound?: { id: number; bytes: Buffer };
+  private unacked = 0;
   private peerEnded = false;
   private endPushed = false;
   private closedPort = false;
@@ -63,16 +64,22 @@ export class PortSocket extends Duplex {
         if (
           this.peerEnded ||
           this.inbound ||
+          this.unacked ||
           !(message.bytes instanceof Uint8Array) ||
           message.bytes.byteLength > SOCKET_LIMIT ||
-          message.id !== this.received + 1 ||
-          this.readableLength + message.bytes.byteLength > SOCKET_LIMIT + 64 * 1024
+          message.id !== this.received + 1
         )
           return this.destroy(fault('E2BIG', 'Invalid or oversized socket input'));
         this.received++;
         this.touch();
-        this.inbound = { id: message.id, bytes: Buffer.from(message.bytes) };
-        this.flow();
+        if (message.bytes.byteLength === 0) {
+          // A zero-length push is ignored by Readable and may not re-trigger
+          // _read(); ack directly without disturbing wanting/backpressure.
+          this.safePost({ version: VERSION, type: 'ack', id: message.id });
+        } else {
+          this.inbound = { id: message.id, bytes: Buffer.from(message.bytes) };
+          this.flow();
+        }
       } else if (message.type === 'ack') {
         const pending = this.pending;
         if (!pending || message.id !== pending.id)
@@ -107,8 +114,14 @@ export class PortSocket extends Duplex {
     if (this.wanting && this.inbound) {
       const cur = this.inbound;
       this.inbound = undefined;
-      this.wanting = this.push(cur.bytes);
-      if (!this.destroyed) this.safePost({ version: VERSION, type: 'ack', id: cur.id });
+      this.unacked = cur.id;
+      this.wanting = false;
+      if (this.push(cur.bytes)) this.wanting = true;
+    }
+    if ((this.wanting || this.peerEnded) && this.unacked && !this.destroyed) {
+      const id = this.unacked;
+      this.unacked = 0;
+      this.safePost({ version: VERSION, type: 'ack', id });
     }
     if (this.peerEnded && !this.inbound && !this.endPushed && !this.destroyed) {
       this.endPushed = true;
@@ -166,6 +179,7 @@ export class PortSocket extends Duplex {
     hostClearTimeout(this.idleTimer);
     this.idleMs = 0;
     this.inbound = undefined;
+    this.unacked = 0;
     const pending = this.pending;
     this.pending = undefined;
     if (pending) pending.done(error ?? fault('EPIPE', 'Socket closed'));

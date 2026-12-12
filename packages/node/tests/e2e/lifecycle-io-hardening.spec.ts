@@ -305,3 +305,189 @@ test('rejects bad shapes/SAB/leaks; kill, unowned handshake timeout, and watch t
   expect(res.bcSab).toBe('Error:EINVAL');
   expect(res.bcRc).toEqual({ processes: 0, descriptors: 0, listeners: 0 });
 });
+
+test('exits on unconsumed touched pipe and throwing disconnect, bounds slow-consumer ratchet and tiny writes, keeps handled-SIGTERM output lossless, terminates unhandled SIGINT under handled SIGTERM, preserves async readv FIFO, and rejects spoofed SAB per-call', async ({
+  page,
+}) => {
+  const sandboxPort = Number(process.env.SANDBOX_PORT);
+  const sbOrigin = `http://sandbox.localhost:${sandboxPort}`;
+  await page.goto('/');
+  const res = await page.evaluate(
+    async ({ sbOrigin }) => {
+      const { BrowserContainer, SandboxContainer } = (await import(
+        '/runtime' + '.js'
+      )) as typeof RuntimeModule;
+      const bc = await BrowserContainer.boot({
+        resources: { child: { outputBytes: 128 * 1024 } },
+      });
+      const out: Record<string, string> = {};
+      try {
+        await bc.mount({
+          '/hi.cjs': `console.log('hi');`,
+          '/unconsumed.cjs': `
+            const cp = require('node:child_process');
+            const c = cp.spawn(process.execPath, ['/hi.cjs']);
+            c.stdout.on('readable', () => {});
+            c.on('exit', (code) => console.log('exit:' + code + ':' + c.stdout.readableLength));
+          `,
+          '/flood.cjs': `
+            const b = Buffer.alloc(65536, 0x7a);
+            for (let i = 0; i < 12; i++) process.stdout.write(b);
+          `,
+          '/slow-parent.cjs': `
+            const cp = require('node:child_process');
+            const c = cp.spawn(process.execPath, ['/flood.cjs']);
+            let total = 0;
+            let errCode = '';
+            c.stdout.on('data', (chunk) => {
+              total += chunk.length;
+              c.stdout.pause();
+              setTimeout(() => c.stdout.resume(), total === 65536 ? 600 : 10);
+            });
+            c.on('error', (e) => { errCode = e.code || 'err'; });
+            c.on('close', (code) => console.log('slow:' + code + ':' + total + ':' + errCode));
+          `,
+          '/fork-child.cjs': `
+            process.send({ ready: true });
+            process.exit(0);
+          `,
+          '/fork-throw.cjs': `
+            const cp = require('node:child_process');
+            const order = [];
+            process.on('uncaughtException', (e) => order.push('uncaught:' + e.message));
+            const c = cp.fork('/fork-child.cjs', [], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+            c.on('message', () => order.push('msg:' + c.exitCode));
+            c.on('disconnect', () => { order.push('disc:' + c.exitCode); throw new Error('boom'); });
+            c.on('exit', (code) => order.push('exit:' + code));
+            c.on('close', () => console.log(order.join(',')));
+          `,
+          '/term-child.cjs': `
+            process.on('SIGTERM', () => { process.stdout.write('TERM'); process.exit(0); });
+            setTimeout(() => {
+              const b = Buffer.alloc(32768, 0x61);
+              const start = Date.now();
+              let count = 0;
+              while (Date.now() - start < 1800) {
+                for (let j = 0; j < 8; j++) { process.stdout.write(b); count++; }
+                const spin = Date.now();
+                while (Date.now() - spin < 40) {}
+              }
+              process.stderr.write(String(count));
+            }, 0);
+            setInterval(() => {}, 10000);
+          `,
+          '/term-parent.cjs': `
+            const cp = require('node:child_process');
+            const c = cp.spawn(process.execPath, ['/term-child.cjs']);
+            let outLen = 0, tail = '', err = '', killed = false;
+            c.stdout.on('data', (d) => {
+              outLen += d.length;
+              tail = (tail + d.toString()).slice(-4);
+              if (!killed) { killed = true; c.kill('SIGTERM'); }
+            });
+            c.stderr.on('data', (d) => { err += d.toString(); });
+            c.on('close', (code) => {
+              const expected = Number(err) * 32768 + 4;
+              console.log('term:' + code + ':' + tail + ':' + (outLen === expected) + ':' + (Number(err) > 0));
+            });
+          `,
+          '/dual-child.cjs': `
+            const fs = require('node:fs');
+            process.on('SIGTERM', () => {});
+            process.stdout.write('go');
+            fs.readSync(0, Buffer.alloc(1), 0, 1, null);
+          `,
+          '/dual-parent.cjs': `
+            const cp = require('node:child_process');
+            const c = cp.spawn(process.execPath, ['/dual-child.cjs']);
+            c.stdout.once('data', () => {
+              setTimeout(() => { c.kill('SIGTERM'); c.kill('SIGINT'); }, 20);
+            });
+            c.on('close', (code, sig) => console.log('dual:' + code + ':' + sig));
+          `,
+          '/tiny.cjs': `
+            for (let i = 0; i < 4000; i++) process.stdout.write('x');
+          `,
+          '/readv-fifo.cjs': `
+            const fs = require('node:fs');
+            const b1 = Buffer.alloc(4);
+            const b2 = Buffer.alloc(4);
+            const got = [];
+            fs.read(0, b1, 0, 4, null, (_e, n) => {
+              got.push('r1:' + b1.subarray(0, n).toString());
+              if (got.length === 2) console.log(got.join(','));
+            });
+            setTimeout(() => {
+              process.stderr.write('R');
+              const s = Date.now();
+              while (Date.now() - s < 200) {}
+              fs.readv(0, [b2], (_e, n) => {
+                got.push('rv:' + b2.subarray(0, n).toString());
+                if (got.length === 2) console.log(got.join(','));
+              });
+            }, 5);
+          `,
+        });
+
+        const run = async (script: string) => {
+          const p = await bc.spawn('node', [script]);
+          const code = await p.exit;
+          if (code !== 0) throw new Error(`${script} exit ${code}: ${p.stderrText}`);
+          return p.stdoutText.trim();
+        };
+        out.unconsumed = await run('/unconsumed.cjs');
+        out.slow = await run('/slow-parent.cjs');
+        out.forkThrow = await run('/fork-throw.cjs');
+        out.term = await run('/term-parent.cjs');
+        out.dual = await run('/dual-parent.cjs');
+
+        const tp = await bc.spawn('node', ['/tiny.cjs']);
+        const tc = await tp.exit;
+        out.tiny = `${tc}:${tp.stdoutText.length}`;
+
+        const rp = await bc.spawn('node', ['/readv-fifo.cjs'], { stdin: 'pipe' });
+        const errReader = rp.stderrStream.getReader();
+        await errReader.read();
+        errReader.releaseLock();
+        const writer = rp.stdin!.getWriter();
+        await writer.write(new TextEncoder().encode('abcdefgh'));
+        await writer.close();
+        const rc = await rp.exit;
+        out.fifo = `${rc}:${rp.stdoutText.trim()}`;
+      } finally {
+        await bc.teardown();
+      }
+
+      const sb = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`, { rpcTimeoutMs: 5000 });
+      try {
+        const spoofed = new Uint8Array(new SharedArrayBuffer(4));
+        const fake = new ArrayBuffer(4);
+        Object.defineProperty(spoofed, 'buffer', { get: () => fake });
+        try {
+          await sb.writeFile('/x', spoofed);
+          out.spoof = 'ok';
+        } catch (e) {
+          out.spoof = String((e as { code?: unknown }).code);
+        }
+        // Session must still be usable after rejected spoofed write.
+        await sb.writeFile('/ok', new Uint8Array([1, 2]));
+        const rb = await sb.readFile('/ok');
+        out.spoofAfter = rb instanceof Uint8Array ? `${rb.byteLength}:${rb[0]}` : 'bad';
+      } finally {
+        await sb.dispose();
+      }
+      return out;
+    },
+    { sbOrigin },
+  );
+
+  expect(res.unconsumed).toBe('exit:0:3');
+  expect(res.slow).toBe(`slow:0:${12 * 65536}:`);
+  expect(res.forkThrow).toBe('msg:null,disc:null,uncaught:boom,exit:0');
+  expect(res.term).toBe('term:0:TERM:true:true');
+  expect(res.dual).toBe('dual:null:SIGINT');
+  expect(res.tiny).toBe('0:4000');
+  expect(res.fifo).toBe('0:r1:abcd,rv:efgh');
+  expect(res.spoof).toBe('EINVAL');
+  expect(res.spoofAfter).toBe('2:1');
+});

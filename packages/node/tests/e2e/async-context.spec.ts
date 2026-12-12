@@ -104,6 +104,181 @@ test('propagates AsyncLocalStorage and AsyncResource across async/await, timers,
   ]);
 });
 
+test('does not leak withScope/enterWith across reused http and interval resources, nor disable across request scopes', async ({
+  context,
+  page,
+}) => {
+  const contextCompilerWasmURL = await resolveContextCompilerWasmURL(context);
+  await page.goto('/');
+  const result = await page.evaluate(async (wasmURL) => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
+    });
+    try {
+      await container.mount({
+        '/server.mjs': `
+          import http from 'node:http';
+          import { AsyncLocalStorage } from 'node:async_hooks';
+          const store = new AsyncLocalStorage();
+          const ivSeen = [];
+          let ivCount = 0;
+          const iv = setInterval(() => {
+            ivSeen.push(store.getStore() ?? null);
+            if (ivCount++ === 0) store.enterWith('iv-leak');
+            if (ivCount >= 3) clearInterval(iv);
+          }, 2);
+          http.createServer(async (req, res) => {
+            const url = new URL(req.url, 'http://localhost');
+            if (url.pathname === '/iv') {
+              while (ivCount < 3) await new Promise((r) => setTimeout(r, 5));
+              res.end(JSON.stringify(ivSeen));
+              return;
+            }
+            const pre = store.getStore() ?? null;
+            const id = url.searchParams.get('id');
+            let post;
+            {
+              using _sc = store.withScope(id);
+              if (id === 'disable') store.disable();
+              await new Promise((r) => setTimeout(r, id === 'slow' ? 40 : 5));
+              post = store.getStore() ?? null;
+            }
+            res.end(JSON.stringify({ id, pre, post, after: store.getStore() ?? null }));
+          }).listen(3001);
+        `,
+      });
+      const proc = await container.spawn('node', ['/server.mjs']);
+      const base = await container.preview(3001);
+      const r1 = await fetch(`${base}?id=ctx-1`).then((r) => r.json());
+      const slow = fetch(`${base}?id=slow`).then((r) => r.json());
+      await new Promise((r) => setTimeout(r, 10));
+      const dis = await fetch(`${base}?id=disable`).then((r) => r.json());
+      const slowRes = await slow;
+      const iv = await fetch(`${base}iv`).then((r) => r.json());
+      proc.kill();
+      await proc.exit;
+      return { stderr: proc.stderrText, r1, dis, slowRes, iv };
+    } finally {
+      await container.teardown();
+    }
+  }, contextCompilerWasmURL);
+
+  expect(result.stderr).toBe('');
+  expect(result.r1).toEqual({ id: 'ctx-1', pre: null, post: 'ctx-1', after: null });
+  expect(result.dis).toEqual({ id: 'disable', pre: null, post: null, after: null });
+  expect(result.slowRes).toEqual({ id: 'slow', pre: null, post: 'slow', after: null });
+  expect(result.iv).toEqual([null, null, null]);
+});
+
+test('preserves import attributes and esnext syntax through experimental async lowering', async ({
+  context,
+  page,
+}) => {
+  const contextCompilerWasmURL = await resolveContextCompilerWasmURL(context);
+  await page.goto('/');
+  const result = await page.evaluate(async (wasmURL) => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
+    });
+    try {
+      await container.mount({
+        '/data.json': '{"answer": 42}',
+        '/entry.mjs': `
+          import data from './data.json' with { type: 'json' };
+          import { AsyncLocalStorage } from 'node:async_hooks';
+          const als = new AsyncLocalStorage();
+          async function dynLoad() {
+            const mod = await import('./data.json', { with: { type: 'json' } });
+            return [mod.default.answer, als.getStore()];
+          }
+          class C {
+            #v = data.answer;
+            async #m() { await 0; return this.#v; }
+            #f = async () => 2;
+            static async #sm() { return 3; }
+            static chk = Object.getPrototypeOf(this.#sm).constructor.name;
+            async *[Symbol.asyncIterator]() { yield als.getStore(); }
+            async run() {
+              const out = [];
+              for await (const val of this) out.push(val);
+              return {
+                m: await this.#m(),
+                ctor: Object.getPrototypeOf(this.#m).constructor.name,
+                gen: Object.getPrototypeOf(C.prototype[Symbol.asyncIterator]).constructor.name,
+                names: [this.#f.name, this.#m.name],
+                out,
+              };
+            }
+          }
+          let lf = null;
+          lf ??= async () => /[\\p{ASCII}--[a-z]]/v.test('A');
+          const badNew = (() => {
+            try { new dynLoad(); return false; } catch (err) { return err instanceof TypeError; }
+          })();
+          const [dyn, inst] = await als.run('ok', () => Promise.all([dynLoad(), new C().run()]));
+          process.stdout.write(JSON.stringify({
+            staticVal: data.answer,
+            dyn,
+            chk: C.chk,
+            inst,
+            lfName: lf.name,
+            vFlag: await lf(),
+            badNew,
+          }));
+        `,
+        '/cjs.cjs': `
+          async function go() {
+            const m = await import('./data.json', { with: { type: 'json' } });
+            process.stdout.write(String(m.default.answer));
+          }
+          go();
+        `,
+      });
+      const esm = await container.spawn('node', ['/entry.mjs']);
+      const esmExit = await esm.exit;
+      const cjs = await container.spawn('node', ['/cjs.cjs']);
+      const cjsExit = await cjs.exit;
+      return {
+        esmExit,
+        esmOut: esm.stdoutText,
+        esmErr: esm.stderrText,
+        cjsExit,
+        cjsOut: cjs.stdoutText,
+        cjsErr: cjs.stderrText,
+      };
+    } finally {
+      await container.teardown();
+    }
+  }, contextCompilerWasmURL);
+
+  expect(result.esmErr).toBe('');
+  expect(result.esmExit).toBe(0);
+  expect(JSON.parse(result.esmOut)).toEqual({
+    staticVal: 42,
+    dyn: [42, 'ok'],
+    chk: 'AsyncFunction',
+    inst: {
+      m: 42,
+      ctor: 'AsyncFunction',
+      gen: 'AsyncGeneratorFunction',
+      names: ['#f', '#m'],
+      out: ['ok'],
+    },
+    lfName: 'lf',
+    vFlag: true,
+    badNew: true,
+  });
+  expect(result.cjsErr).toBe('');
+  expect(result.cjsExit).toBe(0);
+  expect(result.cjsOut).toBe('42');
+});
+
 test('keeps Function and intrinsic function constructors constructible with new under experimental asyncContext', async ({
   context,
   page,

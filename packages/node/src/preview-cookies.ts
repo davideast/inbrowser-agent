@@ -316,7 +316,10 @@ export class PreviewCookieJar {
   private readonly host: string;
   private readonly secureOrigin: boolean;
   private cookies: StoredCookie[] = [];
-  private tombstones = new Map<string, { value: string; until: number }>();
+  private tombstones = new Map<
+    string,
+    { name: string; path: string; value?: string; until: number; token?: string }
+  >();
   private order = 0;
   constructor(origin: string) {
     const url = new URL(origin);
@@ -327,14 +330,32 @@ export class PreviewCookieJar {
   /**
    * Applies the response's Set-Cookie values for a request to `requestPath`
    * (section 5.3) and returns the changes to mirror into the page-visible store.
+   * When `mirrorToken` is supplied, tombstones from deletes clear early via
+   * `ackMirror(token)` once serialized getAll/delete ordering has passed them.
    */
-  store(values: readonly string[], requestPath: string, now = Date.now()): CookieMirrorOp[] {
+  store(
+    values: readonly string[],
+    requestPath: string,
+    now = Date.now(),
+    mirrorToken?: string,
+  ): CookieMirrorOp[] {
     // Dedup by name+path last-wins so mirror awaits are bounded even for noisy responses.
     const ops = new Map<string, CookieMirrorOp>();
     const put = (op: CookieMirrorOp) => {
       const k = `${op.name}\0${op.path}`;
       ops.delete(k);
       ops.set(k, op);
+    };
+    const tomb = (name: string, path: string, value?: string) => {
+      const k = `${name}\0${path}`;
+      this.tombstones.delete(k);
+      this.tombstones.set(k, {
+        name,
+        path,
+        ...(mirrorToken === undefined && value !== undefined ? { value } : {}),
+        until: now + TOMBSTONE_MS,
+        ...(mirrorToken !== undefined ? { token: mirrorToken } : {}),
+      });
     };
     const safePath =
       typeof requestPath === 'string' && requestPath.startsWith('/') ? requestPath : '/';
@@ -373,18 +394,17 @@ export class PreviewCookieJar {
       // RFC 6265bis 5.7: a non-secure origin may not overwrite a Secure cookie.
       if (previous?.secure && !this.secureOrigin) continue;
       if (expires !== undefined && expires <= now) {
+        const canMirror = parsed.name !== '' && mirrorable(parsed.name, path);
         if (previous) {
           this.cookies.splice(index, 1);
-          if (!previous.httpOnly && previous.name)
-            this.tombstones.set(previous.name, {
-              value: previous.value,
-              until: now + TOMBSTONE_MS,
-            });
+          if (!previous.httpOnly && previous.name) tomb(previous.name, path, previous.value);
         }
         // Always emit delete for mirrorable names so expired or !previous or
         // previously-HttpOnly deletes clear any page-script zombie under that slot.
-        if (parsed.name && mirrorable(parsed.name, path))
+        if (canMirror) {
+          if (mirrorToken !== undefined) tomb(parsed.name, path);
           put({ op: 'delete', name: parsed.name, path });
+        }
         continue;
       }
       const cookie: StoredCookie = {
@@ -401,7 +421,7 @@ export class PreviewCookieJar {
       };
       if (previous) this.cookies[index] = cookie;
       else this.cookies.push(cookie);
-      if (cookie.name) this.tombstones.delete(cookie.name);
+      if (cookie.name) this.tombstones.delete(`${cookie.name}\0${path}`);
       if (!cookie.httpOnly && mirrorable(cookie.name, path, cookie.value))
         put({
           op: 'set',
@@ -411,16 +431,29 @@ export class PreviewCookieJar {
           expires: cookie.expires ?? null,
           sameSite: effectiveSameSite(cookie.sameSite),
         });
-      else if (previous && !previous.httpOnly && mirrorable(cookie.name, path))
+      else if (mirrorable(cookie.name, path)) {
+        // Also delete page-tossed/stale `previous` slots when HttpOnly (or
+        // unmirrorable-value non-HttpOnly) takes over, so expiry eviction via
+        // matching() - which has no mirror path - does not unmask a zombie.
+        if (mirrorToken !== undefined) tomb(cookie.name, path);
+        else if (previous && !previous.httpOnly) tomb(cookie.name, path, previous.value);
         put({ op: 'delete', name: cookie.name, path });
+      }
     }
-    for (const ev of this.evict(now))
+    for (const ev of this.evict(now, mirrorToken))
       if (!ev.httpOnly && mirrorable(ev.name, ev.path))
         put({ op: 'delete', name: ev.name, path: ev.path });
-    return [...ops.values()];
+    const out = [...ops.values()];
+    if (mirrorToken !== undefined && out.length === 0) this.ackMirror(mirrorToken);
+    return out;
   }
 
-  private evict(now: number): StoredCookie[] {
+  /** Clears tombstones whose in-flight delete batch completed in the worker. */
+  ackMirror(token: string): void {
+    for (const [k, t] of this.tombstones) if (t.token === token) this.tombstones.delete(k);
+  }
+
+  private evict(now: number, mirrorToken?: string): StoredCookie[] {
     const removed: StoredCookie[] = [];
     this.cookies = this.cookies.filter((cookie) => {
       if (cookie.expires === undefined || cookie.expires > now) return true;
@@ -432,8 +465,16 @@ export class PreviewCookieJar {
       for (let index = 1; index < this.cookies.length; index++)
         if (this.cookies[index].lastAccess < this.cookies[oldest].lastAccess) oldest = index;
       const [gone] = this.cookies.splice(oldest, 1);
-      if (!gone.httpOnly && gone.name)
-        this.tombstones.set(gone.name, { value: gone.value, until: now + TOMBSTONE_MS });
+      if (!gone.httpOnly && gone.name) {
+        const k = `${gone.name}\0${gone.path}`;
+        this.tombstones.delete(k);
+        this.tombstones.set(k, {
+          name: gone.name,
+          path: gone.path,
+          ...(mirrorToken === undefined ? { value: gone.value } : { token: mirrorToken }),
+          until: now + TOMBSTONE_MS,
+        });
+      }
       removed.push(gone);
     }
     for (const [k, t] of this.tombstones) if (t.until <= now) this.tombstones.delete(k);
@@ -503,6 +544,18 @@ export class PreviewCookieJar {
     }
     if (typeof page !== 'string' || page.length === 0 || page.length > 65536)
       return pairs.length ? pairs.join('; ') : undefined;
+    const suppressed = new Map<string, Set<string> | true>();
+    for (const t of this.tombstones.values()) {
+      if (t.until <= now || !pathMatches(request.path, t.path)) continue;
+      if (t.value === undefined) {
+        suppressed.set(t.name, true);
+        continue;
+      }
+      const cur = suppressed.get(t.name);
+      if (cur === true) continue;
+      if (cur) cur.add(t.value);
+      else suppressed.set(t.name, new Set([t.value]));
+    }
     let budget = PREVIEW_COOKIE_LIMITS.pageHeaderBytes;
     for (const entry of page.split(';')) {
       const pair = entry.trim();
@@ -512,8 +565,8 @@ export class PreviewCookieJar {
       if (at >= 0 && (!pname || /\s/.test(pname))) continue;
       if (pname ? held.has(pname) : nameless.has(pair)) continue;
       if (pname) {
-        const tomb = this.tombstones.get(pname);
-        if (tomb && tomb.until > now && tomb.value === pair.slice(at + 1).trim()) continue;
+        const tomb = suppressed.get(pname);
+        if (tomb === true || tomb?.has(pair.slice(at + 1).trim())) continue;
       }
       const b = bytes(pair);
       if (b > PREVIEW_COOKIE_LIMITS.pairBytes + 1) continue;

@@ -49,12 +49,16 @@ describe('rewritePreviewLocation', () => {
   });
 
   it('leaves relative, empty, query-only and fragment-only values unchanged', () => {
-    for (const value of ['login', '../x', './y', '', '?x=1', '#h', ' /login'])
+    for (const value of ['login', '../x', './y', '', '?x=1', '#h'])
       expect(rewrite(value)).toBe(value);
   });
 
-  it('leaves values holding characters that URL parsers strip unchanged', () => {
-    for (const value of ['/\t/host', '/\n/host', '/a\rb']) expect(rewrite(value)).toBe(value);
+  it('normalizes HTTP/URL stripped whitespace so OWS or tabs cannot bypass prefixing', () => {
+    for (const value of ['/\t/host', '/\n/host', ' //host/x']) expect(rewrite(value)).toBe(value);
+    expect(rewrite(' /login')).toBe(P + '/login');
+    expect(rewrite('/a\rb')).toBe(P + '/ab');
+    expect(rewrite('/x/../..\t ')).toBe(P + '/');
+    expect(rewrite('/a/..//b')).toBe(P + '//b');
   });
 
   it('is idempotent and inserts a slash for bare prefix, prefix?, prefix#', () => {

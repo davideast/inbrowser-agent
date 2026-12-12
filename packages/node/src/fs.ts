@@ -20,7 +20,7 @@ export interface FsStdioHooks {
   onCloseFd?: (fd: number) => void;
   /** Returns current stdin epoch before a non-blocking attempt; waitStdin then blocks on EAGAIN. */
   loadStdinEpoch?: () => number;
-  waitStdin?: (epoch: number) => void;
+  waitStdin?: (epoch: number, state?: { since: number; key: string }, maxMs?: number) => void;
   /** Async fd-0 routing for callback-form read/readFile and readv/promises when unredirected. */
   isAsyncStdin?: (fd: unknown) => boolean;
   asyncRead?: (
@@ -41,6 +41,7 @@ export function createFs(
 ) {
   let suppressStdinBlock = 0;
   let suppressStdinEof = 0;
+  let appendHint: 'append' | 'noAppend' | undefined;
   const nullByteError = (label: string) =>
     Object.assign(
       new TypeError(
@@ -140,7 +141,7 @@ export function createFs(
   methods.ftruncateSync = (fd, len) => call('ftruncateSync', [fd, len]);
   methods.openSync = (filename, flags = 'r', mode?: unknown) => {
     const given = normalizeGiven(filename);
-    return callWithPath('openSync', [absolutize(given), flags, mode ?? 0o666], given);
+    return callWithPath('openSync', [absolutize(given), flags ?? 'r', mode ?? 0o666], given);
   };
   methods.accessSync = (filename, mode = 0) => {
     if (typeof mode !== 'number')
@@ -224,15 +225,11 @@ export function createFs(
           : typeof entry.path === 'string'
             ? entry.path
             : fallbackParent;
-      if (
-        givenDir !== fallbackParent &&
-        (entryParent === fallbackParent || entryParent.startsWith(resolvedPrefix))
-      ) {
-        if (entryParent === fallbackParent) entryParent = givenDir;
-        else {
-          const rel = entryParent.slice(resolvedPrefix.length);
-          entryParent = givenDir.endsWith('/') ? givenDir + rel : givenDir + '/' + rel;
-        }
+      if (entryParent === fallbackParent) {
+        // Direct children keep the verbatim given path; deeper descendants are normalized via join.
+        entryParent = givenDir;
+      } else if (entryParent.startsWith(resolvedPrefix)) {
+        entryParent = path.join(givenDir, entryParent.slice(resolvedPrefix.length));
       }
       return new Dirent(entry.name, entry.mode, entryParent);
     });
@@ -315,6 +312,12 @@ export function createFs(
       : ArrayBuffer.isView(value)
         ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
         : null;
+  const maxSafeBig = BigInt(Number.MAX_SAFE_INTEGER);
+  const normalizePosition = (pos: unknown): unknown => {
+    if (pos === -1 || pos === -1n) return null;
+    if (typeof pos === 'bigint' && pos >= 0n && pos <= maxSafeBig) return Number(pos);
+    return pos;
+  };
   methods.writeSync = (fd, input, offset, length, position) => {
     const writeLimit = resourceLimits().filesystem.descriptorWriteBytes;
     if (typeof input === 'string') {
@@ -336,7 +339,7 @@ export function createFs(
     offset ??= 0;
     if (length === undefined && view !== null && typeof offset === 'number')
       length = view.byteLength - offset;
-    if (position === -1) position = null;
+    position = normalizePosition(position);
     if (
       view === null ||
       typeof offset !== 'number' ||
@@ -364,6 +367,7 @@ export function createFs(
         0,
         chunk.length,
         typeof position === 'number' ? position + total : null,
+        ...(appendHint !== undefined ? [appendHint] : []),
       ]);
       if (record(count) && (count.outputStream === 'stdout' || count.outputStream === 'stderr')) {
         stdioHooks?.writeOutput?.(count.outputStream, chunk);
@@ -384,19 +388,18 @@ export function createFs(
   };
   const singleCallBytes = 64 * 1024;
   const wholeFilePayload = (data: unknown, options: unknown): Uint8Array => {
-    if (typeof data === 'string') {
-      const encoding =
-        typeof options === 'string'
-          ? options
-          : record(options) && options.encoding !== undefined && options.encoding !== null
-            ? options.encoding
-            : 'utf8';
-      if (typeof encoding !== 'string' || !Buffer.isEncoding(encoding))
-        throw Object.assign(new TypeError("The argument 'encoding' is invalid encoding"), {
-          code: 'ERR_INVALID_ARG_VALUE',
-        });
-      return Buffer.from(data, encoding);
-    }
+    const encoding =
+      typeof options === 'string'
+        ? options
+        : record(options) && options.encoding !== undefined && options.encoding !== null
+          ? options.encoding
+          : 'utf8';
+    // Node validates encoding for Buffer/TypedArray payloads and fd targets too.
+    if (typeof encoding !== 'string' || !Buffer.isEncoding(encoding))
+      throw Object.assign(new TypeError("The argument 'encoding' is invalid encoding"), {
+        code: 'ERR_INVALID_ARG_VALUE',
+      });
+    if (typeof data === 'string') return Buffer.from(data, encoding);
     const view = asByteView(data);
     if (!view)
       throw invalidArgType(
@@ -411,7 +414,11 @@ export function createFs(
     methods[name] = (target, data, options) => {
       if (options != null && typeof options !== 'string' && !record(options))
         throw invalidArgType('options', 'of type object or string', options);
-      const descriptor = typeof target === 'number';
+      const descriptor =
+        typeof target === 'number' &&
+        Number.isInteger(target) &&
+        target >= -2147483648 &&
+        target <= 2147483647;
       if (!descriptor) normalizeGiven(target);
       const normalizedData =
         ArrayBuffer.isView(data) && !(data instanceof Uint8Array)
@@ -425,10 +432,8 @@ export function createFs(
           actual: bytes.byteLength,
         });
       if (descriptor) {
-        if (bytes.byteLength === 0) {
-          methods.writeSync(target, bytes, 0, 0, null);
-          return;
-        }
+        // Node's fd write loop skips zero-length payloads entirely, ignoring bad/rdonly fds.
+        if (bytes.byteLength === 0) return;
         let written = 0;
         while (written < bytes.byteLength) {
           const count = methods.writeSync(target, bytes, written, bytes.byteLength - written, null);
@@ -452,7 +457,7 @@ export function createFs(
     offset ??= 0;
     if (length === undefined && view !== null && typeof offset === 'number')
       length = view.byteLength - offset;
-    if (position === -1) position = null;
+    position = normalizePosition(position);
     if (
       view === null ||
       typeof offset !== 'number' ||
@@ -471,8 +476,10 @@ export function createFs(
         limit: descriptorReadLimit,
         actual: length,
       });
+    if (length === 0) return 0;
     const noBlock = fd === 0 && suppressStdinBlock > 0;
     let result: unknown;
+    let waitState: { since: number; key: string } | undefined;
     for (;;) {
       const epoch = !noBlock && fd === 0 ? stdioHooks?.loadStdinEpoch?.() : undefined;
       try {
@@ -492,7 +499,8 @@ export function createFs(
           record(error) &&
           error.code === 'EAGAIN'
         ) {
-          stdioHooks.waitStdin(epoch);
+          waitState ??= { since: 0, key: '' };
+          stdioHooks.waitStdin(epoch, waitState);
           continue;
         }
         throw error;
@@ -612,7 +620,7 @@ export function createFs(
       let position = args[4];
       if (length === undefined && ArrayBuffer.isView(target) && typeof offset === 'number')
         length = target.byteLength - offset;
-      if (position === -1) position = null;
+      position = normalizePosition(position);
       if (
         !ArrayBuffer.isView(target) ||
         typeof offset !== 'number' ||
@@ -627,6 +635,10 @@ export function createFs(
       )
         throw fault('EINVAL', 'Invalid descriptor read arguments');
       worked();
+      if (length === 0) {
+        queueMicrotask(() => cb(null, 0, target));
+        return;
+      }
       if (position != null) {
         queueMicrotask(() => cb(nodeError('ESPIPE', 'read'), 0, target));
         return;
@@ -728,6 +740,23 @@ export function createFs(
   Object.defineProperty(methods, 'isAsyncStdin', {
     value: (fd: unknown): boolean =>
       Boolean(stdioHooks?.asyncRead && stdioHooks.isAsyncStdin?.(fd)),
+  });
+  Object.defineProperty(methods, 'withAppendHint', {
+    value: <T>(hint: 'append' | 'noAppend', fn: () => T): T => {
+      const prev = appendHint;
+      appendHint = hint;
+      try {
+        return fn();
+      } finally {
+        appendHint = prev;
+      }
+    },
+  });
+  Object.defineProperty(methods, 'stdinWaitHooks', {
+    value:
+      stdioHooks?.loadStdinEpoch && stdioHooks.waitStdin
+        ? { load: stdioHooks.loadStdinEpoch, wait: stdioHooks.waitStdin }
+        : undefined,
   });
   Object.assign(methods.realpath, { native: methods.realpath });
 

@@ -64,6 +64,7 @@ class PreviewRelay {
     },
     private readonly onHead?: PreviewHeadHook,
     private readonly previewClient = false,
+    readonly port = 0,
   ) {
     this.requestEnded = bodyLength === 0;
     this.request = new WindowMeter(policy.preview.requestWindowBytes);
@@ -271,7 +272,11 @@ class PreviewRelay {
           ...(error ? { error: errorRecord(error) } : {}),
         });
       else {
-        this.forward(this.client, { type: 'head', status, headers: {} });
+        this.forward(this.client, {
+          type: 'head',
+          status,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        });
         const max = Math.min(
           65536,
           this.policy.preview.responseWindowBytes,
@@ -331,6 +336,7 @@ export class PreviewRelays {
     bodyLength: number | null,
     onHead?: PreviewHeadHook,
     previewClient = false,
+    port = 0,
   ): PreviewRelayHandle {
     const relay = new PreviewRelay(
       pid,
@@ -354,6 +360,7 @@ export class PreviewRelays {
       },
       onHead,
       previewClient,
+      port,
     );
     this.relays.add(relay);
     // One sweep for all exchanges. A service worker the browser stopped sends
@@ -376,6 +383,9 @@ export class PreviewRelays {
   /** The owning process is gone: no frame will ever arrive from it. */
   closeProcess(pid: number, text: string): void {
     for (const relay of this.relays) if (relay.pid === pid) relay.fail(503, text);
+  }
+  closePort(port: number, text: string): void {
+    for (const relay of this.relays) if (relay.port === port) relay.fail(503, text);
   }
   closeAll(text: string): void {
     for (const relay of this.relays) relay.fail(503, text);

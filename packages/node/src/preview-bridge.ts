@@ -269,6 +269,17 @@ class Bridge {
       else reply.close();
       return;
     }
+    if (data.type === 'mirror-ack' && data.version === VERSION) {
+      if (
+        data.containerId === this.host.containerId &&
+        data.port === this.port &&
+        typeof data.token === 'string' &&
+        data.token.length <= 128
+      )
+        this.cookies.ackMirror(data.token);
+      reply?.close();
+      return;
+    }
     if (data.type === 'socket' && data.version === VERSION && reply) {
       if (
         data.containerId === this.host.containerId &&
@@ -353,6 +364,14 @@ class Bridge {
     const page = headers.cookie;
     delete headers.cookie;
     const omit = data.omitCredentials === true;
+    const mirrorToken =
+      !omit &&
+      this.cookieMirror &&
+      typeof data.mirrorToken === 'string' &&
+      data.mirrorToken.length > 0 &&
+      data.mirrorToken.length <= 128
+        ? data.mirrorToken
+        : undefined;
     // Origin/navigation/crossSite all come from the preview realm and so are
     // spoofable to same-origin-fetch equivalent, but prevent arbitrary Origin
     // injection under crossSite=false with jar cookies attached.
@@ -391,7 +410,10 @@ class Bridge {
           else kept[name] = value;
         if (!values.length) return { headers: head };
         if (omit) return { headers: kept };
-        return { headers: kept, cookies: this.cookies.store(values, path) };
+        return {
+          headers: kept,
+          cookies: this.cookies.store(values, path, Date.now(), mirrorToken),
+        };
       },
     );
   }
@@ -448,6 +470,7 @@ export class PreviewBridges {
   private readonly bridges = new Map<number, Bridge>();
   private readonly closing = new Set<Bridge>();
   private readonly creating = new Map<number, PendingCreate>();
+  private readonly openers = new Map<number, number>();
   private listening = false;
   private closed = false;
   private closingPromise?: Promise<void>;
@@ -509,20 +532,30 @@ export class PreviewBridges {
   async open(port: number, deadline: number, signal?: AbortSignal): Promise<string> {
     if (signal?.aborted) throw fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' });
     if (this.closed) throw fault('EPIPE', 'Container closed');
-    const maybe = this.ensureBridge(port);
-    const bridge = maybe instanceof Promise ? await maybe : maybe;
+    this.openers.set(port, (this.openers.get(port) ?? 0) + 1);
+    const releaseOpener = () => {
+      const rem = (this.openers.get(port) ?? 1) - 1;
+      if (rem > 0) this.openers.set(port, rem);
+      else this.openers.delete(port);
+      return rem;
+    };
+    let bridge: Bridge | undefined;
     try {
+      const maybe = this.ensureBridge(port);
+      bridge = maybe instanceof Promise ? await maybe : maybe;
       await bridge.whenReady(deadline, signal);
     } catch (error) {
+      const rem = releaseOpener();
       // A per-waiter timeout/abort must not tear down a still-usable shared bridge
       // out from under a concurrent or earlier successful open on this port.
-      if (!bridge.usable || (!bridge.hasWaiters && !bridge.isReady)) {
+      if (bridge && (!bridge.usable || (rem <= 0 && !bridge.isReady))) {
         if (this.bridges.get(port) === bridge) this.bridges.delete(port);
         if (signal?.aborted) void this.closeOne(bridge);
         else await this.closeOne(bridge);
       }
       throw error;
     }
+    releaseOpener();
     return bridge.origin + '/';
   }
   /** Evicts `port`'s bridge on server exit so re-preview starts on a fresh isolated origin and jar. */

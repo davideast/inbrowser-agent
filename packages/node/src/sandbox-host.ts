@@ -68,6 +68,7 @@ const HOST_BOOT_OPTION_KEYS = new Set([
   'httpOmitHeaders',
   'assetBaseURL',
   'serviceWorker',
+  'claimOnUncontrolled',
   'preview',
   'contextCompilerWasmURL',
 ]);
@@ -82,6 +83,7 @@ function validateAndSnapshotHostBoot(raw: unknown): BootOptions | undefined {
     (raw.serviceWorker !== undefined &&
       raw.serviceWorker !== 'register' &&
       raw.serviceWorker !== 'existing') ||
+    (raw.claimOnUncontrolled !== undefined && typeof raw.claimOnUncontrolled !== 'boolean') ||
     (raw.httpAgentMode !== undefined &&
       raw.httpAgentMode !== 'socket' &&
       raw.httpAgentMode !== 'fetch') ||
@@ -270,6 +272,9 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
       ? { contextCompilerWasmURL: hostBoot.contextCompilerWasmURL }
       : {}),
     ...(hostBoot?.serviceWorker !== undefined ? { serviceWorker: hostBoot.serviceWorker } : {}),
+    ...(hostBoot?.claimOnUncontrolled !== undefined
+      ? { claimOnUncontrolled: hostBoot.claimOnUncontrolled }
+      : {}),
     ...(hostBoot?.httpAgentMode !== undefined ? { httpAgentMode: hostBoot.httpAgentMode } : {}),
     ...(hostBoot?.httpOmitHeaders !== undefined
       ? { httpOmitHeaders: hostBoot.httpOmitHeaders }
@@ -813,6 +818,18 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       { unsub: () => void; ports: MessagePort[]; timer: ReturnType<typeof setTimeout> }
     >();
     const previewAborts = new Map<string, AbortController>();
+    const previewCompleted = new Map<
+      number,
+      Array<{ token: string; entry: object; epoch: number; hasScript: boolean }>
+    >();
+    const pruneCompleted = (p: number) => {
+      const arr = previewCompleted.get(p);
+      if (!arr) return;
+      const cur = container._previewBinding(p);
+      const kept = cur ? arr.filter((c) => c.epoch === cur.epoch) : [];
+      if (kept.length) previewCompleted.set(p, kept);
+      else previewCompleted.delete(p);
+    };
     const installAborts = new Map<string, { ac: AbortController; done: Promise<void> }>();
     const hasPreviewOrigin = mergedBoot.preview !== undefined;
     const requirePreviewOrigin = () => {
@@ -831,6 +848,22 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       for (const bp of buf.ports) bp.close();
       buf.ports.length = 0;
     };
+    const armPreviewBuffer = (bufPort: number) => {
+      if (sessionClosed || previewListeners.has(bufPort) || previewBuffers.has(bufPort)) return;
+      // Buffer briefly for callers that do `await preview()` then
+      // fire-and-forget `onPreviewClient()` before navigating, since
+      // listen propagation is async across the sandbox boundary.
+      const buffered: MessagePort[] = [];
+      const unsub = container.onPreviewClient(bufPort, (cp) => {
+        if (sessionClosed || buffered.length >= 4) {
+          cp.close();
+          return;
+        }
+        buffered.push(cp);
+      });
+      const timer = setTimeout(() => clearPreviewBuffer(bufPort), 10000);
+      previewBuffers.set(bufPort, { unsub, ports: buffered, timer });
+    };
 
     const closeSession = (): Promise<void> => {
       if (closePromise) return closePromise;
@@ -839,6 +872,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
       port.onmessageerror = null;
       for (const ac of previewAborts.values()) ac.abort();
       previewAborts.clear();
+      previewCompleted.clear();
       const closingInstalls: Promise<void>[] = [];
       for (const entry of installAborts.values()) {
         entry.ac.abort();
@@ -914,6 +948,15 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
     }
 
     port.onmessageerror = () => {
+      try {
+        port.postMessage({
+          sandbox: SANDBOX_PROTOCOL_VERSION,
+          version: VERSION,
+          type: 'session-error',
+        });
+      } catch {
+        /* Peer closed. */
+      }
       void closeSession();
     };
     port.onmessage = (event: MessageEvent<unknown>) => {
@@ -988,40 +1031,80 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               !previewAborts.has(request.abortToken)
                 ? request.abortToken
                 : undefined;
+            let ac: AbortController | undefined;
             if (abortToken !== undefined) {
-              const ac = new AbortController();
+              ac = new AbortController();
               previewAborts.set(abortToken, ac);
               previewOpts = { ...(previewOpts ?? {}), signal: ac.signal };
             }
             try {
               value = await container.preview(request.port, previewOpts);
+              if (ac?.signal.aborted && !sessionClosed) {
+                pruneCompleted(request.port);
+                const cur = container._previewBinding(request.port);
+                const arr = previewCompleted.get(request.port);
+                const fb = arr?.length ? arr[arr.length - 1] : undefined;
+                if (cur && cur.entry !== fb?.entry)
+                  container._rollbackPreview(request.port, cur.entry, fb);
+                throw fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' });
+              }
             } finally {
-              if (abortToken !== undefined) previewAborts.delete(abortToken);
+              if (abortToken !== undefined && previewAborts.get(abortToken) === ac)
+                previewAborts.delete(abortToken);
             }
-            if (
-              !sessionClosed &&
-              typeof previewOpts?.clientScript === 'string' &&
-              !previewListeners.has(request.port) &&
-              !previewBuffers.has(request.port)
-            ) {
-              // Buffer briefly for callers that do `await preview()` then
-              // fire-and-forget `onPreviewClient()` before navigating, since
-              // listen propagation is async across the sandbox boundary.
-              const bufPort = request.port;
-              const buffered: MessagePort[] = [];
-              const unsub = container.onPreviewClient(bufPort, (cp) => {
-                if (sessionClosed || buffered.length >= 4) {
-                  cp.close();
-                  return;
+            if (!sessionClosed) {
+              // Drop any stale TTL/buffered ports from an earlier preview on
+              // this port (or exited owner), including when omitted now.
+              clearPreviewBuffer(request.port);
+              pruneCompleted(request.port);
+              const cur = container._previewBinding(request.port);
+              if (cur && abortToken !== undefined) {
+                let arr = previewCompleted.get(request.port);
+                if (!arr) {
+                  arr = [];
+                  previewCompleted.set(request.port, arr);
                 }
-                buffered.push(cp);
-              });
-              const timer = setTimeout(() => clearPreviewBuffer(bufPort), 10000);
-              previewBuffers.set(bufPort, { unsub, ports: buffered, timer });
+                arr.push({
+                  token: abortToken,
+                  entry: cur.entry,
+                  epoch: cur.epoch,
+                  hasScript: typeof previewOpts?.clientScript === 'string',
+                });
+                if (arr.length > 16) arr.splice(0, arr.length - 16);
+              }
+              if (typeof previewOpts?.clientScript === 'string') armPreviewBuffer(request.port);
             }
           } else if (op === 'preview.abort') {
-            if (typeof request.abortToken === 'string')
-              previewAborts.get(request.abortToken)?.abort();
+            if (typeof request.abortToken === 'string') {
+              const inflight = previewAborts.get(request.abortToken);
+              if (inflight) inflight.abort();
+              else if (
+                typeof request.port === 'number' &&
+                Number.isInteger(request.port) &&
+                request.port >= 1 &&
+                request.port <= 65535
+              ) {
+                // Late abort/timeout or client-side validation failure raced a
+                // successful open: roll this call's binding back (or unpreview
+                // if none superseded/underlay it) so no dangling bridge leaks.
+                pruneCompleted(request.port);
+                const arr = previewCompleted.get(request.port);
+                const idx = arr ? arr.findIndex((c) => c.token === request.abortToken) : -1;
+                if (arr && idx >= 0) {
+                  const isTop = idx === arr.length - 1;
+                  const removed = arr.splice(idx, 1)[0];
+                  if (!arr.length) previewCompleted.delete(request.port);
+                  if (isTop) {
+                    const fallback = arr.length ? arr[arr.length - 1] : undefined;
+                    clearPreviewBuffer(request.port);
+                    container._rollbackPreview(request.port, removed.entry, fallback);
+                    pruneCompleted(request.port);
+                    const live = previewCompleted.get(request.port);
+                    if (live?.[live.length - 1]?.hasScript) armPreviewBuffer(request.port);
+                  }
+                }
+              }
+            }
           } else if (op === 'preview.unpreview') {
             if (
               typeof request.port === 'number' &&
@@ -1029,9 +1112,29 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               request.port >= 1 &&
               request.port <= 65535
             ) {
+              previewCompleted.delete(request.port);
               clearPreviewBuffer(request.port);
               container.unpreview(request.port);
             }
+          } else if (op === 'preview.clearClientScript') {
+            requirePreviewOrigin();
+            if (
+              typeof request.port !== 'number' ||
+              !Number.isInteger(request.port) ||
+              request.port < 1 ||
+              request.port > 65535
+            )
+              throw fault('EINVAL', 'Invalid preview port');
+            container.clearPreviewClientScript(
+              request.port,
+              request.replacement as string | undefined,
+            );
+            const hasScript = typeof request.replacement === 'string';
+            const arr = previewCompleted.get(request.port);
+            if (arr) for (const c of arr) c.hasScript = hasScript;
+            clearPreviewBuffer(request.port);
+            if (hasScript && container._previewBinding(request.port))
+              armPreviewBuffer(request.port);
           } else if (op === 'preview.listen') {
             requirePreviewOrigin();
             if (
@@ -1282,6 +1385,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
           outputObserverBytes: effectivePolicy.child.outputObserverBytes,
           snapshotEntries: effectivePolicy.snapshot.entries,
           snapshotBytes: effectivePolicy.snapshot.bytes,
+          kernelRequestTimeoutMs: effectivePolicy.syscall.kernelRequestTimeoutMs,
           hasPreview: hasPreviewOrigin,
         },
       });

@@ -4,12 +4,15 @@ import { attachIpc } from '../../src/ipc';
 import { decodeAdvanced, encodeAdvanced } from '../../src/ipc-codec';
 import { TailCapture } from '../../src/output-capture';
 import { OutputChannel } from '../../src/output-channel';
+import { outputCost } from '../../src/output-pipe';
 import {
   VERSION,
   asCloneFault,
   errorRecord,
   fault,
+  isUnsharedUint8Array,
   reviveError,
+  sliceBytes,
   tightBytes,
 } from '../../src/protocol';
 import { prepareThreadTransfer } from '../../src/thread-port';
@@ -112,5 +115,56 @@ describe('lifecycle/io/ipc hardening regressions', () => {
 
     const huge = new ArrayBuffer(33 * 1024 * 1024);
     expect(() => prepareThreadTransfer(huge, [huge])).toThrow(/Thread transfer exceeds/);
+  });
+
+  it('floors tiny output costs and rejects spoofed or detached Uint8Array views via internal slots', () => {
+    expect(outputCost(1, 512 * 1024)).toBe(512);
+    expect(outputCost(65536, 512 * 1024)).toBe(65536);
+    expect(outputCost(1, 64)).toBe(64);
+    expect(outputCost(100, 64)).toBe(100);
+
+    const sabView = new Uint8Array(new SharedArrayBuffer(4));
+    const fakeAb = new ArrayBuffer(4);
+    Object.defineProperty(sabView, 'buffer', { get: () => fakeAb });
+    expect(isUnsharedUint8Array(sabView)).toBe(false);
+    expect(() => tightBytes(sabView)).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+    expect(() => sliceBytes(sabView, 0, 2)).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+
+    const ab = new ArrayBuffer(4);
+    const view = new Uint8Array(ab);
+    structuredClone(ab, { transfer: [ab] });
+    expect(isUnsharedUint8Array(view)).toBe(false);
+    expect(() => tightBytes(view)).toThrow(expect.objectContaining({ code: 'EINVAL' }));
+
+    // Cross-realm-shaped DataCloneError carrying legacy code 25 still unwraps cleanly.
+    const xrealmLike = { name: 'DataCloneError', message: 'nope', code: 25 };
+    expect(asCloneFault(xrealmLike)).toMatchObject({ code: 'EINVAL', message: 'nope' });
+  });
+
+  it('defers whenDrained until queued disconnect from a message listener has fired', async () => {
+    const ch = new MessageChannel();
+    const ee = new EventEmitter() as EventEmitter & { disconnect?: () => void };
+    const order: string[] = [];
+    const ipc = attachIpc(
+      ee,
+      ch.port1,
+      () => {},
+      () => {},
+    );
+    ee.on('message', () => {
+      order.push('message');
+      ee.disconnect!();
+    });
+    ee.on('disconnect', () => order.push('disconnect'));
+    expect(
+      ipc.whenDrained(1, () => {
+        order.push('exit');
+        ipc.stop();
+      }),
+    ).toBe(false);
+    ch.port2.postMessage({ version: VERSION, type: 'message', id: 1, text: '{"ok":true}' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual(['message', 'disconnect', 'exit']);
+    ch.port2.close();
   });
 });

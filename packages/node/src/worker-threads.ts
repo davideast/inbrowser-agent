@@ -256,10 +256,7 @@ export function createWorkerThreads(
             !s ||
             s.destroyed ||
             (s.readableLength <= limit &&
-              (!isTouched(name, s) ||
-                info.wants ||
-                s.readableFlowing === true ||
-                s.readableLength === 0))
+              (!isTouched(name, s) || info.wants || s.readableLength === 0))
           ) {
             ack += info.unacked;
             info.unacked = 0;
@@ -284,7 +281,11 @@ export function createWorkerThreads(
             untouchedTimer = hostSetTimeout(
               captured(() => {
                 untouchedTimer = undefined;
-                if (this.#settled || !deadlocked(runtimePolicyLimits().child.outputBytes)) return;
+                if (this.#settled) return;
+                if (!deadlocked(runtimePolicyLimits().child.outputBytes)) {
+                  flushAcks();
+                  return;
+                }
                 try {
                   control.port1.postMessage({ type: 'kill', version: VERSION });
                 } catch {
@@ -305,7 +306,9 @@ export function createWorkerThreads(
           highWaterMark: Math.min(16384, runtimePolicyLimits().child.outputBytes),
           read() {
             outInfo[name].wants = true;
-            flushAcks();
+            if (this.readableLength <= runtimePolicyLimits().child.outputBytes) flushAcks();
+            if (outInfo[name].unacked > 0 || untouchedTimer !== undefined)
+              queueMicrotask(flushAcks);
           },
           destroy(err, cb) {
             cb(err);
@@ -320,7 +323,6 @@ export function createWorkerThreads(
             });
         });
         s.on('resume', () => {
-          outInfo[name].wants = true;
           outInfo[name].touched = true;
           flushAcks();
         });
@@ -391,7 +393,13 @@ export function createWorkerThreads(
           message.bytes instanceof Uint8Array
         ) {
           if (message.bytes.byteLength === 0) return;
-          outInfo[message.stream].unacked += message.bytes.byteLength;
+          const cost =
+            typeof message.cost === 'number' &&
+            Number.isSafeInteger(message.cost) &&
+            message.cost > 0
+              ? message.cost
+              : message.bytes.byteLength;
+          outInfo[message.stream].unacked += cost;
           try {
             // Only bytes retained in a Readable count; unpiped output continues to the
             // parent's own stream, whose destination owns its bounds.

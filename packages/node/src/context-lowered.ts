@@ -70,7 +70,19 @@ export function markLowered(
       allowAwaitOutsideFunction: module,
     });
   } catch {
-    return unchanged;
+    if (module) return unchanged;
+    // CJS `_compile` and generated bodies are top-level to esbuild but wrapped
+    // inside `new Function` by the loader; an unlowered top-level `using` is
+    // legal there yet rejected by a script parse, so retry as a module.
+    try {
+      tree = parse(output, {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        allowReturnOutsideFunction: true,
+      });
+    } catch {
+      return unchanged;
+    }
   }
   const edits: Edit[] = [];
   const open = (node: Node, text: string) =>
@@ -140,21 +152,31 @@ export function markLowered(
       case 'VariableDeclarator':
         return parent.init === node ? identifier(parent.id) : undefined;
       case 'AssignmentExpression':
-        return parent.right === node && parent.operator === '='
+        return parent.right === node &&
+          (parent.operator === '=' ||
+            parent.operator === '||=' ||
+            parent.operator === '&&=' ||
+            parent.operator === '??=')
           ? identifier(parent.left)
           : undefined;
       case 'AssignmentPattern':
         return parent.right === node ? identifier(parent.left) : undefined;
       case 'ExportDefaultDeclaration':
         return 'default';
-      case 'Property': {
-        if (parent.value !== node || parent.kind !== 'init' || parent.shorthand === true)
+      case 'Property':
+      case 'PropertyDefinition': {
+        if (parent.value !== node) return undefined;
+        if (parent.type === 'Property' && (parent.kind !== 'init' || parent.shorthand === true))
           return undefined;
-        if (parent.computed === true) return '';
+        // Computed instance/static field keys evaluate at class definition, not
+        // adjacent to `n()` at instantiation, so k/n tracking is object-literal only.
+        if (parent.computed === true) return parent.type === 'Property' ? '' : undefined;
         const key = parent.key;
+        if (isNode(key) && key.type === 'PrivateIdentifier' && typeof key.name === 'string')
+          return '#' + key.name;
         const name = identifier(key) ?? (isNode(key) && key.type === 'Literal' ? key.value : null);
-        // `__proto__: value` sets the prototype; it names nothing.
-        if (name === '__proto__') return undefined;
+        // `__proto__: value` in an object literal sets the prototype; it names nothing.
+        if (name === '__proto__' && parent.type === 'Property') return undefined;
         return typeof name === 'string' || typeof name === 'number' || typeof name === 'bigint'
           ? String(name)
           : undefined;
@@ -188,8 +210,8 @@ export function markLowered(
    */
   const declared = new Map<Node, Map<string, Node>>();
   const declarations: { node: Node; scope: Node; name: string; at: number; text: string }[] = [];
-  /** Class bodies and object literals that define lowered methods. */
-  const containers = new Set<Node>();
+  /** Class bodies and object literals that define lowered methods, plus private-method marks invisible to ownKeys. */
+  const containers = new Map<Node, { pub: boolean; stat: string; inst: string }>();
 
   const visit = (value: unknown, parent: Node | undefined, scope: Node | undefined) => {
     if (Array.isArray(value)) {
@@ -267,8 +289,25 @@ export function markLowered(
       // The method's own text ends with a comment naming this process's marks,
       // which no function the compiler did not lower here can carry.
       if (kind && isNode(node.value.body)) {
-        edits.push({ position: node.value.body.end - 1, text: methodMark(runtime, kind), rank: 1 });
-        containers.add(parent);
+        const info = containers.get(parent) ?? { pub: false, stat: '', inst: '' };
+        if (
+          node.type === 'MethodDefinition' &&
+          isNode(node.key) &&
+          node.key.type === 'PrivateIdentifier' &&
+          typeof node.key.name === 'string'
+        ) {
+          const call = `${runtime}.${kind}(this.#${node.key.name});`;
+          if (node.static === true) info.stat += call;
+          else info.inst += call;
+        } else {
+          edits.push({
+            position: node.value.body.end - 1,
+            text: methodMark(runtime, kind),
+            rank: 1,
+          });
+          info.pub = true;
+        }
+        containers.set(parent, info);
       }
     }
     const opensScope =
@@ -282,10 +321,16 @@ export function markLowered(
     if (declared.get(scope)?.get(name) === node)
       scopeMarks.set(at, (scopeMarks.get(at) ?? '') + text);
   for (const [position, text] of scopeMarks) statement(position, text);
-  for (const container of containers)
-    if (container.type === 'ClassBody')
-      statement(container.end - 1, ` static { ${runtime}.c(this); }`);
-    else {
+  for (const [container, info] of containers)
+    if (container.type === 'ClassBody') {
+      // Methods install before static blocks/fields; inserting at the start of the
+      // body marks before any user static or instance initializer can observe them.
+      let text = '';
+      if (info.pub || info.stat)
+        text += ` static { ${info.pub ? `${runtime}.c(this);` : ''}${info.stat} }`;
+      if (info.inst) text += ` #${runtime}_pm = (${info.inst.replaceAll(';', ',')} 0);`;
+      statement(container.start + 1, text + ' ');
+    } else {
       open(container, `${runtime}.o(`);
       close(container, ')');
     }

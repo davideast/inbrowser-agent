@@ -1,9 +1,9 @@
 import { fault, record } from './protocol';
-import { resourceLimits } from './resource-policy';
+import { type ResourcePolicy, resourceLimits } from './resource-policy';
 
 /** The realm's snapshot bounds, for the shared parser. */
-function snapshotBounds(): [number, number] {
-  const limits = resourceLimits().snapshot;
+function snapshotBounds(policy: ResourcePolicy = resourceLimits()): [number, number] {
+  const limits = policy.snapshot;
   return [limits.entries, limits.bytes];
 }
 import { type FilesystemSnapshot, parseSnapshot } from './snapshot';
@@ -36,7 +36,10 @@ export function checkpointKey(value: unknown): string {
     throw fault('EINVAL', 'Checkpoint name must contain 1–256 UTF-8 bytes without NUL');
   return value;
 }
-export function parseStartup(value: unknown): StartupConfiguration | null {
+export function parseStartup(
+  value: unknown,
+  policy: ResourcePolicy = resourceLimits(),
+): StartupConfiguration | null {
   if (value === null) return null;
   if (
     !record(value) ||
@@ -53,10 +56,7 @@ export function parseStartup(value: unknown): StartupConfiguration | null {
     Object.values(value.env).some((item) => typeof item !== 'string')
   )
     throw fault('EINVAL', 'Invalid checkpoint startup configuration');
-  if (
-    new TextEncoder().encode(JSON.stringify(value)).length >
-    resourceLimits().snapshot.startupConfigBytes
-  )
+  if (new TextEncoder().encode(JSON.stringify(value)).length > policy.snapshot.startupConfigBytes)
     throw fault('E2BIG', 'Startup configuration exceeds 64 KiB');
   const env: Record<string, string> = {};
   for (const [key, item] of Object.entries(value.env)) {
@@ -79,11 +79,12 @@ export async function prepareCheckpoint(
   snapshot: FilesystemSnapshot,
   startup: StartupConfiguration | null,
   signal: AbortSignal,
+  policy: ResourcePolicy = resourceLimits(),
 ) {
   const hashes: Record<string, string> = {};
   const blobs = new Map<string, Uint8Array>();
   const entries = [];
-  for (const entry of parseSnapshot(snapshot, ...snapshotBounds()).entries) {
+  for (const entry of parseSnapshot(snapshot, ...snapshotBounds(policy)).entries) {
     signal.throwIfAborted();
     if (entry.type !== 'file') {
       entries.push(entry);
@@ -107,7 +108,10 @@ export async function prepareCheckpoint(
     blobs,
   };
 }
-export function parseManifest(value: unknown): WorkspaceManifest {
+export function parseManifest(
+  value: unknown,
+  policy: ResourcePolicy = resourceLimits(),
+): WorkspaceManifest {
   if (
     !record(value) ||
     value.version !== 1 ||
@@ -118,7 +122,7 @@ export function parseManifest(value: unknown): WorkspaceManifest {
     Array.isArray(value.hashes)
   )
     throw fault('EINVAL', 'Invalid workspace manifest');
-  const snapshot = parseSnapshot(value.snapshot, ...snapshotBounds());
+  const snapshot = parseSnapshot(value.snapshot, ...snapshotBounds(policy));
   const hashes: Record<string, string> = {};
   for (const entry of snapshot.entries) {
     if (entry.type !== 'file') continue;
@@ -132,7 +136,7 @@ export function parseManifest(value: unknown): WorkspaceManifest {
   return {
     version: 1,
     revision: value.revision,
-    startup: parseStartup(value.startup),
+    startup: parseStartup(value.startup, policy),
     snapshot,
     hashes,
   };

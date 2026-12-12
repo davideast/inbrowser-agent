@@ -12,29 +12,30 @@ function invalidArgument(message: string): TypeError {
 }
 
 /**
- * Owned by one process Worker. Frames are immutable values and `current` is the
- * active one. The model follows Node 22's, where a store lives on the executing
- * resource:
- *   - `run` and `enterWith` change one storage's slot in the current frame;
- *     `run` puts back only its own slot, so anything else entered inside stays.
- *   - A resource (timer, bound function, AsyncResource, host handle) owns a
- *     frame. Calling into it swaps the whole frame and swaps back afterwards,
- *     and the resource keeps whatever its callback entered.
- *   - A new resource copies the current frame, minus disabled storages.
+ * Owned by one process Worker and `current` is its active frame. Propagation
+ * follows Node 24's AsyncContextFrame continuation semantics rather than v22's
+ * resource writeback:
+ *   - `enterWith` forks a new stores map off current for this continuation;
+ *     `run`/`withScope` re-enter prior on finally/dispose (including across await).
+ *   - Entering a resource swaps to its captured frame and swaps `previous` back
+ *     without writing `current` into the resource, so a reused bound callback or
+ *     handle is not poisoned by an async enterWith/withScope inside a prior call.
+ *   - A new resource, microtask or derived then-promise captures `current.stores`
+ *     by reference at creation, propagating post-enterWith stores forward.
+ *   - `disable()` deletes from the current continuation's map in place; it does
+ *     not retroactively hide captures in unrelated/already-exited scopes.
  */
 export function createAsyncContext() {
   const NativePromise = globalThis.Promise;
-  type Slot = { active: { disabled: boolean }; value: unknown };
   type Frame = {
-    stores: ReadonlyMap<AsyncLocalStorage, Slot>;
+    stores: Map<unknown, unknown>;
     id: number;
     trigger: number;
     /** What `executionAsyncResource()` returns while this frame is current. */
     resource: object;
   };
   /**
-   * A resource's frame is replaced when its callback leaves different stores
-   * behind. A resource with a `type` was announced to hooks by `init` and gets
+   * A resource with a `type` was announced to hooks by `init` and gets
    * `before`/`after` around every call; one without is runtime plumbing that
    * keeps its creator's identity.
    */
@@ -51,9 +52,6 @@ export function createAsyncContext() {
   // microtask is the first thing that runs after that and puts `base` back.
   let unscoped = false;
   let nextId = 2;
-  // Set once any storage is disabled in v24's AsyncContextFrame.disable style,
-  // after which new resources strip stale `{ disabled: true }` slots on propagation.
-  let stalePossible = false;
   const hostQueue = globalThis.queueMicrotask.bind(globalThis);
   // Captured before the loader installs guest timers in this realm.
   const hostTimeout = globalThis.setTimeout.bind(globalThis);
@@ -99,30 +97,9 @@ export function createAsyncContext() {
     current = frame;
     if (scopes === 0 && !unscoped) base = frame;
   }
-  function withSlot(frame: Frame, storage: AsyncLocalStorage, slot: Slot | undefined) {
-    if (!slot && !frame.stores.has(storage)) return frame;
-    const stores = new Map(frame.stores);
-    if (slot) stores.set(storage, slot);
-    else stores.delete(storage);
-    return { ...frame, stores };
-  }
-  /** The stores a new resource inherits from the current frame. */
-  function propagated(): ReadonlyMap<AsyncLocalStorage, Slot> {
-    if (!stalePossible || current.stores.size === 0) return current.stores;
-    let hasStale = false;
-    for (const slot of current.stores.values()) {
-      if (slot.active.disabled) {
-        hasStale = true;
-        break;
-      }
-    }
-    if (!hasStale) return current.stores;
-    const stores = new Map<AsyncLocalStorage, Slot>();
-    for (const [storage, slot] of current.stores) {
-      if (!slot.active.disabled) stores.set(storage, slot);
-    }
-    setCurrent({ ...current, stores });
-    return stores;
+  /** Captured by reference, as AsyncContextFrame.current() is in v24. */
+  function propagated(): Map<unknown, unknown> {
+    return current.stores;
   }
   // Node enters a timer, tick or host callback from native code, which does not
   // unwind the resource when the callback throws: the `uncaughtException`
@@ -152,8 +129,6 @@ export function createAsyncContext() {
       }
       throw error;
     } finally {
-      if (current.stores !== resource.frame.stores)
-        resource.frame = { ...resource.frame, stores: current.stores };
       if (resource.type !== undefined && enabledHooks.length > 0) emit('after', resource.frame.id);
       scopes--;
       current = previous;
@@ -183,8 +158,6 @@ export function createAsyncContext() {
   class AsyncLocalStorage {
     #defaultValue: unknown;
     #name: string;
-    #active = { disabled: false };
-    #everEntered = false;
     constructor(options: unknown = undefined) {
       const parsed = parseAlsOptions(options);
       this.#defaultValue = parsed.defaultValue;
@@ -194,18 +167,10 @@ export function createAsyncContext() {
       return this.#name;
     }
     getStore() {
-      const fallback = this.#defaultValue;
-      const slot = current.stores.get(this);
-      return slot && !slot.active.disabled ? slot.value : fallback;
+      return current.stores.has(this) ? current.stores.get(this) : this.#defaultValue;
     }
     disable() {
-      if (!(#active in this) || !this.#everEntered) return;
-      this.#active.disabled = true;
-      this.#active = { disabled: false };
-      this.#everEntered = false;
-      stalePossible = true;
-      if (current.stores.has(this)) current = withSlot(current, this, undefined);
-      if (base.stores.has(this)) base = withSlot(base, this, undefined);
+      current.stores.delete(this);
     }
     run(store: unknown, fn: unknown, ...args: unknown[]) {
       // Like Node v24, `prior` is `getStore()` (which resolves absent/disabled to
@@ -221,16 +186,20 @@ export function createAsyncContext() {
       }
     }
     enterWith(store: unknown) {
-      // Canonicalize defaultValue to no slot: defaultValue is immutable per
-      // storage and disable() also falls back to it, so `has default` vs no-has
-      // are unobservable for `getStore()` and propagation and this avoids
-      // leaking slots into base/resources when run() unwinds at top level.
-      if (Object.is(store, this.#defaultValue)) {
-        if (current.stores.has(this)) setCurrent(withSlot(current, this, undefined));
-        return;
-      }
-      this.#everEntered = true;
-      setCurrent(withSlot(current, this, { active: this.#active, value: store }));
+      // Always fork (matching `new AsyncContextFrame(this, data)`), but canonicalize
+      // defaultValue to absent: defaultValue is immutable per storage and disable()
+      // also falls back to it via getStore(), avoiding dead-key growth in `base`
+      // when run() unwinds at top level.
+      const stores = new Map(current.stores);
+      if (
+        typeof this === 'object' &&
+        this !== null &&
+        #defaultValue in this &&
+        Object.is(store, this.#defaultValue)
+      )
+        stores.delete(this);
+      else stores.set(this, store);
+      setCurrent({ ...current, stores });
     }
     exit(fn: unknown, ...args: unknown[]) {
       // v24 `exit` is `run(undefined, ...)`: if defaultValue is non-undefined,
@@ -690,7 +659,7 @@ export function createAsyncContext() {
       if (escaped && escaped.error === error) enter(escaped.frame, fn);
       else fn();
     },
-    /** A rejection is reported in the frame that created the rejected promise. */
+    /** A rejection is reported as the promise's async ID with settlement-time stores. */
     promise(native: object) {
       const guest = guestPromise(native);
       return (
@@ -705,7 +674,10 @@ export function createAsyncContext() {
     const { ContextPromise, guest } = installContextPromise<Resource>(capture, {
       create: (promise, parent) => createResource('PROMISE', promise, parent?.frame.id),
       run: (owner, fn, args) => runIn(owner, fn, undefined, args),
+      adopt: (owner) => ({ frame: { ...owner.frame, stores: current.stores }, type: owner.type }),
       settled: (owner) => {
+        if (owner.frame.stores !== current.stores)
+          owner.frame = { ...owner.frame, stores: current.stores };
         if (enabledHooks.length) emit('promiseResolve', owner.frame.id);
       },
     });

@@ -79,6 +79,8 @@ export class ServerResponse extends OutgoingMessage {
   #wrote = false;
   #ending = false;
   #single?: number;
+  #headStatus?: number;
+  #headHeaders?: PreviewHeaders;
   #disconnected = false;
   #closeEmitted = false;
   #pendingWrites = new Set<(error?: Error | null) => void>();
@@ -199,6 +201,8 @@ export class ServerResponse extends OutgoingMessage {
         } else this.appendHeader(key, value);
       } else this.setHeader(key, value);
     }
+    this.#headHeaders = this.#buildHead(code);
+    this.#headStatus = code;
     markOutgoingHeadersSent(this, true);
     return this;
   }
@@ -217,12 +221,8 @@ export class ServerResponse extends OutgoingMessage {
     this.#flush();
   }
   #bodyless() {
-    return (
-      this.req?.method === 'HEAD' ||
-      this.statusCode === 204 ||
-      this.statusCode === 205 ||
-      this.statusCode === 304
-    );
+    const code = this.#headStatus ?? this.statusCode;
+    return this.req?.method === 'HEAD' || code === 204 || code === 205 || code === 304;
   }
   #previewHeaders(): PreviewHeaders {
     const raw = this.getHeaders();
@@ -257,24 +257,12 @@ export class ServerResponse extends OutgoingMessage {
     }
     return out;
   }
-  /** Posts the head frame once, with the framing header Node would have chosen. */
-  #flush() {
-    if (this.#flushed) {
-      markOutgoingHeadersSent(this, true);
-      return;
-    }
-    const code = (this.statusCode as number) | 0;
-    if (code < 200 || code > 599)
-      throw nodeError(
-        RangeError,
-        'ERR_HTTP_INVALID_STATUS_CODE',
-        `Invalid status code: ${String(this.statusCode)}`,
-      );
-    this.statusCode = code;
+  #buildHead(code: number): PreviewHeaders {
     const headers = this.#previewHeaders();
+    const bodyless = this.req?.method === 'HEAD' || code === 204 || code === 205 || code === 304;
     if (this.sendDate && headers.date === undefined) headers.date = new Date().toUTCString();
     if (
-      !this.#bodyless() &&
+      !bodyless &&
       headers['content-length'] === undefined &&
       headers['transfer-encoding'] === undefined
     ) {
@@ -284,6 +272,29 @@ export class ServerResponse extends OutgoingMessage {
       else headers['transfer-encoding'] = 'chunked';
     } else if (code === 205 && headers['content-length'] === undefined) {
       headers['content-length'] = '0';
+    }
+    return headers;
+  }
+  /** Posts the head frame once, with the framing header Node would have chosen. */
+  #flush() {
+    if (this.#flushed) {
+      markOutgoingHeadersSent(this, true);
+      return;
+    }
+    let code = this.#headStatus;
+    let headers = this.#headHeaders;
+    if (code === undefined || headers === undefined) {
+      code = (this.statusCode as number) | 0;
+      if (code < 200 || code > 599)
+        throw nodeError(
+          RangeError,
+          'ERR_HTTP_INVALID_STATUS_CODE',
+          `Invalid status code: ${String(this.statusCode)}`,
+        );
+      this.statusCode = code;
+      headers = this.#buildHead(code);
+      this.#headStatus = code;
+      this.#headHeaders = headers;
     }
     markOutgoingHeadersSent(this, true);
     this.#flushed = true;
@@ -669,7 +680,7 @@ export function createHttp(
     const post = (frame: Record<string, unknown>, transfer: Transferable[] = []) =>
       port.postMessage({ version: VERSION, ...frame }, transfer);
     const reply = (status: number, text: string) => {
-      post({ type: 'head', status, headers: {} });
+      post({ type: 'head', status, headers: { 'content-type': 'text/plain; charset=utf-8' } });
       const cap = Math.min(PREVIEW_CHUNK_BYTES, limits.responseWindowBytes, limits.responseBytes);
       const bytes = new TextEncoder().encode(text).slice(0, cap);
       if (bytes.byteLength) post({ type: 'data', bytes });
@@ -891,12 +902,21 @@ export function createHttp(
         return;
       }
       retain();
+      server.activeRequests++;
       const untrack = trackAbort(server, () => socket.destroy());
       // Guard against ignored upgrades leaking a retain and relay slot forever.
       const guard = hostSetTimeout(
         () => socket.destroy(fault('ETIMEDOUT', 'Upgrade response timed out')),
         resourceLimits().timers.previewHostRequestMs,
       );
+      let finishGuard: ReturnType<typeof setTimeout> | undefined;
+      socket.once('finish', () => {
+        if (socket.destroyed) return;
+        finishGuard = hostSetTimeout(
+          () => socket.destroy(),
+          Math.max(10000, resourceLimits().timers.previewSocketIdleMs),
+        );
+      });
       const origWrite = socket._write.bind(socket);
       socket._write = (c, e, cb) => {
         hostClearTimeout(guard);
@@ -905,7 +925,10 @@ export function createHttp(
       };
       socket.once('close', () => {
         hostClearTimeout(guard);
+        hostClearTimeout(finishGuard);
         untrack();
+        server.activeRequests--;
+        server.maybeClose();
         release();
       });
       server.enter(() => {

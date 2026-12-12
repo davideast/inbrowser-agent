@@ -1,10 +1,9 @@
 import { fault } from './protocol';
-import { resourceLimits } from './resource-policy';
+import { type ResourcePolicy, resourceLimits } from './resource-policy';
 import type { FilesystemSnapshot } from './snapshot';
 
 const DATABASE = 'inbrowser-node:snapshots:v1';
 const STORE = 'snapshots';
-const TIMEOUT = () => resourceLimits().timers.storeMs;
 export function snapshotKey(value: unknown): string {
   if (
     typeof value !== 'string' ||
@@ -15,7 +14,7 @@ export function snapshotKey(value: unknown): string {
     throw fault('EINVAL', 'Snapshot name must contain 1–256 UTF-8 bytes without NUL');
   return value;
 }
-function openDatabase(signal: AbortSignal): Promise<IDBDatabase> {
+function openDatabase(signal: AbortSignal, timeoutMs: number): Promise<IDBDatabase> {
   if (signal.aborted) return Promise.reject(signal.reason);
   if (typeof indexedDB === 'undefined')
     return Promise.reject(fault('ENOTSUP', 'IndexedDB is unavailable'));
@@ -36,7 +35,7 @@ function openDatabase(signal: AbortSignal): Promise<IDBDatabase> {
     const abort = () => finish(signal.reason);
     const timer = setTimeout(
       () => finish(fault('ETIMEDOUT', 'Snapshot database open timed out')),
-      TIMEOUT(),
+      timeoutMs,
     );
     signal.addEventListener('abort', abort, { once: true });
     request.onblocked = () => finish(fault('EBUSY', 'Snapshot database upgrade is blocked'));
@@ -59,8 +58,10 @@ async function transaction(
   key: string,
   signal: AbortSignal,
   snapshot?: FilesystemSnapshot,
+  policy: ResourcePolicy = resourceLimits(),
 ): Promise<unknown> {
-  const db = await openDatabase(signal);
+  const timeoutMs = policy.timers.storeMs;
+  const db = await openDatabase(signal, timeoutMs);
   try {
     if (signal.aborted) throw signal.reason;
     return await new Promise((resolve, reject) => {
@@ -87,7 +88,7 @@ async function transaction(
       const abort = () => cancel(signal.reason);
       const timer = setTimeout(
         () => cancel(fault('ETIMEDOUT', 'Snapshot storage transaction timed out')),
-        TIMEOUT(),
+        timeoutMs,
       );
       signal.addEventListener('abort', abort, { once: true });
       tx.oncomplete = () => finish();
@@ -110,11 +111,16 @@ export async function writeSnapshot(
   name: string,
   snapshot: FilesystemSnapshot,
   signal: AbortSignal,
+  policy?: ResourcePolicy,
 ): Promise<void> {
-  await transaction(snapshotKey(name), signal, snapshot);
+  await transaction(snapshotKey(name), signal, snapshot, policy);
 }
-export async function readSnapshot(name: string, signal: AbortSignal): Promise<unknown> {
-  const value = await transaction(snapshotKey(name), signal);
+export async function readSnapshot(
+  name: string,
+  signal: AbortSignal,
+  policy?: ResourcePolicy,
+): Promise<unknown> {
+  const value = await transaction(snapshotKey(name), signal, undefined, policy);
   if (value === undefined) throw fault('ENOENT', 'Saved snapshot does not exist');
   return value;
 }

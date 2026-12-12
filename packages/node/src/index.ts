@@ -88,6 +88,7 @@ import {
   readPackageCache,
   removePackageCache,
   validatePackageCacheStore,
+  withCacheLimits,
   writePackageCache,
 } from './package-cache-store';
 export {
@@ -122,6 +123,15 @@ export interface BootOptions {
   contextCompilerWasmURL?: string;
   assetBaseURL?: string;
   serviceWorker?: 'register' | 'existing';
+  /**
+   * When boot finds no controller but an active root worker (e.g. hard
+   * refresh), request `clients.claim()` via the runtime helper. Defaults to
+   * `true` under `serviceWorker: 'register'` and `false` under `'existing'`,
+   * since `claim()` adopts all uncontrolled clients in scope and an existing
+   * host worker may intentionally avoid mid-session takeover of other tabs;
+   * with `false`, an uncontrolled page with `existing` fails fast (ENOTSUP).
+   */
+  claimOnUncontrolled?: boolean;
   httpAgentMode?: 'socket' | 'fetch';
   httpOmitHeaders?: HttpHeaderPolicy;
   /** Allowed outbound guest HTTP/HTTPS host patterns (`example.com`, `*.example.com`, `host:port`). */
@@ -425,12 +435,25 @@ export class BrowserContainer {
   private readonly serviceMessage = (event: MessageEvent<unknown>) => {
     const message = event.data;
     if (
+      this.closed ||
       !record(message) ||
       message.__inbrowser !== 'runtime' ||
-      message.version !== VERSION ||
-      (event.source !== this.serviceWorker &&
-        (this.rebindingWorker === undefined || event.source !== this.rebindingWorker)) ||
-      this.closed
+      message.version !== VERSION
+    )
+      return;
+    if (
+      this.serviceWorker !== undefined &&
+      event.source &&
+      event.source !== this.serviceWorker &&
+      event.source !== this.rebindingWorker &&
+      event.source === navigator.serviceWorker.controller
+    ) {
+      // skipWaiting + claim can dispatch new-worker discover/http before controllerchange fires.
+      this.serviceChange();
+    }
+    if (
+      event.source !== this.serviceWorker &&
+      (this.rebindingWorker === undefined || event.source !== this.rebindingWorker)
     )
       return;
     const port = event.ports[0];
@@ -475,7 +498,12 @@ export class BrowserContainer {
     // so `/__preview__/` cannot be used as a host-origin execution fallback.
     if (this.bridges) {
       if (message.type === 'http') {
-        port.postMessage({ version: VERSION, type: 'head', status: 503, headers: {} });
+        port.postMessage({
+          version: VERSION,
+          type: 'head',
+          status: 503,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        });
         const bytes = new TextEncoder()
           .encode('Prefix preview disabled in origin mode')
           .slice(
@@ -510,6 +538,15 @@ export class BrowserContainer {
     number,
     { pid: number; preserve: boolean; webSocket: boolean; clientScript?: string }
   >();
+  private openingPreviews = new Map<number, Set<{ pid: number; dead: boolean }>>();
+  private previewEpochs = new Map<number, number>();
+  private bumpPreviewEpoch(port: number): void {
+    this.previewEpochs.set(port, (this.previewEpochs.get(port) ?? 0) + 1);
+  }
+  private closePortRelays(port: number, text = 'Preview revoked'): void {
+    for (const socket of this.sockets) if (socket.port === port) socket.close();
+    this.streams.closePort(port, text);
+  }
   private previewClientListeners = new Map<number, Set<(clientPort: MessagePort) => void>>();
   private sockets = new Set<SocketRelay>();
   // Streamed preview HTTP exchanges, relayed between the service worker and guests.
@@ -586,6 +623,7 @@ export class BrowserContainer {
     private readonly contextCompilerWasmURL?: string,
     private readonly packageCacheBackend: PackageCacheBackend = 'indexeddb',
     identity: { id: string; secret: string; query: string } = { id: '', secret: '', query: '' },
+    private readonly claimOnUncontrolled = false,
   ) {
     this.id = identity.id;
     this.secret = identity.secret;
@@ -673,6 +711,7 @@ export class BrowserContainer {
             'resources',
             'assetBaseURL',
             'serviceWorker',
+            'claimOnUncontrolled',
             'preview',
           ].includes(key),
       ) ||
@@ -680,6 +719,8 @@ export class BrowserContainer {
       (options.serviceWorker !== undefined &&
         options.serviceWorker !== 'register' &&
         options.serviceWorker !== 'existing') ||
+      (options.claimOnUncontrolled !== undefined &&
+        typeof options.claimOnUncontrolled !== 'boolean') ||
       (options.httpAgentMode !== undefined &&
         options.httpAgentMode !== 'socket' &&
         options.httpAgentMode !== 'fetch') ||
@@ -734,6 +775,7 @@ export class BrowserContainer {
       contextCompilerWasmURL,
       options.packageCacheBackend ?? 'indexeddb',
       identity,
+      options.claimOnUncontrolled ?? options.serviceWorker !== 'existing',
     );
     try {
       if ((await container.rpc({ op: 'ready', resources: policy })) !== VERSION)
@@ -829,8 +871,16 @@ export class BrowserContainer {
     // If a prior preview/bridge bound this port to another pid, drop it so the
     // new owner does not share jar/origin state with the old one.
     const existing = this.previewPaths.get(port);
-    const sameOwnerExisting = existing?.pid === owner ? existing : undefined;
-    if (existing && !sameOwnerExisting) this.bridges?.evict(port);
+    const opening = this.openingPreviews.get(port);
+    const staleOpening =
+      opening !== undefined && [...opening].some((o) => !o.dead && o.pid !== owner);
+    if ((existing && existing.pid !== owner) || staleOpening) {
+      if (opening) for (const o of opening) if (o.pid !== owner) o.dead = true;
+      this.previewPaths.delete(port);
+      this.bumpPreviewEpoch(port);
+      this.closePortRelays(port);
+      this.bridges?.evict(port);
+    }
     const entry = {
       pid: owner,
       preserve: options.requestPath === 'preserve',
@@ -838,10 +888,25 @@ export class BrowserContainer {
       webSocket: this.bridges ? options.webSocket !== false : options.webSocket === true,
       ...(clientScript !== undefined ? { clientScript } : {}),
     };
-    this.previewPaths.set(port, entry);
+    const commit = () => {
+      if (!entry.webSocket && this.previewPaths.get(port)?.webSocket)
+        for (const socket of this.sockets) if (socket.port === port) socket.close();
+      this.previewPaths.set(port, entry);
+    };
     if (this.bridges) {
       // Bridge open (iframe load + SW install/claim) gets its own fresh budget
-      // so a slow listen lookup does not starve origin bootstrap.
+      // so a slow listen lookup does not starve origin bootstrap. Defer the
+      // previewPaths binding until ready so out-of-order concurrent aborts
+      // cannot restore an unsettled/bridgeless same-owner entry.
+      const epoch = this.previewEpochs.get(port) ?? 0;
+      const ticket = { pid: owner, dead: false };
+      let set = this.openingPreviews.get(port);
+      if (!set) {
+        set = new Set();
+        this.openingPreviews.set(port, set);
+      }
+      set.add(ticket);
+      let opened = false;
       let url: string;
       try {
         url = await this.bridges.open(
@@ -850,23 +915,35 @@ export class BrowserContainer {
             Math.max(this.policy.timers.previewLookupMs, this.policy.timers.serviceTaskMs),
           signal,
         );
+        opened = true;
         throwIfAborted();
+        if (this.closed) throw fault('EPIPE', 'Container closed');
+        if (
+          ticket.dead ||
+          (this.previewEpochs.get(port) ?? 0) !== epoch ||
+          !this.processes.has(owner) ||
+          (this.previewPaths.has(port) && this.previewPaths.get(port)?.pid !== owner)
+        )
+          throw fault('ESRCH', 'Preview owner exited or preview revoked');
+        commit();
       } catch (error) {
-        if (!this.closed && this.previewPaths.get(port) === entry) {
-          if (sameOwnerExisting && this.processes.has(owner))
-            this.previewPaths.set(port, sameOwnerExisting);
-          else {
-            this.previewPaths.delete(port);
-            this.bridges.evict(port);
-          }
-        }
+        ticket.dead = true;
+        set.delete(ticket);
+        if (!set.size && this.openingPreviews.get(port) === set) this.openingPreviews.delete(port);
+        if (
+          opened &&
+          !this.closed &&
+          !this.previewPaths.has(port) &&
+          ![...(this.openingPreviews.get(port) ?? [])].some((o) => !o.dead)
+        )
+          this.bridges.evict(port);
         throw error;
       }
-      if (this.closed) throw fault('EPIPE', 'Container closed');
-      if (!this.processes.has(owner) || this.previewPaths.get(port)?.pid !== owner)
-        throw fault('ESRCH', 'Preview owner exited');
+      set.delete(ticket);
+      if (!set.size && this.openingPreviews.get(port) === set) this.openingPreviews.delete(port);
       return url;
     }
+    commit();
     return new URL(`/__preview__/${this.id}/${port}/`, location.origin).href;
   }
   /** Revokes prefix/origin forwarding and `clientScript` injection for `port` and evicts its bridge. */
@@ -874,7 +951,55 @@ export class BrowserContainer {
     if (!Number.isInteger(port) || port < 1 || port > 65535)
       throw fault('EINVAL', 'Invalid preview port');
     this.previewPaths.delete(port);
+    const opening = this.openingPreviews.get(port);
+    if (opening) for (const o of opening) o.dead = true;
+    this.bumpPreviewEpoch(port);
+    this.closePortRelays(port);
     if (!this.closed) this.bridges?.evict(port);
+  }
+  /** Strips or replaces `port`'s injected `clientScript` in place without evicting a live bridge/URL. */
+  clearPreviewClientScript(port: number, replacement?: string): void {
+    if (!Number.isInteger(port) || port < 1 || port > 65535)
+      throw fault('EINVAL', 'Invalid preview port');
+    const next = validatePreviewClientScript(replacement);
+    const cur = this.previewPaths.get(port);
+    if (!cur) return;
+    if (next !== undefined) cur.clientScript = next;
+    else delete cur.clientScript;
+  }
+  /** @internal */ _previewBinding(port: number): { entry: object; epoch: number } | undefined {
+    const entry = this.previewPaths.get(port);
+    return entry ? { entry, epoch: this.previewEpochs.get(port) ?? 0 } : undefined;
+  }
+  /** @internal */ _rollbackPreview(
+    port: number,
+    expected: object,
+    prior: { entry: object; epoch: number } | undefined,
+  ): void {
+    if (this.closed) return;
+    const cur = this.previewPaths.get(port);
+    if (cur !== expected) return;
+    const pe = prior?.entry as typeof cur | undefined;
+    if (
+      prior &&
+      pe &&
+      pe.pid === cur.pid &&
+      this.processes.has(pe.pid) &&
+      (this.previewEpochs.get(port) ?? 0) === prior.epoch
+    ) {
+      if (!pe.webSocket && cur.webSocket)
+        for (const socket of this.sockets) if (socket.port === port) socket.close();
+      this.previewPaths.set(port, pe);
+      return;
+    }
+    const opening = this.openingPreviews.get(port);
+    if (opening && [...opening].some((o) => !o.dead && o.pid === cur.pid)) {
+      this.previewPaths.delete(port);
+      if (cur.webSocket)
+        for (const socket of this.sockets) if (socket.port === port) socket.close();
+      return;
+    }
+    this.unpreview(port);
   }
   onPreviewClient(port: number, listener: (clientPort: MessagePort) => void): () => void {
     if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -989,16 +1114,21 @@ export class BrowserContainer {
     const rootScope = new URL('/', location.href).href;
     const isRoot = (reg: ServiceWorkerRegistration | undefined) =>
       reg !== undefined && reg.scope === rootScope;
-    const registrationRaw = await this.serviceTask(
-      () => navigator.serviceWorker.getRegistration('/'),
-      'Service-worker registration lookup timed out; check browser service-worker availability',
-    );
+    const lookup = (soft: boolean): Promise<ServiceWorkerRegistration | undefined> =>
+      this.serviceTask(
+        () =>
+          soft
+            ? navigator.serviceWorker.getRegistration('/').catch(() => undefined)
+            : navigator.serviceWorker.getRegistration('/'),
+        'Service-worker registration lookup timed out; check browser service-worker availability',
+      );
+    const registrationRaw = await lookup(false);
     const registration = isRoot(registrationRaw) ? registrationRaw : undefined;
     if (this.closed) throw fault('EPIPE', 'Container closed');
     let currentController = navigator.serviceWorker.controller;
     let regCheck = registration;
     if (currentController && regCheck?.active !== currentController) {
-      const again = await navigator.serviceWorker.getRegistration('/').catch(() => undefined);
+      const again = await lookup(true);
       if (this.closed) throw fault('EPIPE', 'Container closed');
       regCheck = isRoot(again) ? again : undefined;
       currentController = navigator.serviceWorker.controller;
@@ -1027,10 +1157,24 @@ export class BrowserContainer {
       );
     // Never trigger an update of a live controller as a side effect of boot.
     // Its actual protocol is validated by registration acknowledgement below.
-    if (this.serviceWorkerMode === 'existing' && !currentController && !registration?.active)
+    if (
+      this.serviceWorkerMode === 'existing' &&
+      !currentController &&
+      (!this.claimOnUncontrolled || !registration?.active)
+    )
       throw fault(
         'ENOTSUP',
-        'Existing root-scope service worker required; install and activate the host worker first',
+        'Existing root-scope service worker is not controlling this page; install/activate and claim, or pass claimOnUncontrolled: true to recover from a hard refresh',
+      );
+    if (
+      this.serviceWorkerMode === 'register' &&
+      !currentController &&
+      registration?.active &&
+      !this.claimOnUncontrolled
+    )
+      throw fault(
+        'ENOTSUP',
+        'Active root service worker is not controlling this page and claimOnUncontrolled is false',
       );
     if (this.serviceWorkerMode === 'register' && !registration?.active)
       await this.serviceTask(
@@ -1054,7 +1198,7 @@ export class BrowserContainer {
     if (this.closed) throw fault('EPIPE', 'Container closed');
     // Hard-refresh or pre-control bootstrap with an already-active SW skips
     // activate's claim(); ask the active worker to claim via the runtime channel.
-    if (!navigator.serviceWorker.controller && registration?.active) {
+    if (this.claimOnUncontrolled && !navigator.serviceWorker.controller && registration?.active) {
       try {
         registration.active.postMessage({
           __inbrowser: 'runtime',
@@ -1071,9 +1215,9 @@ export class BrowserContainer {
       while (!navigator.serviceWorker.controller) {
         if (this.closed) throw fault('EPIPE', 'Container closed');
         if (Date.now() >= deadline) throw fault('ETIMEDOUT', 'Service worker did not take control');
-        if (Date.now() - lastClaim > 250) {
+        if (this.claimOnUncontrolled && Date.now() - lastClaim > 250) {
           lastClaim = Date.now();
-          const reg = await navigator.serviceWorker.getRegistration('/').catch(() => undefined);
+          const reg = await lookup(true);
           if (this.closed) throw fault('EPIPE', 'Container closed');
           if (!navigator.serviceWorker.controller && isRoot(reg) && reg?.active) {
             try {
@@ -1087,7 +1231,7 @@ export class BrowserContainer {
       }
       if (this.closed) throw fault('EPIPE', 'Container closed');
       const worker = navigator.serviceWorker.controller;
-      const finalReg = await navigator.serviceWorker.getRegistration('/').catch(() => undefined);
+      const finalReg = await lookup(true);
       if (this.closed) throw fault('EPIPE', 'Container closed');
       if (navigator.serviceWorker.controller !== worker) continue;
       if (!isRoot(finalReg) || finalReg?.active !== worker)
@@ -1210,7 +1354,12 @@ export class BrowserContainer {
     const fail = (status = 503, text = 'Guest unavailable') => {
       if (relayOpen) return;
       try {
-        port.postMessage({ version: VERSION, type: 'head', status, headers: {} });
+        port.postMessage({
+          version: VERSION,
+          type: 'head',
+          status,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        });
         const bytes = new TextEncoder()
           .encode(text)
           .slice(
@@ -1303,6 +1452,7 @@ export class BrowserContainer {
         fail();
         return;
       }
+      const epoch = this.previewEpochs.get(message.port) ?? 0;
       this.pendingHttp++;
       acquired = true;
       const pid = await this.rpc({ op: 'lookup', port: message.port });
@@ -1310,7 +1460,13 @@ export class BrowserContainer {
       acquired = false;
       const policy = this.previewPaths.get(message.port);
       const process = typeof pid === 'number' ? this.processes.get(pid) : undefined;
-      if (this.closed || !process || typeof pid !== 'number' || policy?.pid !== pid) {
+      if (
+        this.closed ||
+        !process ||
+        typeof pid !== 'number' ||
+        policy?.pid !== pid ||
+        (this.previewEpochs.get(message.port) ?? 0) !== epoch
+      ) {
         fail();
         return;
       }
@@ -1329,6 +1485,7 @@ export class BrowserContainer {
         bodyLength,
         onHead,
         policy.clientScript !== undefined,
+        message.port,
       );
       relayOpen = true;
       try {
@@ -1407,6 +1564,7 @@ export class BrowserContainer {
         this.sockets.size + this.pendingSockets >= this.policy.preview.relaysPerContainer
       )
         return fail();
+      const epoch = this.previewEpochs.get(message.port) ?? 0;
       this.pendingSockets++;
       acquired = true;
       const pid = await this.rpc({ op: 'lookup', port: message.port });
@@ -1419,6 +1577,7 @@ export class BrowserContainer {
         typeof pid !== 'number' ||
         policy?.pid !== pid ||
         !policy.webSocket ||
+        (this.previewEpochs.get(message.port) ?? 0) !== epoch ||
         this.closed ||
         this.sockets.size >= this.policy.preview.relaysPerContainer
       )
@@ -1442,6 +1601,7 @@ export class BrowserContainer {
         channel.port1,
         () => this.sockets.delete(created),
         this.policy.timers.previewSocketIdleMs,
+        message.port,
       );
       relay = created;
       this.sockets.add(created);
@@ -1514,13 +1674,13 @@ export class BrowserContainer {
   async saveSnapshot(name: string): Promise<void> {
     installResourcePolicy(this.policy);
     const key = snapshotKey(name);
-    await writeSnapshot(key, await this.snapshot(), this.installation.signal);
+    await writeSnapshot(key, await this.snapshot(), this.installation.signal, this.policy);
   }
   async restoreSnapshot(name: string): Promise<void> {
     installResourcePolicy(this.policy);
     const key = snapshotKey(name);
     const snapshot = parseSnapshot(
-      await readSnapshot(key, this.installation.signal),
+      await readSnapshot(key, this.installation.signal, this.policy),
       ...this.snapshotBounds(),
     );
     await this.restore(snapshot);
@@ -1533,18 +1693,24 @@ export class BrowserContainer {
     const key = checkpointKey(name);
     if (!record(options) || Object.keys(options).some((key) => key !== 'startup'))
       throw fault('EINVAL', 'Invalid checkpoint options');
-    const startup = parseStartup(options.startup);
+    const startup = parseStartup(options.startup, this.policy);
     this.requireCacheIdle();
     if (this.installing) throw fault('EBUSY', 'Wait for installation before checkpointing');
     this.checkpointing = true;
     try {
       const snapshot = await this.snapshot();
-      const prepared = await prepareCheckpoint(snapshot, startup, this.installation.signal);
+      const prepared = await prepareCheckpoint(
+        snapshot,
+        startup,
+        this.installation.signal,
+        this.policy,
+      );
       return await commitWorkspace(
         key,
         prepared.manifest,
         prepared.blobs,
         this.installation.signal,
+        this.policy,
       );
     } finally {
       this.checkpointing = false;
@@ -1557,7 +1723,7 @@ export class BrowserContainer {
     if (this.installing) throw fault('EBUSY', 'Wait for installation before recovery');
     this.checkpointing = true;
     try {
-      const saved = await loadWorkspace(key, this.installation.signal);
+      const saved = await loadWorkspace(key, this.installation.signal, this.policy);
       await this.rpc({ op: 'restore', snapshot: saved.snapshot });
       return { revision: saved.revision, startup: saved.startup };
     } finally {
@@ -1573,7 +1739,7 @@ export class BrowserContainer {
     try {
       if ((await this.resources()).processes)
         throw fault('EBUSY', 'Stop processes before evicting their download cache');
-      await removePackageCache(key, this.installation.signal);
+      await removePackageCache(key, this.installation.signal, this.policy);
     } finally {
       this.caching = false;
     }
@@ -1587,7 +1753,9 @@ export class BrowserContainer {
     installResourcePolicy(this.policy);
     this.caching = true;
     try {
-      await clearPackageCache(backend, this.installation.signal);
+      await withCacheLimits(this.policy, () =>
+        clearPackageCache(backend, this.installation.signal),
+      );
     } finally {
       this.caching = false;
     }
@@ -1617,8 +1785,8 @@ export class BrowserContainer {
           return value;
         },
       };
-      const cache = await capturePackageCache(pkgFs, root, this.installation.signal);
-      await writePackageCache(key, cache, this.installation.signal);
+      const cache = await capturePackageCache(pkgFs, root, this.installation.signal, this.policy);
+      await writePackageCache(key, cache, this.installation.signal, this.policy);
     } finally {
       this.caching = false;
     }
@@ -1634,8 +1802,9 @@ export class BrowserContainer {
       if ((await this.resources()).processes)
         throw fault('EBUSY', 'Stop processes before restoring their download cache');
       const cache = await validatePackageCache(
-        await readPackageCache(key, this.installation.signal),
+        await readPackageCache(key, this.installation.signal, this.policy),
         this.installation.signal,
+        this.policy,
       );
       try {
         await this.fs.lstat(root);
@@ -1703,6 +1872,7 @@ export class BrowserContainer {
       ? AbortSignal.any([this.installation.signal, callController.signal])
       : this.installation.signal;
     const commitTimeoutMs = Math.max(this.policy.syscall.kernelRequestTimeoutMs, 60000);
+    let rollbackTimedOut = false;
     this.installing = true;
     try {
       await installLocked(
@@ -1726,11 +1896,21 @@ export class BrowserContainer {
           rm: async (_targetPath) => {
             // An empty installCommit prunes `<cwd>/node_modules` with the same
             // strict non-following lstat walk and inner-mode-agnostic teardown.
-            await this.rpc(
-              { op: 'installCommit', cwd: options.cwd, files: {}, executables: [], links: [] },
-              [],
-              commitTimeoutMs,
-            );
+            try {
+              await this.rpc(
+                { op: 'installCommit', cwd: options.cwd, files: {}, executables: [], links: [] },
+                [],
+                commitTimeoutMs,
+              );
+            } catch (error) {
+              // Fail closed if rollback times out so `installing=false` is never
+              // observed with stale commit/prune work still queued on the kernel.
+              if (!this.closed && record(error) && error.code === 'ETIMEDOUT') {
+                rollbackTimedOut = true;
+                void this.teardown();
+              }
+              throw error;
+            }
           },
           commit: async (cwd, files, executables, links) => {
             const seen = new Set<ArrayBuffer>();
@@ -1760,8 +1940,15 @@ export class BrowserContainer {
         {
           cacheBackend: options.cacheBackend ?? this.packageCacheBackend,
           ...(validatedCacheStore !== undefined ? { cacheStore: validatedCacheStore } : {}),
+          limits: this.policy,
         },
       );
+    } catch (error) {
+      if (rollbackTimedOut)
+        throw fault('ETIMEDOUT', 'Installation rollback timed out; container torn down', {
+          kind: 'channel',
+        });
+      throw error;
     } finally {
       callerSignal?.removeEventListener('abort', onCallerAbort);
       this.installing = false;
@@ -2275,6 +2462,8 @@ export class BrowserContainer {
         let lastInputId = 0;
         let inputDeliveries = 0;
         let inputBytes = 0;
+        // Unguessable per-process segment so a leaked containerId/pid cannot forge a consuming GET.
+        const modulePrefix = `/__modules__/${this.id}/${pid}/${crypto.randomUUID().replaceAll('-', '')}/`;
 
         worker.onmessage = (event: MessageEvent<unknown>) => {
           const message = event.data;
@@ -2303,7 +2492,7 @@ export class BrowserContainer {
             message.version === VERSION &&
             Array.isArray(message.paths)
           ) {
-            const prefix = `/__modules__/${this.id}/${pid}/`;
+            const prefix = modulePrefix;
             for (const p of message.paths) {
               if (typeof p !== 'string' || !p.startsWith(prefix)) continue;
               const src = process.modules.get(p);
@@ -2328,7 +2517,11 @@ export class BrowserContainer {
                 this.policy.modules.countPerProcess
               )
                 throw fault('E2BIG', 'Module count exceeds process limit');
-              const prefix = `/__modules__/${this.id}/${pid}/`;
+              const prefix = modulePrefix;
+              const srcLimit = Math.min(
+                this.policy.modules.sourceBytes,
+                this.policy.preview.moduleSourceBytes,
+              );
               const entries = new Map<string, string>();
               let mbytes = 0;
               for (const entry of message.modules) {
@@ -2341,10 +2534,7 @@ export class BrowserContainer {
                   throw fault('EPROTO', 'Invalid module entry');
                 const [url, source] = entry;
                 // Cheap pre-checks before regex/URL parsing bound hostile lengths.
-                if (
-                  url.length > this.policy.modules.sourceBytes ||
-                  source.length > this.policy.modules.sourceBytes
-                )
+                if (url.length > srcLimit || source.length > srcLimit)
                   throw fault('E2BIG', 'Module entry exceeds process limit');
                 // Canonical fetchable pathname only (no query/fragment/dot collapse):
                 // the service worker forwards `url.pathname`, so non-canonical keys
@@ -2366,7 +2556,7 @@ export class BrowserContainer {
                 const size = new TextEncoder().encode(source).length;
                 mbytes += url.length + size;
                 if (
-                  size > this.policy.modules.sourceBytes ||
+                  size > srcLimit ||
                   process.moduleBytes + mbytes > this.policy.modules.graphBytes
                 )
                   throw fault('E2BIG', 'Module source exceeds process limit');
@@ -2392,27 +2582,28 @@ export class BrowserContainer {
           ) {
             const len = message.bytes.byteLength;
             if (len === 0) return;
-            if (len > OUTPUT_CHUNK_MAX || hostUnacked + len > outWindow) {
+            const cost = outputCost(len, outWindow);
+            if (len > OUTPUT_CHUNK_MAX || hostUnacked + cost > outWindow) {
               void this.finish(pid, 137);
               return;
             }
             const tight = tightBytes(message.bytes);
             if (bridge) {
-              hostUnacked += len;
+              hostUnacked += cost;
               bridge.postMessage(
-                { type: 'output', version: VERSION, stream: message.stream, bytes: tight },
+                { type: 'output', version: VERSION, stream: message.stream, bytes: tight, cost },
                 [tight.buffer],
               );
             } else {
               const deferred = handle.output(message.stream, tight);
               if (deferred) {
-                hostUnacked += len;
+                hostUnacked += cost;
                 void deferred.then(() => {
-                  hostUnacked -= len;
-                  releaseOutput(flow, len);
+                  hostUnacked -= cost;
+                  releaseOutput(flow, cost);
                 });
               } else {
-                releaseOutput(flow, len);
+                releaseOutput(flow, cost);
               }
             }
             return;
@@ -2611,7 +2802,7 @@ export class BrowserContainer {
               fileStdio,
               shared,
               flow: flowBuf,
-              moduleBase: new URL(`/__modules__/${this.id}/${pid}/`, location.origin).href,
+              moduleBase: new URL(modulePrefix, location.origin).href,
               port: channel.port2,
             },
             [
@@ -2912,11 +3103,22 @@ export class BrowserContainer {
       for (const wake of stale) wake();
     }
     for (const socket of this.sockets) if (socket.pid === pid) socket.close();
+    const evictedPorts = new Set<number>();
     for (const [port, policy] of this.previewPaths)
       if (policy.pid === pid) {
         this.previewPaths.delete(port);
-        if (!this.closed) this.bridges?.evict(port);
+        evictedPorts.add(port);
       }
+    for (const [port, set] of this.openingPreviews)
+      for (const ticket of set)
+        if (!ticket.dead && ticket.pid === pid) {
+          ticket.dead = true;
+          evictedPorts.add(port);
+        }
+    for (const port of evictedPorts) {
+      this.bumpPreviewEpoch(port);
+      if (!this.closed) this.bridges?.evict(port);
+    }
     process.worker.onmessage = null;
     process.worker.onerror = null;
     process.worker.terminate();
@@ -2974,6 +3176,7 @@ export class BrowserContainer {
   private async doTeardown(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    const staleRebind = this.rebindingWorker;
     this.rebindingWorker = undefined;
     this.previewClientListeners.clear();
     this.previewPaths.clear();
@@ -2983,16 +3186,27 @@ export class BrowserContainer {
     for (const cancel of this.servicePending) cancel(fault('EPIPE', 'Container closed'));
     // Bridges tell their workers the host is gone and unregister them, bounded.
     const bridges = this.bridges?.close();
+    const unregTargets = new Set<ServiceWorker>();
+    if (this.serviceWorker) unregTargets.add(this.serviceWorker);
+    if (staleRebind) unregTargets.add(staleRebind);
     try {
-      this.serviceWorker?.postMessage({
-        __inbrowser: 'runtime',
-        type: 'unregister',
-        version: VERSION,
-        containerId: this.id,
-      });
+      const ctl = navigator.serviceWorker.controller;
+      if (ctl) unregTargets.add(ctl);
     } catch {
-      // A replaced controller may no longer accept messages. Remote notification
-      // is best-effort; local kernel and process disposal must always continue.
+      // Ignored.
+    }
+    for (const sw of unregTargets) {
+      try {
+        sw.postMessage({
+          __inbrowser: 'runtime',
+          type: 'unregister',
+          version: VERSION,
+          containerId: this.id,
+        });
+      } catch {
+        // A replaced controller may no longer accept messages. Remote notification
+        // is best-effort; local kernel and process disposal must always continue.
+      }
     }
     for (const task of this.pending.values()) {
       clearTimeout(task.timer);
@@ -3021,6 +3235,7 @@ import {
   createFlowBuffer,
   createOutputPipes,
   isOutputPipes,
+  outputCost,
   outputWindow,
   releaseOutput,
   signalFlow,

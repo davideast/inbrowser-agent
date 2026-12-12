@@ -91,7 +91,8 @@ export function attachIpc(
   const drainWaiters: Array<{ minReceived: number; callback: () => void }> = [];
   let activeDrains = 0;
   const fireDrainWaiters = () => {
-    if (activeDrains > 0 || incoming.length > 0 || drainWaiters.length === 0) return;
+    if (activeDrains > 0 || disconnectPending || incoming.length > 0 || drainWaiters.length === 0)
+      return;
     const fired: Array<() => void> = [];
     for (let i = 0; i < drainWaiters.length; ) {
       const waiter = drainWaiters[i]!;
@@ -140,11 +141,33 @@ export function attachIpc(
   let emitDisconnect = () => {
     target.emit('disconnect');
   };
+  let disconnectPending = false;
+  let disconnectEmitted = false;
+  const runDisconnect = () => {
+    disconnectPending = false;
+    if (disconnectEmitted) return;
+    disconnectEmitted = true;
+    emitDisconnect();
+  };
   const announce = (later: boolean) => {
-    if (announced) return;
+    if (later) {
+      if (announced) return;
+      announced = true;
+      disconnectPending = true;
+      queueMicrotask(() => {
+        let ok = false;
+        try {
+          runDisconnect();
+          ok = true;
+        } finally {
+          if (ok) fireDrainWaiters();
+          else if (drainWaiters.length > 0) queueMicrotask(fireDrainWaiters);
+        }
+      });
+      return;
+    }
     announced = true;
-    if (later) queueMicrotask(emitDisconnect);
-    else emitDisconnect();
+    runDisconnect();
   };
   /**
    * Ends the channel. Sends already completed, as Node's have once written to
@@ -438,6 +461,7 @@ export function attachIpc(
       const min = stamp(minReceived);
       if (
         activeDrains === 0 &&
+        !disconnectPending &&
         incoming.length === 0 &&
         (closed || announced || remoteClosing || lastReceived >= min)
       ) {

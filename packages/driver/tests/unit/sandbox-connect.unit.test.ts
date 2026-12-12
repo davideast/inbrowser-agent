@@ -7,6 +7,7 @@ import {
   type PreviewCapableContainer,
   buildContainerPreviewClientScript,
   connectContainerPreview,
+  connectPort,
   connectSandboxPreview,
   isDriverHello,
   isDriverHelloAck,
@@ -442,5 +443,54 @@ describe('connectContainerPreview & connectSandboxPreview orchestration', () => 
       rejectChannel.port1.close();
       origRejectClose();
     }
+  });
+
+  it('downgrades capabilities when ack refuses eval and clears clientScript on dispose', async () => {
+    const ch = new MessageChannel();
+    ch.port2.onmessage = () => {
+      ch.port2.postMessage({
+        channel: DRIVER_CHANNEL,
+        kind: 'hello_ack',
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {
+          protocolVersion: PROTOCOL_VERSION,
+          allowEval: false,
+          captureModes: ['silent'],
+          trustedInput: false,
+        },
+      });
+    };
+    const downgraded = await connectPort(ch.port1, { allowEval: true });
+    expect(downgraded.capabilities.allowEval).toBe(false);
+    await expect(downgraded.eval({ expression: '1' })).rejects.toMatchObject({
+      code: 'DRIVER_EVAL_DISABLED',
+    });
+    downgraded.dispose();
+    ch.port2.close();
+
+    const clears: number[] = [];
+    const peerCh = new MessageChannel();
+    const stop = attachSimulatedPreloadPeer(peerCh.port2, 'http://localhost/', 't');
+    let unsubscribed = false;
+    const container: PreviewCapableContainer = {
+      onPreviewClient(_port, listener) {
+        queueMicrotask(() => listener(peerCh.port1));
+        return () => {
+          unsubscribed = true;
+        };
+      },
+      async preview() {
+        return 'http://localhost/__preview__/3000/';
+      },
+      clearPreviewClientScript(p) {
+        clears.push(p);
+      },
+    };
+    const res = await connectContainerPreview(container, 3000);
+    res.driver.dispose();
+    expect(unsubscribed).toBe(true);
+    expect(clears).toEqual([3000]);
+    stop();
+    peerCh.port2.close();
   });
 });

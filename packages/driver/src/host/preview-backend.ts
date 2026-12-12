@@ -121,7 +121,9 @@ function createPreviewPortDriver(
   sessionId: string,
 ): PageDriver {
   const defaultRpcTimeoutMs = options.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
-  const allowEval = options.allowEval === true;
+  // Never escalate beyond what connect asked for, and honor an ack downgrade if
+  // the target preload refused eval despite allowEval: true in hello.
+  const allowEval = options.allowEval === true && preloadCapabilities.allowEval === true;
   let activePort = initialPort;
   let nextRequestId = 1;
   let highestRev = 0;
@@ -375,7 +377,7 @@ function createPreviewPortDriver(
     const listener = (event: MessageEvent<unknown>): void => {
       if (disposed || candidatePort !== nextPort) return;
       if (!isDriverHelloAck(event.data)) return;
-      if (event.data.capabilities.allowEval && !allowEval) {
+      if (event.data.capabilities.allowEval !== allowEval) {
         releaseCandidate();
         return;
       }
@@ -748,26 +750,6 @@ export function connectPortStream(options: ConnectPortStreamOptions): Promise<Pa
   );
 }
 
-function inferIframeTargetOrigin(iframe: HTMLIFrameElement): string {
-  // sandbox without allow-same-origin, or a srcdoc/blank fallback, yields an
-  // opaque null or non-inferable origin - caller must rely on `*` there and on
-  // `event.source` ancestor checks in preload plus bound port here.
-  const hasAttr = typeof iframe.getAttribute === 'function';
-  const sandboxAttr = hasAttr ? iframe.getAttribute('sandbox') : null;
-  if (typeof sandboxAttr === 'string' && !/\ballow-same-origin\b/i.test(sandboxAttr)) return '*';
-  if (typeof iframe.hasAttribute === 'function' && iframe.hasAttribute('srcdoc')) return '*';
-  const raw = (hasAttr ? iframe.getAttribute('src') : null) || iframe.src;
-  if (typeof raw !== 'string' || !raw || raw === 'about:blank') return '*';
-  try {
-    const base = typeof location === 'object' && location !== null ? location.href : undefined;
-    const url = base ? new URL(raw, base) : new URL(raw);
-    if (url.protocol === 'http:' || url.protocol === 'https:') return url.origin;
-  } catch {
-    // Malformed src; fall back to wildcard.
-  }
-  return '*';
-}
-
 export function connectIframe(
   iframe: HTMLIFrameElement,
   options: ConnectIframeOptions = {},
@@ -782,7 +764,12 @@ export function connectIframe(
   }
 
   const allowEval = options.allowEval === true;
-  const targetOrigin = options.targetOrigin ?? inferIframeTargetOrigin(iframe);
+  // Unspecified targetOrigin defaults to `*`: inferring once from `src` is wrong
+  // across redirects, assign/link rebinds, `<base href>`, sandbox tokens and
+  // the initial about:blank window. Hijack is prevented in preload via
+  // ev.source ancestor + boundOrigin checks on hello; embedders that also want
+  // destination pinning on host dispatch can pass an explicit targetOrigin.
+  const targetOrigin = options.targetOrigin ?? '*';
   const sessionId = allocateSessionId();
 
   return awaitPortHandshake(

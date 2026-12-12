@@ -330,10 +330,14 @@ export function installSyncWaitHelper(): void {
           ) {
             const isOut = msg.stream === 'stdout';
             const outBytes = msg.bytes;
+            const ackBytes =
+              typeof msg.cost === 'number' && Number.isSafeInteger(msg.cost) && msg.cost > 0
+                ? msg.cost
+                : outBytes.byteLength;
             const ackOut = () => {
-              if (done || killedByLimit || outBytes.byteLength === 0) return;
+              if (done || killedByLimit || ackBytes === 0) return;
               try {
-                port.postMessage({ type: 'output-ack', version, bytes: outBytes.byteLength });
+                port.postMessage({ type: 'output-ack', version, bytes: ackBytes });
               } catch {
                 // Ignore closed port.
               }
@@ -1057,8 +1061,14 @@ export function createChildProcess(
         new Readable({
           highWaterMark: Math.min(16384, resourceLimits().child.outputBytes),
           read() {
+            // maybeReadMore calls _read even on unconsumed streams, so do not
+            // mark touched here; real Node also drains flowing=null on exit.
             outInfo[name].wants = true;
-            flushOutputAcks();
+            // _read runs before read() dequeues; defer when over limit so a
+            // draining read does not spuriously arm the deadlock timer and stall.
+            if (this.readableLength <= resourceLimits().child.outputBytes) flushOutputAcks();
+            if (outInfo[name].unacked > 0 || untouchedTimer !== undefined)
+              hostQueueMicrotask(flushOutputAcks);
           },
           destroy(error, callback) {
             closeOutputPipe(outputPipes[name]);
@@ -1071,7 +1081,8 @@ export function createChildProcess(
         if (ev === 'data' || ev === 'readable') hostQueueMicrotask(() => markTouched(name));
       });
       stream.on('resume', () => {
-        outInfo[name].wants = true;
+        // Do not force wants: resume() defers flow and a slow/pausing consumer
+        // would ratchet readableLength up to outputBytes. _read signals demand.
         markTouched(name);
       });
       return stream;
@@ -1127,10 +1138,7 @@ export function createChildProcess(
           !stream ||
           stream.destroyed ||
           (stream.readableLength <= limit &&
-            (!isTouched(name, stream) ||
-              info.wants ||
-              stream.readableFlowing === true ||
-              stream.readableLength === 0));
+            (!isTouched(name, stream) || info.wants || stream.readableLength === 0));
         if (canAck) {
           totalAck += info.unacked;
           info.unacked = 0;
@@ -1163,6 +1171,8 @@ export function createChildProcess(
                   // Already gone.
                 }
                 finish(1, fault('E2BIG', 'Child output exceeds limit'));
+              } else {
+                flushOutputAcks();
               }
             }),
             500,
@@ -1188,6 +1198,7 @@ export function createChildProcess(
         })
       : undefined;
     let held = false;
+    let unretained = false;
     const references = new Set([
       'process',
       ...(child.stdout ? ['stdout'] : []),
@@ -1195,7 +1206,10 @@ export function createChildProcess(
       ...(child.stderr ? ['stderr'] : []),
     ]);
     const syncReferences = () => {
-      const needed = !finished && references.size > 0;
+      // Once settled and EOF is pushed there is no remaining cross-worker work;
+      // deferring retain on close would hang natural exit when a touched paused
+      // or readable-only pipe keeps unconsumed leftover (matching real uv).
+      const needed = !unretained && !finished && references.size > 0;
       if (needed === held) return;
       held = needed;
       if (held) retain();
@@ -1253,12 +1267,27 @@ export function createChildProcess(
         ipcExitTimer = undefined;
       }
       prepared.release();
-      ipc?.stop();
       channel.port1.onmessage = null;
       channel.port1.close();
       const pendingWrites = [...writes.values()];
       writes.clear();
-      for (const callback of pendingWrites) callback(fault('EPIPE', 'Child exited'), true);
+      const teardowns: Array<() => void> = [];
+      if (ipc) teardowns.push(() => ipc.stop());
+      for (const callback of pendingWrites)
+        teardowns.push(() => callback(fault('EPIPE', 'Child exited'), true));
+      const runTeardowns = (start: number) => {
+        for (let i = start; i < teardowns.length; i++) {
+          let ok = false;
+          try {
+            teardowns[i]!();
+            ok = true;
+          } finally {
+            if (!ok && i + 1 < teardowns.length)
+              hostQueueMicrotask(captured(() => runTeardowns(i + 1)));
+          }
+        }
+      };
+      runTeardowns(0);
     };
     const finish = (code: number, error?: Error, signal: ExitSignal = null) => {
       if (settled) return;
@@ -1269,49 +1298,75 @@ export function createChildProcess(
         // Defer exit/close behind any remaining microtask-scheduled ipc drain
         // so unhandled-exception propagation doesn't skip finish entirely.
         exitPending = true;
-        ipc!.whenDrained(0, () => finish(code, error, signal));
+        ipc!.whenDrained(
+          0,
+          captured(() => finish(code, error, signal)),
+        );
         throw advanceErr;
       }
       if (settled) return;
-      child.exitCode = signal ? null : code;
-      child.signalCode = signal;
-      dispose();
-      const outputs = [
-        ...(child.stdout ? [child.stdout] : []),
-        ...(child.stderr ? [child.stderr] : []),
-      ];
-      let remaining = Math.max(1, outputs.length);
-      const ended = () => {
-        if (--remaining === 0) {
-          try {
-            child.emit('close', child.exitCode, signal);
-          } finally {
-            finished = true;
-            syncReferences();
+      let disposeError: unknown;
+      let hasDisposeError = false;
+      try {
+        dispose();
+      } catch (err) {
+        disposeError = err;
+        hasDisposeError = true;
+      }
+      const complete = () => {
+        child.exitCode = signal ? null : code;
+        child.signalCode = signal;
+        try {
+          const outputs = [
+            ...(child.stdout ? [child.stdout] : []),
+            ...(child.stderr ? [child.stderr] : []),
+          ];
+          let remaining = Math.max(1, outputs.length);
+          const ended = () => {
+            if (--remaining === 0) {
+              try {
+                child.emit('close', child.exitCode, signal);
+              } finally {
+                finished = true;
+                syncReferences();
+              }
+            }
+          };
+          for (const output of outputs) {
+            let outputSettled = false;
+            const onOutputDone = () => {
+              if (outputSettled) return;
+              outputSettled = true;
+              ended();
+            };
+            if (output.destroyed) {
+              if (output.closed) hostQueueMicrotask(onOutputDone);
+              else output.once('close', onOutputDone);
+              continue;
+            }
+            output.once('end', onOutputDone);
+            output.once('close', onOutputDone);
+            const autoResume = !isTouched(output === child.stdout ? 'stdout' : 'stderr', output);
+            output.push(null);
+            if (autoResume) output.resume();
           }
+          if (outputs.length === 0) hostQueueMicrotask(ended);
+          if (error) child.emit('error', error);
+          else child.emit('exit', child.exitCode, signal);
+        } finally {
+          hostQueueMicrotask(() => {
+            unretained = true;
+            syncReferences();
+          });
         }
       };
-      for (const output of outputs) {
-        let outputSettled = false;
-        const onOutputDone = () => {
-          if (outputSettled) return;
-          outputSettled = true;
-          ended();
-        };
-        if (output.destroyed) {
-          if (output.closed) hostQueueMicrotask(onOutputDone);
-          else output.once('close', onOutputDone);
-          continue;
-        }
-        output.once('end', onOutputDone);
-        output.once('close', onOutputDone);
-        const autoResume = !isTouched(output === child.stdout ? 'stdout' : 'stderr', output);
-        output.push(null);
-        if (autoResume) output.resume();
+      if (hasDisposeError) {
+        // A disconnect/write callback threw synchronously; defer EOF + exit so
+        // uncaught-exception handling does not strand streams or leak retain.
+        hostQueueMicrotask(captured(complete));
+        throw disposeError;
       }
-      if (outputs.length === 0) hostQueueMicrotask(ended);
-      if (error) child.emit('error', error);
-      else child.emit('exit', child.exitCode, signal);
+      complete();
     };
 
     if (!resolved.ok) {
@@ -1363,7 +1418,11 @@ export function createChildProcess(
       ) {
         if (message.bytes.byteLength === 0) return;
         relayed++;
-        outInfo[message.stream].unacked += message.bytes.byteLength;
+        const cost =
+          typeof message.cost === 'number' && Number.isSafeInteger(message.cost) && message.cost > 0
+            ? message.cost
+            : message.bytes.byteLength;
+        outInfo[message.stream].unacked += cost;
         try {
           const route = routes[message.stream];
           if (!ignored[message.stream]) {
@@ -1395,16 +1454,13 @@ export function createChildProcess(
             exitPending = true;
             if (typeof message.ipcSent === 'number' && Number.isSafeInteger(message.ipcSent)) {
               const target = message.ipcSent;
-              const doExit = () => finish(code, undefined, sig);
+              const doExit = captured(() => finish(code, undefined, sig));
               const armFallback = () => {
                 if (!settled && ipcExitTimer === undefined)
-                  ipcExitTimer = hostSetTimeout(
-                    captured(() => {
-                      ipcExitTimer = undefined;
-                      doExit();
-                    }),
-                    1000,
-                  );
+                  ipcExitTimer = hostSetTimeout(() => {
+                    ipcExitTimer = undefined;
+                    doExit();
+                  }, 1000);
               };
               let inline = false;
               try {

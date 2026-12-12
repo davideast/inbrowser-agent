@@ -409,6 +409,13 @@ function statFiletype(stat: unknown): number {
   return FILETYPE_UNKNOWN;
 }
 
+function statHasPerm(stat: unknown, bit: number): boolean {
+  if (!record(stat)) return true;
+  if (typeof stat.mode === 'number' && Number.isFinite(stat.mode)) return (stat.mode & bit) !== 0;
+  if (typeof stat.mode === 'bigint') return (stat.mode & BigInt(bit)) !== 0n;
+  return true;
+}
+
 function isInsideRoot(rootPath: string, candidate: string): boolean {
   if (candidate === rootPath) return true;
   return rootPath === '/' ? candidate.startsWith('/') : candidate.startsWith(rootPath + '/');
@@ -432,6 +439,21 @@ export function createWasiClass(deps: WasiHostDeps) {
   const kExitCode = Symbol('kExitCode');
   const kStarted = Symbol('kStarted');
   const kBindingName = Symbol('kBindingName');
+  // Releases path_open'd descriptors when a reactor/finalized WASI is dropped
+  // without proc_exit or explicit fd_close, mirroring uvwasi's GC wrap teardown.
+  const openedRegistry =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<Set<number>>((bag) => {
+          for (const hfd of bag) {
+            try {
+              deps.fs.closeSync?.(hfd);
+            } catch {
+              // Best-effort: process or transport may already be gone.
+            }
+          }
+          bag.clear();
+        })
+      : undefined;
 
   return class WASI {
     readonly wasiImport: Record<string, (...args: unknown[]) => unknown>;
@@ -505,17 +527,28 @@ export function createWasiClass(deps: WasiHostDeps) {
         [2, stderr],
       ] as const) {
         let rightsBase = PIPE_RIGHTS_BASE;
+        let fdflags = 0;
         try {
           const st = deps.fs.fstatSync?.(hostFd);
-          if (statFiletype(st) === FILETYPE_REGULAR_FILE) rightsBase = REGULAR_FILE_RIGHTS_BASE;
-          else if (statFiletype(st) === FILETYPE_DIRECTORY) rightsBase = DIRECTORY_RIGHTS_BASE;
+          if (statFiletype(st) === FILETYPE_REGULAR_FILE) {
+            rightsBase = REGULAR_FILE_RIGHTS_BASE;
+            try {
+              if (
+                typeof deps.sys?.call === 'function' &&
+                deps.sys.call('fd.getAppend', [hostFd]) === true
+              )
+                fdflags |= FDFLAGS_APPEND;
+            } catch {
+              // ignore unimplemented syscall in mocks.
+            }
+          } else if (statFiletype(st) === FILETYPE_DIRECTORY) rightsBase = DIRECTORY_RIGHTS_BASE;
         } catch {
           // Unopened custom stdio numbers remain registered and fail with EBADF on I/O.
         }
         this.#fds.set(wasiFd, {
           kind: 'stdio',
           hostFd,
-          fdflags: 0,
+          fdflags,
           rightsBase,
           rightsInheriting: 0n,
         });
@@ -552,6 +585,8 @@ export function createWasiClass(deps: WasiHostDeps) {
               code: 'UVWASI_ENOTDIR',
             });
           }
+          if (!statHasPerm(st, 0o400))
+            throw Object.assign(new Error('UVWASI_EACCES, uvwasi_init'), { code: 'UVWASI_EACCES' });
           canonical = String(deps.fs.realpathSync?.(resolved) ?? resolved);
           while (canonical.length > 1 && canonical.endsWith('/'))
             canonical = canonical.slice(0, -1);
@@ -620,6 +655,34 @@ export function createWasiClass(deps: WasiHostDeps) {
         return false;
       };
 
+      const openedHostFds = new Set<number>();
+      let registered = false;
+      const trackOpen = (hfd: number) => {
+        openedHostFds.add(hfd);
+        if (!registered && openedRegistry) {
+          openedRegistry.register(this, openedHostFds, openedHostFds);
+          registered = true;
+        }
+      };
+      const untrackOpen = (hfd: number) => {
+        openedHostFds.delete(hfd);
+        if (openedHostFds.size === 0 && registered && openedRegistry) {
+          openedRegistry.unregister(openedHostFds);
+          registered = false;
+        }
+      };
+      // Caller removes desc from this.#fds first. A path_open'd kind:'file' host fd
+      // is owned by this descriptor (renumber is non-duplicating), so close it even
+      // if a dangling bad custom stdio number happens to alias.
+      const closeDropped = (desc: WasiDescriptor): void => {
+        if (desc.kind === 'file') {
+          untrackOpen(desc.hostFd);
+          deps.fs.closeSync?.(desc.hostFd);
+        } else if (desc.kind === 'stdio' && !isHostFdReferenced(desc.hostFd)) {
+          deps.fs.closeSync?.(desc.hostFd);
+        }
+      };
+
       const allocWasiFd = (): number | undefined => {
         if (this.#fds.size >= MAX_WASI_FDS) return undefined;
         let fd = this.#nextFd;
@@ -645,12 +708,11 @@ export function createWasiClass(deps: WasiHostDeps) {
           }
         }
         for (const hfd of toClose) {
-          if (!isHostFdReferenced(hfd)) {
-            try {
-              deps.fs.closeSync?.(hfd);
-            } catch {
-              // Best-effort post-run cleanup.
-            }
+          untrackOpen(hfd);
+          try {
+            deps.fs.closeSync?.(hfd);
+          } catch {
+            // Best-effort post-run cleanup.
           }
         }
       };
@@ -892,6 +954,15 @@ export function createWasiClass(deps: WasiHostDeps) {
         newDepth: number,
       ): number => {
         if (hasRootPreopen()) return ESUCCESS;
+        if (!isSym && !isDir) return ESUCCESS;
+        if (typeof deps.sys?.call === 'function') {
+          try {
+            const ok = deps.sys.call('wasi.validateMoved', [srcHp, newDepth]);
+            if (typeof ok === 'boolean') return ok ? ESUCCESS : ENOTCAPABLE;
+          } catch (error) {
+            if (!record(error) || error.code !== 'ENOSYS') return mapErrno(error);
+          }
+        }
         try {
           if (isSym) {
             const tgt = String(deps.fs.readlinkSync?.(srcHp));
@@ -987,6 +1058,7 @@ export function createWasiClass(deps: WasiHostDeps) {
         const work: string[] = [];
         for (let i = parts.length - 1; i >= 0; i--) work.push(parts[i]!);
         const relSegs: string[] = [];
+        const execStack: boolean[] = [];
         let hops = 0;
         let ops = 0;
         const joinHost = (extra?: string): string => {
@@ -1022,6 +1094,8 @@ export function createWasiClass(deps: WasiHostDeps) {
 
         while (work.length > 0) {
           if (++ops > 16384) return { ok: false, errno: ELOOP };
+          if (execStack.length > 0 && !execStack[execStack.length - 1])
+            return { ok: false, errno: EACCES };
           const seg = work.pop()!;
           const isLast = work.length === 0;
           if (seg === '.') {
@@ -1031,6 +1105,7 @@ export function createWasiClass(deps: WasiHostDeps) {
           if (seg === '..') {
             if (relSegs.length === 0) return { ok: false, errno: ENOTCAPABLE };
             relSegs.pop();
+            execStack.pop();
             if (isLast) return dotLast();
             continue;
           }
@@ -1073,6 +1148,7 @@ export function createWasiClass(deps: WasiHostDeps) {
             if (linkTarget.startsWith('/')) {
               if (basePath !== '/') return { ok: false, errno: ENOTCAPABLE };
               relSegs.length = 0;
+              execStack.length = 0;
               if (isLast && linkTarget.endsWith('/')) trailingSlash = true;
               const tp = linkTarget.split('/').filter(Boolean);
               if (tp.length === 0) {
@@ -1109,6 +1185,7 @@ export function createWasiClass(deps: WasiHostDeps) {
           }
           if (ft !== FILETYPE_DIRECTORY) return { ok: false, errno: ENOTDIR };
           relSegs.push(seg);
+          execStack.push(statHasPerm(st, 0o100));
         }
         return { ok: false, errno: ENOENT };
       };
@@ -1244,12 +1321,10 @@ export function createWasiClass(deps: WasiHostDeps) {
           const desc = this.#fds.get(fd);
           if (!desc) return EBADF;
           this.#fds.delete(fd);
-          if ((desc.kind === 'file' || desc.kind === 'stdio') && !isHostFdReferenced(desc.hostFd)) {
-            try {
-              deps.fs.closeSync?.(desc.hostFd);
-            } catch (error) {
-              return mapErrno(error);
-            }
+          try {
+            closeDropped(desc);
+          } catch (error) {
+            return mapErrno(error);
           }
           return ESUCCESS;
         },
@@ -1417,7 +1492,10 @@ export function createWasiClass(deps: WasiHostDeps) {
                 const want = Math.min(chunkMax, bufLen - off);
                 const target = m.bytes.subarray(bufPtr + off, bufPtr + off + want);
                 const count = Number(deps.fs.readSync?.(desc.hostFd, target, 0, want, position));
-                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) {
+                  if (total > 0) break outer;
+                  return EIO;
+                }
                 total += count;
                 position += count;
                 off += count;
@@ -1427,6 +1505,10 @@ export function createWasiClass(deps: WasiHostDeps) {
             m.view.setUint32(parsed.resultPtr, total, true);
             return ESUCCESS;
           } catch (error) {
+            if (total > 0) {
+              m.view.setUint32(parsed.resultPtr, total, true);
+              return ESUCCESS;
+            }
             return mapErrno(error);
           }
         },
@@ -1484,6 +1566,9 @@ export function createWasiClass(deps: WasiHostDeps) {
           const parsed = parseIovs(m, iovsPtrRaw, iovsLenRaw, nwrittenPtrRaw, position);
           if (!parsed.ok) return parsed.errno;
 
+          const hintFn = Reflect.get(deps.fs, 'withAppendHint') as
+            | (<T>(hint: 'append' | 'noAppend', fn: () => T) => T)
+            | undefined;
           const chunkMax = Math.max(1, resourceLimits().filesystem.descriptorWriteBytes);
           let total = 0;
           try {
@@ -1492,8 +1577,14 @@ export function createWasiClass(deps: WasiHostDeps) {
               while (off < bufLen) {
                 const want = Math.min(chunkMax, bufLen - off);
                 const chunk = m.bytes.slice(bufPtr + off, bufPtr + off + want);
-                const count = Number(deps.fs.writeSync?.(desc.hostFd, chunk, 0, want, position));
-                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                const doWrite = () => deps.fs.writeSync?.(desc.hostFd, chunk, 0, want, position);
+                const count = Number(
+                  typeof hintFn === 'function' ? hintFn('noAppend', doWrite) : doWrite(),
+                );
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) {
+                  if (total > 0) break outer;
+                  return EIO;
+                }
                 total += count;
                 position += count;
                 off += count;
@@ -1503,6 +1594,10 @@ export function createWasiClass(deps: WasiHostDeps) {
             m.view.setUint32(parsed.resultPtr, total, true);
             return ESUCCESS;
           } catch (error) {
+            if (total > 0) {
+              m.view.setUint32(parsed.resultPtr, total, true);
+              return ESUCCESS;
+            }
             return mapErrno(error);
           }
         },
@@ -1543,7 +1638,10 @@ export function createWasiClass(deps: WasiHostDeps) {
                       )
                     : deps.fs.readSync?.(desc.hostFd, target, 0, want, null);
                 const count = Number(raw);
-                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) {
+                  if (total > 0) break outer;
+                  return EIO;
+                }
                 total += count;
                 off += count;
                 if (
@@ -1646,15 +1744,10 @@ export function createWasiClass(deps: WasiHostDeps) {
           if (fromFd === toFd) return ESUCCESS;
           this.#fds.set(toFd, fromDesc);
           this.#fds.delete(fromFd);
-          if (
-            (toDesc.kind === 'file' || toDesc.kind === 'stdio') &&
-            !isHostFdReferenced(toDesc.hostFd)
-          ) {
-            try {
-              deps.fs.closeSync?.(toDesc.hostFd);
-            } catch {
-              // Ignore close failure on replaced target descriptor.
-            }
+          try {
+            closeDropped(toDesc);
+          } catch {
+            // Ignore close failure on replaced target descriptor.
           }
           return ESUCCESS;
         },
@@ -1734,13 +1827,42 @@ export function createWasiClass(deps: WasiHostDeps) {
           const parsed = parseIovs(m, iovsPtrRaw, iovsLenRaw, nwrittenPtrRaw);
           if (!parsed.ok) return parsed.errno;
 
+          const hintFn = Reflect.get(deps.fs, 'withAppendHint') as
+            | (<T>(hint: 'append' | 'noAppend', fn: () => T) => T)
+            | undefined;
           const chunkMax = Math.max(1, resourceLimits().filesystem.descriptorWriteBytes);
           let total = 0;
           try {
             const append = (desc.fdflags & FDFLAGS_APPEND) !== 0;
-            outer: for (const { ptr: bufPtr, len: bufLen } of parsed.slices) {
+            const hint = append ? 'append' : 'noAppend';
+            // Coalesce multi-iov append writes that fit in one syscall for atomicity.
+            let slices = parsed.slices;
+            let flat: Uint8Array | undefined;
+            if (append) {
+              let nonEmpty = 0;
+              let sum = 0;
+              for (const sl of slices) {
+                if (sl.len > 0) {
+                  nonEmpty++;
+                  sum += sl.len;
+                  if (sum > chunkMax) break;
+                }
+              }
+              if (nonEmpty > 1 && sum <= chunkMax) {
+                flat = new Uint8Array(sum);
+                let fp = 0;
+                for (const sl of slices) {
+                  if (sl.len > 0) {
+                    flat.set(m.bytes.subarray(sl.ptr, sl.ptr + sl.len), fp);
+                    fp += sl.len;
+                  }
+                }
+                slices = [{ ptr: 0, len: sum }];
+              }
+            }
+            outer: for (const { ptr: bufPtr, len: bufLen } of slices) {
               if (bufLen === 0) continue;
-              if (append) {
+              if (append && typeof hintFn !== 'function') {
                 try {
                   checkedLseek(desc.hostFd, 0, SEEK_END);
                 } catch (error) {
@@ -1750,9 +1872,19 @@ export function createWasiClass(deps: WasiHostDeps) {
               let off = 0;
               while (off < bufLen) {
                 const want = Math.min(chunkMax, bufLen - off);
-                const chunk = m.bytes.slice(bufPtr + off, bufPtr + off + want);
-                const count = Number(deps.fs.writeSync?.(desc.hostFd, chunk, 0, want, null));
-                if (!Number.isSafeInteger(count) || count < 0 || count > want) return EIO;
+                const chunk = flat
+                  ? off === 0 && want === flat.byteLength
+                    ? flat
+                    : flat.slice(off, off + want)
+                  : m.bytes.slice(bufPtr + off, bufPtr + off + want);
+                const doWrite = () => deps.fs.writeSync?.(desc.hostFd, chunk, 0, want, null);
+                const count = Number(
+                  typeof hintFn === 'function' ? hintFn(hint, doWrite) : doWrite(),
+                );
+                if (!Number.isSafeInteger(count) || count < 0 || count > want) {
+                  if (total > 0) break outer;
+                  return EIO;
+                }
                 total += count;
                 off += count;
                 if (count < want) break outer;
@@ -1765,6 +1897,10 @@ export function createWasiClass(deps: WasiHostDeps) {
             m.view.setUint32(parsed.resultPtr, total, true);
             return ESUCCESS;
           } catch (error) {
+            if (total > 0) {
+              m.view.setUint32(parsed.resultPtr, total, true);
+              return ESUCCESS;
+            }
             return mapErrno(error);
           }
         },
@@ -1949,110 +2085,120 @@ export function createWasiClass(deps: WasiHostDeps) {
             return ENOTCAPABLE;
 
           const follow = (toU32(dirflagsRaw) & LOOKUP_SYMLINK_FOLLOW) !== 0;
-          const resolved = resolveSandboxedPath(
-            dirfdRaw,
-            pathPtrRaw,
-            pathLenRaw,
-            neededDirRights,
-            follow,
-            !creat,
-            creat,
-          );
-          if (!resolved.ok) return resolved.errno;
-          if (resolved.exists && excl) return EEXIST;
-          if (creat && resolved.trailingSlash) {
-            if (resolved.exists && statFiletype(resolved.stat) === FILETYPE_REGULAR_FILE)
-              return ENOTDIR;
-            return EISDIR;
-          }
-          if (resolved.isSymlink) return ELOOP;
-          if (this.#fds.size >= MAX_WASI_FDS) return EMFILE;
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const resolved = resolveSandboxedPath(
+              dirfdRaw,
+              pathPtrRaw,
+              pathLenRaw,
+              neededDirRights,
+              follow,
+              !creat,
+              creat,
+            );
+            if (!resolved.ok) return resolved.errno;
+            if (resolved.exists && excl) return EEXIST;
+            if (creat && resolved.trailingSlash) {
+              if (resolved.exists && statFiletype(resolved.stat) === FILETYPE_REGULAR_FILE)
+                return ENOTDIR;
+              return EISDIR;
+            }
+            if (resolved.isSymlink) return ELOOP;
+            if (this.#fds.size >= MAX_WASI_FDS) return EMFILE;
 
-          if (resolved.exists) {
-            const ftype = statFiletype(resolved.stat);
-            if (ftype === FILETYPE_DIRECTORY) {
-              if (
-                (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0 ||
-                (rightsBase & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !==
-                  0n
-              )
-                return EISDIR;
-              const newSubSegs = [...resolved.dir.subSegs, ...resolved.relSegs];
-              const newSubInos = [...resolved.dir.subInos];
-              let cur = resolved.basePath;
-              for (const sg of resolved.relSegs) {
-                cur = cur === '/' ? '/' + sg : cur + '/' + sg;
-                const ino = tryDirIno(cur);
-                if (ino === undefined) return ENOTCAPABLE;
-                newSubInos.push(ino);
+            if (resolved.exists) {
+              const ftype = statFiletype(resolved.stat);
+              if (ftype === FILETYPE_DIRECTORY) {
+                if (
+                  (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0 ||
+                  (rightsBase &
+                    (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !==
+                    0n
+                )
+                  return EISDIR;
+                if (!statHasPerm(resolved.stat, 0o400)) return EACCES;
+                const newSubSegs = [...resolved.dir.subSegs, ...resolved.relSegs];
+                const newSubInos = [...resolved.dir.subInos];
+                let cur = resolved.basePath;
+                for (const sg of resolved.relSegs) {
+                  cur = cur === '/' ? '/' + sg : cur + '/' + sg;
+                  const ino = tryDirIno(cur);
+                  if (ino === undefined) return ENOTCAPABLE;
+                  newSubInos.push(ino);
+                }
+                const newFd = allocWasiFd();
+                if (newFd === undefined) return EMFILE;
+                this.#fds.set(newFd, {
+                  kind: 'dir',
+                  preopenRoot: resolved.dir.preopenRoot,
+                  preopenAncestorInos: [...resolved.dir.preopenAncestorInos],
+                  subSegs: newSubSegs,
+                  subInos: newSubInos,
+                  invalidated: false,
+                  fdflags,
+                  rightsBase: rightsBase & DIRECTORY_RIGHTS_BASE,
+                  rightsInheriting,
+                });
+                m.view.setUint32(openedFdPtr, newFd, true);
+                return ESUCCESS;
               }
+              if ((oflags & OFLAGS_DIRECTORY) !== 0 || resolved.trailingSlash) return ENOTDIR;
+            } else if ((oflags & OFLAGS_DIRECTORY) !== 0) {
+              return ENOENT;
+            }
+
+            const c: Record<string, unknown> = record(deps.fs.constants) ? deps.fs.constants : {};
+            const oRdonly = typeof c.O_RDONLY === 'number' ? c.O_RDONLY : 0;
+            const oWronly = typeof c.O_WRONLY === 'number' ? c.O_WRONLY : 1;
+            const oRdwr = typeof c.O_RDWR === 'number' ? c.O_RDWR : 2;
+            const oCreat = typeof c.O_CREAT === 'number' ? c.O_CREAT : 64;
+            const oExcl = typeof c.O_EXCL === 'number' ? c.O_EXCL : 128;
+            const oTrunc = typeof c.O_TRUNC === 'number' ? c.O_TRUNC : 512;
+            const oNoFollow = typeof c.O_NOFOLLOW === 'number' ? c.O_NOFOLLOW : 131072;
+
+            const wantsRead = (rightsBase & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n;
+            // OFLAGS_CREAT alone does not require write on an existing file (POSIX O_RDONLY|O_CREAT);
+            // for new files the kernel checks parent canWrite, not target mode.
+            const wantsWrite =
+              (rightsBase & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !==
+                0n || (oflags & OFLAGS_TRUNC) !== 0;
+
+            // FDFLAGS_APPEND is handled by fd_write via lseek so fdstat_set_flags
+            // toggling append off and fd_pwrite semantics stay consistent.
+            let hostFlags =
+              (wantsRead && wantsWrite ? oRdwr : wantsWrite ? oWronly : oRdonly) | oNoFollow;
+            if (creat) hostFlags |= oCreat;
+            if (excl || (creat && !resolved.exists)) hostFlags |= oExcl;
+            if ((oflags & OFLAGS_TRUNC) !== 0) hostFlags |= oTrunc;
+
+            try {
+              const rawHostFd = deps.fs.openSync?.(resolved.hostPath, hostFlags, 0o666);
+              if (typeof rawHostFd !== 'number') return EIO;
               const newFd = allocWasiFd();
-              if (newFd === undefined) return EMFILE;
+              if (newFd === undefined) {
+                try {
+                  deps.fs.closeSync?.(rawHostFd);
+                } catch {
+                  // ignore
+                }
+                return EMFILE;
+              }
               this.#fds.set(newFd, {
-                kind: 'dir',
-                preopenRoot: resolved.dir.preopenRoot,
-                preopenAncestorInos: [...resolved.dir.preopenAncestorInos],
-                subSegs: newSubSegs,
-                subInos: newSubInos,
-                invalidated: false,
+                kind: 'file',
+                hostFd: rawHostFd,
                 fdflags,
-                rightsBase: rightsBase & DIRECTORY_RIGHTS_BASE,
-                rightsInheriting,
+                rightsBase: rightsBase & REGULAR_FILE_RIGHTS_BASE,
+                rightsInheriting: 0n,
               });
+              trackOpen(rawHostFd);
               m.view.setUint32(openedFdPtr, newFd, true);
               return ESUCCESS;
+            } catch (error) {
+              const errno = mapErrno(error);
+              if (creat && !excl && !resolved.exists && errno === EEXIST && attempt < 7) continue;
+              return errno;
             }
-            if ((oflags & OFLAGS_DIRECTORY) !== 0 || resolved.trailingSlash) return ENOTDIR;
-          } else if ((oflags & OFLAGS_DIRECTORY) !== 0) {
-            return ENOENT;
           }
-
-          const c: Record<string, unknown> = record(deps.fs.constants) ? deps.fs.constants : {};
-          const oRdonly = typeof c.O_RDONLY === 'number' ? c.O_RDONLY : 0;
-          const oWronly = typeof c.O_WRONLY === 'number' ? c.O_WRONLY : 1;
-          const oRdwr = typeof c.O_RDWR === 'number' ? c.O_RDWR : 2;
-          const oCreat = typeof c.O_CREAT === 'number' ? c.O_CREAT : 64;
-          const oExcl = typeof c.O_EXCL === 'number' ? c.O_EXCL : 128;
-          const oTrunc = typeof c.O_TRUNC === 'number' ? c.O_TRUNC : 512;
-          const oNoFollow = typeof c.O_NOFOLLOW === 'number' ? c.O_NOFOLLOW : 131072;
-
-          const wantsRead = (rightsBase & (RIGHT_FD_READ | RIGHT_FD_READDIR)) !== 0n;
-          const wantsWrite =
-            (rightsBase & (RIGHT_FD_WRITE | RIGHT_FD_ALLOCATE | RIGHT_FD_FILESTAT_SET_SIZE)) !==
-              0n || (oflags & (OFLAGS_CREAT | OFLAGS_TRUNC)) !== 0;
-
-          // FDFLAGS_APPEND is handled by fd_write via lseek so fdstat_set_flags
-          // toggling append off and fd_pwrite semantics stay consistent.
-          let hostFlags =
-            (wantsRead && wantsWrite ? oRdwr : wantsWrite ? oWronly : oRdonly) | oNoFollow;
-          if (creat) hostFlags |= oCreat;
-          if (excl || (creat && !resolved.exists)) hostFlags |= oExcl;
-          if ((oflags & OFLAGS_TRUNC) !== 0) hostFlags |= oTrunc;
-
-          try {
-            const rawHostFd = deps.fs.openSync?.(resolved.hostPath, hostFlags, 0o666);
-            if (typeof rawHostFd !== 'number') return EIO;
-            const newFd = allocWasiFd();
-            if (newFd === undefined) {
-              try {
-                deps.fs.closeSync?.(rawHostFd);
-              } catch {
-                // ignore
-              }
-              return EMFILE;
-            }
-            this.#fds.set(newFd, {
-              kind: 'file',
-              hostFd: rawHostFd,
-              fdflags,
-              rightsBase,
-              rightsInheriting,
-            });
-            m.view.setUint32(openedFdPtr, newFd, true);
-            return ESUCCESS;
-          } catch (error) {
-            return mapErrno(error);
-          }
+          return EEXIST;
         },
 
         path_readlink: (
@@ -2279,6 +2425,34 @@ export function createWasiClass(deps: WasiHostDeps) {
           };
           const events: ReadyEvent[] = [];
           const clocks: Array<{ userdata: bigint; waitMs: number; errno: number }> = [];
+          const pendingReads: Array<{ userdata: bigint; hostFd: number }> = [];
+          const probeRead = (
+            userdata: bigint,
+            hostFd: number,
+          ): ReadyEvent | 'pending' | 'fallback' => {
+            if (typeof deps.sys?.call !== 'function') return 'fallback';
+            try {
+              const pr = deps.sys.call('fd.pollRead', [hostFd]);
+              if (record(pr) && typeof pr.ready === 'boolean') {
+                if (!pr.ready) return 'pending';
+                const nb =
+                  typeof pr.nbytes === 'number' && Number.isSafeInteger(pr.nbytes) && pr.nbytes >= 0
+                    ? BigInt(pr.nbytes)
+                    : 0n;
+                return {
+                  userdata,
+                  errno: ESUCCESS,
+                  type: 1,
+                  nbytes: nb,
+                  flags: pr.hangup === true ? 1 : 0,
+                };
+              }
+            } catch (error) {
+              if (!record(error) || error.code !== 'ENOSYS')
+                return { userdata, errno: mapErrno(error), type: 1, nbytes: 0n, flags: 0 };
+            }
+            return 'fallback';
+          };
 
           for (let i = 0; i < nsubs; i++) {
             const subOff = inPtr + i * 48;
@@ -2333,6 +2507,12 @@ export function createWasiClass(deps: WasiHostDeps) {
                   // Fall back to ready state.
                 }
                 events.push({ userdata, errno: ESUCCESS, type: subType, nbytes, flags });
+              } else if (desc.kind === 'stdio') {
+                const pr = probeRead(userdata, desc.hostFd);
+                if (pr === 'pending') pendingReads.push({ userdata, hostFd: desc.hostFd });
+                else if (pr === 'fallback')
+                  events.push({ userdata, errno: ESUCCESS, type: subType, nbytes: 1n, flags: 0 });
+                else events.push(pr);
               } else {
                 events.push({ userdata, errno: ESUCCESS, type: subType, nbytes: 1n, flags: 0 });
               }
@@ -2341,19 +2521,78 @@ export function createWasiClass(deps: WasiHostDeps) {
             }
           }
 
-          if (events.length === 0 && clocks.length > 0) {
+          if (events.length === 0 && (clocks.length > 0 || pendingReads.length > 0)) {
             let minWait = Number.POSITIVE_INFINITY;
             for (const clk of clocks) if (clk.waitMs < minWait) minWait = clk.waitMs;
-            if (Number.isFinite(minWait) && minWait > 0) sleepMs(minWait);
-            for (const clk of clocks) {
-              if (clk.waitMs <= minWait) {
-                events.push({
-                  userdata: clk.userdata,
-                  errno: clk.errno,
-                  type: 0,
-                  nbytes: 0n,
-                  flags: 0,
-                });
+            if (pendingReads.length === 0) {
+              if (Number.isFinite(minWait) && minWait > 0) sleepMs(minWait);
+            } else {
+              const rawHooks: unknown = Reflect.get(deps.fs, 'stdinWaitHooks');
+              const hooks =
+                record(rawHooks) &&
+                typeof rawHooks.load === 'function' &&
+                typeof rawHooks.wait === 'function'
+                  ? (rawHooks as {
+                      load: () => number;
+                      wait: (
+                        epoch: number,
+                        state?: { since: number; key: string },
+                        maxMs?: number,
+                      ) => void;
+                    })
+                  : undefined;
+              if (!hooks && !Number.isFinite(minWait)) {
+                // No clock bound and no off-thread flow hook: report ready to avoid deadlocking the caller.
+                for (const pr of pendingReads)
+                  events.push({
+                    userdata: pr.userdata,
+                    errno: ESUCCESS,
+                    type: 1,
+                    nbytes: 1n,
+                    flags: 0,
+                  });
+              } else {
+                const startMs = Date.now();
+                let waitState: { since: number; key: string } | undefined;
+                for (;;) {
+                  const rem = Number.isFinite(minWait)
+                    ? Math.max(0, minWait - (Date.now() - startMs))
+                    : undefined;
+                  if (rem !== undefined && rem <= 0) break;
+                  const epoch = hooks ? hooks.load() : 0;
+                  for (const pr of pendingReads) {
+                    const again = probeRead(pr.userdata, pr.hostFd);
+                    if (again === 'fallback')
+                      events.push({
+                        userdata: pr.userdata,
+                        errno: ESUCCESS,
+                        type: 1,
+                        nbytes: 1n,
+                        flags: 0,
+                      });
+                    else if (again !== 'pending') events.push(again);
+                  }
+                  if (events.length > 0) break;
+                  if (hooks) {
+                    waitState ??= { since: 0, key: '' };
+                    hooks.wait(epoch, waitState, rem);
+                  } else {
+                    sleepMs(Math.min(10, rem ?? 10));
+                  }
+                }
+              }
+            }
+            if (events.length === 0) {
+              for (const clk of clocks) {
+                if (clk.waitMs <= minWait) {
+                  events.push({
+                    userdata: clk.userdata,
+                    errno: clk.errno,
+                    type: 0,
+                    nbytes: 0n,
+                    flags: 0,
+                  });
+                }
               }
             }
           }
@@ -2376,12 +2615,12 @@ export function createWasiClass(deps: WasiHostDeps) {
         proc_exit: (rvalRaw: unknown): never => {
           const code = toU32(rvalRaw);
           this.#closeOpenedFiles();
-          this.#fds.clear();
-          this.#memory = undefined;
           if (returnOnExit) {
             this[kExitCode] = code;
             throw kExitCode;
           }
+          this.#fds.clear();
+          this.#memory = undefined;
           return deps.exit(code);
         },
 
@@ -2432,24 +2671,26 @@ export function createWasiClass(deps: WasiHostDeps) {
       };
     }
 
-    #setupInstance(instance: unknown): Record<string, unknown> {
+    #validateInstance(instance: unknown): {
+      exports: Record<string, unknown>;
+      memory: WebAssembly.Memory;
+    } {
       validatePlainObject(instance, 'instance', 'argument');
-      validatePlainObject(instance.exports, 'instance.exports', 'property');
-      if (!(instance.exports.memory instanceof WebAssembly.Memory)) {
+      const exports = instance.exports;
+      validatePlainObject(exports, 'instance.exports', 'property');
+      const memory = exports.memory;
+      if (!(memory instanceof WebAssembly.Memory)) {
         throw Object.assign(
           new TypeError('"instance.exports.memory" property must be a WebAssembly.Memory object'),
           { code: 'ERR_INVALID_ARG_TYPE' },
         );
       }
-      this.#memory = instance.exports.memory;
-      return instance.exports;
+      return { exports, memory };
     }
 
     start(instance: unknown): number {
       if (this[kStarted]) throw errAlreadyStarted();
-      this[kStarted] = true;
-
-      const exports = this.#setupInstance(instance);
+      const { exports, memory } = this.#validateInstance(instance);
       const startFn = exports._start;
       const initFn = exports._initialize;
       if (typeof startFn !== 'function')
@@ -2457,36 +2698,44 @@ export function createWasiClass(deps: WasiHostDeps) {
       if (initFn !== undefined)
         throw errInvalidArgType('instance.exports._initialize', 'property', 'undefined', initFn);
 
+      this.#memory = memory;
+      this[kStarted] = true;
       try {
         Reflect.apply(startFn, undefined, []);
       } catch (error) {
         if (error !== kExitCode) throw error;
       } finally {
+        // Reclaim leaked opened fds but leave stdio/preopens/memory live so
+        // post-_start export calls or inspection still work as in standard uvwasi.
         this.#closeOpenedFiles();
-        this.#fds.clear();
-        this.#memory = undefined;
       }
       return this[kExitCode];
     }
 
     initialize(instance: unknown): void {
       if (this[kStarted]) throw errAlreadyStarted();
-      this[kStarted] = true;
-
-      const exports = this.#setupInstance(instance);
+      const { exports, memory } = this.#validateInstance(instance);
       const startFn = exports._start;
       const initFn = exports._initialize;
       if (startFn !== undefined)
         throw errInvalidArgType('instance.exports._start', 'property', 'undefined', startFn);
-      if (initFn !== undefined) {
-        if (typeof initFn !== 'function')
-          throw errInvalidArgType(
-            'instance.exports._initialize',
-            'property',
-            'of type function',
-            initFn,
-          );
-        Reflect.apply(initFn, undefined, []);
+      if (initFn !== undefined && typeof initFn !== 'function')
+        throw errInvalidArgType(
+          'instance.exports._initialize',
+          'property',
+          'of type function',
+          initFn,
+        );
+
+      this.#memory = memory;
+      this[kStarted] = true;
+      if (typeof initFn === 'function') {
+        try {
+          Reflect.apply(initFn, undefined, []);
+        } catch (error) {
+          this.#closeOpenedFiles();
+          throw error;
+        }
       }
     }
 

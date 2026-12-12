@@ -310,3 +310,281 @@ describe('previewFetch gzip bomb and invalid reply', () => {
     expect(resp.headers.get('cross-origin-embedder-policy')).toBe('require-corp');
   });
 });
+
+import { Duplex } from 'readable-stream/lib/stream.js';
+import { Agent as SocketAgent, createHttpClient } from '../../src/http-client';
+import { PortSocket } from '../../src/port-socket';
+import { HeadInjector } from '../../src/preview-inject';
+
+describe('regression guards', () => {
+  it('allows backslash in preview query but rejects encoded dot segments', () => {
+    const u = new URL('http://x/?path=C:\\foo');
+    expect(validPreviewUrl(u.pathname + u.search)).toBe(true);
+    expect(validPreviewUrl('/app/%2e%2e/pub')).toBe(false);
+    expect(validPreviewUrl('/.%2E/')).toBe(false);
+  });
+
+  it('defers port-socket ack past hwm so a subsequent 1 MiB chunk does not E2BIG', async () => {
+    const { port1, port2 } = new MessageChannel();
+    const sock = new PortSocket(port1);
+    const acks: number[] = [];
+    const errors: unknown[] = [];
+    sock.on('error', (e) => errors.push(e));
+    port2.onmessage = (ev: MessageEvent) => {
+      if (ev.data.type === 'ack') acks.push(ev.data.id);
+    };
+    sock.on('readable', () => {});
+    await new Promise((r) => setTimeout(r, 5));
+    port2.postMessage({ version: VERSION, type: 'bytes', id: 1, bytes: new Uint8Array(70_000) });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(acks).toEqual([]);
+    let total = 0;
+    let chunk: Buffer | null;
+    while ((chunk = sock.read() as Buffer | null)) total += chunk.length;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(acks).toEqual([1]);
+    port2.postMessage({
+      version: VERSION,
+      type: 'bytes',
+      id: 2,
+      bytes: new Uint8Array(1024 * 1024),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    while ((chunk = sock.read() as Buffer | null)) total += chunk.length;
+    expect(total).toBe(70_000 + 1024 * 1024);
+    expect(errors).toEqual([]);
+    expect(sock.destroyed).toBe(false);
+    sock.destroy();
+    port2.close();
+  });
+
+  it('snapshots writeHead against post-headersSent drift and mutated arrays', async () => {
+    const { res, heads } = makeRes();
+    const cookies = ['a=1'];
+    res.setHeader('set-cookie', cookies);
+    res.writeHead(200);
+    res.statusCode = 404;
+    cookies[0] = 'bad\nx';
+    await new Promise<void>((resolve) => res.end('ok', resolve));
+    expect(heads[0]).toMatchObject({ status: 200 });
+    expect(heads[0].headers['set-cookie']).toEqual(['a=1']);
+  });
+
+  it('rejects glued socket-client status/CR leftovers and forwards abort to response with ECONNRESET', async () => {
+    const client = createHttpClient(
+      () => {},
+      () => {},
+    );
+    class BadAgent extends SocketAgent {
+      override createConnection(): Duplex {
+        const d = new Duplex({
+          read() {},
+          write(_c, _e, cb) {
+            queueMicrotask(() => {
+              d.push(Buffer.from('HTTP/1.1 2001\r\n\r\n'));
+              d.push(null);
+            });
+            cb();
+          },
+        });
+        return d;
+      }
+    }
+    const code = await new Promise<unknown>((resolve) => {
+      const req = client.get({ agent: new BadAgent(), hostname: 'localhost' }, () => resolve('ok'));
+      req.on('error', (err: NodeJS.ErrnoException) => resolve(err.code));
+    });
+    expect(code).toBe('EPROTO');
+
+    const bigBody = Buffer.alloc(1024, 97);
+    class OkAgent extends SocketAgent {
+      override createConnection(): Duplex {
+        const d = new Duplex({
+          read() {},
+          write(_c, _e, cb) {
+            queueMicrotask(() => {
+              d.push(
+                Buffer.concat([
+                  Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${bigBody.length}\r\n\r\n`),
+                  bigBody,
+                ]),
+              );
+            });
+            cb();
+          },
+        });
+        return d;
+      }
+    }
+    const evs: string[] = [];
+    await new Promise<void>((resolve) => {
+      const req = client.get(
+        { agent: new OkAgent(), hostname: 'localhost' },
+        (res: IncomingMessage) => {
+          res.on('data', () => {
+            evs.push(`d:${String(req.destroyed)}:${String(res.complete)}`);
+            req.destroy(new Error('big'));
+          });
+          res.on('error', (e: NodeJS.ErrnoException) => evs.push(`re:${e.code}`));
+          res.on('end', () => evs.push('end'));
+          res.on('close', () => {
+            evs.push(`rc:${String(res.aborted)}`);
+            setTimeout(resolve, 20);
+          });
+        },
+      );
+      req.on('error', (e: Error) => evs.push(`rq:${e.message}`));
+    });
+    expect(evs).toContain('d:false:false');
+    expect(evs).toContain('rq:big');
+    expect(evs).toContain('re:ECONNRESET');
+    expect(evs).toContain('rc:true');
+    expect(evs).not.toContain('end');
+  });
+
+  it('bounds async-engine inflate unconsumed and still injects non-redirect 300 navigate', async () => {
+    const gz = new Uint8Array(gzipSync(Buffer.alloc(16 * 1024 * 1024)));
+    expect(gz.byteLength).toBeGreaterThan(16_000);
+    const window = 2048;
+    let sent = 0;
+    let inflight = 0;
+    let ended = false;
+    let openPort: MessagePort | undefined;
+    const pump = () => {
+      if (!openPort) return;
+      while (sent < gz.byteLength && inflight < window) {
+        const next = Math.min(gz.byteLength, sent + (window - inflight));
+        openPort.postMessage({ version: VERSION, type: 'data', bytes: gz.slice(sent, next) });
+        inflight += next - sent;
+        sent = next;
+      }
+      if (sent >= gz.byteLength && !ended) {
+        ended = true;
+        openPort.postMessage({ version: VERSION, type: 'end' });
+      }
+    };
+    const resp = await previewFetch(new Request('http://localhost/'), {
+      containerId: 'c',
+      port: 3000,
+      url: '/',
+      assetBaseURL: 'http://localhost/',
+      policy: resolveResourcePolicy({ preview: { responseWindowBytes: window } }),
+      alive: async () => true,
+      send(_msg, transfer) {
+        openPort = transfer[0] as MessagePort;
+        openPort.onmessage = (ev: MessageEvent) => {
+          if (ev.data.type === 'credit') {
+            inflight -= ev.data.bytes;
+            pump();
+          }
+        };
+        openPort.postMessage({
+          version: VERSION,
+          type: 'head',
+          status: 200,
+          headers: { 'content-encoding': 'gzip' },
+        });
+        pump();
+      },
+    });
+    // Without pulling the body, gated startRead plus withheld over-window
+    // credits stall well before end-of-stream even on loaded async inflate.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(ended).toBe(false);
+    expect(sent).toBeLessThan(gz.byteLength);
+    // Draining unblocks decode and credits through to clean completion.
+    const reader = resp.body!.getReader();
+    let total = 0;
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      total += next.value.byteLength;
+    }
+    expect(total).toBe(16 * 1024 * 1024);
+    expect(ended).toBe(true);
+    openPort?.close();
+
+    const nav = new Request('http://localhost/redir');
+    Object.defineProperty(nav, 'mode', { value: 'navigate' });
+    const resp300 = await previewFetch(nav, {
+      containerId: 'c',
+      port: 3000,
+      url: '/redir',
+      assetBaseURL: 'http://localhost/',
+      policy: resolveResourcePolicy(),
+      alive: async () => true,
+      send(_msg, transfer) {
+        const p = transfer[0] as MessagePort;
+        p.postMessage({
+          version: VERSION,
+          type: 'head',
+          status: 300,
+          headers: { 'content-type': 'text/html', location: '/other' },
+          previewSocket: true,
+        });
+        p.postMessage({
+          version: VERSION,
+          type: 'data',
+          bytes: new TextEncoder().encode('<html><head></head></html>'),
+        });
+        p.postMessage({ version: VERSION, type: 'end' });
+      },
+    });
+    expect(await resp300.text()).toContain('preview-socket.js');
+  }, 30_000);
+
+  it('passes through UTF-16 BOM and incrementally scans trickled prelude linearly', () => {
+    const u16 = new HeadInjector('<script></script>');
+    expect(u16.write(new Uint8Array([0xff]))).toEqual([]);
+    const out = u16.write(new Uint8Array([0xfe, 0x3c, 0x00]));
+    expect(out).toEqual([new Uint8Array([0xff, 0xfe, 0x3c, 0x00])]);
+    expect(u16.end()).toEqual([]);
+
+    const trickled = new HeadInjector('<S>');
+    const start = Date.now();
+    trickled.write(new TextEncoder().encode('<!--'));
+    for (let i = 0; i < 20000; i++) expect(trickled.write(new Uint8Array([0x20]))).toEqual([]);
+    const res = trickled.write(new TextEncoder().encode('--><head>'));
+    expect(Date.now() - start).toBeLessThan(2000);
+    expect(new TextDecoder().decode(res[0]).endsWith('<head><S>')).toBe(true);
+  });
+
+  it('acks mirror tombstones for post-delete re-sets and scopes tombstones by path', () => {
+    const jar = new PreviewCookieJar('https://preview.example.test');
+    const t0 = 1_700_000_000_000;
+    const req = (path: string) => ({ path, crossSite: false, navigation: false, method: 'GET' });
+    jar.store(['foo=bar; Path=/'], '/', t0, 'a1');
+    expect(jar.store(['foo=; Path=/; Max-Age=0'], '/', t0 + 1, 'a2')).toEqual([
+      { op: 'delete', name: 'foo', path: '/' },
+    ]);
+    expect(jar.cookieHeader(req('/'), 'foo=bar', t0 + 2)).toBeUndefined();
+    jar.ackMirror('a2');
+    expect(jar.cookieHeader(req('/'), 'foo=bar', t0 + 3)).toBe('foo=bar');
+
+    // Other-path set/clear does not clobber a root tombstone and does not suppress non-matching requests.
+    jar.store(['foo=bar; Path=/'], '/', t0 + 10);
+    jar.store(['foo=; Path=/; Max-Age=0'], '/', t0 + 11);
+    jar.store(['foo=x; Path=/other'], '/', t0 + 12);
+    expect(jar.cookieHeader(req('/'), 'foo=bar', t0 + 13)).toBeUndefined();
+  });
+
+  it('closes relays by unpreview port with typed synthetic head', async () => {
+    const relays = new PreviewRelays(resolveResourcePolicy());
+    const c = new MessageChannel();
+    const g = new MessageChannel();
+    const got = new Promise<Record<string, unknown>>((resolve) => {
+      c.port1.onmessage = (ev: MessageEvent) => {
+        if (ev.data.type === 'head') resolve(ev.data);
+      };
+    });
+    relays.open(1, c.port2, g.port2, false, 0, undefined, false, 3000);
+    relays.closePort(9999, 'nope');
+    expect(relays.openCount).toBe(1);
+    relays.closePort(3000, 'revoked');
+    expect(relays.openCount).toBe(0);
+    const head = await got;
+    expect(head.headers).toEqual({ 'content-type': 'text/plain; charset=utf-8' });
+    c.port1.close();
+    g.port1.close();
+  });
+});

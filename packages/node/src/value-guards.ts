@@ -27,41 +27,113 @@ export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-/** True when `value` is a `Uint8Array` backed by a plain (non-shared) `ArrayBuffer`. */
+const typedArrayProto: unknown = Object.getPrototypeOf(Uint8Array.prototype);
+const typedArrayBufferGetter = record(typedArrayProto)
+  ? Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer')?.get
+  : undefined;
+const typedArrayByteOffsetGetter = record(typedArrayProto)
+  ? Object.getOwnPropertyDescriptor(typedArrayProto, 'byteOffset')?.get
+  : undefined;
+const typedArrayByteLengthGetter = record(typedArrayProto)
+  ? Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength')?.get
+  : undefined;
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength',
+)?.get;
+const arrayBufferDetachedGetter = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'detached',
+)?.get;
+
+interface UnsharedViewInfo {
+  buffer: ArrayBuffer;
+  byteOffset: number;
+  byteLength: number;
+  bufferByteLength: number;
+}
+
+// Reads %TypedArray% and ArrayBuffer internal slots so overridden instance or
+// subclass accessors cannot smuggle a SharedArrayBuffer past boundary guards.
+function unsharedViewInfo(value: unknown): UnsharedViewInfo | undefined {
+  if (!(value instanceof Uint8Array)) return undefined;
+  try {
+    const buffer: unknown = typedArrayBufferGetter
+      ? typedArrayBufferGetter.call(value)
+      : value.buffer;
+    if (!(buffer instanceof ArrayBuffer)) return undefined;
+    if (arrayBufferDetachedGetter && arrayBufferDetachedGetter.call(buffer) === true)
+      return undefined;
+    const bufferByteLength: unknown = arrayBufferByteLengthGetter
+      ? arrayBufferByteLengthGetter.call(buffer)
+      : buffer.byteLength;
+    const byteOffset: unknown = typedArrayByteOffsetGetter
+      ? typedArrayByteOffsetGetter.call(value)
+      : value.byteOffset;
+    const byteLength: unknown = typedArrayByteLengthGetter
+      ? typedArrayByteLengthGetter.call(value)
+      : value.byteLength;
+    if (
+      typeof bufferByteLength !== 'number' ||
+      typeof byteOffset !== 'number' ||
+      typeof byteLength !== 'number' ||
+      value.buffer !== buffer ||
+      value.byteOffset !== byteOffset ||
+      value.byteLength !== byteLength
+    )
+      return undefined;
+    return { buffer, byteOffset, byteLength, bufferByteLength };
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when `value` is a `Uint8Array` backed by an undetached plain (non-shared) `ArrayBuffer`. */
 export function isUnsharedUint8Array(value: unknown): value is Uint8Array<ArrayBuffer> {
-  return value instanceof Uint8Array && value.buffer instanceof ArrayBuffer;
+  return unsharedViewInfo(value) !== undefined;
 }
 
 /**
  * Returns `bytes` when it spans its `ArrayBuffer` exactly, and otherwise a
  * tight fresh copy. Structured-cloning a subarray clones its whole backing
  * buffer, amplifying IPC and leaking adjacent bytes across origin boundaries.
- * A `SharedArrayBuffer`-backed view triggers cross-cluster `messageerror` and
- * is rejected with `EINVAL` at embedder/RPC boundaries.
+ * A detached or `SharedArrayBuffer`-backed view triggers clone/deserialize
+ * failures and is rejected with `EINVAL` at embedder/RPC boundaries.
  */
 export function tightBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
-  if (!(bytes.buffer instanceof ArrayBuffer))
-    throw fault('EINVAL', 'SharedArrayBuffer-backed Uint8Array is not permitted');
-  if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength)
-    return bytes as Uint8Array<ArrayBuffer>;
-  return new Uint8Array(bytes);
+  const info = unsharedViewInfo(bytes);
+  if (!info)
+    throw fault('EINVAL', 'Detached or SharedArrayBuffer-backed Uint8Array is not permitted');
+  if (info.byteOffset === 0 && info.byteLength === info.bufferByteLength) {
+    return Object.getPrototypeOf(bytes) === Uint8Array.prototype
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : new Uint8Array(info.buffer);
+  }
+  return new Uint8Array(info.buffer, info.byteOffset, info.byteLength).slice();
 }
 
 /** Tight `ArrayBuffer`-backed copy of a subrange, safe to transfer independently. */
 export function sliceBytes(bytes: Uint8Array, start: number, end: number): Uint8Array<ArrayBuffer> {
-  if (!(bytes.buffer instanceof ArrayBuffer))
-    throw fault('EINVAL', 'SharedArrayBuffer-backed Uint8Array is not permitted');
-  return new Uint8Array(bytes.subarray(start, end));
+  const info = unsharedViewInfo(bytes);
+  if (!info)
+    throw fault('EINVAL', 'Detached or SharedArrayBuffer-backed Uint8Array is not permitted');
+  return new Uint8Array(info.buffer, info.byteOffset, info.byteLength).slice(start, end);
+}
+
+function isDataCloneError(error: unknown, e: Record<string, unknown>): boolean {
+  return (
+    typeof e.code !== 'string' &&
+    e.name === 'DataCloneError' &&
+    (typeof DOMException !== 'function' ||
+      error instanceof DOMException ||
+      error instanceof Error ||
+      e.code === 25)
+  );
 }
 
 /** Wraps data-clone failures from postMessage into a typed EINVAL fault. */
 export function asCloneFault(error: unknown): unknown {
-  if (
-    record(error) &&
-    typeof error.code !== 'string' &&
-    error.name === 'DataCloneError' &&
-    (typeof DOMException !== 'function' || error instanceof DOMException)
-  )
+  if (record(error) && isDataCloneError(error, error))
     return fault(
       'EINVAL',
       typeof error.message === 'string' ? error.message : 'Value could not be cloned',
@@ -90,11 +162,7 @@ export interface ErrorRecord {
 export function errorRecord(error: unknown): ErrorRecord {
   const e = record(error) ? error : {};
   // DataCloneError carries numeric legacy code 25; map to EINVAL.
-  const dataClone =
-    typeof e.code !== 'string' &&
-    typeof e.name === 'string' &&
-    e.name === 'DataCloneError' &&
-    (typeof DOMException !== 'function' || error instanceof DOMException);
+  const dataClone = isDataCloneError(error, e);
   let message: string;
   if (typeof e.message === 'string') message = e.message;
   else {

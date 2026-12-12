@@ -5,13 +5,14 @@ import {
   type PackageCacheStore,
   TARBALL_TOUCH,
   abortReason,
+  bindCacheStoreLimits,
   resolvePackageCacheStore,
   throwIfAborted,
   validatePackageCacheBackend,
   validatePackageCacheStore,
 } from './package-cache-store';
 import { fault, record } from './protocol';
-import { resourceLimits } from './resource-policy';
+import { type ResourcePolicy, resourceLimits } from './resource-policy';
 
 interface InstallFilesystem {
   readFile(path: string, encoding: 'utf8'): Promise<string | Uint8Array>;
@@ -39,6 +40,8 @@ export interface InstallOptions {
   /** Select a built-in persistent tarball cache backend when `cacheStore` is omitted. */
   cacheBackend?: PackageCacheBackend;
   concurrency?: number;
+  /** Caller-bound policy so concurrent operations do not read swapped globals across awaits. */
+  limits?: ResourcePolicy;
 }
 
 const DEFAULT_INSTALL_CONCURRENCY = 16;
@@ -135,6 +138,7 @@ async function verifySha512(bytes: Uint8Array, expectedBase64: string): Promise<
 async function fetchTarball(
   url: URL,
   signal: AbortSignal,
+  limits: ResourcePolicy,
   budget?: StreamBudget,
 ): Promise<Uint8Array> {
   throwIfAborted(signal);
@@ -143,7 +147,7 @@ async function fetchTarball(
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(fault('ETIMEDOUT', 'Package download timed out')),
-    resourceLimits().timers.downloadMs,
+    limits.timers.downloadMs,
   );
   let response: Response;
   try {
@@ -170,7 +174,7 @@ async function fetchTarball(
     // boundedBytes runs its own pausable body timer so budget stalls do not time out.
     clearTimeout(timer);
   }
-  return await boundedBytes(response.body!, signal, { budget, label: 'archive' });
+  return await boundedBytes(response.body!, signal, { budget, label: 'archive', limits });
 }
 
 function parsePackedManifest(files: Record<string, Uint8Array>): Record<string, unknown> {
@@ -456,17 +460,19 @@ export async function installLocked(
   options?: InstallOptions,
 ): Promise<void> {
   throwIfAborted(signal);
+  const limits = options?.limits ?? resourceLimits();
   const concurrency = resolveConcurrency(options?.concurrency);
   const cacheBackend =
     options?.cacheBackend === undefined
       ? undefined
       : validatePackageCacheBackend(options.cacheBackend);
-  const cacheStore =
+  const rawCacheStore =
     options?.cacheStore === undefined
       ? resolvePackageCacheStore(cacheBackend)
       : options.cacheStore === null
         ? null
         : validatePackageCacheStore(options.cacheStore);
+  const cacheStore = rawCacheStore === null ? null : bindCacheStoreLimits(rawCacheStore, limits);
   if (
     typeof cwd !== 'string' ||
     !cwd.startsWith('/') ||
@@ -509,7 +515,6 @@ export async function installLocked(
   const entries = Object.entries(lockPackages)
     .filter(([name]) => name !== '')
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  const limits = resourceLimits();
   if (entries.length > limits.install.lockedPackages)
     throw fault('E2BIG', `Too many locked packages (limit ${limits.install.lockedPackages})`, {
       limit: limits.install.lockedPackages,
@@ -772,18 +777,19 @@ export async function installLocked(
         }
 
         if (compressed === undefined) {
-          compressed = await fetchTarball(task.url, batchSignal, taskBudget);
+          compressed = await fetchTarball(task.url, batchSignal, limits, taskBudget);
           throwIfAborted(batchSignal);
           if (!(await verifySha512(compressed, task.expectedDigest)))
             throw fault('EINTEGRITY', `Package integrity mismatch: ${task.firstLocation}`);
           throwIfAborted(batchSignal);
         }
 
+        // Do not suppress on hitIntegrities: a deferred or later-batch cross-URL
+        // duplicate may miss after concurrent peer eviction and should repopulate.
         const willPersist =
           !fromCache &&
           cacheStore !== null &&
           !persistedIntegrities.has(task.integrity) &&
-          !hitIntegrities.has(task.integrity) &&
           totalPersistBytes + compressed.byteLength <= maxCacheBytes;
         if (willPersist) {
           persistedIntegrities.add(task.integrity);
@@ -808,6 +814,7 @@ export async function installLocked(
               releaseCompressed: willPersist ? 0 : compressed.byteLength,
               maxFileBytes: remBytes,
               maxFiles: remFiles,
+              limits,
             });
           } catch (error) {
             if (
@@ -983,15 +990,20 @@ export async function installLocked(
   signal.addEventListener('abort', onParentAbort, { once: true });
   const largePersist = totalPersistBytes >= CACHE_PUT_BYTES;
   const flushChain = (async () => {
-    if (cacheStore === null || pendingPersist.length === 0) return;
+    if (cacheStore === null || (pendingPersist.length === 0 && hitIntegrities.size === 0)) return;
     const ws = writeController.signal;
     if (hitIntegrities.size > 0 && !ws.aborted) {
-      const touch: unknown = Reflect.get(cacheStore, TARBALL_TOUCH);
+      const toTouch =
+        persistedIntegrities.size === 0
+          ? [...hitIntegrities]
+          : [...hitIntegrities].filter((key) => !persistedIntegrities.has(key));
+      const touch: unknown =
+        toTouch.length > 0 ? Reflect.get(cacheStore, TARBALL_TOUCH) : undefined;
       if (typeof touch === 'function') {
         try {
-          await Reflect.apply(touch, cacheStore, [[...hitIntegrities], ws]);
+          await Reflect.apply(touch, cacheStore, [toTouch, ws]);
         } catch {
-          /* Best-effort LRU refresh before eviction-triggering writes. */
+          /* Best-effort LRU refresh for warm hits and before eviction-triggering writes. */
         }
       }
     }
