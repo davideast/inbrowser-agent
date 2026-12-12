@@ -3,8 +3,13 @@ import { EventEmitter } from 'events';
 import { invalidArgType, received, validateInteger, validatedPath } from './arg-errors';
 import { ERRNO, nodeError } from './fs-errors';
 import { fault, record } from './protocol';
+import { kFileHandle } from './write-stream';
 
 type Filesystem = Record<string, (...args: unknown[]) => unknown>;
+
+export interface OpenExtras {
+  createWriteStream?: (options: Record<string, unknown>) => unknown;
+}
 
 function invalidArgValue(name: string, value: unknown, reason = 'is invalid'): TypeError {
   return Object.assign(
@@ -98,8 +103,10 @@ export function createOpen(
   cwd: () => string = () => '/',
   worked: () => void = () => {},
   throughFile: (target: unknown) => boolean = () => false,
+  extras?: OpenExtras,
 ) {
   class FileHandle extends EventEmitter {
+    [kFileHandle] = true;
     #fd: number;
     constructor(fd: number) {
       super();
@@ -280,6 +287,15 @@ export function createOpen(
       } finally {
         this.emit('close');
       }
+    }
+
+    createWriteStream(options: unknown = undefined) {
+      if (!extras?.createWriteStream)
+        throw Object.assign(new Error('The createWriteStream() method is not implemented'), {
+          code: 'ERR_METHOD_NOT_IMPLEMENTED',
+        });
+      const base = record(options) ? options : {};
+      return extras.createWriteStream({ ...base, fd: this });
     }
 
     async [Symbol.asyncDispose](): Promise<void> {
