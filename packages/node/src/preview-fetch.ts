@@ -62,6 +62,8 @@ export interface PreviewTarget {
    * before the page sees the response.
    */
   mirrorCookies?(ops: CookieMirrorOp[]): Promise<void>;
+  /** Runs after body probing and before `send` dispatches, for serialized store/delete ordering. */
+  resolveCookie?(): Promise<string | undefined>;
 }
 
 type Read = ReadableStreamReadResult<Uint8Array>;
@@ -110,6 +112,7 @@ function errResponse(
     status,
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
       'Cross-Origin-Resource-Policy': mode === 'origin' ? 'cross-origin' : 'same-origin',
       'Cross-Origin-Embedder-Policy': 'require-corp',
     },
@@ -191,6 +194,29 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
     pending?.catch(ignore);
     reader?.cancel().catch(ignore);
     return overflow();
+  }
+
+  if (!outHeaders.cookie && target.resolveCookie && !target.cookieContext?.omitCredentials) {
+    let extra: string | undefined;
+    try {
+      extra = await target.resolveCookie();
+    } catch {
+      extra = undefined;
+    }
+    if (request.signal.aborted) {
+      pending?.catch(ignore);
+      reader?.cancel().catch(ignore);
+      return Response.error();
+    }
+    if (extra) {
+      const checked = normalizeRequestHeaders({ ...outHeaders, cookie: extra }, headerCap);
+      if (!checked) {
+        pending?.catch(ignore);
+        reader?.cancel().catch(ignore);
+        return errResponse(431, 'Request headers too large or invalid', mode);
+      }
+      outHeaders.cookie = checked.cookie;
+    }
   }
 
   return new Promise<Response>((resolve) => {
@@ -455,36 +481,74 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
           outQueue.push(part);
         }
       };
+      let reading = false;
+      let kickWrite: (() => void) | undefined;
       const startRead = () => {
-        dr.read().then((res) => {
-          if (closed || failed) return;
-          readCount++;
-          if (res.done) {
-            if (inject) pushOut(inject.end());
-            decodeDone = true;
+        // Gate pulling the readable on the decoded window so transform-stream
+        // backpressure blocks `dw.write` even if inflate runs async/off-microtask.
+        if (reading || closed || failed || decodeDone) return;
+        if (unconsumedDecoded >= limits.responseWindowBytes) return;
+        reading = true;
+        dr.read().then(
+          (res) => {
+            reading = false;
+            if (closed || failed) return;
+            readCount++;
+            if (res.done) {
+              if (inject) pushOut(inject.end());
+              decodeDone = true;
+              deliver();
+              kickDecode?.();
+              return;
+            }
+            totalDecoded += res.value.byteLength;
+            if (totalDecoded > limits.responseBytes) {
+              failed = true;
+              invalid(
+                fault('E2BIG', 'Decoded preview response exceeds its budget', {
+                  limit: limits.responseBytes,
+                  actual: totalDecoded,
+                }),
+              );
+              return;
+            }
+            pushOut(inject ? inject.write(res.value) : [res.value]);
             deliver();
-            kickDecode?.();
-            return;
-          }
-          totalDecoded += res.value.byteLength;
-          if (totalDecoded > limits.responseBytes) {
-            failed = true;
-            invalid(
-              fault('E2BIG', 'Decoded preview response exceeds its budget', {
-                limit: limits.responseBytes,
-                actual: totalDecoded,
-              }),
-            );
-            return;
-          }
-          pushOut(inject ? inject.write(res.value) : [res.value]);
-          deliver();
-          if (!closed && !failed) startRead();
-        }, onError);
+            startRead();
+          },
+          (err) => {
+            reading = false;
+            onError(err);
+          },
+        );
+      };
+      kickDecode = () => {
+        startRead();
+        const kw = kickWrite;
+        kickWrite = undefined;
+        kw?.();
       };
       startRead();
       void (async () => {
         let offset = 0;
+        let uncredited = 0;
+        let silentFed = 0;
+        const flushCredit = () => {
+          if (uncredited > 0) {
+            const c = uncredited;
+            uncredited = 0;
+            credit(c);
+          }
+        };
+        const settleReads = async () => {
+          let last = -1;
+          while (last !== readCount && !closed && !failed) {
+            last = readCount;
+            await Promise.resolve();
+            await Promise.resolve();
+            await Promise.resolve();
+          }
+        };
         try {
           while (!closed && !failed) {
             if (unconsumedDecoded < limits.responseWindowBytes && queue.length) {
@@ -497,29 +561,33 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
                 queue.shift();
                 offset = 0;
               }
+              const before = readCount;
               await dw.write(slice);
               if (closed || failed) return;
-              credit(slice.byteLength);
+              uncredited += slice.byteLength;
               // Drain inflate output produced by this write so unconsumedDecoded
               // reflects amplification before feeding/crediting further slices.
-              let last = -1;
-              while (last !== readCount && !closed && !failed) {
-                last = readCount;
-                await Promise.resolve();
-                await Promise.resolve();
-                await Promise.resolve();
+              // Microtasks suffice on Chromium; a macrotask fallback catches async
+              // inflate (Node/Bun or future threaded) ahead of stream backpressure.
+              await settleReads();
+              if (readCount !== before) silentFed = 0;
+              else if ((silentFed += slice.byteLength) >= 4096 && !closed && !failed) {
+                await tick();
+                await settleReads();
+                if (readCount !== before) silentFed = 0;
               }
+              // Coalesce credits per transport frame rather than per 1 KiB slice
+              // so a window-blocked streaming guest resumes in larger chunks.
+              if (offset === 0 || uncredited >= 65536) flushCredit();
               continue;
             }
+            flushCredit();
             if (ended && !queue.length) {
               await dw.close();
               return;
             }
             await new Promise<void>((wake) => {
-              kickDecode = () => {
-                kickDecode = undefined;
-                wake();
-              };
+              kickWrite = wake;
             });
           }
         } catch (err) {
@@ -600,7 +668,14 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
         // driver rebind survive act-triggered navigation to non-200 views.
         // Non-navigate requests in prefix mode (fetch partials) keep the prior
         // 200 gate; origin non-navigate is always un-injected.
-        const isRedirect = frame.status >= 300 && frame.status <= 399 && headers.has('location');
+        // Fetch redirect statuses only: 300/305/306 render their body even with Location.
+        const isRedirect =
+          (frame.status === 301 ||
+            frame.status === 302 ||
+            frame.status === 303 ||
+            frame.status === 307 ||
+            frame.status === 308) &&
+          headers.has('location');
         if (
           !bodyless &&
           !isRedirect &&

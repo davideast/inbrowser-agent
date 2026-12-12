@@ -93,6 +93,7 @@ describe('PreviewCookieJar', () => {
     const cookies = jar();
     const mirror = cookies.store(['sid=abc; HttpOnly; Path=/', 'theme=dark; Path=/'], '/login', T0);
     expect(mirror).toEqual([
+      { op: 'delete', name: 'sid', path: '/' },
       { op: 'set', name: 'theme', value: 'dark', path: '/', expires: null, sameSite: 'lax' },
     ]);
     expect(cookies.header(same('/dashboard'), T0)).toBe('sid=abc; theme=dark');

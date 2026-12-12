@@ -156,15 +156,17 @@ export class BrowserAgent extends EventEmitter {
     if (this.#active.size + this.#queue.length >= resourceLimits().http.agentRequests)
       throw fault('E2BIG', 'Browser HTTP agent request limit exceeded');
     this.#queue.push(request);
-    request.once('close', () => {
-      this.#active.delete(request);
-      const index = this.#queue.indexOf(request);
-      if (index >= 0) this.#queue.splice(index, 1);
+    const settle = () => {
+      if (!this.#active.delete(request)) {
+        const index = this.#queue.indexOf(request);
+        if (index >= 0) this.#queue.splice(index, 1);
+      }
       this.#drain();
-    });
+    };
+    request.once('close', settle);
     // Defer dispatch until the caller can register errors and finish the request;
     // un-ended body requests stay queued until ready instead of occupying active.
-    request.bindOnReady(() => queueMicrotask(() => this.#drain()));
+    request.bindOnReady(() => queueMicrotask(() => this.#drain()), settle);
     queueMicrotask(() => this.#drain());
   }
 

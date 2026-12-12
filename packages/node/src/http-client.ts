@@ -3,7 +3,12 @@ import { EventEmitter } from 'events';
 import { Duplex } from 'readable-stream/lib/stream.js';
 import { createBrowserHttpClient } from './browser-http';
 import { HttpChunks } from './http-chunks';
-import { formatHttpAgentName, keepAgentSocketAlive, reuseAgentSocket } from './http-common';
+import {
+  INVALID_HEADER_CHAR_REGEXP,
+  formatHttpAgentName,
+  keepAgentSocketAlive,
+  reuseAgentSocket,
+} from './http-common';
 import type { HttpHeaderPolicy } from './http-header-policy';
 import { IncomingMessage } from './http-incoming';
 import {
@@ -124,7 +129,29 @@ class Response extends IncomingMessage {
     if (!rawHeaders.length && Object.keys(headers).length) this.headers = headers;
     this.trailers = {};
   }
+  /** @internal */ _reqAborted = false;
+  override emit(event: string | symbol, ...args: unknown[]): boolean {
+    if ((event === 'end' || event === 'data') && (this.aborted || this.destroyed)) return false;
+    return super.emit(event, ...args);
+  }
   override _read() {}
+  override _destroy(error: Error | null, done: (error?: Error | null) => void) {
+    if (!this.complete) {
+      this.aborted = true;
+      const fromReq = this._reqAborted;
+      process.nextTick(() => {
+        this.emit('aborted');
+        const next =
+          error ??
+          (fromReq && this.listenerCount('error') > 0
+            ? Object.assign(new Error('aborted'), { code: 'ECONNRESET' })
+            : null);
+        done(next);
+      });
+      return;
+    }
+    done(error);
+  }
 }
 
 class SocketClientRequest extends BaseClientRequest {
@@ -222,7 +249,7 @@ class SocketClientRequest extends BaseClientRequest {
     this.#socket = socket;
     assignOutgoingSocket(this, socket);
     socket.on('error', (error) => {
-      if (!this.destroyed) this.destroy(error);
+      if (!this.destroyed && !this.#ended) this.destroy(error);
     });
     socket.on('data', (chunk: unknown) => {
       if (this.destroyed || this.#ended) return;
@@ -344,21 +371,24 @@ class SocketClientRequest extends BaseClientRequest {
     if (boundary < 0 || boundary > headerBytes)
       throw fault('EPROTO', 'Invalid HTTP response headers');
     const lines = bytes.subarray(0, boundary).toString('latin1').split('\r\n');
-    const status = /^HTTP\/1\.([01]) (\d{3}) ?(.*)$/.exec(lines.shift() ?? '');
-    if (!status) throw fault('EPROTO', 'Invalid HTTP response status');
+    const status = /^HTTP\/1\.([01]) (\d{3})(?: (.*))?$/.exec(lines.shift() ?? '');
+    if (!status || INVALID_HEADER_CHAR_REGEXP.test(status[3] ?? ''))
+      throw fault('EPROTO', 'Invalid HTTP response status');
     const minor = Number(status[1]);
     const code = Number(status[2]);
-    const msg = status[3];
+    const msg = status[3] ?? '';
     const headers: Record<string, string> = Object.create(null);
     const rawHeaders: string[] = [];
     for (const line of lines) {
+      if (INVALID_HEADER_CHAR_REGEXP.test(line))
+        throw fault('EPROTO', 'Invalid HTTP response header');
       const at = line.indexOf(':');
       if (at < 1) throw fault('EPROTO', 'Invalid HTTP response header');
       const rawName = line.slice(0, at);
       if (!/^[!#$%&'*+.^_`|~\w-]+$/.test(rawName))
         throw fault('EPROTO', 'Invalid HTTP response header');
       const name = rawName.toLowerCase();
-      const val = line.slice(at + 1).trim();
+      const val = line.slice(at + 1).replace(/^[\t ]+|[\t ]+$/g, '');
       if (name === 'content-length' && name in headers) {
         if (headers[name] !== val)
           throw fault('EPROTO', 'Conflicting content-length response headers');
@@ -442,22 +472,88 @@ class SocketClientRequest extends BaseClientRequest {
     response.trailers = undefined as unknown as Record<string, string>;
     response.socket = this.#socket ?? null;
     this.#response = response;
+    let consumed = false;
+    response.on('newListener', (ev) => {
+      if (ev === 'data' || ev === 'readable') consumed = true;
+    });
     this.emit('response', response);
+    this.#socket?.destroy();
     if (this.destroyed) return;
     if (!response.destroyed && body.length) response.push(body);
     if (!this.destroyed && !response.destroyed) {
-      response.complete = true;
+      const finish = () => {
+        if (!this.destroyed) this.destroy();
+      };
+      response.prependOnceListener('end', () => {
+        this.#responseEnded = true;
+        if (!response.aborted) response.complete = true;
+        finish();
+      });
+      response.once('close', finish);
       response.push(null);
+      schedule(
+        () =>
+          schedule(() => {
+            if (
+              !this.destroyed &&
+              !response.destroyed &&
+              !this.#responseEnded &&
+              !consumed &&
+              response.readableFlowing === null &&
+              !response.readableDidRead &&
+              !response.readableEnded
+            ) {
+              response.complete = true;
+              this.destroy();
+            }
+            if (!this.#released) {
+              this.#released = true;
+              this.#release();
+            }
+          }, 0),
+        0,
+      );
+    } else if (!this.destroyed) {
+      this.destroy();
     }
-    if (!response.destroyed) response.complete = true;
-    if (!this.destroyed) this.destroy();
   }
 
+  #responseEnded = false;
   #released = false;
+
+  #abortResponse(response: Response) {
+    if (response.destroyed || this.#responseEnded) return;
+    response.complete = false;
+    response.aborted = true;
+    response._reqAborted = true;
+    response.pause();
+    response.destroy();
+  }
+
+  override destroy(error?: Error): this {
+    if (this.destroyed && this.#response && !this.#responseEnded && !this.#response.destroyed) {
+      this.#abortResponse(this.#response);
+      if (error) process.nextTick(() => this.emit('error', error));
+      return this;
+    }
+    super.destroy(error);
+    return this;
+  }
+
+  override abort() {
+    if (!this.aborted && !this.#responseEnded) {
+      this.aborted = true;
+      if (this.#response && !this.#response.destroyed) this.#response.aborted = true;
+      this.emit('abort');
+    }
+    this.destroy();
+  }
+
   override _destroy(error: Error | null, done: (error?: Error | null) => void) {
     cancel(this.#timer);
     this.#socket?.destroy();
-    if (this.#response && (!this.#response.complete || error)) this.#response.destroy();
+    if (this.#response && (!this.#response.complete || (error && !this.#responseEnded)))
+      this.#abortResponse(this.#response);
     this.#body = [];
     this.#responseBytes = [];
     this.#chunked = undefined;

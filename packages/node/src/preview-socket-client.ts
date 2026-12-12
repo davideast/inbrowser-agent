@@ -353,11 +353,13 @@ class PreviewWebSocket extends EventTarget {
   private fragmentOpcode = 0;
   private closeCode = 1006;
   private closeReason = '';
+  private handshakeDone = false;
   private closeReceived = false;
   private closeSent = false;
   private userClosed = false;
   private failed = false;
   private errorFired = false;
+  private closed = false;
   private socket: PortChannel;
   // The closing handshake's deadline; armed once the server has read our close frame.
   private timer?: ReturnType<typeof setTimeout>;
@@ -403,7 +405,7 @@ class PreviewWebSocket extends EventTarget {
           if (this.input.byteLength + bytes.byteLength > SOCKET_LIMIT * 2 + 16384)
             throw new Error('Socket input limit');
           this.input = this.input.byteLength === 0 ? bytes : concatBytes([this.input, bytes]);
-          if (this.state === 0) {
+          if (!this.handshakeDone) {
             const end = indexOfCrlfCrlf(this.input);
             if (end < 0) {
               if (this.input.byteLength > 16384) throw new Error('Handshake limit');
@@ -454,11 +456,18 @@ class PreviewWebSocket extends EventTarget {
                 : headers.has('sec-websocket-protocol'))
             )
               throw new Error('Invalid handshake');
-            this.selected = selected;
-            this.state = 1;
+            this.handshakeDone = true;
             this.input =
               end + 4 === this.input.byteLength ? EMPTY_BYTES : this.input.subarray(end + 4);
-            this.emitEvent(new Event('open'));
+            // Queue network-driven transitions per event so bundled later-frame
+            // close/failure processing in this packet cannot erase or reorder
+            // readyState for open and preceding valid messages.
+            queueMicrotask(() => {
+              if (this.state !== 0 || this.userClosed) return;
+              this.selected = selected;
+              this.state = 1;
+              this.dispatch(new Event('open'));
+            });
           }
           this.frames();
         } catch {
@@ -468,34 +477,37 @@ class PreviewWebSocket extends EventTarget {
       onError: () => this.fail(),
       onEnd: () => {
         if (!this.closeReceived) this.fail();
-        else
+        else {
+          this.timer ??= hostSetTimeout(() => this.socket.destroy(false), 5000);
           this.sends = this.sends.then(() => {
             if (!this.socket.destroyed) this.socket.end();
           });
+        }
       },
       onClose: () => {
-        if (this.state === 3) return;
+        if (this.closed) return;
+        this.closed = true;
         const clean = this.closeReceived && !this.failed;
         if (!clean) {
           this.failed = true;
           if (!this.errorFired) {
             this.errorFired = true;
-            this.emitEvent(new Event('error'));
+            queueMicrotask(() => this.dispatch(new Event('error')));
           }
         }
-        this.state = 3;
-        this.buffered = 0;
         this.input = EMPTY_BYTES;
         this.fragments = [];
         hostClearTimeout(this.timer);
         active.delete(this);
-        this.emitEvent(
-          new CloseEvent('close', {
-            code: clean ? this.closeCode : 1006,
-            reason: clean ? this.closeReason : '',
-            wasClean: clean,
-          }),
-        );
+        const event = new CloseEvent('close', {
+          code: clean ? this.closeCode : 1006,
+          reason: clean ? this.closeReason : '',
+          wasClean: clean,
+        });
+        queueMicrotask(() => {
+          this.state = 3;
+          this.dispatch(event);
+        });
       },
     });
     active.add(this);
@@ -525,27 +537,20 @@ class PreviewWebSocket extends EventTarget {
       queueMicrotask(() => this.fail());
     }
   }
-  private emitEvent(event: Event) {
-    queueMicrotask(() => {
-      // Suppress 101-bundled message dispatch if open/app code ran close() or a fail.
-      if (event instanceof MessageEvent && (this.userClosed || this.failed || this.state === 3))
-        return;
-      if (event.type === 'open' && (this.userClosed || this.failed || this.state === 3)) return;
-      this.dispatchEvent(event);
-      if (event instanceof CloseEvent) this.onclose?.(event);
-      else if (event instanceof MessageEvent) this.onmessage?.(event);
-      else if (event.type === 'open') this.onopen?.(event);
-      else if (event.type === 'error') this.onerror?.(event);
-    });
+  private dispatch(event: Event) {
+    this.dispatchEvent(event);
+    if (event instanceof CloseEvent) this.onclose?.(event);
+    else if (event instanceof MessageEvent) this.onmessage?.(event);
+    else if (event.type === 'open') this.onopen?.(event);
+    else if (event.type === 'error') this.onerror?.(event);
   }
   private fail() {
-    if (this.state === 3) return;
+    if (this.closed) return;
     this.failed = true;
     if (!this.errorFired) {
       this.errorFired = true;
-      this.emitEvent(new Event('error'));
+      queueMicrotask(() => this.dispatch(new Event('error')));
     }
-    this.state = 2;
     this.socket.destroy(false);
   }
   private writeFrame(opcode: number, payload: Uint8Array, onDone: (failed: boolean) => void) {
@@ -605,27 +610,28 @@ class PreviewWebSocket extends EventTarget {
         this.closeCode = code;
         this.closeReceived = true;
         // Route echo/end through `sends` so an in-flight blob or queued close()
-        // is not overtaken by half-close.
-        if (this.state === 1) {
-          this.state = 2;
+        // is not overtaken by half-close. Arm the deadline immediately rather
+        // than on echo ack: a server that closes without draining or has paused
+        // reads back-pressures the deferred-ack guest socket indefinitely while
+        // end() flushes only once pending clears.
+        if (!this.userClosed) {
+          queueMicrotask(() => {
+            if (this.state < 2) this.state = 2;
+          });
           this.sends = this.sends.then(() => {
             if (this.socket.destroyed || this.closeSent) return;
             this.closeSent = true;
-            this.writeFrame(8, payload, (failed) => {
-              if (failed) this.fail();
-              else {
-                this.socket.end();
-                if (!this.socket.destroyed)
-                  this.timer ??= hostSetTimeout(() => this.socket.destroy(false), 5000);
-              }
-            });
+            // After closeReceived, a transport `close` or end-after-end can race
+            // ahead of ack; genuine transport faults surface via onError instead.
+            this.writeFrame(8, payload, () => {});
+            this.socket.end();
           });
         } else {
           this.sends = this.sends.then(() => {
             if (!this.socket.destroyed) this.socket.end();
           });
-          this.timer ??= hostSetTimeout(() => this.socket.destroy(false), 5000);
         }
+        this.timer ??= hostSetTimeout(() => this.socket.destroy(false), 5000);
         return;
       }
       if (opcode === 9) {
@@ -640,7 +646,7 @@ class PreviewWebSocket extends EventTarget {
             }
             this.writeFrame(10, payload, (failed) => {
               this.controlBuffered -= cost;
-              if (failed) this.fail();
+              if (failed && !this.closeReceived) this.fail();
             });
           });
         }
@@ -661,16 +667,20 @@ class PreviewWebSocket extends EventTarget {
         this.fragments = [];
         this.fragmentSize = 0;
         this.fragmentOpcode = 0;
-        const data =
-          type === 1
-            ? utf8FatalDecoder.decode(bytes)
-            : this.binaryType === 'arraybuffer'
-              ? bytes.buffer
-              : new Blob([bytes]);
-        // As in a browser WebSocket, a message received once close() has started
-        // is dropped: only an open socket dispatches messages.
-        if (this.state === 1)
-          this.emitEvent(new MessageEvent('message', { data, origin: new URL(this.url).origin }));
+        const text = type === 1 ? utf8FatalDecoder.decode(bytes) : undefined;
+        // As in a browser WebSocket, a message is dropped once close() has
+        // started (including from open or an earlier 101-bundled message task):
+        // only an open socket dispatches messages.
+        queueMicrotask(() => {
+          if (this.state !== 1 || this.userClosed) return;
+          const data =
+            text !== undefined
+              ? text
+              : this.binaryType === 'arraybuffer'
+                ? bytes.buffer
+                : new Blob([bytes]);
+          this.dispatch(new MessageEvent('message', { data, origin: new URL(this.url).origin }));
+        });
       }
     }
   }
@@ -741,10 +751,12 @@ class PreviewWebSocket extends EventTarget {
         this.writeFrame(isText ? 1 : 2, bytes, (failed) => {
           this.buffered -= total;
           this.queuedPackets--;
-          if (failed) this.fail();
+          if (failed && !this.closeReceived) this.fail();
         });
       })
-      .catch(() => this.fail());
+      .catch(() => {
+        if (!this.closeReceived) this.fail();
+      });
   }
   close(code?: number, reason = '') {
     if (
@@ -758,6 +770,7 @@ class PreviewWebSocket extends EventTarget {
     this.userClosed = true;
     if (this.state >= 2) return;
     if (this.state === 0) {
+      this.state = 2;
       this.fail();
       return;
     }
@@ -778,8 +791,9 @@ class PreviewWebSocket extends EventTarget {
       if (this.socket.destroyed || this.closeSent) return;
       this.closeSent = true;
       this.writeFrame(8, payload, (failed) => {
-        if (failed) this.fail();
-        else if (this.closeReceived) this.socket.end();
+        if (failed) {
+          if (!this.closeReceived) this.fail();
+        } else if (this.closeReceived) this.socket.end();
         else if (!this.socket.destroyed)
           this.timer = hostSetTimeout(() => this.socket.destroy(!this.closeReceived), 5000);
       });

@@ -16,8 +16,8 @@
 //     preserve-mode app that knows its base is never double-prefixed; bare
 //     `P` / `P?...` / `P#...` has `/` inserted so routing matches.
 //   - `//host/x`, `/\host/x` (browsers read a backslash as a slash), absolute URLs,
-//     relative paths, query-only and fragment-only values, and values holding
-//     tab, CR or LF (which URL parsers strip) are unchanged. Absolute URLs are
+//     relative paths, and query-only or fragment-only values are unchanged after
+//     HTTP-whitespace / tab-newline normalization. Absolute URLs are
 //     unchanged even when they name the guest's own virtual origin: the runtime
 //     gives the guest no Host, so there is no authority to match exactly.
 //   - Zero or several `Location` headers, or a non-string value: unchanged.
@@ -54,24 +54,30 @@ function collapsePath(path: string): string {
   }
   let res = '/' + out.join('/');
   if (trailingSlash && !res.endsWith('/')) res += '/';
-  // A leading empty segment from collapsed `/a/..//b` could look scheme-relative.
-  while (res.startsWith('//')) res = res.slice(1);
   return res;
 }
 
 /** Rewrites one `Location` value; returns the input when no rule applies. */
 export function rewriteLocationValue(value: unknown, prefix: string): unknown {
   if (typeof value !== 'string') return value;
-  if (value[0] !== '/' || value[1] === '/' || value[1] === '\\') return value;
-  if (/[\t\r\n]/.test(value)) return value;
-  const qIdx = value.indexOf('?');
-  const hIdx = value.indexOf('#');
+  // `Headers.append` trims OWS and WHATWG URL parsing ignores embedded tabs /
+  // newlines plus leading and trailing C0-control-or-space, so normalize first
+  // to prevent ` /foo` or `..\t` from bypassing prefixing or `..` collapsing.
+  const stripped = value.replace(/[\t\r\n]/g, '').replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+  if (stripped[0] !== '/' || stripped[1] === '/' || stripped[1] === '\\') return value;
+  const qIdx = stripped.indexOf('?');
+  const hIdx = stripped.indexOf('#');
   const cut = qIdx < 0 ? hIdx : hIdx < 0 ? qIdx : Math.min(qIdx, hIdx);
-  const path = collapsePath(cut < 0 ? value : value.slice(0, cut));
-  const suffix = cut < 0 ? '' : value.slice(cut);
+  const path = collapsePath(cut < 0 ? stripped : stripped.slice(0, cut));
+  const suffix = cut < 0 ? '' : stripped.slice(cut);
   if (path === prefix) return prefix + '/' + suffix;
   if (path.startsWith(prefix + '/')) return path + suffix;
-  return prefix + path + suffix;
+  // A `//b` path from collapsed `/a/..//b` is safe once a non-empty `/__...`
+  // prefix is prepended, and matches browser dot-segment removal. Guard bare
+  // output only for defensive/misused empty prefixes.
+  let combined = prefix + path + suffix;
+  if (prefix === '') while (combined.startsWith('//')) combined = combined.slice(1);
+  return combined;
 }
 
 /** Returns `headers` itself when nothing changes, otherwise a copy. */

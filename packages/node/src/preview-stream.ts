@@ -99,12 +99,17 @@ export function validPreviewMethod(method: unknown): method is string {
 
 export function validPreviewUrl(url: unknown): url is string {
   if (typeof url !== 'string' || url.length > 8192 || !url.startsWith('/')) return false;
-  if (/[^\x21-\x7e]|[#\\]/.test(url)) return false;
-  // Reject `..`/`.` segments and backslashes so cookie path scoping, prefix
-  // rewrites and guest routing agree (WHATWG URL parsing already removes them).
+  if (/[^\x21-\x7e]|#/.test(url)) return false;
+  // Reject `..`/`.` segments (including percent-encoded forms a forged socket
+  // or direct message could carry past URL normalization) and backslashes in the
+  // path so cookie scoping, prefix rewrites and guest routing agree. Backslash
+  // is allowed in `search` because WHATWG URL's query set does not encode it.
   const q = url.indexOf('?');
   const path = q < 0 ? url : url.slice(0, q);
-  for (const seg of path.split('/')) if (seg === '.' || seg === '..') return false;
+  if (path.includes('\\')) return false;
+  for (const seg of path.split('/'))
+    if (seg === '.' || seg === '..' || /^%2e$/i.test(seg) || /^(?:\.|%2e){2}$/i.test(seg))
+      return false;
   return true;
 }
 

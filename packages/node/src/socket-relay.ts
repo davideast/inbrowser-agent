@@ -13,6 +13,7 @@ export class SocketRelay {
     private guest: MessagePort,
     private removed: () => void,
     idleMs: number,
+    readonly port = 0,
   ) {
     // Clamp so client ping/pong and background timer clamping have room to run.
     const idle = Math.max(idleMs, 1500);

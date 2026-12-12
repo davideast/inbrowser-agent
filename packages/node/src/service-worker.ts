@@ -67,16 +67,23 @@ interface Owner {
   originMode: boolean;
 }
 
+export interface RuntimeServiceWorkerOptions {
+  /** Whether a `{ type: 'claim' }` message from boot invokes `clients.claim()` (default true). */
+  allowClaim?: boolean;
+}
+
 /** Install routing only; the host owns installation and initial activation. */
-export function installRuntimeServiceWorker(): void {
+export function installRuntimeServiceWorker(options: RuntimeServiceWorkerOptions = {}): void {
   if (installed) return;
   installed = true;
+  const allowClaim = options.allowClaim !== false;
   // This helper is invoked solely inside a ServiceWorkerGlobalScope.
   const sw = self as unknown as ServiceWorkerGlobalScope;
   // One service worker serves several containers, so each container's policy
   // lives in its owner record rather than in a realm-wide accessor.
   const owners = new Map<string, Owner>();
   const discovering = new Map<string, Promise<void>>();
+  const discoverWakers = new Map<string, () => void>();
   const unregSeq = new Map<string, number>();
   const inflight = new Map<string, number>();
   let opSeq = 0;
@@ -112,66 +119,82 @@ export function installRuntimeServiceWorker(): void {
         const query = await digestHex('inbrowser-discover-v1\0', containerId);
         const clients = await sw.clients.matchAll({ type: 'window' });
         if (owners.has(containerId) || !clients.length) return;
-        await new Promise<void>((resolve) => {
-          let settled = false;
-          const ports: MessagePort[] = [];
-          const done = () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            for (const p of ports) {
-              p.onmessage = null;
-              p.close();
-            }
-            resolve();
-          };
-          // Per-container overrides are gone after restart and unrelated windows
-          // do not reply; early-resolve means only genuine misses wait this out.
-          const timer = setTimeout(
-            done,
-            Math.max(DEFAULT_RESOURCE_POLICY.timers.previewDiscoverMs, 2000),
-          );
-          for (const client of clients) {
-            const channel = new MessageChannel();
-            ports.push(channel.port1);
-            channel.port1.onmessage = (discoverEvent: MessageEvent<unknown>) => {
-              const reply: unknown = discoverEvent.data;
-              const assetBaseURL = record(reply) ? assetBase(reply.assetBaseURL) : undefined;
-              if (
-                settled ||
-                !record(reply) ||
-                reply.version !== VERSION ||
-                reply.containerId !== containerId ||
-                assetBaseURL === undefined
-              )
-                return;
-              const key = `${containerId}:${client.id}`;
-              const seq = enterOp(key);
-              void validSecret(containerId, reply.secret).then(
-                (ok) => {
-                  const stale = (unregSeq.get(key) ?? 0) > seq;
-                  leaveOp(key);
-                  if (settled || !ok || stale) return;
-                  owners.set(containerId, {
-                    clientId: client.id,
-                    assetBaseURL,
-                    policy: policyOrDefault(reply.resources),
-                    originMode: reply.originMode === true,
-                  });
-                  done();
-                },
-                () => {},
-              );
+        // Enter per-client ops before broadcasting: a host may reply on port2
+        // and then tear down sending `unregister` on controller.postMessage,
+        // and the unreg can be dispatched before the reply across channels.
+        const bSeqs = new Map<string, number>();
+        for (const client of clients) {
+          const key = `${containerId}:${client.id}`;
+          if (!bSeqs.has(key)) bSeqs.set(key, enterOp(key));
+        }
+        try {
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const ports: MessagePort[] = [];
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              discoverWakers.delete(containerId);
+              clearTimeout(timer);
+              for (const p of ports) {
+                p.onmessage = null;
+                p.close();
+              }
+              resolve();
             };
-            try {
-              client.postMessage({ __inbrowser: TAG, type: 'discover', version: VERSION, query }, [
-                channel.port2,
-              ]);
-            } catch {
-              channel.port2.close();
+            discoverWakers.set(containerId, done);
+            // Per-container overrides are gone after restart and unrelated windows
+            // do not reply; early-resolve means only genuine misses wait this out.
+            const timer = setTimeout(
+              done,
+              Math.max(DEFAULT_RESOURCE_POLICY.timers.previewDiscoverMs, 2000),
+            );
+            for (const client of clients) {
+              const channel = new MessageChannel();
+              ports.push(channel.port1);
+              const key = `${containerId}:${client.id}`;
+              const seq = bSeqs.get(key)!;
+              channel.port1.onmessage = (discoverEvent: MessageEvent<unknown>) => {
+                const reply: unknown = discoverEvent.data;
+                const assetBaseURL = record(reply) ? assetBase(reply.assetBaseURL) : undefined;
+                if (
+                  settled ||
+                  !record(reply) ||
+                  reply.version !== VERSION ||
+                  reply.containerId !== containerId ||
+                  assetBaseURL === undefined
+                )
+                  return;
+                enterOp(key);
+                void validSecret(containerId, reply.secret).then(
+                  (ok) => {
+                    const stale = (unregSeq.get(key) ?? 0) > seq;
+                    leaveOp(key);
+                    if (settled || !ok || stale || owners.has(containerId)) return;
+                    owners.set(containerId, {
+                      clientId: client.id,
+                      assetBaseURL,
+                      policy: policyOrDefault(reply.resources),
+                      originMode: reply.originMode === true,
+                    });
+                    done();
+                  },
+                  () => leaveOp(key),
+                );
+              };
+              try {
+                client.postMessage(
+                  { __inbrowser: TAG, type: 'discover', version: VERSION, query },
+                  [channel.port2],
+                );
+              } catch {
+                channel.port2.close();
+              }
             }
-          }
-        });
+          });
+        } finally {
+          for (const key of bSeqs.keys()) leaveOp(key);
+        }
       } catch {
         // Leave owner absent so fetch answers 503.
       } finally {
@@ -207,6 +230,11 @@ export function installRuntimeServiceWorker(): void {
     // never fire for an unchanged worker.
     if (data.type === 'claim' && data.version === VERSION && source.type === 'window') {
       const reply = event.ports[0];
+      if (!allowClaim) {
+        reply?.postMessage({ __inbrowser: TAG, ok: false });
+        reply?.close();
+        return;
+      }
       event.waitUntil(
         sw.clients.claim().then(
           () => {
@@ -273,13 +301,15 @@ export function installRuntimeServiceWorker(): void {
                 reply?.close();
                 return;
               }
-              if ((unregSeq.get(key) ?? 0) <= seq)
+              if ((unregSeq.get(key) ?? 0) <= seq) {
                 owners.set(containerId, {
                   clientId: source.id,
                   assetBaseURL,
                   policy: policyOrDefault(data.resources),
                   originMode: data.originMode === true,
                 });
+                discoverWakers.get(containerId)?.();
+              }
             }
             reply?.postMessage({
               __inbrowser: TAG,
@@ -353,6 +383,16 @@ export function installRuntimeServiceWorker(): void {
       );
     }
   });
+  const errResponse = (status: number, text: string): Response =>
+    new Response(text, {
+      status,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cross-Origin-Embedder-Policy': 'require-corp',
+      },
+    });
   sw.addEventListener('fetch', (event) => {
     const request = event.request;
     let url: URL;
@@ -366,13 +406,13 @@ export function installRuntimeServiceWorker(): void {
     // through to host network handlers that decode differently.
     const match = url.pathname.match(PATH_RE);
     if (!match) {
-      event.respondWith(new Response('Bad request', { status: 400 }));
+      event.respondWith(errResponse(400, 'Bad request'));
       return;
     }
     const [, route, containerId, portStr, pathname] = match;
     const portNum = Number(portStr);
     if (route === 'preview' && portNum > 65535) {
-      event.respondWith(new Response('Bad request', { status: 400 }));
+      event.respondWith(errResponse(400, 'Bad request'));
       return;
     }
     if (
@@ -384,19 +424,19 @@ export function installRuntimeServiceWorker(): void {
         request.destination !== 'script')
     ) {
       // Module serves are consume-on-fetch; reject non-import fetches early.
-      event.respondWith(new Response('Bad request', { status: 400 }));
+      event.respondWith(errResponse(400, 'Bad request'));
       return;
     }
     event.respondWith(
       (async () => {
         const resolved = await resolveOwner(containerId);
-        if (!resolved) return new Response('Container host unavailable', { status: 503 });
+        if (!resolved) return errResponse(503, 'Container host unavailable');
         const { owner, client } = resolved;
         // Origin-mode containers only use the root worker for `__modules__/`;
         // serving host-origin `/__preview__/` would let a navigated preview or
         // bridge frame execute guest responses as first-party host content.
         if (route === 'preview' && owner.originMode)
-          return new Response('Prefix preview disabled in origin mode', { status: 503 });
+          return errResponse(503, 'Prefix preview disabled in origin mode');
         const assetBaseURL = owner.assetBaseURL;
         const limits = owner.policy.preview;
         const deadlines = owner.policy.timers;
@@ -405,14 +445,14 @@ export function installRuntimeServiceWorker(): void {
             const channel = new MessageChannel();
             const timer = setTimeout(() => {
               channel.port1.close();
-              resolve(new Response('Preview client host timed out', { status: 504 }));
+              resolve(errResponse(504, 'Preview client host timed out'));
             }, deadlines.previewModuleRequestMs);
             channel.port1.onmessage = (replyEvent: MessageEvent<unknown>) => {
               clearTimeout(timer);
               channel.port1.close();
               const reply = replyEvent.data;
               if (!record(reply) || typeof reply.source !== 'string') {
-                resolve(new Response('Preview client script unavailable', { status: 404 }));
+                resolve(errResponse(404, 'Preview client script unavailable'));
                 return;
               }
               resolve(
@@ -442,12 +482,12 @@ export function installRuntimeServiceWorker(): void {
         }
         if (route === 'modules') {
           if (url.pathname.length > limits.moduleSourceBytes)
-            return new Response('Module URL too large', { status: 414 });
+            return errResponse(414, 'Module URL too large');
           return new Promise<Response>((resolve) => {
             const channel = new MessageChannel();
             const timer = setTimeout(() => {
               channel.port1.close();
-              resolve(new Response('Module host timed out', { status: 504 }));
+              resolve(errResponse(504, 'Module host timed out'));
             }, deadlines.previewModuleRequestMs);
             channel.port1.onmessage = (replyEvent: MessageEvent<unknown>) => {
               clearTimeout(timer);
@@ -458,7 +498,7 @@ export function installRuntimeServiceWorker(): void {
                 typeof reply.source !== 'string' ||
                 new TextEncoder().encode(reply.source).length > limits.moduleSourceBytes
               ) {
-                resolve(new Response('Module unavailable', { status: 404 }));
+                resolve(errResponse(404, 'Module unavailable'));
                 return;
               }
               resolve(

@@ -13,12 +13,19 @@ export interface PreviewCapableContainer {
   preview(port: number, options?: ContainerPreviewOptions): Promise<string>;
   onPreviewClient(port: number, listener: (clientPort: MessagePort) => void): () => void;
   unpreview?(port: number): void;
+  clearPreviewClientScript?(port: number, replacement?: string): void;
 }
 
 export interface ConnectContainerPreviewOptions
   extends Omit<ConnectPortOptions, 'onPortReplacement'> {
   readonly iframe?: HTMLIFrameElement;
   readonly previewOptions?: Omit<ContainerPreviewOptions, 'clientScript' | 'signal'> & {
+    /**
+     * Extra preview JS appended after preload binding inside the top-of-preview
+     * port guard's block scope (skipped in subframes or without a controller);
+     * assign shared values via `globalThis.foo = ...` rather than top-level
+     * `const`/`let`/class.
+     */
     readonly extraClientScript?: string;
   };
   readonly navigateIframe?: boolean;
@@ -29,6 +36,13 @@ export interface ConnectContainerPreviewOptions
    * `handshakeTimeoutMs` if only that is supplied.
    */
   readonly previewTimeoutMs?: number;
+  /**
+   * When `true`, `driver.dispose()` calls `unpreview(port)` (and blanks an
+   * `false`: the preview stays live/visible and dispose invokes
+   * `clearPreviewClientScript` best-effort when present on `container` so
+   * subsequent navigations do not reinject a dead driver preload/interceptors.
+   */
+  readonly unpreviewOnDispose?: boolean;
 }
 
 export interface ConnectedContainerPreview {
@@ -139,6 +153,8 @@ function validatePreviewUrl(url: unknown): string {
  * with a live controller), `DRIVER_PRELOAD_SOURCE` consumes and deletes it and
  * binds synchronously with no window hello/bind_port hijack surface before any
  * optional `extraClientScript` runs. Same-preview subframes are skipped.
+ * `extraClientScript` runs inside the guard block, so expose globals via
+ * `globalThis.foo = ...` (top-level `const`/`let`/class are block-scoped).
  */
 export function buildContainerPreviewClientScript(extraClientScript?: string): string {
   if (DRIVER_PRELOAD_SOURCE.length === 0) {
@@ -154,7 +170,7 @@ export function buildContainerPreviewClientScript(extraClientScript?: string): s
   const k = JSON.stringify(PREVIEW_PORT_GLOBAL_KEY);
   return (
     `;if(typeof MessagePort==='function'&&Reflect.get(globalThis,${k}) instanceof MessagePort){\n` +
-    `${DRIVER_PRELOAD_SOURCE}\n` +
+    `(()=>{\n${DRIVER_PRELOAD_SOURCE}\n})();\n` +
     `;{const p=Reflect.get(globalThis,${k});if(p!==undefined){Reflect.deleteProperty(globalThis,${k});if(p instanceof MessagePort)p.close();}}${extra}}`
   );
 }
@@ -280,6 +296,30 @@ export async function connectContainerPreview(
         rebindSink = rebind;
         drainQueuedInto(rebind);
         return () => {
+          if (closed) return;
+          const doUnpreview = options.unpreviewOnDispose === true;
+          if (doUnpreview && navigated && options.iframe !== undefined) {
+            try {
+              options.iframe.src = 'about:blank';
+            } catch {
+              // Detached or replaced.
+            }
+          }
+          try {
+            if (doUnpreview) container.unpreview?.(port);
+            else if (typeof container.clearPreviewClientScript === 'function') {
+              const extra = options.previewOptions?.extraClientScript;
+              const k = JSON.stringify(PREVIEW_PORT_GLOBAL_KEY);
+              container.clearPreviewClientScript(
+                port,
+                extra !== undefined && extra.length > 0
+                  ? `;if(typeof MessagePort==='function'&&Reflect.get(globalThis,${k}) instanceof MessagePort){{const p=Reflect.get(globalThis,${k});Reflect.deleteProperty(globalThis,${k});if(p instanceof MessagePort)p.close();}\n;${extra}\n}`
+                  : undefined,
+              );
+            }
+          } catch {
+            // Closed container or best-effort teardown ordering.
+          }
           releaseSubscription();
         };
       },

@@ -205,7 +205,7 @@ async function acceptPort(data: Record<string, unknown>, channel: MessagePort): 
     lastOkAt: Date.now(),
   };
   host = next;
-  mirroring = data.cookieMirror === true && 'cookieStore' in sw;
+  mirroring = !mirrorBroken && data.cookieMirror === true && 'cookieStore' in sw;
   channel.onmessage = (incoming: MessageEvent<unknown>) => {
     // The host tore the container down: forget this port so later requests
     // answer 503 instead of waiting on a page that will never reply.
@@ -294,6 +294,16 @@ async function connected(): Promise<Host | undefined> {
 // disable unheld page->guest propagation for the session, while timeouts disable.
 const MIRROR_MS = 1000;
 let mirroring = false;
+let mirrorBroken = false;
+let nextMirrorToken = 0;
+const mirrorInstance = crypto.randomUUID();
+let storeChain: Promise<unknown> = Promise.resolve();
+
+function withStore<T>(fn: () => Promise<T>): Promise<T> {
+  const next = storeChain.then(fn, fn);
+  storeChain = next.catch(() => {});
+  return next;
+}
 
 class MirrorTimeout extends Error {}
 
@@ -313,10 +323,24 @@ function bounded<T>(operation: Promise<T>): Promise<T> {
   });
 }
 
-async function mirrorCookies(ops: CookieMirrorOp[]): Promise<void> {
+function breakMirror(): false {
+  mirrorBroken = true;
+  mirroring = false;
+  return false;
+}
+
+async function mirrorCookies(ops: CookieMirrorOp[]): Promise<boolean> {
+  if (!mirroring) return true;
+  // Deletes first: skipped deletes cause zombie leaks, and ops are deduped per
+  // slot by store(). Missing the deadline or a bounded timeout disables
+  // mirroring so no stale page cookie or late delete can interact with re-sets.
+  const ordered = ops.some((o) => o.op === 'delete')
+    ? [...ops.filter((o) => o.op === 'delete'), ...ops.filter((o) => o.op === 'set')]
+    : ops;
   const deadline = Date.now() + 3000;
-  for (const op of ops) {
-    if (!mirroring || Date.now() > deadline) return;
+  for (const op of ordered) {
+    if (!mirroring) return false;
+    if (Date.now() > deadline) return breakMirror();
     try {
       if (op.op === 'set')
         await bounded(
@@ -330,9 +354,10 @@ async function mirrorCookies(ops: CookieMirrorOp[]): Promise<void> {
         );
       else await bounded(sw.cookieStore.delete({ name: op.name, path: op.path }));
     } catch (err) {
-      if (err instanceof MirrorTimeout) mirroring = false;
+      if (err instanceof MirrorTimeout) return breakMirror();
     }
   }
+  return mirroring;
 }
 
 /**
@@ -341,15 +366,18 @@ async function mirrorCookies(ops: CookieMirrorOp[]): Promise<void> {
  * refuses a `url` option naming a request path ("URL must be within Service
  * Worker scope"). `pageCookieHeader` applies path and SameSite as the jar does.
  */
-async function pageCookies(request: CookieRequest): Promise<string | undefined> {
-  if (!mirroring) return;
-  try {
-    const cookies: readonly unknown[] = await bounded(sw.cookieStore.getAll());
-    return pageCookieHeader(cookies, request);
-  } catch {
-    mirroring = false;
-    return;
-  }
+function pageCookies(request: CookieRequest): Promise<string | undefined> {
+  if (!mirroring) return Promise.resolve(undefined);
+  return withStore(async () => {
+    if (!mirroring) return undefined;
+    try {
+      const cookies: readonly unknown[] = await bounded(sw.cookieStore.getAll());
+      return pageCookieHeader(cookies, request);
+    } catch {
+      breakMirror();
+      return undefined;
+    }
+  });
 }
 
 /**
@@ -519,10 +547,9 @@ sw.addEventListener('fetch', (event) => {
         navigation: request.mode === 'navigate',
         method: request.method,
       };
-      const cookie = omit ? undefined : await pageCookies(context);
       const target = liveHost(got);
       if (!target) return unavailable();
-      if (request.signal.aborted) return Response.error();
+      const mirrorToken = omit ? undefined : `${mirrorInstance}:${++nextMirrorToken}`;
       let sentOn = target;
       let delivered = false;
       let deliveryPort: MessagePort | undefined;
@@ -548,15 +575,46 @@ sw.addEventListener('fetch', (event) => {
           cookieContext: {
             crossSite: context.crossSite,
             navigation: context.navigation,
-            ...(cookie ? { cookie } : {}),
             ...(omit ? { omitCredentials: true } : {}),
           },
-          ...(omit ? {} : { mirrorCookies }),
+          ...(omit
+            ? {}
+            : {
+                resolveCookie: () => pageCookies(context),
+                mirrorCookies: (ops: CookieMirrorOp[]) =>
+                  withStore(async () => {
+                    const ok = await mirrorCookies(ops);
+                    if (ok && mirrorToken) {
+                      // `withStore` serializes getAll vs delete; this tick lets
+                      // a preceding getAll's send post to the channel before the
+                      // ack clears host tombstones, while acking before the
+                      // response resolves unblocks post-delete JS re-sets.
+                      await new Promise<void>((r) => setTimeout(r, 0));
+                      const cur = liveHost(target);
+                      if (cur) {
+                        try {
+                          cur.channel.postMessage({
+                            type: 'mirror-ack',
+                            version: VERSION,
+                            containerId: cur.containerId,
+                            port: cur.port,
+                            token: mirrorToken,
+                          });
+                        } catch {
+                          // Ignore on closed channel; 5s host fallback applies.
+                        }
+                      }
+                    }
+                  }),
+              }),
           send: (message, transfer) => {
             const cur = liveHost(target);
             if (cur) sentOn = cur;
             // A dead post is harmlessly dropped by MessagePort semantics.
-            sentOn.channel.postMessage(message, transfer);
+            sentOn.channel.postMessage(
+              mirrorToken ? { ...message, mirrorToken } : message,
+              transfer,
+            );
             // FIFO delivery probe: if this answers, `http` above reached host
             // dispatch and the exchange's own port drives head/body; a later
             // `host` replacement then cannot strand this fetch.

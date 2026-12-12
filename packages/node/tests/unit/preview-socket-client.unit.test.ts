@@ -616,4 +616,58 @@ describe('preview-socket-client (Web API implementation)', () => {
     await flushMicrotasks();
     expect(ws2.readyState).toBe(3);
   });
+
+  it('keeps close clean when transport close races unacked echo and defers bundled readyState/connecting close', async () => {
+    const { env } = await setupSocketModule();
+    const ws = new WebSocket('wss://preview.example.test/__preview__/c1/3000/race');
+    const { message, port } = env.connections[0];
+    const events: string[] = [];
+    ws.onopen = () => events.push(`open:${ws.readyState}`);
+    ws.onmessage = () => events.push(`msg:${ws.readyState}`);
+    ws.onerror = () => events.push('error');
+    const closed = new Promise<CloseEvent>((resolve) => {
+      ws.onclose = (e) => {
+        events.push(`close:${e.wasClean}:${e.code}`);
+        resolve(e);
+      };
+    });
+    const bundled = concat(
+      concat(buildHandshake(message.key), encodeServerFrame(1, encoder.encode('hi'))),
+      encodeServerFrame(8, new Uint8Array([0x03, 0xe8])),
+    );
+    port.postMessage({ version: VERSION, type: 'bytes', id: 1, bytes: bundled });
+    port.postMessage({ version: VERSION, type: 'close' });
+    await closed;
+    expect(events).toEqual(['open:1', 'msg:1', 'close:true:1000']);
+
+    const bad = new WebSocket('wss://preview.example.test/__preview__/c1/3000/bad2');
+    const badConn = env.connections[1];
+    const badEvents: string[] = [];
+    bad.onopen = () => badEvents.push('open');
+    bad.onmessage = () => badEvents.push('msg');
+    bad.onerror = () => badEvents.push('error');
+    const badClosed = new Promise<void>((resolve) => {
+      bad.onclose = () => {
+        badEvents.push('close');
+        resolve();
+      };
+    });
+    badConn.port.postMessage({
+      version: VERSION,
+      type: 'bytes',
+      id: 1,
+      bytes: concat(
+        concat(buildHandshake(badConn.message.key), encodeServerFrame(1, encoder.encode('ok'))),
+        new Uint8Array([0xff, 0x00]),
+      ),
+    });
+    await badClosed;
+    expect(badEvents).toEqual(['open', 'msg', 'error', 'close']);
+
+    const early = new WebSocket('wss://preview.example.test/__preview__/c1/3000/early');
+    early.close();
+    expect(early.readyState).toBe(2);
+    await flushMicrotasks();
+    expect(early.readyState).toBe(3);
+  });
 });

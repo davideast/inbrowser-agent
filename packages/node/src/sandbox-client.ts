@@ -1046,8 +1046,11 @@ export class SandboxContainer {
         'Sandboxed preview requires installSandboxHost bootOptions.preview.origin under 3-origin cross-origin isolation',
       );
     const abortToken = crypto.randomUUID();
+    let abortSent = false;
     const onAbort = () => {
-      if (!this.closed) void this.rpc({ op: 'preview.abort', abortToken }).catch(() => undefined);
+      if (abortSent || this.closed) return;
+      abortSent = true;
+      void this.rpc({ op: 'preview.abort', abortToken, port }).catch(() => undefined);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     let url: unknown;
@@ -1077,44 +1080,47 @@ export class SandboxContainer {
       } else {
         url = await rpcPromise;
       }
+      if (this.closed) throw fault('EPIPE', 'Sandbox container closed');
+      if (signal?.aborted) throw fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' });
+      if (typeof url !== 'string' || url.length > 2048)
+        throw fault('EPROTO', 'Invalid sandbox preview URL');
+      // The sandbox origin is untrusted under containment: parse with no base and
+      // require credential-free http(s) distinct from parent and sandbox origins
+      // before any caller `iframe.src = url` assignment (blocks javascript:,
+      // data:, parent-origin confusion and prefix-fallback bypasses).
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw fault('EPROTO', 'Invalid sandbox preview URL');
+      }
+      if (
+        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        parsed.username ||
+        parsed.password ||
+        parsed.origin === this.origin ||
+        (!this.allowSameOrigin && parsed.origin === location.origin)
+      )
+        throw fault('EPROTO', 'Invalid sandbox preview URL');
+      if (this.previewOriginValidator) {
+        let valid = false;
+        try {
+          valid = this.previewOriginValidator(new URL(parsed.href)) === true;
+        } catch {
+          valid = false;
+        }
+        if (!valid) throw fault('EPROTO', 'Sandbox preview URL rejected by previewOriginValidator');
+      }
+      return parsed.href;
     } catch (error) {
-      if (record(error) && error.code === 'ETIMEDOUT') onAbort();
+      // Any local-timeout, late-abort, or post-resolve validation rejection
+      // may leave a successful host-side open in flight; tagged abort rolls it back.
+      if (url !== undefined || signal?.aborted || (record(error) && error.code === 'ETIMEDOUT'))
+        onAbort();
       throw error;
     } finally {
       signal?.removeEventListener('abort', onAbort);
     }
-    if (this.closed) throw fault('EPIPE', 'Sandbox container closed');
-    if (signal?.aborted) throw fault('ABORT_ERR', 'Preview aborted', { kind: 'lifecycle' });
-    if (typeof url !== 'string' || url.length > 2048)
-      throw fault('EPROTO', 'Invalid sandbox preview URL');
-    // The sandbox origin is untrusted under containment: parse with no base and
-    // require credential-free http(s) distinct from parent and sandbox origins
-    // before any caller `iframe.src = url` assignment (blocks javascript:,
-    // data:, parent-origin confusion and prefix-fallback bypasses).
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      throw fault('EPROTO', 'Invalid sandbox preview URL');
-    }
-    if (
-      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
-      parsed.username ||
-      parsed.password ||
-      parsed.origin === this.origin ||
-      (!this.allowSameOrigin && parsed.origin === location.origin)
-    )
-      throw fault('EPROTO', 'Invalid sandbox preview URL');
-    if (this.previewOriginValidator) {
-      let ok = false;
-      try {
-        ok = this.previewOriginValidator(new URL(parsed.href)) === true;
-      } catch {
-        ok = false;
-      }
-      if (!ok) throw fault('EPROTO', 'Sandbox preview URL rejected by previewOriginValidator');
-    }
-    return parsed.href;
   }
 
   /** Revokes `port`'s sandbox preview forwarding/injection (best-effort async RPC). */
@@ -1122,6 +1128,19 @@ export class SandboxContainer {
     if (!Number.isInteger(port) || port < 1 || port > 65535)
       throw fault('EINVAL', 'Invalid preview port');
     if (!this.closed) void this.rpc({ op: 'preview.unpreview', port }).catch(() => undefined);
+  }
+
+  /** Strips/replaces `port`'s injected `clientScript` without evicting a live preview. */
+  clearPreviewClientScript(port: number, replacement?: string): void {
+    if (!Number.isInteger(port) || port < 1 || port > 65535)
+      throw fault('EINVAL', 'Invalid preview port');
+    const next = validatePreviewClientScript(replacement);
+    if (!this.closed && this.hasPreview)
+      void this.rpc({
+        op: 'preview.clearClientScript',
+        port,
+        ...(next !== undefined ? { replacement: next } : {}),
+      }).catch(() => undefined);
   }
 
   onPreviewClient(port: number, listener: (clientPort: MessagePort) => void): () => void {
