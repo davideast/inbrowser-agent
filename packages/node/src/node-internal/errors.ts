@@ -422,8 +422,19 @@ E(
   TypeError,
   RangeError,
 );
+E('ERR_ARG_NOT_ITERABLE', '%s must be iterable', TypeError);
 E('ERR_INVALID_THIS', 'Value of "this" must be of type %s', TypeError, HideStackFramesError);
+E('ERR_INVALID_TUPLE', '%s must be an iterable %s tuple', TypeError);
 E('ERR_INVALID_URI', 'URI malformed', URIError);
+E(
+  'ERR_INVALID_URL',
+  function (this: object, input: unknown, base: unknown = null) {
+    Object.assign(this, { input });
+    if (base != null) Object.assign(this, { base });
+    return 'Invalid URL';
+  },
+  TypeError,
+);
 E(
   'ERR_MISSING_ARGS',
   (...args: unknown[]) => {
