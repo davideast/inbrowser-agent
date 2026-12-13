@@ -4,58 +4,23 @@
 import { Buffer } from 'buffer';
 import path from 'path-browserify';
 import {
+  getFsOptions,
   invalidArgType,
-  invalidArgValue,
-  validateAbortSignal,
   validateInteger,
   validateObject,
   validatedPath,
 } from './arg-errors';
-import { ERRNO, nodeError } from './fs-errors';
+import { ERRNO, decodeValidatedPath, nodeError } from './fs-errors';
 import { record } from './protocol';
 import { kCustomPromisifyArgsSymbol } from './util-promisify';
 
 type Fs = Record<string, (...args: unknown[]) => unknown>;
 
 const NAME_CHARACTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-function decodeValidated(value: string | Uint8Array, syscall: string): string {
-  if (typeof value === 'string') return value;
-  try {
-    const view =
-      typeof SharedArrayBuffer === 'function' && value.buffer instanceof SharedArrayBuffer
-        ? Uint8Array.from(value)
-        : value;
-    return utf8Fatal.decode(view);
-  } catch {
-    throw nodeError('EILSEQ', syscall);
-  }
-}
 
 /** The `encoding` of Node's getOptions for calls that return a path. */
 function pathEncoding(options: unknown): string {
-  if (options == null || typeof options === 'function') return 'utf8';
-  let encoding: unknown;
-  if (typeof options === 'string') encoding = options;
-  else if (typeof options === 'object') {
-    const opts = options as { encoding?: unknown; signal?: unknown };
-    encoding = opts.encoding;
-    if (
-      encoding !== 'buffer' &&
-      encoding &&
-      !(typeof encoding === 'string' && Buffer.isEncoding(encoding))
-    )
-      throw invalidArgValue('encoding', encoding, 'is invalid encoding');
-    if (opts.signal !== undefined) validateAbortSignal(opts.signal, 'options.signal');
-    return typeof encoding === 'string' && encoding.length > 0 ? encoding : 'utf8';
-  } else throw invalidArgType('options', 'of type string or an instance of Object', options);
-  if (
-    encoding !== 'buffer' &&
-    encoding &&
-    !(typeof encoding === 'string' && Buffer.isEncoding(encoding))
-  )
-    throw invalidArgValue('encoding', encoding, 'is invalid encoding');
+  const encoding = getFsOptions(options).encoding;
   return typeof encoding === 'string' && encoding.length > 0 ? encoding : 'utf8';
 }
 
@@ -108,7 +73,7 @@ export function createMisc(
     encodeTemporaryName(createTemporaryRaw(prefix, reveal), encoding);
   const prepare = (prefix: unknown, options: unknown) => {
     const encoding = pathEncoding(options);
-    const base = decodeValidated(validatedPath(prefix, 'prefix'), 'mkdtemp');
+    const base = decodeValidatedPath(validatedPath(prefix, 'prefix'), 'mkdtemp');
     if (!nonPortableTemplateWarned && base.endsWith('X') && emitWarning) {
       nonPortableTemplateWarned = true;
       emitWarning(
@@ -260,7 +225,7 @@ export function createMisc(
   // Opens `target` for reading and writing, truncates it, and closes it, reporting an
   // open failure as Node does (syscall open, the path as given).
   const truncatePath = (target: string | Uint8Array, len: unknown) => {
-    const given = String(Buffer.from(target));
+    const given = decodeValidatedPath(target, 'open');
     let fd: unknown;
     try {
       fd = fs.openSync(given, 'r+');
@@ -403,7 +368,7 @@ export function createMisc(
   const pathOwnerForms = (syscall: 'chown' | 'lchown') => {
     const follow = syscall === 'chown';
     const change = (location: string | Uint8Array, owner: readonly [number, number]) => {
-      const given = String(Buffer.from(location));
+      const given = decodeValidatedPath(location, syscall);
       refuse(syscall, given, owner, ownerOfPath(syscall, follow, given));
     };
     const sync = (target: unknown, uid: unknown, gid: unknown): void => {
@@ -463,8 +428,8 @@ export function createMisc(
   // The kernel's hard-link syscall, captured before this module replaces the name.
   const rawLink = fs.linkSync;
   const makeLink = (existing: string | Uint8Array, created: string | Uint8Array) => {
-    const from = String(Buffer.from(existing));
-    const to = String(Buffer.from(created));
+    const from = decodeValidatedPath(existing, 'link');
+    const to = decodeValidatedPath(created, 'link');
     try {
       // The empty path names nothing; resolving it would name the working directory.
       if (from === '' || to === '')
@@ -705,7 +670,7 @@ export function createMisc(
     validateObject(options, 'options');
     const type = (options as { type?: unknown }).type || '';
     if (typeof type !== 'string') throw invalidArgType('options.type', 'of type string', type);
-    const given = String(Buffer.from(validatedPath(target, 'path')));
+    const given = decodeValidatedPath(validatedPath(target, 'path'), 'stat');
     const stat = ownerOfPath('stat', true, given);
     if (
       record(stat) &&

@@ -143,7 +143,13 @@ export function createStdin(
       done();
       pump();
     },
-    read(buffer: unknown, offset: unknown, length: unknown, position: unknown, callback: unknown) {
+    read(
+      buffer: unknown,
+      offset: unknown,
+      length: unknown,
+      position: unknown,
+      callback: unknown,
+    ): (() => void) | undefined {
       const byteView =
         buffer instanceof Uint8Array
           ? buffer
@@ -177,19 +183,27 @@ export function createStdin(
             release();
           }
         });
-        return;
+        return undefined;
       }
       if (pending.length >= resourceLimits().child.pendingStdinReads)
         throw fault('E2BIG', 'Too many pending stdin reads');
       retain();
-      pending.push({
+      const entry = {
         view: buffer,
         bytes: byteView,
         offset,
         length,
-        callback: (error, count, view) => callback(error, count, view),
-      });
+        callback: (error: Error | null, count: number, view: ArrayBufferView) =>
+          callback(error, count, view),
+      };
+      pending.push(entry);
       queueMicrotask(pump);
+      return () => {
+        const idx = pending.indexOf(entry);
+        if (idx === -1) return;
+        pending.splice(idx, 1);
+        release();
+      };
     },
     receive(bytes: Uint8Array | null) {
       if (bytes === null) {

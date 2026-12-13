@@ -13,6 +13,7 @@ import {
   record,
 } from '../../src/protocol';
 import { DEFAULT_RESOURCE_POLICY, installResourcePolicy } from '../../src/resource-policy';
+import { createStdin } from '../../src/stdin';
 import { reviveError } from '../../src/value-guards';
 
 type Handler = (ev: { data: unknown }) => void;
@@ -294,5 +295,154 @@ describe('fs v24 parity regressions', () => {
     expect(() => sys.call('fs.constants', [])).toThrowError(
       expect.objectContaining({ code: 'ETIMEDOUT' }),
     );
+  });
+
+  it('covers EILSEQ across misc/cp/watch, fd bogus opts, opendir opts/Dir ctor, and utimes RangeError', async () => {
+    const { fs, fsp } = attach();
+    fs.writeFileSync('/ok', 'hello');
+    const bad = Buffer.from([0x2f, 0xff]);
+    const expectEilseq = (fn: () => unknown) =>
+      expect(fn).toThrowError(expect.objectContaining({ code: 'EILSEQ', errno: -84 }));
+    expectEilseq(() => fs.truncateSync(bad, 0));
+    expectEilseq(() => fs.chownSync(bad, -1, -1));
+    expectEilseq(() => fs.linkSync('/ok', bad));
+    expectEilseq(() => fs.cpSync('/ok', bad));
+    expectEilseq(() => fs.openAsBlob(bad));
+    expectEilseq(() => fs.watch(bad));
+    expectEilseq(() => fs.watchFile(bad, () => {}));
+    await expect(fsp.cp(bad, '/dst')).rejects.toMatchObject({ code: 'EILSEQ' });
+    await expect(
+      new Promise<void>((resolve, reject) =>
+        fs.link(bad, '/dst', (err: unknown) => (err ? reject(err) : resolve())),
+      ),
+    ).rejects.toMatchObject({ code: 'EILSEQ' });
+
+    const rfd = fs.openSync('/ok', 'r');
+    expect(fs.readFileSync(rfd, { encoding: 'utf8', flag: 'bogus' })).toBe('hello');
+    fs.closeSync(rfd);
+    const wfd = fs.openSync('/ok', 'w');
+    fs.writeFileSync(wfd, 'x', { flag: 'bogus', mode: 'bad' });
+    await new Promise<void>((resolve, reject) =>
+      fs.writeFile(wfd, 'y', { flag: 'bogus', mode: 'bad' }, (err: unknown) =>
+        err ? reject(err) : resolve(),
+      ),
+    );
+    fs.closeSync(wfd);
+    expect(fs.readFileSync('/ok', 'utf8')).toBe('xy');
+    expect(await fsp.readFile('/ok', { encoding: 'utf8', signal: { aborted: false } })).toBe('xy');
+    await expect(fsp.readFile(0)).rejects.toMatchObject({ code: 'ERR_INVALID_ARG_TYPE' });
+    expect(() => fs.writeFileSync(-1, '', { flush: true })).toThrowError(
+      expect.objectContaining({ code: 'ERR_OUT_OF_RANGE', name: 'RangeError' }),
+    );
+    expect(() => fs.utimesSync('/ok', 'Infinity', 0)).toThrowError(
+      expect.objectContaining({ code: 'ERR_OUT_OF_RANGE', name: 'RangeError' }),
+    );
+
+    const d = fs.opendirSync('/', { encoding: '' }) as { closeSync(): void };
+    d.closeSync();
+    expect(() => fs.opendirSync('/', { signal: 1 })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' }),
+    );
+    const DirCtor = fs.Dir as unknown as new (...a: unknown[]) => unknown;
+    expect(() => new DirCtor()).toThrowError(
+      expect.objectContaining({
+        name: 'TypeError',
+        code: 'ERR_MISSING_ARGS',
+        message: 'The "handle" argument must be specified',
+      }),
+    );
+    expect(() => new DirCtor({ path: '/', entries: [] })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' }),
+    );
+  });
+
+  it('cancels aborted async-stdin readFile and guards sync fsync flush callbacks', async () => {
+    let available: Uint8Array | null | false = false;
+    const stdinSys = {
+      call: (op: string) => {
+        if (op !== 'stdin.read') throw new Error(`unexpected ${op}`);
+        const cur = available;
+        if (cur instanceof Uint8Array) available = false;
+        return cur;
+      },
+    } as unknown as Syscalls;
+    const mc = new MessageChannel();
+    activePorts.push(mc.port1, mc.port2);
+    let holds = 0;
+    const input = createStdin(
+      stdinSys,
+      mc.port1,
+      () => {
+        holds++;
+      },
+      () => {
+        holds--;
+      },
+    );
+    const stdinFs = createFs(
+      stdinSys,
+      () => '/',
+      undefined,
+      () => {},
+      {
+        isAsyncStdin: (fd) => fd === 0,
+        asyncRead: (buf, off, len, cb) => input.read(buf, off, len, null, cb),
+      },
+    );
+    const ac = new AbortController();
+    let abortedErr: unknown;
+    let called = false;
+    stdinFs.readFile(0, { signal: ac.signal }, (err: unknown) => {
+      called = true;
+      abortedErr = err;
+    });
+    expect(holds).toBe(1);
+    ac.abort();
+    expect(called).toBe(false);
+    expect(holds).toBe(0);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(abortedErr).toMatchObject({ name: 'AbortError', code: 'ABORT_ERR' });
+
+    // Cancelled request must not steal subsequent stdin data.
+    available = new Uint8Array([97, 98]);
+    mc.port1.dispatchEvent(
+      new MessageEvent('message', { data: { version: VERSION, type: 'stdin-ready' } }),
+    );
+    expect(available).toBeInstanceOf(Uint8Array);
+    const got = await new Promise<number>((resolve, reject) => {
+      input.read(Buffer.alloc(4), 0, 4, null, (err: Error | null, n: number) =>
+        err ? reject(err) : resolve(n),
+      );
+    });
+    expect(got).toBe(2);
+    expect(holds).toBe(0);
+
+    const { fs } = attach();
+    let closedFd: number | undefined;
+    let cbCalls = 0;
+    fs.fsync = (fd: unknown, cb: unknown) => {
+      closedFd = fd as number;
+      (cb as (err: unknown) => void)(null);
+    };
+    const queued: Array<() => void> = [];
+    const origQm = globalThis.queueMicrotask;
+    globalThis.queueMicrotask = (fn: VoidFunction) => {
+      queued.push(fn);
+    };
+    try {
+      fs.writeFile('/sync-flush', 'z', { flush: true }, (err: unknown) => {
+        cbCalls++;
+        expect(err).toBeNull();
+        throw new Error('boom');
+      });
+    } finally {
+      globalThis.queueMicrotask = origQm;
+    }
+    expect(queued.length).toBe(1);
+    expect(() => queued[0]!()).toThrowError('boom');
+    expect(cbCalls).toBe(1);
+    expect(closedFd).toBeTypeOf('number');
+    expect(() => fs.closeSync(closedFd)).toThrowError(expect.objectContaining({ code: 'EBADF' }));
   });
 });

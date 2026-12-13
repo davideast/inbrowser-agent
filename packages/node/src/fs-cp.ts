@@ -1,4 +1,3 @@
-import { Buffer } from 'buffer';
 // fs.cpSync, fs.cp and fs.promises.cp for Node 22.18.0.
 //
 // The asynchronous form ports lib/internal/fs/cp/cp.js and the synchronous form
@@ -46,7 +45,7 @@ import {
   validateObject,
   validatedPath,
 } from './arg-errors';
-import { ERRNO, nodeError } from './fs-errors';
+import { ERRNO, decodeValidatedPath, nodeError } from './fs-errors';
 import { record } from './protocol';
 
 type Fs = Record<string, (...args: unknown[]) => unknown>;
@@ -567,9 +566,10 @@ export function createCp(
     destArg: string | Uint8Array,
     options: CpOptions,
   ) => {
-    const src = String(Buffer.from(srcArg));
-    const dest = String(Buffer.from(destArg));
     if (options.filter && !notPromise(options.filter(srcArg, destArg))) return;
+    const syscall = options.dereference ? 'stat' : 'lstat';
+    const src = decodeValidatedPath(srcArg, syscall);
+    const dest = decodeValidatedPath(destArg, syscall);
     checkPathsSync(src, dest, options);
     getStatsSync(src, dest, options);
   };
@@ -715,8 +715,9 @@ export function createCp(
     destArg: string | Uint8Array,
     options: CpOptions,
   ) => {
-    const src = String(Buffer.from(srcArg));
-    const dest = String(Buffer.from(destArg));
+    const syscall = options.dereference ? 'stat' : 'lstat';
+    const src = decodeValidatedPath(srcArg, syscall);
+    const dest = decodeValidatedPath(destArg, syscall);
     const checked = await checkPathsAsync(src, dest, options);
     if (checked.skipped) return;
     // Node's path.dirname rejects anything but a string, so a Buffer path fails here.

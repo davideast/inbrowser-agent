@@ -1,12 +1,6 @@
 import type { EventEmitter } from 'events';
-import { validateBoolean, validatedPath } from '../arg-errors';
-import {
-  checkAborted,
-  createOpen,
-  getPromiseOptions,
-  isFileHandle,
-  preparePromiseWriteData,
-} from '../file-handle';
+import { getFsOptions, validateBoolean, validatedPath } from '../arg-errors';
+import { checkAborted, createOpen, isFileHandle, preparePromiseWriteData } from '../file-handle';
 import type { createFs } from '../fs';
 import {
   Stats,
@@ -137,7 +131,7 @@ export function createFsBuiltins({
     options: unknown,
     defaultFlag: 'w' | 'a',
   ): Promise<void> => {
-    const opts = getPromiseOptions(options, {
+    const opts = getFsOptions(options, {
       encoding: 'utf8',
       mode: 0o666,
       flag: defaultFlag,
@@ -224,24 +218,11 @@ export function createFsBuiltins({
     },
     ...fs.promiseForms,
     readFile: async (target: unknown, options?: unknown) => {
-      const opts = getPromiseOptions(options, { flag: 'r' });
+      const opts = getFsOptions(options, { flag: 'r' });
       const flag = opts.flag || 'r';
       if (isFileHandle(target)) return target.readFile(opts);
       const signal = opts.signal as AbortSignal | undefined;
       checkAborted(signal);
-      const check = Reflect.get(fs, 'isAsyncStdin');
-      if (typeof check === 'function' && Reflect.apply(check, fs, [target]) === true) {
-        return new Promise((resolve, reject) => {
-          try {
-            fs.readFile(target, opts, (err: unknown, data: unknown) =>
-              err ? reject(err) : resolve(data),
-            );
-          } catch (err) {
-            worked();
-            reject(err);
-          }
-        });
-      }
       validatedPath(target, 'path');
       worked();
       if (signal) {
@@ -257,8 +238,10 @@ export function createFsBuiltins({
     // Unlike opendirSync, the asynchronous forms report the path in their errors.
     opendir: (target: unknown, options?: unknown) =>
       new Promise((resolve, reject) =>
-        fs.opendir(target, options, (error: unknown, dir: unknown) =>
-          error ? reject(error) : resolve(dir),
+        fs.opendir(
+          target,
+          typeof options === 'function' ? undefined : options,
+          (error: unknown, dir: unknown) => (error ? reject(error) : resolve(dir)),
         ),
       ),
   };

@@ -1,11 +1,12 @@
-import { Buffer } from 'buffer';
 import {
+  getFsOptions,
   invalidArgType,
-  invalidArgValue,
+  validateBoolean,
   validateInteger,
   validatedPath,
   withNodeCode,
 } from './arg-errors';
+import { decodeValidatedPath } from './fs-errors';
 import { fault, record } from './protocol';
 
 type Dirent = Record<string, unknown> & { isDirectory(): boolean };
@@ -20,9 +21,10 @@ const concurrentError = () =>
 const invalidThis = () =>
   withNodeCode(new TypeError('Value of "this" must be of type Dir'), 'ERR_INVALID_THIS');
 
-const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const kInternal = Symbol('kDirInternal');
 
 interface DirHandle {
+  [kInternal]: true;
   path: string;
   entries: Dirent[];
   closed: boolean;
@@ -47,46 +49,15 @@ export interface PreparedOpendir {
 }
 
 export function prepareOpendir(target: unknown, options: unknown): PreparedOpendir {
-  const validated = validatedPath(target, 'path');
-  let pathStr: string;
-  if (typeof validated === 'string') {
-    pathStr = validated;
-  } else {
-    try {
-      const view =
-        typeof SharedArrayBuffer === 'function' && validated.buffer instanceof SharedArrayBuffer
-          ? Uint8Array.from(validated)
-          : validated;
-      pathStr = utf8Fatal.decode(view);
-    } catch {
-      throw Object.assign(new Error('EILSEQ: illegal byte sequence, opendir'), {
-        code: 'EILSEQ',
-        errno: -84,
-        syscall: 'opendir',
-      });
-    }
-  }
-  let settings: Record<string, unknown>;
-  if (options == null) {
-    settings = {};
-  } else if (typeof options === 'string') {
-    settings = { encoding: options };
-  } else if (typeof options === 'object') {
-    settings = options as Record<string, unknown>;
-  } else {
-    throw invalidArgType('options', 'of type string or an instance of Object', options);
-  }
-  const encoding = settings.encoding ?? 'utf8';
-  if (encoding !== 'buffer' && !(typeof encoding === 'string' && Buffer.isEncoding(encoding))) {
-    throw invalidArgValue('encoding', encoding, 'is invalid encoding');
-  }
+  const pathStr = decodeValidatedPath(validatedPath(target, 'path'), 'opendir');
+  const settings = getFsOptions(options);
+  const enc = settings.encoding;
+  const encoding = typeof enc === 'string' && enc.length > 0 ? enc : 'utf8';
   const bufferSize = settings.bufferSize === undefined ? 32 : settings.bufferSize;
   validateInteger(bufferSize, 'options.bufferSize', 1, 0xffffffff);
   const recursive = settings.recursive === undefined ? false : settings.recursive;
-  if (typeof recursive !== 'boolean') {
-    throw invalidArgType('options.recursive', 'of type boolean', recursive);
-  }
-  return { path: pathStr, encoding: encoding as string, recursive };
+  validateBoolean(recursive, 'options.recursive');
+  return { path: pathStr, encoding, recursive: recursive as boolean };
 }
 
 /**
@@ -98,33 +69,17 @@ export function createDir(readdir: (path: string, options: object) => unknown) {
   class Dir {
     [kHandle]: DirHandle;
 
-    constructor(handle: unknown, pathArg?: unknown, entriesArg?: unknown) {
-      // Public-shape fallback or internal handle object.
-      if (
-        handle &&
-        typeof handle === 'object' &&
-        'entries' in handle &&
-        Array.isArray((handle as DirHandle).entries) &&
-        typeof (handle as DirHandle).path === 'string'
-      ) {
-        this[kHandle] = handle as DirHandle;
-      } else if (typeof handle === 'string' && Array.isArray(pathArg)) {
-        this[kHandle] = {
-          path: handle,
-          entries: pathArg as Dirent[],
-          closed: false,
-          inflight: 0,
-          closing: false,
-        };
-      } else if (handle == null) {
+    constructor(handle: unknown) {
+      if (handle == null) {
         throw withNodeCode(
-          new Error('Missing internal directory handle handle'),
+          new TypeError('The "handle" argument must be specified'),
           'ERR_MISSING_ARGS',
         );
-      } else {
-        void entriesArg;
+      }
+      if (typeof handle !== 'object' || (handle as Record<symbol, unknown>)[kInternal] !== true) {
         throw invalidArgType('handle', 'an instance of internal dir handle', handle);
       }
+      this[kHandle] = handle as DirHandle;
     }
 
     get path() {
@@ -273,6 +228,7 @@ export function createDir(readdir: (path: string, options: object) => unknown) {
       }
     }
     const handle: DirHandle = {
+      [kInternal]: true,
       path: prepared.path,
       entries,
       closed: false,

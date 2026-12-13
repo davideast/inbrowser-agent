@@ -104,13 +104,43 @@ export function validateAbortSignal(signal: unknown, name = 'signal'): AbortSign
   if (
     signal === null ||
     typeof signal !== 'object' ||
-    typeof (signal as AbortSignal).aborted !== 'boolean' ||
-    typeof (signal as AbortSignal).addEventListener !== 'function' ||
-    typeof (signal as AbortSignal).removeEventListener !== 'function'
+    typeof (signal as AbortSignal).aborted !== 'boolean'
   ) {
     throw invalidArgType(name, 'an instance of AbortSignal', signal);
   }
   return signal as AbortSignal;
+}
+
+export function parseFileMode(value: unknown, name = 'mode', def?: number): number {
+  const resolved = value ?? def;
+  if (typeof resolved === 'string') {
+    if (!/^[0-7]+$/.test(resolved))
+      throw invalidArgValue(name, value, 'must be a 32-bit unsigned integer or an octal string');
+    const parsed = Number.parseInt(resolved, 8);
+    validateInteger(parsed, name, 0, 0xffffffff);
+    return parsed;
+  }
+  validateInteger(resolved, name, 0, 0xffffffff);
+  return Object.is(resolved, -0) ? 0 : (resolved as number);
+}
+
+export function getFsOptions(
+  options: unknown,
+  defaults: Record<string, unknown> = {},
+): Record<string, unknown> {
+  if (options == null || typeof options === 'function') return defaults;
+  let opts: Record<string, unknown>;
+  if (typeof options === 'string') opts = { ...defaults, encoding: options };
+  else if (typeof options === 'object') opts = options as Record<string, unknown>;
+  else throw invalidArgType('options', 'of type string or an instance of Object', options);
+  if (
+    opts.encoding !== 'buffer' &&
+    opts.encoding &&
+    !(typeof opts.encoding === 'string' && Buffer.isEncoding(opts.encoding))
+  )
+    throw invalidArgValue('encoding', opts.encoding, 'is invalid encoding');
+  if (opts.signal !== undefined) validateAbortSignal(opts.signal, 'options.signal');
+  return opts;
 }
 
 export function makeAbortError(cause?: unknown): Error & { code: string } {

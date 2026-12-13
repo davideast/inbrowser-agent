@@ -1,22 +1,22 @@
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import {
+  getFsOptions,
   invalidArgType,
   invalidArgValue,
   makeAbortError,
   outOfRange,
-  validateAbortSignal,
+  parseFileMode,
   validateBoolean,
   validateInteger,
   validatedPath,
 } from './arg-errors';
-import { ERRNO, nodeError } from './fs-errors';
+import { ERRNO, decodeValidatedPath, nodeError } from './fs-errors';
 import { fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
 
 type Filesystem = Record<string, (...args: unknown[]) => unknown>;
 
-const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const WRITE_FILE_CHUNK = 512 * 1024;
 
 export const kIsFileHandle = Symbol('kIsFileHandle');
@@ -79,44 +79,6 @@ function stringToFlags(flags: unknown, constants: Record<string, number>): numbe
     default:
       throw invalidArgValue('flags', flags);
   }
-}
-
-function parseFileMode(value: unknown): number {
-  const resolved = value ?? 0o666;
-  if (typeof resolved === 'string') {
-    if (!/^[0-7]+$/.test(resolved))
-      throw invalidArgValue('mode', value, 'must be a 32-bit unsigned integer or an octal string');
-    const parsed = Number.parseInt(resolved, 8);
-    validateInteger(parsed, 'mode', 0, 4294967295);
-    return parsed;
-  }
-  validateInteger(resolved, 'mode', 0, 4294967295);
-  if (typeof resolved !== 'number') throw fault('EPROTO', 'Invalid file mode');
-  return Object.is(resolved, -0) ? 0 : resolved;
-}
-
-export function getPromiseOptions(
-  options: unknown,
-  defaults: Record<string, unknown>,
-): Record<string, unknown> {
-  if (options == null || typeof options === 'function') return defaults;
-  let opts: Record<string, unknown>;
-  if (typeof options === 'string') {
-    opts = { ...defaults, encoding: options };
-  } else if (typeof options === 'object') {
-    opts = options as Record<string, unknown>;
-  } else {
-    throw invalidArgType('options', 'of type string or an instance of Object', options);
-  }
-  if (
-    opts.encoding !== 'buffer' &&
-    opts.encoding &&
-    !(typeof opts.encoding === 'string' && Buffer.isEncoding(opts.encoding))
-  ) {
-    throw invalidArgValue('encoding', opts.encoding, 'is invalid encoding');
-  }
-  if (opts.signal !== undefined) validateAbortSignal(opts.signal, 'options.signal');
-  return opts;
 }
 
 export function isCustomIterable(
@@ -327,7 +289,7 @@ export function createOpen(
     async writeFile(data: unknown, options?: unknown): Promise<void> {
       worked();
       if (this.#fd === -1) throw closedHandleError('writeFile');
-      const opts = getPromiseOptions(options, {
+      const opts = getFsOptions(options, {
         encoding: 'utf8',
         mode: 0o666,
         flag: 'w',
@@ -402,7 +364,7 @@ export function createOpen(
     async readFile(options?: unknown) {
       worked();
       if (this.#fd === -1) throw closedHandleError('read');
-      const opts = getPromiseOptions(options, { flag: 'r' });
+      const opts = getFsOptions(options, { flag: 'r' });
       const signal = opts.signal as AbortSignal | undefined;
       checkAborted(signal);
       if (signal) {
@@ -465,22 +427,9 @@ export function createOpen(
   return async (target: unknown, flags: unknown = 'r', mode?: unknown) => {
     const validated = validatedPath(target, 'path');
     const flagsNumber = stringToFlags(flags, constants);
-    const parsedMode = parseFileMode(mode);
+    const parsedMode = parseFileMode(mode, 'mode', 0o666);
     worked();
-    let given: string;
-    if (typeof validated === 'string') {
-      given = validated;
-    } else {
-      try {
-        const view =
-          typeof SharedArrayBuffer === 'function' && validated.buffer instanceof SharedArrayBuffer
-            ? Uint8Array.from(validated)
-            : validated;
-        given = utf8Fatal.decode(view);
-      } catch {
-        throw nodeError('EILSEQ', 'open');
-      }
-    }
+    const given = decodeValidatedPath(validated, 'open');
     if (given === '') throw nodeError('ENOENT', 'open', '');
     let fd: unknown;
     try {

@@ -78,7 +78,7 @@ const statsDateCache = new WeakMap<object, DateCache>();
 function getOrCreateDate(self: object, key: keyof DateCache, msValue: number | bigint): Date {
   let cache = statsDateCache.get(self);
   if (!cache) {
-    cache = {};
+    cache = Object.create(null) as DateCache;
     statsDateCache.set(self, cache);
   }
   if (Object.prototype.hasOwnProperty.call(cache, key)) return cache[key] as Date;
@@ -90,7 +90,7 @@ function getOrCreateDate(self: object, key: keyof DateCache, msValue: number | b
 function setCachedDate(self: object, key: keyof DateCache, value: Date): void {
   let cache = statsDateCache.get(self);
   if (!cache) {
-    cache = {};
+    cache = Object.create(null) as DateCache;
     statsDateCache.set(self, cache);
   }
   cache[key] = value;

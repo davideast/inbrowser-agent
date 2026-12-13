@@ -1,22 +1,23 @@
 import { Buffer } from 'buffer';
 import path from 'path-browserify';
 import {
+  getFsOptions as getOptions,
   invalidArgType,
   invalidArgValue,
   makeAbortError,
   outOfRange,
-  validateAbortSignal,
+  parseFileMode,
   validateBoolean,
   validateInteger,
   validateObject,
+  validatedPath,
 } from './arg-errors';
 import { copyFileMode } from './copy-file-mode';
 import { DEFAULT_DESCRIPTOR_READ_LIMIT } from './descriptor-read-limit';
 import { type PreparedOpendir, createDir, prepareOpendir } from './dir';
 import { errorTaxonomy } from './errors';
-import { fileURLToPath } from './file-url';
 import { createCp } from './fs-cp';
-import { ERRNO, nodeError } from './fs-errors';
+import { ERRNO, decodeValidatedPath, nodeError } from './fs-errors';
 import { createGlob } from './fs-glob';
 import { createMisc } from './fs-misc';
 import { Dirent, Stats, toStatFsInstance, toStatsInstance } from './fs-stats';
@@ -31,20 +32,19 @@ export interface FsStdioHooks {
   /** Returns current stdin epoch before a non-blocking attempt; waitStdin then blocks on EAGAIN. */
   loadStdinEpoch?: () => number;
   waitStdin?: (epoch: number, state?: { since: number; key: string }, maxMs?: number) => void;
-  /** Async fd-0 routing for callback-form read/readFile and readv/promises when unredirected. */
+  /** Async fd-0 routing for callback-form read/readFile and readv when unredirected. */
   isAsyncStdin?: (fd: unknown) => boolean;
   asyncRead?: (
     buffer: ArrayBufferView,
     offset: number,
     length: number,
     callback: (error: Error | null, bytesRead: number, buffer: ArrayBufferView) => void,
-  ) => void;
+    // biome-ignore lint/suspicious/noConfusingVoidType: allow void implementers that ignore cancel
+  ) => (() => void) | undefined | void;
 }
 
 type VoidCb = (err: unknown) => void;
 type ValueCb = (err: unknown, value?: unknown) => void;
-
-const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const VALID_STRING_FLAGS = new Set([
   'r',
@@ -97,42 +97,6 @@ function validateFlags(flags: unknown, fallback: string | number, name = 'flags'
   if (flags == null) return fallback;
   if (typeof flags === 'string' && VALID_STRING_FLAGS.has(flags)) return flags;
   throw invalidArgValue(name, flags);
-}
-
-function parseFileMode(value: unknown, name = 'mode', def?: number): number {
-  const resolved = value ?? def;
-  if (typeof resolved === 'string') {
-    if (!/^[0-7]+$/.test(resolved))
-      throw invalidArgValue(name, value, 'must be a 32-bit unsigned integer or an octal string');
-    const parsed = Number.parseInt(resolved, 8);
-    validateInteger(parsed, name, 0, 0xffffffff);
-    return parsed;
-  }
-  validateInteger(resolved, name, 0, 0xffffffff);
-  return Object.is(resolved, -0) ? 0 : (resolved as number);
-}
-
-function assertEncoding(encoding: unknown): void {
-  if (encoding && !(typeof encoding === 'string' && Buffer.isEncoding(encoding)))
-    throw invalidArgValue('encoding', encoding, 'is invalid encoding');
-}
-
-function getOptions(
-  options: unknown,
-  defaults: Record<string, unknown> = {},
-): Record<string, unknown> {
-  if (options == null || typeof options === 'function') return defaults;
-  let opts: Record<string, unknown>;
-  if (typeof options === 'string') {
-    opts = { ...defaults, encoding: options };
-  } else if (typeof options === 'object') {
-    opts = options as Record<string, unknown>;
-  } else {
-    throw invalidArgType('options', 'of type string or an instance of Object', options);
-  }
-  if (opts.encoding !== 'buffer') assertEncoding(opts.encoding);
-  if (opts.signal !== undefined) validateAbortSignal(opts.signal, 'options.signal');
-  return opts;
 }
 
 function requireCb(cb: unknown): (...args: unknown[]) => void {
@@ -275,36 +239,8 @@ export function createFs(
     );
   };
 
-  const normalizeGiven = (value: unknown, label = 'path', syscall = 'open'): string => {
-    const converted = value instanceof URL ? fileURLToPath(value) : value;
-    if (typeof converted === 'string') {
-      if (converted.includes('\0'))
-        throw invalidArgValue(
-          label,
-          converted,
-          'must be a string, Uint8Array, or URL without null bytes',
-        );
-      return converted;
-    }
-    if (converted instanceof Uint8Array) {
-      if (converted.includes(0))
-        throw invalidArgValue(
-          label,
-          converted,
-          'must be a string, Uint8Array, or URL without null bytes',
-        );
-      try {
-        const view =
-          typeof SharedArrayBuffer === 'function' && converted.buffer instanceof SharedArrayBuffer
-            ? Uint8Array.from(converted)
-            : converted;
-        return utf8Fatal.decode(view);
-      } catch {
-        throw nodeError('EILSEQ', syscall);
-      }
-    }
-    throw invalidArgType(label, 'of type string or an instance of Buffer or URL', value);
-  };
+  const normalizeGiven = (value: unknown, label = 'path', syscall = 'open'): string =>
+    decodeValidatedPath(validatedPath(value, label), syscall);
   // Relative paths are joined with cwd without path.resolve collapsing `.`, `..`
   // or trailing slashes: the kernel must follow intermediate symlinks and honor
   // non-directory or missing components before interpreting subsequent dots.
@@ -1001,7 +937,7 @@ export function createFs(
     const value = toUnixTimestamp(time, name);
     if (Number.isNaN(value)) return null;
     if (!Number.isFinite(value) || Math.abs(value) > 8.64e12)
-      throw fault('ERR_OUT_OF_RANGE', `The "${name}" time is beyond the supported Date range`);
+      throw outOfRange(name, 'within the supported Date range', value);
     return value;
   };
   methods._toUnixTimestamp = (time, name = 'time') => toUnixTimestamp(time, String(name));
@@ -1296,8 +1232,6 @@ export function createFs(
     validateBoolean(flush, 'options.flush');
     const bytes = encodeWholeFile(data, opts.encoding);
     const signal = opts.signal as AbortSignal | undefined;
-    const flag = validateFlags(opts.flag || defaultFlag, defaultFlag);
-    const mode = parseFileMode(opts.mode, 'mode', 0o666) & 0o7777;
     if (isFd(target)) {
       return {
         bytes,
@@ -1305,10 +1239,12 @@ export function createFs(
         signal,
         userFd: Object.is(target, -0) ? 0 : target,
         given: '',
-        flag,
-        mode,
+        flag: defaultFlag,
+        mode: 0o666,
       };
     }
+    const flag = validateFlags(opts.flag || defaultFlag, defaultFlag);
+    const mode = parseFileMode(opts.mode, 'mode', 0o666) & 0o7777;
     const given = normalizeGiven(target, 'path', 'open');
     return { bytes, flush: flush as boolean, signal, userFd: undefined, given, flag, mode };
   };
@@ -1348,10 +1284,7 @@ export function createFs(
         if (prep.userFd < 0) throw nodeError('EBADF', 'write');
         writeAllSyncFd(prep.userFd, prep.bytes);
       }
-      if (prep.flush) {
-        if (prep.userFd < 0) throw nodeError('EBADF', 'fsync');
-        doFsyncSync(prep.userFd);
-      }
+      if (prep.flush) doFsyncSync(prep.userFd);
       return;
     }
     const abs = absolutize(prep.given);
@@ -1441,11 +1374,15 @@ export function createFs(
       }
       const mod = getModule?.();
       const fsyncFn = mod && typeof mod.fsync === 'function' ? mod.fsync : methods.fsync;
+      let dispatched = false;
       try {
         Reflect.apply(fsyncFn as (...args: unknown[]) => unknown, mod ?? methods, [
           fd,
           (syncErr: unknown) => {
+            if (dispatched) return;
+            dispatched = true;
             if (owned) {
+              owned = false;
               try {
                 methods.closeSync(fd);
               } catch (closeErr) {
@@ -1457,7 +1394,10 @@ export function createFs(
           },
         ]);
       } catch (error) {
+        if (dispatched) throw error;
+        dispatched = true;
         if (owned) {
+          owned = false;
           try {
             methods.closeSync(fd);
           } catch {
@@ -1711,11 +1651,11 @@ export function createFs(
 
   methods.readFileSync = (filename, options) => {
     const opts = getOptions(options, { flag: 'r' });
-    const flag = validateFlags(opts.flag, 'r');
     if (isFd(filename)) {
       const descriptor = validateDescriptor(filename);
       return readFileFromFd(descriptor, false, opts.encoding);
     }
+    const flag = validateFlags(opts.flag, 'r');
     const given = normalizeGiven(filename, 'path', 'open');
     const fd = callWithPath('openSync', [absolutize(given), flag, 0o666], given) as number;
     return readFileFromFd(fd, true, opts.encoding);
@@ -1740,16 +1680,27 @@ export function createFs(
       const chunks: Uint8Array[] = [];
       let total = 0;
       let done = false;
+      let cancelCurrent: (() => void) | undefined;
       const onAbort = () => {
         if (done) return;
         done = true;
-        cb(makeAbortError(signal!.reason));
+        const cancel = cancelCurrent;
+        cancelCurrent = undefined;
+        cancel?.();
+        if (signal && typeof signal.removeEventListener === 'function')
+          signal.removeEventListener('abort', onAbort);
+        const reason = signal?.reason;
+        worked();
+        queueMicrotask(() => cb(makeAbortError(reason)));
       };
-      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal && typeof signal.addEventListener === 'function')
+        signal.addEventListener('abort', onAbort, { once: true });
       const finish = (err: unknown, out?: unknown) => {
         if (done) return;
         done = true;
-        signal?.removeEventListener('abort', onAbort);
+        cancelCurrent = undefined;
+        if (signal && typeof signal.removeEventListener === 'function')
+          signal.removeEventListener('abort', onAbort);
         if (err) cb(err);
         else cb(null, out);
       };
@@ -1757,9 +1708,16 @@ export function createFs(
         if (done) return;
         const step = Math.max(1, Math.min(64 * 1024, descriptorReadLimit, limit - total + 1));
         const chunk = Buffer.alloc(step);
+        let settled = false;
         try {
-          asyncRead(chunk, 0, step, (err, count) => {
+          const maybeCancel = asyncRead(chunk, 0, step, (err, count) => {
+            settled = true;
+            cancelCurrent = undefined;
             if (done) return;
+            if (signal?.aborted) {
+              finish(makeAbortError(signal.reason));
+              return;
+            }
             if (err) {
               finish(err);
               return;
@@ -1793,6 +1751,7 @@ export function createFs(
             chunks.push(count === step ? chunk : Buffer.from(chunk.subarray(0, count)));
             pump();
           });
+          if (!settled && !done && typeof maybeCancel === 'function') cancelCurrent = maybeCancel;
         } catch (err) {
           queueMicrotask(() => finish(err));
         }
