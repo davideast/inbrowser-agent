@@ -80,13 +80,24 @@ function attach() {
   const fs = createFs(sys, () => cwdVal);
   const watchMc = new MessageChannel();
   activePorts.push(watchMc.port1, watchMc.port2);
+  Object.defineProperty(mc.port1, 'postMessage', {
+    value: (d: unknown) => {
+      watchMc.port2.postMessage(d);
+    },
+    configurable: true,
+  });
+  let retains = 0;
   const builtins = createFsBuiltins({
     fs,
     sys,
     port: watchMc.port1,
     cwd: () => cwdVal,
-    retain: () => {},
-    release: () => {},
+    retain: () => {
+      retains++;
+    },
+    release: () => {
+      retains--;
+    },
     worked: () => {},
     process: guestProcess,
   });
@@ -100,6 +111,7 @@ function attach() {
       (...args: unknown[]) => Promise<unknown>
     >,
     warnings,
+    getRetains: () => retains,
     setCwd: (next: string) => {
       cwdVal = next;
     },
@@ -444,5 +456,82 @@ describe('fs v24 parity regressions', () => {
     expect(cbCalls).toBe(1);
     expect(closedFd).toBeTypeOf('number');
     expect(() => fs.closeSync(closedFd)).toThrowError(expect.objectContaining({ code: 'EBADF' }));
+  });
+
+  it('filters watch ignore matchers, reports initial watchFile ENOENT async, and streams short-read pos plus FileHandle', async () => {
+    const { fs, fsp, getRetains } = attach();
+    expect(() => fs.watch('/', { ignore: [''] })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+    expect(() => fs.watch('/', { ignore: 'a'.repeat(70000) })).toThrowError(/pattern is too long/);
+    expect(() => fs.createReadStream(null, { fd: 0, autoClose: false, fs: 123 })).toThrowError(
+      /options\.fs\.read/,
+    );
+    expect(() => fs.watch('/', { recursive: 'yes' })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' }),
+    );
+
+    fs.mkdirSync('/sub');
+    const seen: string[] = [];
+    const watcher = fs.watch(
+      '/',
+      { recursive: true, ignore: ['*.log', /^sub\/skip/] },
+      (_ev: unknown, name: unknown) => {
+        if (typeof name === 'string') seen.push(name);
+      },
+    ) as { close(): void };
+    fs.writeFileSync('/sub/a.log', 'x');
+    fs.mkdirSync('/sub/skip');
+    fs.writeFileSync('/sub/skip/nested.txt', 'x');
+    fs.writeFileSync('/sub/keep.txt', 'ok');
+    await new Promise((r) => setTimeout(r, 40));
+    watcher.close();
+    expect(seen).toContain('sub/keep.txt');
+    expect(seen.some((n) => n.endsWith('.log') || n.startsWith('sub/skip'))).toBe(false);
+
+    const missingEvent = new Promise<[number, number]>((resolve) => {
+      const sw = fs.watchFile('/absent', { interval: 0 }, (cur: unknown, prev: unknown) => {
+        (sw as { stop(): void }).stop();
+        resolve([(cur as { ino: number }).ino, (prev as { ino: number }).ino]);
+      });
+    });
+    expect(await missingEvent).toEqual([0, 0]);
+
+    // Unconsumed read stream must not retain the loop and pos advances by bytesRead on short read.
+    fs.writeFileSync('/grow', 'abcde');
+    const rs = fs.createReadStream('/grow', { highWaterMark: 10, start: 0 }) as EventEmitter & {
+      pos?: number;
+      destroy(): void;
+    };
+    expect(getRetains()).toBe(0);
+    const out = await new Promise<string>((resolve, reject) => {
+      let appended = false;
+      const chunks: Buffer[] = [];
+      rs.on('data', (chunk: Buffer) => {
+        chunks.push(chunk);
+        if (!appended) {
+          appended = true;
+          expect(rs.pos).toBe(5);
+          fs.appendFileSync('/grow', 'fgh');
+        }
+      });
+      rs.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      rs.on('error', reject);
+    });
+    expect(out).toBe('abcdefgh');
+
+    const fh = (await fsp.open('/grow', 'r')) as {
+      createReadStream(opts?: unknown): EventEmitter;
+    };
+    const fhOut = await new Promise<string>((resolve, reject) => {
+      let text = '';
+      const frs = fh.createReadStream({ encoding: 'utf8' });
+      frs.on('data', (c: string) => {
+        text += c;
+      });
+      frs.on('close', () => resolve(text));
+      frs.on('error', reject);
+    });
+    expect(fhOut).toBe('abcdefgh');
   });
 });

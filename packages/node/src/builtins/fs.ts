@@ -68,7 +68,20 @@ export function createFsBuiltins({
   const setEmit = Reflect.get(fs, 'setEmitWarning');
   if (typeof setEmit === 'function') Reflect.apply(setEmit, fs, [emitWarning]);
 
-  const ReadStream = createReadStreamClass(fs, retain, release);
+  const deprecate = createDeprecate(() =>
+    guestProcess && typeof Reflect.get(guestProcess, 'emitWarning') === 'function'
+      ? guestProcess
+      : { noDeprecation: true },
+  );
+  const fsBox: { current?: Record<string, unknown> } = {};
+  const ReadStream = createReadStreamClass(fs, retain, release, {
+    getFs: () => fsBox.current ?? (fs as unknown as Record<string, unknown>),
+    deprecate: deprecate as <F extends (...args: unknown[]) => unknown>(
+      fn: F,
+      msg: string,
+      code: string,
+    ) => F,
+  });
   const WriteStream = createWriteStreamClass(fs, retain, release);
   const rawConstants = sys.call('fs.constants', []);
   if (
@@ -121,8 +134,13 @@ export function createFsBuiltins({
     clearInterval,
   );
 
-  const openHandle = createOpen(fs, numericConstants, cwd, worked, (target) =>
-    Boolean(fs.throughFile(target)),
+  const openHandle = createOpen(
+    fs,
+    numericConstants,
+    cwd,
+    worked,
+    (target) => Boolean(fs.throughFile(target)),
+    { createReadStream: (options) => new ReadStream(undefined, options) },
   );
 
   const promiseWrite = async (
@@ -268,19 +286,17 @@ export function createFsBuiltins({
     StatWatcher,
     constants: fsConstants,
     ReadStream,
+    FileReadStream: ReadStream,
     createReadStream: (path: unknown, options?: unknown) => new ReadStream(path, options),
     WriteStream,
+    FileWriteStream: WriteStream,
     createWriteStream: (path: unknown, options?: unknown) => new WriteStream(path, options),
   };
+  fsBox.current = fsModule as unknown as Record<string, unknown>;
   const setMod = Reflect.get(fs, 'setModuleRef');
   if (typeof setMod === 'function')
     Reflect.apply(setMod, fs, [() => fsModule as unknown as Record<string, unknown>]);
 
-  const deprecate = createDeprecate(() =>
-    guestProcess && typeof Reflect.get(guestProcess, 'emitWarning') === 'function'
-      ? guestProcess
-      : { noDeprecation: true },
-  );
   const deprecatedAccessConstant = (name: 'F_OK' | 'R_OK' | 'W_OK' | 'X_OK', fallback: number) => ({
     enumerable: false,
     configurable: false,

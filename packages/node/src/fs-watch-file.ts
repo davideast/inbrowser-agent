@@ -1,10 +1,20 @@
-import type { Buffer } from 'buffer';
+import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import path from 'path-browserify';
-import { invalidArgType, validateObject, validatedPath } from './arg-errors';
+import {
+  invalidArgType,
+  invalidArgValue,
+  makeAbortError,
+  validateAbortSignal,
+  validateBoolean,
+  validateInteger,
+  validateObject,
+  validatedPath,
+} from './arg-errors';
 import { decodeValidatedPath } from './fs-errors';
 import { BigIntStats, Stats } from './fs-stats';
 import { record } from './protocol';
+import { validateIgnoreOption } from './watch';
 
 function makeEmptyStat(bigint: boolean): Stats | BigIntStats {
   if (bigint) return new BigIntStats();
@@ -23,16 +33,18 @@ function statsChanged(a: Stats | BigIntStats, b: Stats | BigIntStats): boolean {
 }
 
 export class StatWatcher extends EventEmitter {
-  #stopFn: () => void;
+  #stopFn: () => boolean;
   #refFn: () => void;
   #unrefFn: () => void;
 
-  constructor(stopFn: () => void, refFn: () => void, unrefFn: () => void) {
+  constructor(stopFn: () => boolean, refFn: () => void, unrefFn: () => void) {
     super();
     this.#stopFn = stopFn;
     this.#refFn = refFn;
     this.#unrefFn = unrefFn;
   }
+
+  start(): void {}
 
   ref(): this {
     this.#refFn();
@@ -45,8 +57,8 @@ export class StatWatcher extends EventEmitter {
   }
 
   stop(): void {
-    this.#stopFn();
-    this.emit('stop');
+    if (!this.#stopFn()) return;
+    queueMicrotask(() => this.emit('stop'));
   }
 }
 
@@ -63,52 +75,58 @@ export function createWatchFile(
 ) {
   const watchers = new Map<string, StatWatcher>();
 
-  function sampleStat(resolved: string, bigint: boolean): Stats | BigIntStats {
+  function sampleStat(
+    resolved: string,
+    bigint: boolean,
+  ): { stat: Stats | BigIntStats; missing: boolean } {
     try {
       const res = statSync(resolved, { bigint, throwIfNoEntry: false });
-      if (res instanceof Stats || res instanceof BigIntStats) return res;
+      if (res instanceof Stats || res instanceof BigIntStats) return { stat: res, missing: false };
     } catch {
       // Missing or inaccessible entry maps to zeroed Stats in fs.watchFile.
     }
-    return makeEmptyStat(bigint);
+    return { stat: makeEmptyStat(bigint), missing: true };
   }
 
   function watchFile(filename: unknown, options?: unknown, listener?: unknown): StatWatcher {
     const rawPath = decodeValidatedPath(validatedPath(filename, 'filename'), 'stat');
     const resolved = path.resolve(cwd(), rawPath);
 
-    let opts: Record<string, unknown> = {};
+    let opts: Record<string, unknown> | null = null;
     let cb: unknown = listener;
-    if (typeof options === 'function') {
+    if (options === null || typeof options !== 'object') {
       cb = options;
-    } else if (options !== undefined) {
-      validateObject(options, 'options');
-      if (record(options)) opts = options;
+    } else {
+      opts = options as Record<string, unknown>;
     }
+    const merged: Record<string, unknown> = { interval: 5007, persistent: true, ...opts };
     if (typeof cb !== 'function') {
       throw invalidArgType('listener', 'of type function', cb);
     }
 
-    const bigint = Boolean(opts.bigint);
-    const persistent = opts.persistent !== false;
-    const interval =
-      typeof opts.interval === 'number' && Number.isFinite(opts.interval) && opts.interval >= 1
-        ? Math.trunc(opts.interval)
-        : 5007;
-
     let watcher = watchers.get(resolved);
     if (!watcher) {
+      const bigint = Boolean(merged.bigint);
+      const persistent = Boolean(merged.persistent);
+      validateInteger(merged.interval, 'interval', 0, 0xffffffff);
+      // setInterval overflows past i32max to a 1ms busy-poll; cap at ~24.8 days.
+      const interval = Math.min(0x7fffffff, Math.max(1, (merged.interval as number) + 0));
+
       let stopped = false;
       let holding = false;
-      let prev = sampleStat(resolved, bigint);
+      const initial = sampleStat(resolved, bigint);
+      let prev = initial.stat;
+      let prevMissing = initial.missing;
 
       const timer = setIntervalFn(() => {
         if (stopped) return;
-        const curr = sampleStat(resolved, bigint);
-        if (statsChanged(curr, prev)) {
+        const sampled = sampleStat(resolved, bigint);
+        if (sampled.missing && prevMissing) return;
+        if (sampled.missing !== prevMissing || statsChanged(sampled.stat, prev)) {
           const prior = prev;
-          prev = curr;
-          watcher?.emit('change', curr, prior);
+          prev = sampled.stat;
+          prevMissing = sampled.missing;
+          watcher?.emit('change', sampled.stat, prior);
         }
       }, interval);
       if (record(timer) && typeof timer.unref === 'function') {
@@ -127,23 +145,32 @@ export function createWatchFile(
           release();
         }
       };
-      const stopFn = () => {
-        if (stopped) return;
+      const stopFn = (): boolean => {
+        if (stopped) return false;
         stopped = true;
         clearIntervalFn(timer);
-        watchers.delete(resolved);
+        if (watchers.get(resolved) === watcher) watchers.delete(resolved);
         if (holding) {
           holding = false;
           release();
         }
+        return true;
       };
 
       watcher = new StatWatcher(stopFn, refFn, unrefFn);
       if (persistent) refFn();
       watchers.set(resolved, watcher);
+
+      if (initial.missing) {
+        // uv_fs_poll reports an initial ENOENT asynchronously with zeroed stats.
+        const target = watcher;
+        queueMicrotask(() => {
+          if (stopped) return;
+          target.emit('change', makeEmptyStat(bigint), makeEmptyStat(bigint));
+        });
+      }
     }
 
-    // Verified typeof cb === 'function' above.
     watcher.addListener('change', cb as (...args: unknown[]) => void);
     return watcher;
   }
@@ -154,7 +181,6 @@ export function createWatchFile(
     const watcher = watchers.get(resolved);
     if (!watcher) return;
     if (typeof listener === 'function') {
-      // Verified typeof listener === 'function' just above.
       watcher.removeListener('change', listener as (...args: unknown[]) => void);
     } else {
       watcher.removeAllListeners('change');
@@ -165,22 +191,6 @@ export function createWatchFile(
   }
 
   return { StatWatcher, watchFile, unwatchFile };
-}
-
-function makeAbortError(cause?: unknown): Error {
-  const err = Object.assign(new Error('The operation was aborted'), {
-    name: 'AbortError',
-    code: 'ABORT_ERR',
-  });
-  if (cause !== undefined) {
-    Object.defineProperty(err, 'cause', {
-      value: cause,
-      configurable: true,
-      writable: true,
-      enumerable: false,
-    });
-  }
-  return err;
 }
 
 export function createPromisesWatch(
@@ -194,38 +204,41 @@ export function createPromisesWatch(
     filename: unknown,
     options: unknown = {},
   ): AsyncGenerator<{ eventType: string; filename: string | Buffer | null }, void, unknown> {
-    let opts: Record<string, unknown> = {};
-    if (typeof options === 'string') {
-      opts = { encoding: options };
-    } else if (options !== undefined) {
-      validateObject(options, 'options');
-      if (record(options)) opts = options;
+    validatedPath(filename, 'filename');
+    validateObject(options, 'options');
+    const opts = options as Record<string, unknown>;
+
+    const persistent = opts.persistent === undefined ? true : opts.persistent;
+    const recursive = opts.recursive === undefined ? false : opts.recursive;
+    const encoding = opts.encoding === undefined ? 'utf8' : opts.encoding;
+    const maxQueue = opts.maxQueue === undefined ? 2048 : opts.maxQueue;
+    const overflow = opts.overflow === undefined ? 'ignore' : opts.overflow;
+
+    validateBoolean(persistent, 'options.persistent');
+    validateBoolean(recursive, 'options.recursive');
+    validateInteger(maxQueue, 'options.maxQueue', Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
+    if (overflow !== 'ignore' && overflow !== 'error') {
+      throw invalidArgValue('options.overflow', overflow, "must be one of: 'ignore', 'error'");
+    }
+    const signal = validateAbortSignal(opts.signal, 'options.signal');
+    validateIgnoreOption(opts.ignore, 'options.ignore');
+    if (
+      encoding &&
+      encoding !== 'buffer' &&
+      !(typeof encoding === 'string' && Buffer.isEncoding(encoding))
+    ) {
+      throw invalidArgValue('encoding', encoding, 'is invalid encoding');
     }
 
-    const rawSignal = opts.signal;
-    let signal: AbortSignal | undefined;
-    if (rawSignal !== undefined) {
-      if (
-        !record(rawSignal) ||
-        typeof rawSignal.aborted !== 'boolean' ||
-        typeof rawSignal.addEventListener !== 'function' ||
-        typeof rawSignal.removeEventListener !== 'function'
-      ) {
-        throw invalidArgType('options.signal', 'an instance of AbortSignal', rawSignal);
-      }
-      // Validated AbortSignal duck-shape (`aborted`, `addEventListener`, `removeEventListener`) above.
-      signal = rawSignal as unknown as AbortSignal;
-      if (signal.aborted) {
-        throw makeAbortError(signal.reason);
-      }
+    if (signal?.aborted) {
+      throw makeAbortError(signal.reason);
     }
 
-    const forwardOpts: Record<string, unknown> = {};
-    if (opts.persistent !== undefined) forwardOpts.persistent = opts.persistent;
-    if (opts.recursive !== undefined) forwardOpts.recursive = opts.recursive;
-    if (opts.encoding !== undefined) forwardOpts.encoding = opts.encoding;
+    const forwardOpts: Record<string, unknown> = { persistent, recursive, encoding };
+    if (opts.ignore !== undefined) forwardOpts.ignore = opts.ignore;
 
     const queue: Array<{ eventType: string; filename: string | Buffer | null }> = [];
+    const queueLimit = Math.max(0, maxQueue as number);
     let pendingError: unknown = undefined;
     let closed = false;
     let notify: (() => void) | undefined;
@@ -237,8 +250,18 @@ export function createPromisesWatch(
     };
 
     const watcher = watchFn(filename, forwardOpts, (eventType, changedName) => {
-      queue.push({ eventType, filename: changedName });
-      wake();
+      if (pendingError !== undefined) return;
+      if (queue.length < queueLimit) {
+        queue.push({ eventType, filename: changedName });
+        wake();
+      } else if (overflow === 'error') {
+        queue.length = 0;
+        pendingError = Object.assign(
+          new Error(`The watch queue has exceeded maxQueue size of ${maxQueue}`),
+          { code: 'ERR_FS_WATCH_QUEUE_OVERFLOW' },
+        );
+        wake();
+      }
     });
 
     watcher.on('error', (err: unknown) => {
@@ -257,7 +280,8 @@ export function createPromisesWatch(
       watcher.close();
       wake();
     };
-    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal && typeof signal.addEventListener === 'function')
+      signal.addEventListener('abort', onAbort, { once: true });
 
     try {
       for (;;) {
@@ -275,7 +299,8 @@ export function createPromisesWatch(
         });
       }
     } finally {
-      signal?.removeEventListener('abort', onAbort);
+      if (signal && typeof signal.removeEventListener === 'function')
+        signal.removeEventListener('abort', onAbort);
       watcher.close();
     }
   };
