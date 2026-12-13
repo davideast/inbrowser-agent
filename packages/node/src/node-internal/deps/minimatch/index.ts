@@ -18,6 +18,7 @@ export interface MinimatchOptions {
 const DRIVE_LETTER_RE = /^[a-zA-Z]:$/;
 const UNC_PREFIX_RE = /^\/\/[^/]+\/[^/]+/;
 const MAX_EXPANSIONS = 65536;
+const MAX_EXPAND_CHARS = 1024 * 1024;
 
 function slashSplit(text: string, convertBackslash: boolean, win32Unc: boolean): string[] {
   const norm = convertBackslash ? text.replaceAll('\\', '/') : text;
@@ -28,7 +29,13 @@ function slashSplit(text: string, convertBackslash: boolean, win32Unc: boolean):
   return norm.split(/\/+/);
 }
 
-function optimizeParts(parts: string[][], isWin32: boolean): string[][] {
+function optimizeParts(parts: string[][], isWin32: boolean, enforceCap = true): string[][] {
+  let totalWeight = 0;
+  for (const segments of parts) {
+    for (const seg of segments) totalWeight += seg.length + 1;
+    if (enforceCap && totalWeight > MAX_EXPAND_CHARS)
+      throw new RangeError('glob pattern expansion exceeds limit');
+  }
   let changed: boolean;
   let passes = 0;
   do {
@@ -58,6 +65,9 @@ function optimizeParts(parts: string[][], isWin32: boolean): string[][] {
           continue;
         }
         if (parts.length >= MAX_EXPANSIONS)
+          throw new RangeError('glob pattern expansion exceeds limit');
+        for (const seg of segments) totalWeight += seg.length + 1;
+        if (totalWeight > MAX_EXPAND_CHARS)
           throw new RangeError('glob pattern expansion exceeds limit');
         changed = true;
         segments.splice(globstar, 1);
@@ -179,7 +189,6 @@ export function minimatch(file: string, pattern: string, options?: MinimatchOpti
   if (typeof pattern !== 'string') throw new TypeError('invalid pattern');
   if (pattern.length > 1024 * 64) throw new TypeError('pattern is too long');
   if (pattern === '') return file === '';
-  if (file === '') return false;
 
   const isWin32 = options?.platform === 'win32';
   const windowsPathsNoEscape = options?.windowsPathsNoEscape !== false;
@@ -189,11 +198,22 @@ export function minimatch(file: string, pattern: string, options?: MinimatchOpti
   const rawExpansions = [...new Set(braceExpand(patternText))].map((expansion) =>
     slashSplit(expansion, false, isWin32),
   );
+  let compiledChars = 0;
   const compiledSets = optimizeParts(rawExpansions, isWin32).map((segments) =>
-    segments.map(compileSegment),
+    segments.map((seg) => {
+      const compiled = compileSegment(seg);
+      if (compiled instanceof RegExp) {
+        compiledChars += compiled.source.length;
+        if (compiledChars > MAX_EXPAND_CHARS * 2)
+          throw new RangeError('glob pattern is too complex');
+      }
+      return compiled;
+    }),
   );
 
-  const fileSegments = optimizeParts([slashSplit(file, isWin32, isWin32)], isWin32)[0] ?? [''];
+  const fileSegments = optimizeParts([slashSplit(file, isWin32, isWin32)], isWin32, false)[0] ?? [
+    '',
+  ];
   return compiledSets.some((set) => matchOne(fileSegments, set, isWin32, 0, 0, new Set<number>()));
 }
 

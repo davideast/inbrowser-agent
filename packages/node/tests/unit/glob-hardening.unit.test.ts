@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Matcher, braceExpand, compileSegment } from '../../src/glob-match';
+import { minimatch } from '../../src/node-internal/deps/minimatch/index';
 
 describe('glob-match hardening', () => {
   it('handles zero step and caps runaway expansion/optimization', () => {
@@ -73,5 +74,34 @@ describe('glob-match hardening', () => {
     const m = new Matcher('**/a'.repeat(12) + '/end');
     const p = 'a/'.repeat(30) + 'nope';
     expect(m.match(p)).toBe(false);
+  });
+
+  it('bounds padded/wide brace output, sibling comma braces, unclosed brackets and extglob depth', () => {
+    const started = Date.now();
+    expect(
+      () => new Matcher('{' + '0'.repeat(10000) + '1..' + '0'.repeat(10000) + '60000}'),
+    ).toThrow(RangeError);
+    expect(() => new Matcher('a'.repeat(5000) + '{1..1000}')).toThrow(RangeError);
+    expect(braceExpand('{' + '{a},'.repeat(400) + 'b}').length).toBe(401);
+    expect(new Matcher('{'.repeat(2000) + '{a,b}').match('{'.repeat(2000) + 'a')).toBe(true);
+
+    const openBrackets = '['.repeat(5000);
+    expect(new Matcher(openBrackets).match(openBrackets)).toBe(true);
+    const posixUnclosed = '['.repeat(2000) + '[:alpha:]';
+    expect(new Matcher(posixUnclosed).match(posixUnclosed.slice(0, -9) + ':')).toBe(true);
+    const inExt = '@(' + '['.repeat(2000) + ')';
+    expect(new Matcher(inExt).match('['.repeat(2000))).toBe(true);
+
+    expect(() => new Matcher('@('.repeat(400) + 'a' + ')'.repeat(400))).toThrow(RangeError);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('matches empty file inputs in minimatch bridge when the pattern accepts empty', () => {
+    for (const pat of ['*(a)', '!(a)', '?(a)', '**']) {
+      expect(minimatch('', pat), pat).toBe(true);
+    }
+    for (const pat of ['*', '.', '/', 'a', '/**/a', '{,a}']) {
+      expect(minimatch('', pat), pat).toBe(false);
+    }
   });
 });

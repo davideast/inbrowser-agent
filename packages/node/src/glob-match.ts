@@ -23,7 +23,9 @@ export const GLOBSTAR = Symbol('globstar **');
 export type Segment = string | RegExp | typeof GLOBSTAR;
 
 const MAX_EXPANSIONS = 65536;
+const MAX_EXPAND_CHARS = 1024 * 1024;
 const MAX_REGEX_SOURCE = 262144;
+const MAX_TOKENIZE_DEPTH = 256;
 
 function tooComplex(message: string): never {
   throw new RangeError(message);
@@ -39,32 +41,58 @@ interface Balanced {
 
 /** The first `{...}` pair with matching nesting; an unmatched `{` is skipped. */
 function balanced(source: string): Balanced | undefined {
-  for (let open = source.indexOf('{'); open >= 0; open = source.indexOf('{', open + 1)) {
-    let depth = 0;
-    for (let index = open; index < source.length; index++) {
-      if (source[index] === '{') depth++;
-      else if (source[index] === '}' && --depth === 0)
-        return {
-          pre: source.slice(0, open),
-          body: source.slice(open + 1, index),
-          post: source.slice(index + 1),
-        };
+  if (source.indexOf('{') < 0 || source.indexOf('}') < 0) return undefined;
+  const opens: number[] = [];
+  let bestOpen = -1;
+  let bestClose = -1;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
+    if (ch === 123) {
+      opens.push(i);
+    } else if (ch === 125 && opens.length > 0) {
+      const open = opens.pop() ?? 0;
+      if (bestOpen < 0 || open < bestOpen) {
+        bestOpen = open;
+        bestClose = i;
+      }
+      if (opens.length === 0) break;
     }
   }
-  return undefined;
+  if (bestOpen < 0) return undefined;
+  return {
+    pre: source.slice(0, bestOpen),
+    body: source.slice(bestOpen + 1, bestClose),
+    post: source.slice(bestClose + 1),
+  };
 }
 
 function commaParts(source: string): string[] {
   if (!source) return [''];
-  const match = balanced(source);
-  if (!match) return source.split(',');
-  const parts = match.pre.split(',');
-  parts[parts.length - 1] += '{' + match.body + '}';
-  const rest = commaParts(match.post);
-  if (match.post.length) {
-    parts[parts.length - 1] += rest.shift();
-    parts.push(...rest);
+  if (source.indexOf('{') < 0 || source.indexOf('}') < 0) return source.split(',');
+  const opens: number[] = [];
+  const delta = new Int32Array(source.length + 1);
+  let hasPair = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
+    if (ch === 123) opens.push(i);
+    else if (ch === 125 && opens.length > 0) {
+      delta[opens.pop() ?? 0] += 1;
+      delta[i + 1] -= 1;
+      hasPair = true;
+    }
   }
+  if (!hasPair) return source.split(',');
+  const parts: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < source.length; i++) {
+    depth += delta[i];
+    if (depth === 0 && source.charCodeAt(i) === 44) {
+      parts.push(source.slice(from, i));
+      from = i + 1;
+    }
+  }
+  parts.push(source.slice(from));
   return parts;
 }
 
@@ -85,8 +113,15 @@ function hasOuterCommaClose(post: string): boolean {
   return false;
 }
 
+function sumLengths(values: readonly string[]): number {
+  let total = 0;
+  for (const v of values) total += v.length;
+  return total;
+}
+
 function expand(source: string, top: boolean, depth: number): string[] {
   if (depth > 256) tooComplex('brace expansion nesting exceeds limit');
+  if (source.length > MAX_EXPAND_CHARS) tooComplex('brace expansion exceeds limit');
   const match = balanced(source);
   if (!match || match.pre.endsWith('$')) return [source];
   const numericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(match.body);
@@ -110,12 +145,17 @@ function expand(source: string, top: boolean, depth: number): string[] {
       parts = expand(parts[0], false, depth + 1).map(embrace);
       if (parts.length === 1) {
         const post = match.post.length ? expand(match.post, false, depth + 1) : [''];
+        const fixed = match.pre.length + parts[0].length;
+        if (fixed * post.length + sumLengths(post) > MAX_EXPAND_CHARS) {
+          tooComplex('brace expansion exceeds limit');
+        }
         return post.map((tail) => match.pre + parts[0] + tail);
       }
     }
   }
   const post = match.post.length ? expand(match.post, false, depth + 1) : [''];
   let items: string[];
+  let itemChars = 0;
   if (sequence) {
     const start = numericSequence ? Number.parseInt(parts[0], 10) : parts[0].charCodeAt(0);
     const end = numericSequence ? Number.parseInt(parts[1], 10) : parts[1].charCodeAt(0);
@@ -130,12 +170,16 @@ function expand(source: string, top: boolean, depth: number): string[] {
     const width = Math.max(parts[0].length, parts[1].length);
     const absStep = rawStep || 1;
     const count = Math.floor(Math.abs(end - start) / absStep) + 1;
-    if (count > MAX_EXPANSIONS || count * post.length > MAX_EXPANSIONS) {
+    const pad = !alphaSequence && parts.some(padded);
+    if (
+      count > MAX_EXPANSIONS ||
+      count * post.length > MAX_EXPANSIONS ||
+      (pad && count * width > MAX_EXPAND_CHARS)
+    ) {
       tooComplex('brace expansion exceeds limit');
     }
     const reverse = end < start;
     const step = reverse ? -absStep : absStep;
-    const pad = parts.some(padded);
     items = [];
     for (let value = start; reverse ? value >= end : value <= end; value += step) {
       let text: string;
@@ -152,6 +196,8 @@ function expand(source: string, top: boolean, depth: number): string[] {
           }
         }
       }
+      itemChars += text.length;
+      if (itemChars > MAX_EXPAND_CHARS) tooComplex('brace expansion exceeds limit');
       items.push(text);
     }
   } else {
@@ -159,10 +205,20 @@ function expand(source: string, top: boolean, depth: number): string[] {
     for (const part of parts) {
       const sub = expand(part, false, depth + 1);
       if (items.length + sub.length > MAX_EXPANSIONS) tooComplex('brace expansion exceeds limit');
-      for (const entry of sub) items.push(entry);
+      for (const entry of sub) {
+        itemChars += entry.length;
+        if (itemChars > MAX_EXPAND_CHARS) tooComplex('brace expansion exceeds limit');
+        items.push(entry);
+      }
     }
     if (items.length * post.length > MAX_EXPANSIONS) tooComplex('brace expansion exceeds limit');
   }
+  const postChars = sumLengths(post);
+  const totalChars =
+    match.pre.length * items.length * post.length +
+    itemChars * post.length +
+    postChars * items.length;
+  if (totalChars > MAX_EXPAND_CHARS) tooComplex('brace expansion exceeds limit');
   const expansions: string[] = [];
   for (const item of items)
     for (const tail of post) {
@@ -219,8 +275,75 @@ type ParsedBracket =
   | { kind: 'class'; source: string; end: number }
   | { kind: 'never'; end: number };
 
+function posixCloseAt(text: string, position: number): number {
+  if (text.charCodeAt(position) !== 91 || text.charCodeAt(position + 1) !== 58) return -1;
+  // Longest supported POSIX class name is xdigit (6 chars), so bound the scan.
+  const limit = Math.min(text.length - 1, position + 10);
+  for (let i = position + 2; i < limit; i++) {
+    if (text.charCodeAt(i) === 58 && text.charCodeAt(i + 1) === 93) {
+      const name = text.slice(position + 2, i);
+      return Object.hasOwn(POSIX_CLASSES, name) ? i + 2 : -1;
+    }
+  }
+  return -1;
+}
+
+function advanceBracketItem(text: string, position: number): number {
+  const posixEnd = posixCloseAt(text, position);
+  if (posixEnd >= 0) return posixEnd;
+  if (
+    text.charCodeAt(position + 1) === 45 &&
+    position + 2 < text.length &&
+    text.charCodeAt(position + 2) !== 93
+  ) {
+    return position + 3;
+  }
+  return position + 1;
+}
+
+/**
+ * For each non-first in-bracket position p, `table[p]` is the index of the closing `]`
+ * or -1 if unclosed. Computed in O(n) so repeated unclosed `[` probes are O(1).
+ */
+function buildBracketCloseTable(text: string): Int32Array | undefined {
+  if (text.indexOf('[') < 0 || text.indexOf(']') < 0) return undefined;
+  const len = text.length;
+  const table = new Int32Array(len + 1);
+  table[len] = -1;
+  for (let p = len - 1; p >= 0; p--) {
+    if (text.charCodeAt(p) === 93) {
+      table[p] = p;
+    } else {
+      const next = advanceBracketItem(text, p);
+      table[p] = next <= len ? table[next] : -1;
+    }
+  }
+  return table;
+}
+
+function findBracketEnd(text: string, index: number, table: Int32Array | undefined): number {
+  if (!table) return -1;
+  let position = index + 1;
+  const neg = text.charCodeAt(position);
+  if (neg === 33 || neg === 94) position++;
+  if (position >= text.length) return -1;
+  const next = advanceBracketItem(text, position);
+  if (next >= text.length) return -1;
+  const close = table[next];
+  return close < 0 ? -1 : close + 1;
+}
+
 /** A bracket expression starting at `index`; undefined when it is not closed. */
-function parseBracket(text: string, index: number): ParsedBracket | undefined {
+function parseBracket(
+  text: string,
+  index: number,
+  table?: Int32Array | undefined,
+): ParsedBracket | undefined {
+  if (table !== undefined) {
+    if (findBracketEnd(text, index, table) < 0) return undefined;
+  } else if (text.indexOf(']', index + 2) < 0) {
+    return undefined;
+  }
   let position = index + 1;
   let negate = false;
   if (text[position] === '!' || text[position] === '^') {
@@ -241,16 +364,13 @@ function parseBracket(text: string, index: number): ParsedBracket | undefined {
       return { kind: 'class', source: `[${negate ? '^' : ''}${body}]`, end: position + 1 };
     }
     first = false;
-    if (char === '[' && text[position + 1] === ':') {
-      const close = text.indexOf(':]', position + 2);
-      const name = close > 0 ? text.slice(position + 2, close) : '';
-      if (close > 0 && Object.hasOwn(POSIX_CLASSES, name)) {
-        body += POSIX_CLASSES[name];
-        itemCount += 2;
-        singleChar = undefined;
-        position = close + 2;
-        continue;
-      }
+    const posixEnd = posixCloseAt(text, position);
+    if (posixEnd >= 0) {
+      body += POSIX_CLASSES[text.slice(position + 2, posixEnd - 2)];
+      itemCount += 2;
+      singleChar = undefined;
+      position = posixEnd;
+      continue;
     }
     // A range a-z; a reversed range contributes nothing to the class.
     if (text[position + 1] === '-' && position + 2 < text.length && text[position + 2] !== ']') {
@@ -282,14 +402,14 @@ const isExtPrefix = (char: string) =>
   char === '?' || char === '*' || char === '+' || char === '@' || char === '!';
 
 /** Bracket-aware scan for the `)` closing an extglob opened at `openParen`. Bare `(` is literal. */
-function findExtClose(text: string, openParen: number): number {
+function findExtClose(text: string, openParen: number, table: Int32Array | undefined): number {
   let depth = 1;
   for (let i = openParen + 1; i < text.length; i++) {
     const ch = text[i];
     if (ch === '[') {
-      const parsed = parseBracket(text, i);
-      if (parsed) {
-        i = parsed.end - 1;
+      const end = findBracketEnd(text, i, table);
+      if (end > 0) {
+        i = end - 1;
         continue;
       }
     }
@@ -303,16 +423,21 @@ function findExtClose(text: string, openParen: number): number {
   return -1;
 }
 
-function splitExtAlternatives(text: string, start: number, end: number): string[] {
+function splitExtAlternatives(
+  text: string,
+  start: number,
+  end: number,
+  table: Int32Array | undefined,
+): string[] {
   const alternatives: string[] = [];
   let depth = 0;
   let from = start;
   for (let i = start; i < end; i++) {
     const ch = text[i];
     if (ch === '[') {
-      const parsed = parseBracket(text, i);
-      if (parsed && parsed.end <= end) {
-        i = parsed.end - 1;
+      const bEnd = findBracketEnd(text, i, table);
+      if (bEnd > 0 && bEnd <= end) {
+        i = bEnd - 1;
         continue;
       }
     }
@@ -330,7 +455,9 @@ function splitExtAlternatives(text: string, start: number, end: number): string[
   return alternatives;
 }
 
-function tokenize(text: string): Token[] {
+function tokenize(text: string, depth = 0): Token[] {
+  if (depth > MAX_TOKENIZE_DEPTH) tooComplex('glob pattern nesting exceeds limit');
+  const table = buildBracketCloseTable(text);
   const tokens: Token[] = [];
   const literal = (str: string) => {
     const last = tokens[tokens.length - 1];
@@ -341,10 +468,14 @@ function tokenize(text: string): Token[] {
   for (let index = 0; index < text.length; ) {
     const char = text[index];
     if (!noExt && isExtPrefix(char) && text[index + 1] === '(') {
-      const close = findExtClose(text, index + 1);
+      const close = findExtClose(text, index + 1, table);
       if (close > 0) {
-        const alts = splitExtAlternatives(text, index + 2, close);
-        tokens.push({ kind: 'ext', type: char, alternatives: alts.map(tokenize) });
+        const alts = splitExtAlternatives(text, index + 2, close, table);
+        tokens.push({
+          kind: 'ext',
+          type: char,
+          alternatives: alts.map((alt) => tokenize(alt, depth + 1)),
+        });
         index = close + 1;
         continue;
       }
@@ -359,7 +490,7 @@ function tokenize(text: string): Token[] {
       tokens.push({ kind: 'any' });
       index++;
     } else if (char === '[') {
-      const parsed = parseBracket(text, index);
+      const parsed = table ? parseBracket(text, index, table) : undefined;
       if (parsed) {
         if (parsed.kind === 'literal') literal(parsed.text);
         else if (parsed.kind === 'never') tokens.push({ kind: 'never' });
@@ -512,6 +643,11 @@ export function compileSegment(text: string): Segment {
 // Optimization level 2 (minimatch firstPhasePreProcess): fold repeated globstars, drop
 // `.` and empty middle segments, and resolve `<segment>/..` away.
 function optimize(parts: string[][]): string[][] {
+  let totalWeight = 0;
+  for (const segments of parts) {
+    for (const seg of segments) totalWeight += seg.length + 1;
+    if (totalWeight > MAX_EXPAND_CHARS) tooComplex('glob pattern expansion exceeds limit');
+  }
   let changed: boolean;
   let passes = 0;
   do {
@@ -538,6 +674,8 @@ function optimize(parts: string[][]): string[][] {
         )
           continue;
         if (parts.length >= MAX_EXPANSIONS) tooComplex('glob pattern expansion exceeds limit');
+        for (const seg of segments) totalWeight += seg.length + 1;
+        if (totalWeight > MAX_EXPAND_CHARS) tooComplex('glob pattern expansion exceeds limit');
         changed = true;
         segments.splice(globstar, 1);
         const other = segments.slice(0);
@@ -605,7 +743,17 @@ export class Matcher {
     }
     const split = [...new Set(braceExpand(text))].map((expansion) => expansion.split(/\/+/));
     this.globParts = optimize(split);
-    this.set = this.globParts.map((segments) => segments.map(compileSegment));
+    let compiledChars = 0;
+    this.set = this.globParts.map((segments) =>
+      segments.map((seg) => {
+        const compiled = compileSegment(seg);
+        if (compiled instanceof RegExp) {
+          compiledChars += compiled.source.length;
+          if (compiledChars > MAX_EXPAND_CHARS * 2) tooComplex('glob pattern is too complex');
+        }
+        return compiled;
+      }),
+    );
   }
 
   /** Whether `file` (a slash-separated path) matches any expansion. */
