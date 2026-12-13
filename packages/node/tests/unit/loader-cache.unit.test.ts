@@ -169,6 +169,7 @@ describe('isMutatingFsSyscall', () => {
       'fs.statSync',
       'fs.lstatSync',
       'fs.fstatSync',
+      'fs.statfsSync',
       'fs.existsSync',
       'fs.accessSync',
       'fs.realpathSync',

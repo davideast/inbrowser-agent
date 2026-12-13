@@ -55,6 +55,16 @@ test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/qu
         '/node_modules/stray.js': 'export default "stray";',
         '/node_modules/shadow/package.json': JSON.stringify({ name: 'shadow', main: './ok.cjs' }),
         '/node_modules/shadow/ok.cjs': 'module.exports = "outer";',
+        '/node_modules/sib.js': 'module.exports = "sib-file";',
+        '/node_modules/sib/package.json': JSON.stringify({ name: 'sib', main: './missing.cjs' }),
+        '/node_modules/sib2.js': 'module.exports = "sib2-file";',
+        '/node_modules/sib2/index.js': 'module.exports = "sib2-dir";',
+        '/node_modules/qpkg/package.json': JSON.stringify({
+          name: 'qpkg',
+          exports: { './q': './a.mjs?from=exp#frag', './*': './*' },
+        }),
+        '/node_modules/qpkg/a.mjs': 'export const url = import.meta.url;',
+        '/node_modules/bar/x.mjs': 'export const url = import.meta.url;',
         '/sub/node_modules/shadow/package.json': JSON.stringify({
           name: 'shadow',
           main: './missing.cjs',
@@ -71,10 +81,13 @@ test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/qu
             '#np': 'node:path',
             '#bad': '#ok',
             '#w/*': '*/x',
+            '#inj/*': '*fs',
+            '#qok': './esm.mjs?q=1#h',
+            '#qbare': 'qpkg/q',
           },
         }),
         '/imp/a.cjs': 'module.exports = "imp-a";',
-        '/imp/esm.mjs': 'export default "imp-esm";',
+        '/imp/esm.mjs': 'export default "imp-esm"; export const url = import.meta.url;',
         '/imp/run.cjs': `
           const assert = require('node:assert');
           assert.strictEqual(require('imp'), 'imp-a');
@@ -88,6 +101,7 @@ test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/qu
             ['#np', 'ERR_INVALID_PACKAGE_TARGET'],
             ['#bad', 'MODULE_NOT_FOUND'],
             ['#w/..', 'ERR_INVALID_MODULE_SPECIFIER'],
+            ['#inj/node:', 'MODULE_NOT_FOUND'],
             ['#missing', 'ERR_PACKAGE_IMPORT_NOT_DEFINED'],
           ]) {
             assert.throws(() => require(spec), { code }, spec);
@@ -96,6 +110,9 @@ test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/qu
             assert.strictEqual((await import('imp')).default, 'imp-a');
             assert.strictEqual((await import('#ok')).default, 'imp-esm');
             assert.strictEqual((await import('#p')).sep, '/');
+            assert.ok((await import('#qok')).url.endsWith('/imp/esm.mjs?q=1#h'));
+            assert.ok((await import('#qbare')).url.endsWith('/qpkg/a.mjs?from=exp#frag'));
+            await assert.rejects(import('#inj/node:'), { code: 'ERR_MODULE_NOT_FOUND' });
             await assert.rejects(import('#np'), { code: 'ERR_INVALID_PACKAGE_TARGET' });
           };
         `,
@@ -143,6 +160,18 @@ test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/qu
           assert.throws(() => req('nm/../secret'), { code: 'ERR_INVALID_MODULE_SPECIFIER' });
           await assert.rejects(import('nm/%2e%2e/secret'), { code: 'ERR_INVALID_MODULE_SPECIFIER' });
 
+          // Sibling foo.js beats non-exports foo/ directory in CJS bare lookup.
+          assert.strictEqual(req('sib'), 'sib-file');
+          assert.strictEqual(req('sib2'), 'sib2-file');
+
+          // Search/hash preserved on exports and no-exports bare subpath imports.
+          assert.ok((await import('qpkg/q')).url.endsWith('/qpkg/a.mjs?from=exp#frag'));
+          const qa1 = await import('qpkg/a.mjs?x=1');
+          const qa2 = await import('qpkg/a.mjs?x=2');
+          assert.notStrictEqual(qa1, qa2);
+          assert.ok(qa1.url.endsWith('/qpkg/a.mjs?x=1'));
+          assert.ok((await import('bar/x.mjs?y=2')).url.endsWith('/bar/x.mjs?y=2'));
+
           // Malformed / shadow / stray / specifier checks.
           assert.throws(() => req('bad'), (e) => e.code === 'ERR_INVALID_PACKAGE_CONFIG' && !(e instanceof SyntaxError));
           assert.throws(() => req('./sub/x.cjs')(), { code: 'MODULE_NOT_FOUND' });
@@ -152,6 +181,10 @@ test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/qu
           assert.throws(() => req('.hidden'), { code: 'MODULE_NOT_FOUND' });
           assert.throws(() => req('@bad'), { code: 'MODULE_NOT_FOUND' });
           assert.throws(() => req('#none'), { code: 'MODULE_NOT_FOUND' });
+          assert.throws(() => req('#'), { code: 'MODULE_NOT_FOUND' });
+          assert.throws(() => req('#/'), { code: 'MODULE_NOT_FOUND' });
+          assert.throws(() => req('#x/'), { code: 'MODULE_NOT_FOUND' });
+          await assert.rejects(import('#'), { code: 'ERR_INVALID_MODULE_SPECIFIER' });
           await assert.rejects(import('.hidden'), { code: 'ERR_INVALID_MODULE_SPECIFIER' });
           await assert.rejects(import('@bad'), { code: 'ERR_INVALID_MODULE_SPECIFIER' });
           await assert.rejects(import('@s/..'), { code: 'ERR_INVALID_MODULE_SPECIFIER' });
@@ -273,6 +306,7 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
         '/preload.cjs': `
           const mod = require('node:module');
           globalThis.__calls = [];
+          globalThis.__preloadArgv1 = process.argv[1];
           mod.registerHooks({
             resolve(spec, ctx, next) {
               if (spec.endsWith('remap.js') || spec.endsWith('entry-main.mjs')) {
@@ -282,7 +316,7 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
             },
             load(url, ctx, next) {
               if (url.endsWith('/remap.js')) {
-                return { format: 'module', source: 'globalThis.__remapped = import.meta.main; console.log(JSON.stringify(globalThis.__calls));', shortCircuit: true };
+                return { format: 'module', source: 'globalThis.__remapped = import.meta.main; console.log(JSON.stringify({ calls: globalThis.__calls, remapped: globalThis.__remapped, preloadArgv1: globalThis.__preloadArgv1 }));', shortCircuit: true };
               }
               return next(url, ctx);
             },
@@ -303,8 +337,14 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
             id: module.id,
             pm: process.mainModule === module,
             argv1: process.argv[1],
+            fn: __filename,
           }));
         `,
+        '/selfmain.js': `
+          globalThis.__runs = (globalThis.__runs || 0) + 1;
+          process.on('exit', () => console.log('RUNS:' + globalThis.__runs + ':' + (process.mainModule === undefined)));
+        `,
+        '/forced.js': 'export const z = 1;',
         '/hooks.mjs': `
           import assert from 'node:assert';
           import mod, { createRequire } from 'node:module';
@@ -422,6 +462,35 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
           assert.strictEqual(fakeOwner.children.length, 0);
           delete req.cache['/ghost.cjs'];
 
+          // Resolve hook forcing commonjs on ambiguous .js with export syntax yields SyntaxError, not ESM fallback.
+          const h7 = mod.registerHooks({
+            resolve(spec, ctx, next) {
+              const r = next(spec, ctx);
+              if (r.url.endsWith('/forced.js')) return { ...r, format: 'commonjs' };
+              return r;
+            },
+          });
+          assert.throws(() => req('./forced.js'), (e) => e instanceof SyntaxError && e.code !== 'ERR_REQUIRE_ESM');
+          await assert.rejects(import('./forced.js'), SyntaxError);
+          h7.deregister();
+
+          // Relative parent.filename does not loop; empty parent.paths honored in _resolveLookupPaths; inaccessible HOME skipped.
+          assert.strictEqual(mod._resolveFilename('./plain.cjs', { filename: 'hooks.mjs' }), '/plain.cjs');
+          assert.deepStrictEqual(mod._resolveLookupPaths('pkg', { filename: '/hooks.mjs', paths: [] }), [...mod.globalPaths]);
+          const fsMod = req('node:fs');
+          fsMod.mkdirSync('/nohome', 0);
+          const prevHome = process.env.HOME;
+          process.env.HOME = '/nohome';
+          mod._initPaths();
+          try {
+            assert.throws(() => req('totally-missing-pkg'), { code: 'MODULE_NOT_FOUND' });
+          } finally {
+            if (prevHome === undefined) delete process.env.HOME;
+            else process.env.HOME = prevHome;
+            mod._initPaths();
+            fsMod.chmodSync('/nohome', 0o755);
+          }
+
           console.log('HOOKS_OK');
         `,
         '/node_modules/sqlite/index.js': 'module.exports = "pkg-sqlite";',
@@ -438,15 +507,17 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
           m1.restore();
           assert.strictEqual(req('sqlite'), 'pkg-sqlite');
 
-          // Mocking a builtin before first ESM import keeps full named exports after restore.
+          // Mocking a builtin before first ESM import isolates the mock namespace and restores cleanly.
           const m2 = mock.module('node:os', { namedExports: { arch: () => 'fake' } });
           assert.notStrictEqual(process.getBuiltinModule('node:os').arch(), 'fake');
           const ns = await import('node:os');
           assert.strictEqual(ns.arch(), 'fake');
-          assert.ok('platform' in ns);
+          assert.strictEqual('platform' in ns, false);
           m2.restore();
-          assert.notStrictEqual(ns.arch(), 'fake');
-          assert.strictEqual(typeof ns.platform, 'function');
+          assert.strictEqual(ns.arch(), 'fake');
+          const ns2 = await import('node:os');
+          assert.notStrictEqual(ns2.arch(), 'fake');
+          assert.strictEqual(typeof ns2.platform, 'function');
           console.log('MOCK_OK');
         `,
         '/cache.cjs': `
@@ -479,10 +550,8 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
         '/proj/main.mjs': '',
         '/proj/node_modules/pkg/package.json': '{"name":"pkg"}',
         '/proj/node_modules/bare/x.mjs': '',
-        '/ambig.js':
-          'const v = await Promise.resolve("ambig-ok"); console.log(v + ":" + import.meta.main);',
-        '/ambig.ts':
-          'const v: string = await Promise.resolve("ts-ok"); console.log(v + ":" + import.meta.main);',
+        '/ambig.js': 'const v = await Promise.resolve("ambig-ok"); console.log(v);',
+        '/ambig.ts': 'const v: string = await Promise.resolve("ts-ok"); console.log(v);',
         '/fork.cjs': `
           const cp = require('node:child_process');
           const [script, ...execArgv] = process.argv.slice(2);
@@ -521,6 +590,7 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
         remap: await run(['/fork.cjs', 'remap.js', '--require', './preload.cjs']),
         esmEntry: await run(['/fork.cjs', './entry-main.mjs', '--require', './preload.cjs']),
         cjsEntry: await run(['entry'], { cwd: '/app' }),
+        selfMain: await run(['/fork.cjs', './selfmain.js', '--require', './selfmain.js']),
         ambigJs: await run(['ambig.js']),
         ambigTs: await run(['ambig.ts']),
         mock: await run(['/fork.cjs', '/mock.mjs', '--experimental-test-module-mocks']),
@@ -537,10 +607,14 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
     expect(v.code, k).toBe(0);
   }
   expect(result.hooks.stdout).toBe('HOOKS_OK');
-  expect(JSON.parse(result.remap.stdout)).toEqual([
-    ['req', true],
-    ['imp', true],
-  ]);
+  expect(JSON.parse(result.remap.stdout)).toEqual({
+    calls: [
+      ['req', true],
+      ['imp', true],
+    ],
+    remapped: true,
+    preloadArgv1: '/remap.js',
+  });
   expect(JSON.parse(result.esmEntry.stdout)).toEqual({
     calls: [['imp', true]],
     main: true,
@@ -551,10 +625,12 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
     isMain: true,
     id: '.',
     pm: true,
-    argv1: '/app/entry.js',
+    argv1: '/app/entry',
+    fn: '/app/entry.js',
   });
-  expect(result.ambigJs.stdout).toBe('ambig-ok:true');
-  expect(result.ambigTs.stdout).toBe('ts-ok:true');
+  expect(result.selfMain.stdout).toBe('RUNS:1:true');
+  expect(result.ambigJs.stdout).toBe('ambig-ok');
+  expect(result.ambigTs.stdout).toBe('ts-ok');
   expect(result.mock.stdout).toBe('MOCK_OK');
   expect(result.cache.stdout).toBe('CACHE_OK');
   expect(result.extras.stdout).toBe('EXTRAS_OK');

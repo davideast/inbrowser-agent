@@ -57,6 +57,7 @@ const READ_ONLY_FS_OPS = new Set([
   'fs.statSync',
   'fs.lstatSync',
   'fs.fstatSync',
+  'fs.statfsSync',
   'fs.existsSync',
   'fs.accessSync',
   'fs.realpathSync',
@@ -312,6 +313,7 @@ export function createLoader(
   const statCache = new Map<string, StatKind>();
   const manifestCache = new Map<string, Record<string, unknown>>();
   const realpathCache = new Map<string, string>();
+  const relativeResolveCache = new Map<string, string>();
   const getFsVersion = transport.getFsVersion;
   const scheduleCacheReset = transport.scheduleCacheReset;
   let cachedFsVersion = getFsVersion ? getFsVersion() : 0;
@@ -324,6 +326,7 @@ export function createLoader(
     statCache.clear();
     manifestCache.clear();
     realpathCache.clear();
+    relativeResolveCache.clear();
     cacheDirty = false;
   }
 
@@ -383,6 +386,14 @@ export function createLoader(
 
   const isFile = (name: string) => statKind(name) === 'file';
   const isDir = (name: string) => statKind(name) === 'dir';
+  const isDirSafe = (name: string): boolean => {
+    try {
+      return statKind(name) === 'dir';
+    } catch (error) {
+      if (record(error) && (error.code === 'EACCES' || error.code === 'EPERM')) return false;
+      throw error;
+    }
+  };
 
   const readManifest = (manifest: string): Record<string, unknown> => {
     const cacheable = isCacheablePath(manifest);
@@ -440,14 +451,16 @@ export function createLoader(
   function findScopeManifest(
     filename: string,
   ): { dir: string; manifest: string; pkg: Record<string, unknown> } | undefined {
-    let dir = path.dirname(filename);
+    const abs = path.isAbsolute(filename) ? filename : path.resolve(getCwd(), filename);
+    let dir = path.dirname(abs);
     for (;;) {
       if (path.basename(dir) === 'node_modules') return undefined;
       const manifest = path.join(dir, 'package.json');
       const pkg = probeManifest(manifest);
       if (pkg) return { dir, manifest, pkg };
-      if (dir === '/') return undefined;
-      dir = path.dirname(dir);
+      const next = path.dirname(dir);
+      if (next === dir) return undefined;
+      dir = next;
     }
   }
 
@@ -500,8 +513,9 @@ export function createLoader(
     return undefined;
   }
 
-  function checkBuiltinSpecifier(id: string): string | undefined {
+  function checkBuiltinSpecifier(id: string, bareOnly = false): string | undefined {
     if (id.startsWith('node:')) {
+      if (bareOnly) return undefined;
       if (!isBuiltin(id)) throw unknownBuiltin(id);
       const bare = id.slice(5);
       if (!Object.hasOwn(builtins, bare)) throw unsupportedBuiltin(id);
@@ -511,18 +525,56 @@ export function createLoader(
     return undefined;
   }
 
+  const fileTarget = (filename: string, search = '', hash = ''): ResolvedTarget => ({
+    kind: 'file',
+    filename,
+    search,
+    hash,
+  });
+
   function finalizeResolvedTarget(
     target: ResolvedTarget,
     id: string,
     mode: 'require' | 'import',
     mustExist: boolean,
-  ): string {
-    if (target.kind === 'builtin') return target.id;
+  ): ResolvedTarget {
+    if (target.kind === 'builtin') return target;
     const fp = target.filename;
-    if (mode === 'import' && !mustExist) return fp;
-    if (mode === 'import' ? esmFile(fp) : isFile(fp)) return fp;
+    if (mode === 'import' && !mustExist) return target;
+    if (mode === 'import' ? esmFile(fp) : isFile(fp)) return target;
     if (mode === 'require') throw moduleNotFound(fp);
     throw fault('ERR_MODULE_NOT_FOUND', `Cannot find module '${fp}' for package target ${id}`);
+  }
+
+  function resolveDetailed(
+    id: string,
+    parent: string,
+    mode: 'require' | 'import' = 'require',
+    mustExist = true,
+    conditions?: ReadonlySet<string>,
+    lookupPaths?: readonly string[],
+    bareOnly = false,
+    depth = 0,
+  ): ResolvedTarget {
+    return inWalk(() => {
+      if (depth > 32) throw fault('ELOOP', `Circular package imports resolution for '${id}'`);
+      const conds = conditions ?? new Set(mode === 'require' ? cjsConditions() : esmConditions());
+      const absParent = path.isAbsolute(parent) ? parent : path.resolve(getCwd(), parent);
+      const resolved = resolvePath(
+        id,
+        absParent,
+        mode,
+        mustExist,
+        conds,
+        lookupPaths,
+        bareOnly,
+        depth,
+      );
+      if (mode === 'require' && resolved.kind === 'file') {
+        return fileTarget(cachedRealpath(resolved.filename), resolved.search, resolved.hash);
+      }
+      return resolved;
+    });
   }
 
   function resolve(
@@ -535,23 +587,17 @@ export function createLoader(
     bareOnly = false,
     depth = 0,
   ): string {
-    return inWalk(() => {
-      if (depth > 32) throw fault('ELOOP', `Circular package imports resolution for '${id}'`);
-      const conds = conditions ?? new Set(mode === 'require' ? cjsConditions() : esmConditions());
-      const resolved = resolvePath(
-        id,
-        parent,
-        mode,
-        mustExist,
-        conds,
-        lookupPaths,
-        bareOnly,
-        depth,
-      );
-      return mode === 'require' && !resolved.startsWith('node:')
-        ? cachedRealpath(resolved)
-        : resolved;
-    });
+    const target = resolveDetailed(
+      id,
+      parent,
+      mode,
+      mustExist,
+      conditions,
+      lookupPaths,
+      bareOnly,
+      depth,
+    );
+    return target.kind === 'builtin' ? target.id : target.filename;
   }
 
   function resolveBarePackage(
@@ -561,7 +607,7 @@ export function createLoader(
     mustExist: boolean,
     conditions: ReadonlySet<string>,
     lookupPaths?: readonly string[],
-  ): string {
+  ): ResolvedTarget {
     const parsed = mode === 'import' ? parsePackageName(id, parent) : tryParsePackageName(id);
     if (parsed) {
       const scope = findScopeManifest(parent);
@@ -586,9 +632,9 @@ export function createLoader(
       for (;;) {
         if (path.basename(dir) !== 'node_modules') {
           const nm = path.join(dir, 'node_modules');
-          if (isDir(nm)) {
+          if (isDirSafe(nm)) {
             const pkgRoot = path.join(nm, parsed.packageName);
-            if (isDir(pkgRoot)) {
+            if (isDirSafe(pkgRoot)) {
               const manifest = path.join(pkgRoot, 'package.json');
               const pkg = probeManifest(manifest);
               if (pkg && isValidExportsField(pkg.exports)) {
@@ -603,7 +649,7 @@ export function createLoader(
               }
               if (parsed.packageSubpath === '.') {
                 const found = directory(pkgRoot, 'import', pkg ?? {});
-                if (found) return found;
+                if (found) return fileTarget(found);
                 throw fault(
                   'ERR_MODULE_NOT_FOUND',
                   `Cannot find package '${parsed.packageName}' imported from ${parent}`,
@@ -617,8 +663,9 @@ export function createLoader(
                 );
               }
               const candidate = fileURLToPath(subUrl);
-              if (!mustExist) return candidate;
-              if (esmFile(candidate)) return candidate;
+              if (!mustExist || esmFile(candidate)) {
+                return fileTarget(candidate, subUrl.search, subUrl.hash);
+              }
               throw fault(
                 'ERR_MODULE_NOT_FOUND',
                 `Cannot find module '${candidate}' imported from ${parent}`,
@@ -626,8 +673,9 @@ export function createLoader(
             }
           }
         }
-        if (dir === '/') break;
-        dir = path.dirname(dir);
+        const next = path.dirname(dir);
+        if (next === dir) break;
+        dir = next;
       }
       throw fault(
         'ERR_MODULE_NOT_FOUND',
@@ -645,11 +693,20 @@ export function createLoader(
       const baseDir = path.isAbsolute(rawBase)
         ? path.resolve(rawBase)
         : path.resolve(getCwd(), rawBase);
-      if (!isDir(baseDir)) continue;
+      if (!isDirSafe(baseDir)) continue;
       if (parsed) {
         const pkgRoot = path.join(baseDir, parsed.packageName);
-        if (isDir(pkgRoot)) {
-          const manifest = path.join(pkgRoot, 'package.json');
+        const manifest = path.join(pkgRoot, 'package.json');
+        let pkgIsDir: boolean;
+        try {
+          pkgIsDir = isDir(pkgRoot);
+        } catch (error) {
+          if (record(error) && (error.code === 'EACCES' || error.code === 'EPERM')) {
+            throw wrapPackageReadError(manifest, error);
+          }
+          throw error;
+        }
+        if (pkgIsDir) {
           const pkg = probeManifest(manifest);
           if (pkg && isValidExportsField(pkg.exports)) {
             const target = resolvePackageExports(
@@ -661,18 +718,13 @@ export function createLoader(
             );
             return finalizeResolvedTarget(target, id, mode, mustExist);
           }
-          if (parsed.packageSubpath === '.') {
-            const found = directory(pkgRoot, 'require', pkg ?? {});
-            if (found) return found;
-            continue;
-          }
         }
       }
       const candidate = path.resolve(baseDir, id);
       const found = trailingDir
         ? directory(candidate, 'require')
         : (file(candidate, 'require') ?? directory(candidate, 'require'));
-      if (found) return found;
+      if (found) return fileTarget(found);
     }
     throw moduleNotFound(id);
   }
@@ -686,15 +738,15 @@ export function createLoader(
     lookupPaths: readonly string[] | undefined,
     bareOnly: boolean,
     depth: number,
-  ): string {
+  ): ResolvedTarget {
     if (id === '') {
       if (mode === 'require') throw moduleNotFound(id);
       throw fault('ERR_MODULE_NOT_FOUND', `Cannot find module '${id}' imported from ${parent}`);
     }
-    const builtinHit = checkBuiltinSpecifier(id);
-    if (builtinHit) return builtinHit;
+    const builtinHit = checkBuiltinSpecifier(id, bareOnly);
+    if (builtinHit) return { kind: 'builtin', id: builtinHit };
     if (!bareOnly && id.startsWith('#')) {
-      validateImportSpecifierName(id, parent);
+      if (mode === 'import') validateImportSpecifierName(id, parent);
       const scope = findScopeManifest(parent);
       const imports =
         scope && isValidImportsField(scope.pkg.imports) ? scope.pkg.imports : undefined;
@@ -702,6 +754,7 @@ export function createLoader(
         if (mode === 'require') throw moduleNotFound(id);
         throw importNotDefined(id, scope?.manifest, parent);
       }
+      if (mode === 'require') validateImportSpecifierName(id, parent);
       const target = resolvePackageImports(
         scope.manifest,
         id,
@@ -709,10 +762,10 @@ export function createLoader(
         parent,
         conditions,
         (spec, mf) => {
-          let r: string;
+          let r: ResolvedTarget;
           try {
             // Node routes external #imports targets through ESM packageResolve in both modes.
-            r = resolve(
+            r = resolveDetailed(
               spec,
               mf,
               'import',
@@ -728,15 +781,12 @@ export function createLoader(
             }
             throw err;
           }
-          if (r.startsWith('node:')) {
-            if (mode === 'require') {
-              throw Object.assign(new TypeError('The URL must be of scheme file'), {
-                code: 'ERR_INVALID_URL_SCHEME',
-              });
-            }
-            return { kind: 'builtin', id: r };
+          if (r.kind === 'builtin' && mode === 'require') {
+            throw Object.assign(new TypeError('The URL must be of scheme file'), {
+              code: 'ERR_INVALID_URL_SCHEME',
+            });
           }
-          return { kind: 'file', filename: r, search: '', hash: '' };
+          return r;
         },
       );
       return finalizeResolvedTarget(target, id, mode, mustExist);
@@ -745,13 +795,13 @@ export function createLoader(
       const candidate = path.resolve(path.dirname(parent), id);
       if (mode === 'import') {
         const found = esmFile(candidate);
-        if (found) return found;
+        if (found) return fileTarget(found);
       } else {
         const trailingDir = id.endsWith('/') || /(?:^|\/)\.\.?$/.test(id);
         const found = trailingDir
           ? directory(candidate, 'require')
           : (file(candidate, 'require') ?? directory(candidate, 'require'));
-        if (found) return found;
+        if (found) return fileTarget(found);
       }
       if (mode === 'require') throw moduleNotFound(id);
       throw fault('ERR_MODULE_NOT_FOUND', `Cannot find module '${id}' imported from ${parent}`);
@@ -871,9 +921,11 @@ export function createLoader(
       else {
         const basePath = fileURLToPath(parentURL);
         const resolveParent = basePath.endsWith('/') ? `${basePath}__resolve__.mjs` : basePath;
-        const resolved = resolve(id, resolveParent, 'import', mustExist, conditions);
-        if (resolved.startsWith('node:')) return resolved;
-        url = pathToFileURL(resolved);
+        const resolved = resolveDetailed(id, resolveParent, 'import', mustExist, conditions);
+        if (resolved.kind === 'builtin') return resolved.id;
+        url = pathToFileURL(resolved.filename);
+        url.search = resolved.search;
+        url.hash = resolved.hash;
       }
       if (url.protocol !== 'file:')
         throw fault('ENOSYS', `Unsupported ESM URL scheme: ${url.protocol}`);
@@ -976,10 +1028,11 @@ export function createLoader(
       const found = resolve(spec, baseParent, 'require', true, conds, lp);
       return {
         url: found.startsWith('node:') ? found : pathToFileURL(found).href,
-        format: found.startsWith('node:') ? 'builtin' : undefined,
+        format: spec.startsWith('node:') ? 'builtin' : undefined,
       };
     });
-    const fmt = typeof result.format === 'string' ? result.format : undefined;
+    const fmt =
+      typeof result.format === 'string' && result.format !== '' ? result.format : undefined;
     if (result.url.startsWith('node:')) {
       checkBuiltinSpecifier(result.url);
       return { filename: result.url, url: result.url, format: fmt ?? 'builtin' };
@@ -1033,7 +1086,7 @@ export function createLoader(
 
   let mainModule: Module | undefined;
   let mainEsmFallback: ((target: string) => void) | undefined;
-  let forceCjsMain = false;
+  let forceCjsTarget: string | undefined;
 
   function setProcessMain(mod: Module | undefined): void {
     mainModule = mod;
@@ -1064,9 +1117,34 @@ export function createLoader(
 
   function moduleLoad(request: unknown, parent: unknown, isMain: unknown): unknown {
     if (typeof request !== 'string') throw invalidArgType('request', 'string', request);
-    // Accessed once per load, matching Node's relative-resolve-cache probe.
-    if (record(parent)) void Reflect.get(parent, 'path');
+    const rawParentPath = record(parent) ? Reflect.get(parent, 'path') : undefined;
+    const parentPath =
+      typeof rawParentPath === 'string' && path.isAbsolute(rawParentPath)
+        ? rawParentPath
+        : undefined;
     const main = Boolean(isMain);
+    const canUseRelCache =
+      parentPath !== undefined &&
+      !main &&
+      getFsVersion !== undefined &&
+      isRelativeLookupRequest(request) &&
+      !hooks.hasResolveHooks() &&
+      Module._resolveFilename === origResolveFilename &&
+      record(parent) &&
+      typeof parent.filename === 'string' &&
+      path.isAbsolute(parent.filename) &&
+      path.dirname(parent.filename) === parentPath;
+    let relCacheKey: string | undefined;
+    if (canUseRelCache) {
+      syncFsCache();
+      relCacheKey = `${parentPath}\0${request}`;
+      const hit = relativeResolveCache.get(relCacheKey);
+      if (hit !== undefined && cache[hit]) {
+        const cached = cache[hit];
+        addChild(parent, cached);
+        return cached.exports;
+      }
+    }
     lastCjsResolved = undefined;
     const filename = Module._resolveFilename(request, parent, main);
     const side = lastCjsResolved as CjsResolved | undefined;
@@ -1188,12 +1266,17 @@ export function createLoader(
       return builtins[resolvedFilename.slice(5)];
     }
 
-    const isForcedCjs = forceCjsMain;
-    forceCjsMain = false;
+    if (relCacheKey !== undefined && resolvedFilename.startsWith('/')) {
+      syncFsCache();
+      setBounded(relativeResolveCache, relCacheKey, resolvedFilename);
+    }
+
+    const isForcedCjs = forceCjsTarget !== undefined && resolvedFilename === forceCjsTarget;
+    if (isForcedCjs) forceCjsTarget = undefined;
     const esmFb = main ? mainEsmFallback : undefined;
     if (main) mainEsmFallback = undefined;
 
-    if (!main && cache[resolvedFilename]) {
+    if (cache[resolvedFilename]) {
       const cached = cache[resolvedFilename];
       addChild(parent, cached);
       return cached.exports;
@@ -1204,7 +1287,7 @@ export function createLoader(
     const useLoadHooks =
       hooks.hasLoadHooks() ||
       !isFileResolved ||
-      (resolvedFormat !== undefined && resolvedFormat !== (staticFmt ?? 'commonjs'));
+      (resolvedFormat !== undefined && resolvedFormat !== staticFmt);
 
     let effectiveFormat: string | undefined;
     let loadedSource: string | undefined;
@@ -1321,10 +1404,7 @@ export function createLoader(
     module.path = isFileResolved ? path.dirname(resolvedFilename) : module.path;
     module.paths = isFileResolved ? Module._nodeModulePaths(path.dirname(resolvedFilename)) : [];
     const prevMain = mainModule;
-    if (main) {
-      setProcessMain(module);
-      if (isFileResolved) updateArgv1(resolvedFilename);
-    }
+    if (main) setProcessMain(module);
     cache[resolvedFilename] = module;
     try {
       if (loadedSource !== undefined) {
@@ -1577,8 +1657,9 @@ export function createLoader(
       for (;;) {
         if (path.basename(directory) !== 'node_modules')
           paths.push(path.join(directory, 'node_modules'));
-        if (directory === '/') return paths;
-        directory = path.dirname(directory);
+        const next = path.dirname(directory);
+        if (next === directory) return paths;
+        directory = next;
       }
     }
 
@@ -1593,7 +1674,7 @@ export function createLoader(
           : null;
       if (!isRelativeLookupRequest(request)) {
         const base =
-          record(parent) && Array.isArray(parent.paths) && parent.paths.length > 0
+          record(parent) && Array.isArray(parent.paths)
             ? parent.paths.map(String)
             : Module._nodeModulePaths(parentFilename ? path.dirname(parentFilename) : '.');
         const gp = currentGlobalPaths();
@@ -1616,20 +1697,35 @@ export function createLoader(
         typeof options === 'object' &&
         options !== null &&
         Reflect.get(options, 'paths') !== undefined;
-      const parentFilename =
-        record(parent) && typeof parent.filename === 'string' ? parent.filename : undefined;
+      const rawParentFilename =
+        record(parent) && typeof parent.filename === 'string' && parent.filename.length > 0
+          ? parent.filename
+          : undefined;
+      const cwdFallback = () => path.join(getCwd(), '__resolve__.js');
+      let fallbackParent: string;
+      let parentURLOverride: string | null | undefined = isMain ? null : undefined;
+      if (rawParentFilename === undefined) {
+        fallbackParent = cwdFallback();
+        parentURLOverride = null;
+      } else if (hasUrlScheme(rawParentFilename)) {
+        if (rawParentFilename.startsWith('file:')) {
+          const fp = fileURLToPath(rawParentFilename);
+          fallbackParent = fp.endsWith('/') ? `${fp}__resolve__.js` : fp;
+        } else {
+          fallbackParent = cwdFallback();
+          if (!isMain) parentURLOverride = rawParentFilename;
+        }
+      } else {
+        fallbackParent = path.isAbsolute(rawParentFilename)
+          ? rawParentFilename
+          : path.resolve(getCwd(), rawParentFilename);
+      }
       const parentPaths =
         record(parent) && Array.isArray(parent.paths)
           ? [...parent.paths.map(String), ...currentGlobalPaths()]
           : undefined;
-      const fallbackParent = parentFilename ?? path.join(getCwd(), '__resolve__.js');
       if (!hasCustomPaths && hooks.hasResolveHooks()) {
-        const resolved = resolveCjs(
-          id,
-          fallbackParent,
-          parentFilename === undefined || isMain ? null : undefined,
-          parentPaths,
-        );
+        const resolved = resolveCjs(id, fallbackParent, parentURLOverride, parentPaths);
         lastCjsResolved = resolved;
         return resolved.filename.startsWith('node:')
           ? id === resolved.filename.slice(5)
@@ -1664,6 +1760,8 @@ export function createLoader(
       return filename.startsWith('node:') ? id : filename;
     }
   }
+
+  const origResolveFilename = Module._resolveFilename;
 
   function currentGlobalPaths(): string[] {
     return Array.isArray(Module.globalPaths)
@@ -2221,13 +2319,7 @@ export function createLoader(
         validateImportAttributes(identity, fmt, importAttributes);
         moduleFormats.set(identity, fmt);
         if (fmt === 'commonjs' || fmt === 'commonjs-typescript') {
-          const overridden =
-            typeof hintFormat === 'string' &&
-            hintFormat !== staticFmt &&
-            !(
-              staticFmt === null &&
-              (hintFormat === 'commonjs' || hintFormat === 'commonjs-typescript')
-            );
+          const overridden = typeof hintFormat === 'string' && hintFormat !== staticFmt;
           if (overridden || fmt === 'commonjs-typescript') {
             const cjsText =
               preStripped ??
@@ -2545,17 +2637,20 @@ export function createLoader(
     ensureBridge();
     const isEval = runOptions?.isEval === true;
     const forceEsm = runOptions?.forceEsm === true;
+    if (!isEval) {
+      updateArgv1(path.isAbsolute(filename) ? filename : path.resolve(cwd, filename));
+    }
     let esmTarget: string | undefined;
     try {
       for (const preload of startup.preloads) load(preload, path.join(cwd, '__preload__.cjs'));
       if (isEval && forceEsm) {
         esmTarget = filename;
       } else if (isEval) {
-        forceCjsMain = true;
+        forceCjsTarget = path.isAbsolute(filename) ? filename : path.resolve(cwd, filename);
         try {
           load(filename, '/entry.cjs');
         } finally {
-          forceCjsMain = false;
+          forceCjsTarget = undefined;
         }
         return;
       } else {
@@ -2585,16 +2680,17 @@ export function createLoader(
       failed(error);
       return;
     }
-    const entrySpec = hasUrlScheme(esmTarget) ? esmTarget : pathToFileURL(esmTarget).href;
-    if (!isEval && esmTarget.startsWith('/')) updateArgv1(esmTarget);
+    // Node appends `[eval1]` to the encoded cwd file URL without percent-encoding its brackets.
+    const entrySpec = hasUrlScheme(esmTarget)
+      ? esmTarget
+      : isEval && forceEsm
+        ? `${pathToFileURL(path.dirname(esmTarget)).href.replace(/\/$/, '')}/${path.basename(esmTarget)}`
+        : pathToFileURL(esmTarget).href;
     const resolved =
       isEval && forceEsm
         ? { url: entrySpec, format: 'module' as const, importAttributes: {} }
         : resolveImportEntry(entrySpec, undefined, true, {});
-    if (!isEval) {
-      entryURL = resolved.url;
-      if (entryURL.startsWith('file:')) updateArgv1(fileURLToPath(entryURL));
-    }
+    if (!isEval) entryURL = resolved.url;
     await importModuleResolved(applyEsmMock(resolved));
   }
   const moduleMocks = {
