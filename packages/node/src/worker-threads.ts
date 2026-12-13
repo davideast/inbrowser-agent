@@ -113,6 +113,7 @@ export function serializeThreadError(value: unknown): string | undefined {
     }
     if (isCloneableError(v) || v instanceof Error) {
       let name = 'Error';
+      let baseCtor = 'Error';
       let hasMsg = false;
       let msg = '';
       let stack: string | null = null;
@@ -120,6 +121,20 @@ export function serializeThreadError(value: unknown): string | undefined {
         if (typeof v.name === 'string') name = cap(v.name);
       } catch {
         // Ignore accessor failures.
+      }
+      try {
+        if (typeof AggregateError === 'function' && v instanceof AggregateError) {
+          baseCtor = 'AggregateError';
+        } else {
+          for (const key of Object.keys(CLONE_ERROR_CTORS)) {
+            if (key !== 'Error' && v instanceof CLONE_ERROR_CTORS[key]!) {
+              baseCtor = key;
+              break;
+            }
+          }
+        }
+      } catch {
+        // Ignore instanceof failures.
       }
       try {
         hasMsg = Object.hasOwn(v, 'message');
@@ -186,7 +201,7 @@ export function serializeThreadError(value: unknown): string | undefined {
         // Ignore reflection failures.
       }
       const causeEnc = hasCause ? encode(causeVal, depth + 1) : null;
-      node.push('err', name, hasMsg, msg, stack, hasCause, causeEnc, extras);
+      node.push('err', name, hasMsg, msg, stack, hasCause, causeEnc, extras, baseCtor);
       return ['r', id];
     }
     if (Array.isArray(v)) {
@@ -264,7 +279,7 @@ function deserializeThreadError(text: string): { ok: true; value: unknown } | { 
       objs.push(dom);
     } else if (
       kind === 'err' &&
-      node.length === 8 &&
+      (node.length === 8 || (node.length === 9 && typeof node[8] === 'string')) &&
       typeof node[1] === 'string' &&
       typeof node[2] === 'boolean' &&
       typeof node[3] === 'string' &&
@@ -275,16 +290,21 @@ function deserializeThreadError(text: string): { ok: true; value: unknown } | { 
       const name = node[1];
       const hasMsg = node[2];
       const msg = node[3];
+      const ctorKey =
+        typeof node[8] === 'string' &&
+        (node[8] === 'AggregateError' || Object.hasOwn(CLONE_ERROR_CTORS, node[8]))
+          ? node[8]
+          : name;
       let err: Error;
-      if (name === 'AggregateError' && typeof AggregateError === 'function') {
+      if (ctorKey === 'AggregateError' && typeof AggregateError === 'function') {
         err = hasMsg ? new AggregateError([], msg) : new AggregateError([]);
-      } else if (Object.hasOwn(CLONE_ERROR_CTORS, name)) {
-        const Ctor = CLONE_ERROR_CTORS[name]!;
-        err = hasMsg ? new Ctor(msg) : new Ctor();
+      } else if (Object.hasOwn(CLONE_ERROR_CTORS, ctorKey)) {
+        const Ctor = CLONE_ERROR_CTORS[ctorKey]!;
+        err = hasMsg || (ctorKey !== name && msg.length > 0) ? new Ctor(msg) : new Ctor();
       } else {
         err = hasMsg || msg.length > 0 ? new Error(msg) : new Error();
-        err.name = name;
       }
+      if (err.name !== name) err.name = name;
       if (typeof node[4] === 'string') err.stack = node[4];
       objs.push(err);
     } else {
@@ -459,7 +479,11 @@ function parseDataUrlModule(url: URL, maxBytes: number): { source: string } | { 
     const ascii = Buffer.from(bytes)
       .toString('latin1')
       .replace(/[\t\n\f\r ]+/g, '');
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(ascii) || ascii.length % 4 === 1) {
+    if (
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(ascii) ||
+      ascii.length % 4 === 1 ||
+      (ascii.includes('=') && ascii.length % 4 !== 0)
+    ) {
       return { error: nodeError(TypeError, 'ERR_INVALID_URL', 'Invalid URL') };
     }
     rawBytes = Uint8Array.from(Buffer.from(ascii, 'base64'));
@@ -1116,7 +1140,9 @@ export function createWorkerThreads(
                 throw thrown;
               }
             }
-            finish(1, err, true);
+            controlQueue.push({ kind: 'error', error: err, minReceived: 0 });
+            controlQueue.push({ kind: 'exit', code: 1, minReceived: 0 });
+            flushControl();
           });
         }, 0);
         return;

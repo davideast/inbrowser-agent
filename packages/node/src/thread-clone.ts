@@ -109,7 +109,8 @@ export function isUnsupportedExoticObject(value: object): boolean {
       value instanceof WeakMap ||
       value instanceof WeakSet ||
       value instanceof WeakRef ||
-      value instanceof FinalizationRegistry
+      value instanceof FinalizationRegistry ||
+      value instanceof Symbol
     ) {
       return true;
     }
@@ -173,6 +174,11 @@ export function unboxPrimitive(value: object): BoxedKind | undefined {
 }
 
 export function uncloneableObjectMessage(value: object): string {
+  try {
+    if (value instanceof Symbol) return '[object Symbol] could not be cloned.';
+  } catch {
+    // Fall through to generic name handling.
+  }
   let ctorName = 'Object';
   try {
     const ctor: unknown = Reflect.get(value, 'constructor');

@@ -230,6 +230,68 @@ describe('thread-port, clone, and ipc hardening', () => {
     expect(Object.is(rt.n.valueOf(), -0)).toBe(true);
     expect(rt.inf.valueOf()).toBe(Number.POSITIVE_INFINITY);
     expect(rt.s.valueOf()).toBe('yo');
+    expect(() => encodeAdvanced(Object(Symbol('s')))).toThrow(/could not be cloned/);
+    expect(() => snapshotThreadValue(Object(Symbol('s')))).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
     expect(rt.bi.valueOf()).toBe(-3n);
+  });
+
+  it('keeps peerTid paired/confirmed across both-end detach and rolls back on getter or bad raw transfer', async () => {
+    const ch = createThreadMessageChannel(noop, noop);
+    const closed = { p1: false, p2: false };
+    ch.port1.on('close', () => {
+      closed.p1 = true;
+    });
+    ch.port2.on('close', () => {
+      closed.p2 = true;
+    });
+    const prep = prepareThreadTransfer({ a: ch.port1, b: ch.port2 }, [ch.port1, ch.port2]);
+    const committed = prep.commit(7, false);
+    expect(committed.portStates[0].peerTid).toBe(7);
+    expect(committed.portStates[0].peerTidConfirmed).toBe(false);
+    expect(committed.portStates[1].peerTid).toBe(7);
+    expect(committed.portStates[1].peerTidConfirmed).toBe(false);
+    expect(closed).toEqual({ p1: false, p2: false });
+    await new Promise<void>((r) => queueMicrotask(r));
+    expect(closed).toEqual({ p1: true, p2: true });
+    for (const tp of committed.threadPorts) tp.close();
+
+    // Getter detaching a listed AB during snapshot leaves thread port un-detached.
+    const outer = createThreadMessageChannel(noop, noop);
+    const inner = createThreadMessageChannel(noop, noop);
+    const buf = new ArrayBuffer(4);
+    const hostile = {
+      p: inner.port2,
+      get boom() {
+        structuredClone(null, { transfer: [buf] });
+        return 1;
+      },
+    };
+    expect(() => outer.port1.postMessage(hostile, [inner.port2, buf])).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
+    inner.port2.postMessage('still-alive');
+    expect(receiveMessageOnPort(inner.port1)).toEqual({ message: 'still-alive' });
+
+    // Detached raw native port in commitLocal also leaves thread port intact.
+    const raw = new MessageChannel();
+    const movedRaw = structuredClone(raw.port1, { transfer: [raw.port1] });
+    expect(() =>
+      outer.port1.postMessage({ p: inner.port2, r: raw.port1 }, [inner.port2, raw.port1]),
+    ).toThrowError(expect.objectContaining({ name: 'DataCloneError' }));
+    inner.port2.postMessage('still-alive-2');
+    expect(receiveMessageOnPort(inner.port1)).toEqual({ message: 'still-alive-2' });
+    movedRaw.close();
+    raw.port2.close();
+
+    // Callable treated as empty options bag for postMessage.
+    outer.port1.postMessage('ok', () => {});
+    expect(receiveMessageOnPort(outer.port2)).toEqual({ message: 'ok' });
+
+    outer.port1.close();
+    outer.port2.close();
+    inner.port1.close();
+    inner.port2.close();
   });
 });

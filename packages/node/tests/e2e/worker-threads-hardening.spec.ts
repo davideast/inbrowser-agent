@@ -517,6 +517,71 @@ test('global channels, marks/structuredClone, scoped BC and locks, environmentDa
             sabView: [7, 8],
           });
 
+          // moveMessagePortToContext(parentPort) keeps exit ordered behind sent messages; no close on source.
+          const mpw = new Worker(
+            "const vm = require('node:vm'); const { parentPort, moveMessagePortToContext } = require('node:worker_threads'); const mp = moveMessagePortToContext(parentPort, vm.createContext({})); mp.postMessage('via-moved-pp'); process.exit(0);",
+            { eval: true },
+          );
+          const mpEvs = [];
+          mpw.on('message', (m) => mpEvs.push(m));
+          await new Promise((r, rej) => { mpw.once('error', rej); mpw.once('exit', (c) => { mpEvs.push('exit:' + c); r(); }); });
+          assert.deepEqual(mpEvs, ['via-moved-pp', 'exit:0']);
+
+          // Non-move detach emits async close; move does not.
+          const nc1 = new MessageChannel();
+          const nc2 = new MessageChannel();
+          let closeOnPost = false;
+          let closeOnMove = false;
+          nc1.port2.on('close', () => { closeOnPost = true; });
+          nc1.port1.on('close', () => { closeOnMove = true; });
+          const mv1 = moveMessagePortToContext(nc1.port1, ctx);
+          nc2.port1.postMessage({ p: nc1.port2 }, [nc1.port2]);
+          assert.equal(closeOnPost, false);
+          await new Promise((r) => setTimeout(r, 10));
+          assert.equal(closeOnPost, true);
+          assert.equal(closeOnMove, false);
+          mv1.close();
+          nc2.port1.close();
+          nc2.port2.close();
+
+          // Malformed padded base64 data URL -> ERR_INVALID_URL; unpadded YWM ok.
+          const badPad = new Worker(new URL('data:text/javascript;base64,YW='));
+          const badPadErr = await new Promise((r) => badPad.once('error', r));
+          await new Promise((r) => badPad.once('exit', r));
+          assert.equal(badPadErr.code, 'ERR_INVALID_URL');
+
+          // Boxed symbol and renamed TypeError subclass uncaught.
+          assert.throws(() => structuredClone(Object(Symbol('x'))), { name: 'DataCloneError' });
+          const subTw = new Worker(
+            "class M extends TypeError { name = 'M'; } throw new M('typed');",
+            { eval: true },
+          );
+          const subTErr = await new Promise((r) => subTw.once('error', r));
+          await new Promise((r) => subTw.once('exit', r));
+          assert.ok(subTErr instanceof TypeError);
+          assert.equal(subTErr.name, 'M');
+
+          // Forwarding both ends of a pair to main then terminating worker does not spuriously close pair.
+          const fbw = new Worker(
+            "const { MessageChannel, parentPort } = require('node:worker_threads'); const ch = new MessageChannel(); parentPort.postMessage({ a: ch.port1, b: ch.port2 }, [ch.port1, ch.port2]); setInterval(() => {}, 1000);",
+            { eval: true },
+          );
+          const fbMsg = await new Promise((r, rej) => { fbw.once('error', rej); fbw.once('message', r); });
+          let fbSpurious = false;
+          fbMsg.a.on('close', () => { fbSpurious = true; });
+          await fbw.terminate();
+          await new Promise((r) => setTimeout(r, 120));
+          assert.equal(fbSpurious, false);
+          fbMsg.a.postMessage('ping');
+          let fbGot;
+          for (let i = 0; i < 30 && !fbGot; i++) {
+            await new Promise((r) => setTimeout(r, 5));
+            fbGot = receiveMessageOnPort(fbMsg.b);
+          }
+          assert.deepEqual(fbGot, { message: 'ping' });
+          fbMsg.a.close();
+          fbMsg.b.close();
+
           console.log('ALL_OK_2');
         `,
       });

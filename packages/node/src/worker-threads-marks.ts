@@ -128,7 +128,9 @@ export function assertCloneableGraph(root: unknown): void {
   const stack: unknown[] = [root];
   let steps = 0;
   while (stack.length > 0) {
-    if (++steps > 2_000_000) return;
+    if (++steps > 2_000_000) {
+      throw new DOMException('Cannot clone object of unsupported type.', 'DataCloneError');
+    }
     const cur = stack.pop();
     if (cur === null || (typeof cur !== 'object' && typeof cur !== 'function')) continue;
     if (isEffectiveUncloneable(cur)) {
