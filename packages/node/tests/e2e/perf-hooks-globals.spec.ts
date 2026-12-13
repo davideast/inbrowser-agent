@@ -1,0 +1,108 @@
+import { expect, test } from '@playwright/test';
+import type * as RuntimeModule from '../../src/index';
+
+test('eager perf_hooks globals, top-level imports, worker elu diffs, and advisory cpuUsage/resourceUsage', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/global-only.mjs': `
+          import assert from 'node:assert/strict';
+
+          // Before any perf_hooks import, globals expose Node surface and function observation.
+          assert.equal(typeof performance.timerify, 'function');
+          assert.equal(typeof performance.eventLoopUtilization, 'function');
+          assert.equal(typeof performance.markResourceTiming, 'function');
+          assert.equal(performance.nodeTiming.entryType, 'node');
+          assert.deepEqual(performance.getEntriesByType('resource'), []);
+
+          const seen = [];
+          const obs = new PerformanceObserver((list) => {
+            assert.ok(list instanceof PerformanceObserverEntryList);
+            for (const e of list.getEntries()) seen.push(e.entryType + ':' + e.name);
+          });
+          obs.observe({ entryTypes: ['function', 'mark', 'gc'] });
+          const fn = performance.timerify(function add(a, b) { return a + b; });
+          assert.equal(fn(2, 3), 5);
+          performance.mark('m1');
+          assert.deepEqual(seen, []);
+          await new Promise((r) => setImmediate(r));
+          assert.deepEqual(seen.sort(), ['function:add', 'mark:m1']);
+          obs.disconnect();
+
+          const ph = await import('node:perf_hooks');
+          assert.equal(globalThis.PerformanceObserver, ph.PerformanceObserver);
+          assert.equal(globalThis.PerformanceObserverEntryList, ph.PerformanceObserverEntryList);
+          assert.equal(performance.timerify, ph.timerify);
+          assert.equal(performance.eventLoopUtilization, ph.eventLoopUtilization);
+          const { timerify, eventLoopUtilization } = ph;
+          assert.equal(typeof timerify, 'function');
+          assert.equal(typeof eventLoopUtilization().utilization, 'number');
+
+          // Advisory cpuUsage and resourceUsage.
+          const c0 = process.cpuUsage();
+          assert.deepEqual(Object.keys(c0), ['user', 'system']);
+          assert.ok(c0.user >= 0 && c0.system === 0);
+          const c1 = process.cpuUsage(c0);
+          assert.ok(c1.user >= 0 && c1.system === 0);
+          assert.ok(process.cpuUsage(null).user >= 0);
+          assert.throws(() => process.cpuUsage(1), { code: 'ERR_INVALID_ARG_TYPE' });
+          assert.throws(() => process.cpuUsage({}), { code: 'ERR_INVALID_ARG_TYPE' });
+          assert.throws(() => process.cpuUsage({ user: -1, system: 0 }), {
+            name: 'RangeError',
+            code: 'ERR_INVALID_ARG_VALUE',
+          });
+          assert.throws(() => process.cpuUsage({ user: 0, system: Infinity }), {
+            name: 'RangeError',
+            code: 'ERR_INVALID_ARG_VALUE',
+          });
+
+          const ru = process.resourceUsage();
+          assert.equal(Object.keys(ru).length, 16);
+          assert.ok(ru.userCPUTime >= 0);
+          assert.equal(ru.systemCPUTime, 0);
+          assert.equal(ru.voluntaryContextSwitches, 0);
+
+          // Worker elu math and falsy args.
+          const { Worker } = await import('node:worker_threads');
+          const w = new Worker('setTimeout(() => {}, 20)', { eval: true });
+          const wu = w.performance.eventLoopUtilization(null);
+          assert.ok(wu.active >= 0);
+          const wneg = w.performance.eventLoopUtilization({ idle: 1, active: 2 }, { idle: 2, active: 7 });
+          assert.equal(wneg.idle, -1);
+          assert.equal(wneg.active, -5);
+          assert.ok(Math.abs(wneg.utilization - 5 / 6) < 1e-9);
+          await new Promise((r) => w.once('exit', r));
+
+          // Overflow eld resolution must not busy-exceed and must unref.
+          const eld = ph.monitorEventLoopDelay({ resolution: 3_000_000_000 });
+          eld.enable();
+          await new Promise((r) => setTimeout(r, 30));
+          assert.equal(eld.exceeds, 0);
+          assert.equal(eld.count, 0);
+          eld.disable();
+
+          console.log('PERF_OK');
+        `,
+      });
+
+      const proc = await container.spawn('node', ['/global-only.mjs']);
+      return {
+        exit: await proc.exit,
+        stdout: proc.stdoutText,
+        stderr: proc.stderrText,
+      };
+    } finally {
+      await container.teardown();
+    }
+  });
+
+  expect(result.stderr).toBe('');
+  expect(result.exit).toBe(0);
+  expect(result.stdout.trim()).toBe('PERF_OK');
+});

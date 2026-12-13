@@ -57,22 +57,65 @@
 //   POSSIBILITY OF SUCH DAMAGE.
 import {
   invalidArgType,
-  invalidArgValue,
   nodeError,
   outOfRange,
   validateInteger,
   validateNumber,
   validateObject,
 } from './node-errors';
-import { fault, record } from './protocol';
+import { record } from './protocol';
 
-// Entry types Node produces that the runtime cannot: it has no garbage-collector,
-// net, dns, http or resource-timing source. Observing one fails explicitly
-// instead of accepting an observer that would never be called.
-const UNPRODUCIBLE = new Set(['dns', 'gc', 'http', 'http2', 'net', 'resource']);
-const SUPPORTED = Object.freeze(['function', 'mark', 'measure']);
+// Other standard Node entry types (dns/gc/http/http2/net/quic) have no source
+// in this runtime; they are omitted from supportedEntryTypes and ignored by
+// observe() the same way Node ignores unrecognized types. Resource entries are
+// produced synthetically by markResourceTiming and buffered below so native
+// worker fetch/module-load noise does not leak into the guest timeline.
+const SUPPORTED = Object.freeze(['function', 'mark', 'measure', 'resource']);
 
 const INT64_MAX = 9223372036854775807n;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const DEFAULT_RESOURCE_BUFFER_SIZE = 250;
+
+interface NativePerfMethods {
+  mark: (...args: unknown[]) => PerformanceEntry;
+  measure: (...args: unknown[]) => PerformanceEntry;
+  getEntries: (...args: unknown[]) => PerformanceEntry[];
+  getEntriesByType: (...args: unknown[]) => PerformanceEntry[];
+  getEntriesByName: (...args: unknown[]) => PerformanceEntry[];
+  clearResourceTimings: (...args: unknown[]) => void;
+}
+
+const nativePerfCache = new WeakMap<Performance, NativePerfMethods>();
+
+function getNativePerf(timeline: Performance): NativePerfMethods {
+  const existing = nativePerfCache.get(timeline);
+  if (existing) return existing;
+  const host = timeline as unknown as Record<string, unknown>;
+  const proto = Object.getPrototypeOf(timeline) as Record<string, unknown> | null;
+  const pick = (key: keyof NativePerfMethods) => {
+    const fromProto = proto?.[key];
+    if (typeof fromProto === 'function') return fromProto as (...args: unknown[]) => unknown;
+    const own = host[key];
+    if (typeof own === 'function') return own as (...args: unknown[]) => unknown;
+    return () => (key === 'clearResourceTimings' ? undefined : []);
+  };
+  const bag: NativePerfMethods = {
+    mark: pick('mark') as NativePerfMethods['mark'],
+    measure: pick('measure') as NativePerfMethods['measure'],
+    getEntries: pick('getEntries') as NativePerfMethods['getEntries'],
+    getEntriesByType: pick('getEntriesByType') as NativePerfMethods['getEntriesByType'],
+    getEntriesByName: pick('getEntriesByName') as NativePerfMethods['getEntriesByName'],
+    clearResourceTimings: pick('clearResourceTimings') as NativePerfMethods['clearResourceTimings'],
+  };
+  nativePerfCache.set(timeline, bag);
+  return bag;
+}
+
+function toDomString(value: unknown): string {
+  if (typeof value === 'symbol')
+    throw typeError('ERR_INVALID_ARG_TYPE', 'Cannot convert a Symbol value to a string');
+  return String(value);
+}
 
 const typeError = (code: string, message: string) => nodeError(TypeError, code, message);
 
@@ -90,6 +133,7 @@ function bitLength(value: bigint): number {
 }
 
 interface HdrState {
+  readonly highestTrackable: bigint;
   readonly unitMagnitude: number;
   readonly subBucketHalfCountMagnitude: number;
   readonly subBucketCount: number;
@@ -97,7 +141,6 @@ interface HdrState {
   readonly countsLen: number;
   counts: BigInt64Array;
   hdrTotalCount: bigint;
-  count: bigint;
   exceeds: bigint;
   minValue: bigint;
   maxValue: bigint;
@@ -108,6 +151,8 @@ function createHdrState(lowest: bigint, highest: bigint, figures: number): HdrSt
   const unitMagnitude = Math.max(0, bitLength(lowest) - 1);
   const largestSingleUnit = 2n * 10n ** BigInt(figures);
   const subBucketCountMagnitude = Math.max(1, bitLength(largestSingleUnit - 1n));
+  if (unitMagnitude + subBucketCountMagnitude > 62)
+    throw typeError('ERR_INVALID_ARG_VALUE', 'Invalid histogram options');
   const subBucketHalfCountMagnitude = subBucketCountMagnitude - 1;
   const subBucketCount = 1 << subBucketCountMagnitude;
   const subBucketHalfCount = subBucketCount >> 1;
@@ -121,6 +166,7 @@ function createHdrState(lowest: bigint, highest: bigint, figures: number): HdrSt
   const countsLen = (bucketsNeeded + 1) * subBucketHalfCount;
 
   return {
+    highestTrackable: highest,
     unitMagnitude,
     subBucketHalfCountMagnitude,
     subBucketCount,
@@ -128,7 +174,6 @@ function createHdrState(lowest: bigint, highest: bigint, figures: number): HdrSt
     countsLen,
     counts: new BigInt64Array(countsLen),
     hdrTotalCount: 0n,
-    count: 0n,
     exceeds: 0n,
     minValue: INT64_MAX,
     maxValue: 0n,
@@ -177,7 +222,8 @@ function hdrHighestEquivalent(state: HdrState, value: bigint): bigint {
 }
 
 function hdrRecordValues(state: HdrState, value: bigint, count: bigint): boolean {
-  if (value < 0n || value > INT64_MAX) return false;
+  if (value < 0n || value > state.highestTrackable || value > INT64_MAX) return false;
+  if (count <= 0n || state.hdrTotalCount > INT64_MAX - count) return false;
   const index = hdrCountsIndex(state, value);
   if (index < 0 || index >= state.countsLen) return false;
   state.counts[index] += count;
@@ -216,9 +262,10 @@ function hdrStddev(state: HdrState): number {
 
 function hdrValueAtPercentile(state: HdrState, percentile: number): bigint {
   if (state.hdrTotalCount === 0n) return 0n;
-  const target = BigInt(
+  let target = BigInt(
     Math.max(1, Math.floor((percentile / 100) * Number(state.hdrTotalCount) + 0.5)),
   );
+  if (target > state.hdrTotalCount) target = state.hdrTotalCount;
   let cumulative = 0n;
   for (let i = 0; i < state.countsLen; i++) {
     const c = state.counts[i];
@@ -247,13 +294,20 @@ function hdrFillPercentiles<V extends number | bigint>(
     const c = state.counts[i];
     if (c > 0n) nonZero.push({ index: i, count: c });
   }
+  if (nonZero.length === 0) {
+    map.set(100, convert(0n));
+    return;
+  }
   let cursor = 0;
   let cumulative = nonZero[0].count;
   let percentileToIterateTo = 0;
   const total = Number(state.hdrTotalCount);
 
   for (;;) {
-    const required = BigInt(Math.max(1, Math.ceil((percentileToIterateTo / 100) * total)));
+    const required =
+      percentileToIterateTo >= 100
+        ? state.hdrTotalCount
+        : BigInt(Math.max(1, Math.ceil((percentileToIterateTo / 100) * total)));
     while (cumulative < required && cursor + 1 < nonZero.length) {
       cursor++;
       cumulative += nonZero[cursor].count;
@@ -328,11 +382,11 @@ class Histogram {
   }
 
   get count(): number {
-    return Number(requireHistogram(this).hdr.count);
+    return Number(requireHistogram(this).hdr.hdrTotalCount);
   }
 
   get countBigInt(): bigint {
-    return requireHistogram(this).hdr.count;
+    return requireHistogram(this).hdr.hdrTotalCount;
   }
 
   get min(): number {
@@ -407,7 +461,6 @@ class Histogram {
     const { hdr } = requireHistogram(this);
     hdr.counts.fill(0n);
     hdr.hdrTotalCount = 0n;
-    hdr.count = 0n;
     hdr.exceeds = 0n;
     hdr.minValue = INT64_MAX;
     hdr.maxValue = 0n;
@@ -446,8 +499,7 @@ class RecordableHistogram extends Histogram {
       // validateInteger narrowed `val` to a safe positive integer.
       amount = BigInt(val as number);
     }
-    if (hdrRecordValues(hdr, amount, 1n)) hdr.count += 1n;
-    else hdr.exceeds += 1n;
+    if (!hdrRecordValues(hdr, amount, 1n)) hdr.exceeds += 1n;
   }
 
   recordDelta(): void {
@@ -459,8 +511,7 @@ class RecordableHistogram extends Histogram {
     const rawDelta = nowNs - prev;
     // Browser performance.now() is coarsened; clamp consecutive samples to >= 1 ns.
     const delta = rawDelta >= 1n ? rawDelta : 1n;
-    if (hdrRecordValues(hdr, delta, 1n)) hdr.count += 1n;
-    else hdr.exceeds += 1n;
+    if (!hdrRecordValues(hdr, delta, 1n)) hdr.exceeds += 1n;
   }
 
   add(other: unknown): void {
@@ -472,9 +523,9 @@ class RecordableHistogram extends Histogram {
       const c = src.hdr.counts[i];
       if (c === 0n) continue;
       const { lowest } = hdrRangeAtIndex(src.hdr, i);
+      // Dropped unrepresentable buckets are neither counted nor exceeded in Node.
       hdrRecordValues(dest.hdr, lowest, c);
     }
-    dest.hdr.count += src.hdr.count;
     dest.hdr.exceeds += src.hdr.exceeds;
   }
 }
@@ -485,7 +536,8 @@ export function createHistogram(options: unknown = {}): RecordableHistogram {
 
   let lowestBig: bigint;
   if (typeof lowest === 'bigint') {
-    if (lowest < 1n || lowest > INT64_MAX) throw invalidArgValue('options.lowest', lowest);
+    if (lowest < 1n || lowest > INT64_MAX)
+      throw outOfRange('options.lowest', `>= 1n && <= ${INT64_MAX}n`, lowest);
     lowestBig = lowest;
   } else {
     validateInteger(lowest, 'options.lowest', 1, Number.MAX_SAFE_INTEGER);
@@ -495,18 +547,17 @@ export function createHistogram(options: unknown = {}): RecordableHistogram {
 
   let highestBig: bigint;
   if (typeof highest === 'bigint') {
-    if (highest < 2n * lowestBig || highest > INT64_MAX) {
-      throw Object.assign(
-        new RangeError(`The property 'options.highest' is invalid. Received ${highest}n`),
-        { code: 'ERR_INVALID_ARG_VALUE' },
-      );
-    }
+    if (highest < 1n || highest > INT64_MAX)
+      throw outOfRange('options.highest', `>= 1n && <= ${INT64_MAX}n`, highest);
     highestBig = highest;
   } else {
-    validateInteger(highest, 'options.highest', 2 * Number(lowestBig), Number.MAX_SAFE_INTEGER);
+    validateInteger(highest, 'options.highest', 1, Number.MAX_SAFE_INTEGER);
     // validateInteger narrowed `highest` to a safe integer.
     highestBig = BigInt(highest as number);
   }
+  const minHighest = 2n * lowestBig;
+  if (highestBig < minHighest)
+    throw outOfRange('options.highest', `>= 2 * options.lowest (${minHighest}n)`, highest);
 
   validateInteger(figures, 'options.figures', 1, 5);
   const instance = new RecordableHistogram(kHistogramToken);
@@ -619,6 +670,7 @@ function createPerformanceNodeEntry(
 
 export interface PerfHooksRuntimeDeps {
   hrtimeNs?: () => bigint;
+  clearImmediate?: (timer: unknown) => void;
   setInterval?: (fn: (...args: unknown[]) => void, delay?: unknown, ...args: unknown[]) => unknown;
   clearInterval?: (timer: unknown) => void;
   getLoopExit?: () => number;
@@ -691,43 +743,190 @@ export function createPerfHooks(
   const observers = new Set<PerformanceObserver>();
   const pending = new Set<PerformanceObserver>();
   let scheduled = false;
+  let scheduledHandle: unknown;
+  let activeReady: Set<PerformanceObserver> | undefined;
+  const clearImmediateFn = runtimeDeps.clearImmediate;
   const dispatchers = new WeakMap<PerformanceObserver, () => void>();
   const buffers = new WeakMap<PerformanceObserver, (entry: PerformanceEntry) => void>();
 
   function queuePending() {
     if (scheduled) return;
     scheduled = true;
-    setImmediate(() => {
+    const handle = setImmediate(() => {
       loopTurns++;
       scheduled = false;
+      scheduledHandle = undefined;
+      if (pending.size === 0) return;
       const ready = [...pending];
       pending.clear();
-      for (const observer of ready) dispatchers.get(observer)?.();
+      activeReady = new Set(ready);
+      const thrown: unknown[] = [];
+      try {
+        for (const observer of ready) {
+          if (!activeReady.has(observer)) continue;
+          activeReady.delete(observer);
+          try {
+            dispatchers.get(observer)?.();
+          } catch (err) {
+            thrown.push(err);
+          }
+        }
+      } finally {
+        activeReady = undefined;
+      }
+      for (let i = 1; i < thrown.length; i++) {
+        const err = thrown[i];
+        setImmediate(() => {
+          throw err;
+        });
+      }
+      if (thrown.length > 0) throw thrown[0];
     });
+    if (scheduled) scheduledHandle = handle;
   }
 
   function enqueue(entry: PerformanceEntry) {
     for (const observer of observers) buffers.get(observer)?.(entry);
   }
 
+  const native = getNativePerf(timeline);
+  let resourceBuffer: PerformanceResourceTiming[] = [];
+  let resourceSecondary: PerformanceResourceTiming[] = [];
+  let resourceBufferLimit = DEFAULT_RESOURCE_BUFFER_SIZE;
+  let resourceFullPending = false;
+  try {
+    Reflect.apply(native.clearResourceTimings, timeline, []);
+  } catch {
+    // Best-effort flush of pre-bootstrap native resource entries.
+  }
+
+  function bufferResourceTiming(entry: PerformanceResourceTiming) {
+    if (resourceBuffer.length < resourceBufferLimit && !resourceFullPending) {
+      resourceBuffer.push(entry);
+      return;
+    }
+    if (!resourceFullPending) {
+      resourceFullPending = true;
+      setImmediate(() => {
+        while (resourceSecondary.length > 0) {
+          const excessBefore = resourceSecondary.length;
+          try {
+            timeline.dispatchEvent(new Event('resourcetimingbufferfull'));
+          } catch (err) {
+            setImmediate(() => {
+              throw err;
+            });
+          }
+          const preserve = Math.max(
+            Math.min(resourceBufferLimit - resourceBuffer.length, resourceSecondary.length),
+            0,
+          );
+          const excessAfter = resourceSecondary.length - preserve;
+          for (let idx = 0; idx < preserve; idx++) resourceBuffer.push(resourceSecondary[idx]);
+          if (excessBefore <= excessAfter) resourceSecondary = [];
+          else resourceSecondary.splice(0, preserve);
+        }
+        resourceFullPending = false;
+      });
+    }
+    resourceSecondary.push(entry);
+  }
+
+  const requireTimeline = (self: unknown) => {
+    if (self !== timeline)
+      throw typeError('ERR_INVALID_THIS', 'Value of "this" must be of type Performance');
+  };
+
   // Interpose on this Worker's own timeline, which is also the guest's global
-  // `performance`, so entries from either reach observers. The browser methods
-  // keep their own receiver checks.
-  for (const name of ['mark', 'measure'] as const) {
-    // Browser Performance#mark and Performance#measure return the created PerformanceEntry.
-    const create = timeline[name] as (...args: unknown[]) => PerformanceEntry;
+  // `performance`, so entries from either reach observers. Look up unwrapped
+  // native methods so repeated installs do not nest wrappers.
+  const timelineOverrides: Record<string, (...args: unknown[]) => unknown> = {
+    mark(this: unknown, ...args: unknown[]) {
+      const entry = Reflect.apply(native.mark, this, args) as PerformanceEntry;
+      enqueue(entry);
+      return entry;
+    },
+    measure(this: unknown, ...args: unknown[]) {
+      const entry = Reflect.apply(native.measure, this, args) as PerformanceEntry;
+      enqueue(entry);
+      return entry;
+    },
+    getEntries(this: unknown) {
+      requireTimeline(this);
+      const list = (Reflect.apply(native.getEntries, timeline, []) as PerformanceEntry[]).filter(
+        (entry) => entry.entryType !== 'resource',
+      );
+      for (const entry of resourceBuffer) list.push(entry);
+      return list.sort(byStartTime);
+    },
+    getEntriesByType(this: unknown, ...args: unknown[]) {
+      requireTimeline(this);
+      if (args.length === 0)
+        throw typeError('ERR_MISSING_ARGS', 'The "type" argument must be specified');
+      const type = toDomString(args[0]);
+      if (type === 'resource') return resourceBuffer.slice().sort(byStartTime);
+      return (
+        Reflect.apply(native.getEntriesByType, timeline, [type]) as PerformanceEntry[]
+      ).filter((entry) => entry.entryType !== 'resource');
+    },
+    getEntriesByName(this: unknown, ...args: unknown[]) {
+      requireTimeline(this);
+      if (args.length === 0)
+        throw typeError('ERR_MISSING_ARGS', 'The "name" argument must be specified');
+      const name = toDomString(args[0]);
+      const rawType = args[1];
+      if (rawType === undefined) {
+        const list = (
+          Reflect.apply(native.getEntriesByName, timeline, [name]) as PerformanceEntry[]
+        ).filter((entry) => entry.entryType !== 'resource');
+        for (const entry of resourceBuffer) if (entry.name === name) list.push(entry);
+        return list.sort(byStartTime);
+      }
+      const type = toDomString(rawType);
+      if (type === 'resource')
+        return resourceBuffer.filter((entry) => entry.name === name).sort(byStartTime);
+      return (
+        Reflect.apply(native.getEntriesByName, timeline, [name, type]) as PerformanceEntry[]
+      ).filter((entry) => entry.entryType !== 'resource');
+    },
+    clearResourceTimings(this: unknown, name?: unknown) {
+      requireTimeline(this);
+      if (name === undefined) {
+        resourceBuffer = [];
+      } else {
+        const wanted = toDomString(name);
+        resourceBuffer = resourceBuffer.filter((entry) => entry.name !== wanted);
+      }
+      try {
+        Reflect.apply(native.clearResourceTimings, timeline, []);
+      } catch {
+        // Ignore if native clear fails under partial stubs.
+      }
+    },
+    setResourceTimingBufferSize(this: unknown, ...args: unknown[]) {
+      requireTimeline(this);
+      if (args.length === 0)
+        throw typeError('ERR_MISSING_ARGS', 'The "maxSize" argument must be specified');
+      const maxSize = args[0];
+      if (typeof maxSize === 'bigint')
+        throw typeError(
+          'ERR_INVALID_ARG_TYPE',
+          'maxSize is a BigInt and cannot be converted to a number.',
+        );
+      if (typeof maxSize === 'symbol')
+        throw typeError(
+          'ERR_INVALID_ARG_TYPE',
+          'maxSize is a Symbol and cannot be converted to a number.',
+        );
+      resourceBufferLimit = Number(maxSize) >>> 0;
+    },
+  };
+  for (const [name, fn] of Object.entries(timelineOverrides)) {
     Object.defineProperty(timeline, name, {
       configurable: true,
       writable: true,
       enumerable: true,
-      value: {
-        [name](this: unknown, ...args: unknown[]) {
-          // Delegated call returns the native PerformanceMark / PerformanceMeasure entry.
-          const entry = Reflect.apply(create, this, args) as PerformanceEntry;
-          enqueue(entry);
-          return entry;
-        },
-      }[name],
+      value: fn,
     });
   }
 
@@ -740,9 +939,14 @@ export function createPerfHooks(
     const duration = timeline.now() - start;
     if (histogram !== undefined) {
       // Coarsened browser clocks can report duration === 0 for sub-microsecond calls; clamp >= 1 ns.
-      const ns = Math.ceil(duration * 1e6);
-      histogram.record(ns >= 1 ? ns : 1);
+      const slot = histogramStates.get(histogram);
+      if (slot) {
+        const ns = Math.ceil(duration * 1e6);
+        const big = !Number.isFinite(ns) || ns < 1 ? 1n : BigInt(ns);
+        if (!hdrRecordValues(slot.hdr, big, 1n)) slot.hdr.exceeds += 1n;
+      }
     }
+    if (observers.size === 0) return;
     const entry = createPerformanceNodeEntry(name, 'function', start, duration, args);
     enqueue(entry);
   }
@@ -817,31 +1021,27 @@ export function createPerfHooks(
   }
 
   function eventLoopUtilization(util1?: unknown, util2?: unknown): EluSnapshot {
-    if (util2 !== undefined) {
+    if (util2) {
       if (!isEluObject(util1)) throw invalidArgType('utilization1', 'Object', util1);
       if (!isEluObject(util2)) throw invalidArgType('utilization2', 'Object', util2);
       const idle = util1.idle - util2.idle;
       const active = util1.active - util2.active;
-      if (active <= 0) return { idle: 0, active: 0, utilization: 0 };
       const total = idle + active;
-      return { idle, active, utilization: total <= 0 ? 0 : active / total };
+      return { idle, active, utilization: active === 0 && total === 0 ? 0 : active / total };
     }
     const active = Math.max(0, timeline.now() - bootNow);
-    const idle = 0;
-    const current: EluSnapshot = {
-      idle,
-      active,
-      utilization: active > 0 ? active / (idle + active) : 0,
-    };
-    if (util1 !== undefined) {
+    if (util1) {
       if (!isEluObject(util1)) throw invalidArgType('utilization1', 'Object', util1);
-      const dIdle = current.idle - util1.idle;
-      const dActive = current.active - util1.active;
-      if (dActive <= 0) return { idle: 0, active: 0, utilization: 0 };
+      const dIdle = 0 - util1.idle;
+      const dActive = active - util1.active;
       const total = dIdle + dActive;
-      return { idle: dIdle, active: dActive, utilization: total <= 0 ? 0 : dActive / total };
+      return {
+        idle: dIdle,
+        active: dActive,
+        utilization: dActive === 0 && total === 0 ? 0 : dActive / total,
+      };
     }
-    return current;
+    return { idle: 0, active, utilization: active > 0 ? 1 : 0 };
   }
 
   const nodeTiming = Object.create(PerformanceNodeTiming.prototype) as PerformanceEntry;
@@ -1016,6 +1216,8 @@ export function createPerfHooks(
       configurable: true,
       value: () => ({ ...fields }),
     });
+    enqueue(entry);
+    bufferResourceTiming(entry);
     return entry;
   }
 
@@ -1033,20 +1235,26 @@ export function createPerfHooks(
     }
 
     enable(): boolean {
+      if (typeof this !== 'object' || this === null || !(#enabled in this))
+        throw typeError('ERR_INVALID_THIS', 'Value of "this" must be of type ELDHistogram');
       if (this.#enabled) return false;
       this.#enabled = true;
       this.#lastNs = sampleHrNs();
       const expectedNs = BigInt(this.#resolutionMs) * 1_000_000n;
+      // Node accepts resolutions up to MAX_SAFE_INTEGER on a uint64 uv timer;
+      // clamp the JS interval so overflowed delays do not fall back to a 1 ms busy loop.
+      const overflow = this.#resolutionMs > MAX_TIMER_DELAY_MS;
+      const delay = overflow ? MAX_TIMER_DELAY_MS : this.#resolutionMs;
       const slot = requireHistogram(this);
       const timer = startInterval(() => {
         if (!this.#enabled) return;
         const nowNs = sampleHrNs();
         const rawElapsed = nowNs - this.#lastNs;
+        if (overflow && rawElapsed < expectedNs) return;
         this.#lastNs = nowNs;
         const sample = rawElapsed >= expectedNs ? rawElapsed : expectedNs;
-        if (hdrRecordValues(slot.hdr, sample, 1n)) slot.hdr.count += 1n;
-        else slot.hdr.exceeds += 1n;
-      }, this.#resolutionMs);
+        if (!hdrRecordValues(slot.hdr, sample, 1n)) slot.hdr.exceeds += 1n;
+      }, delay);
       if (record(timer) && typeof timer.unref === 'function') {
         timer.unref();
       }
@@ -1055,6 +1263,8 @@ export function createPerfHooks(
     }
 
     disable(): boolean {
+      if (typeof this !== 'object' || this === null || !(#enabled in this))
+        throw typeError('ERR_INVALID_THIS', 'Value of "this" must be of type ELDHistogram');
       if (!this.#enabled) return false;
       this.#enabled = false;
       if (this.#timer !== undefined) {
@@ -1221,7 +1431,6 @@ export function createPerfHooks(
             'ERR_INVALID_ARG_TYPE',
             `The "options.entryTypes" property must be string[]. Received ${describe(entryTypes)}`,
           );
-        for (const entryType of entryTypes) unproducible(entryType);
         this.#entryTypes.clear();
         for (const entryType of entryTypes) {
           if (typeof entryType === 'string' && SUPPORTED.includes(entryType)) {
@@ -1229,14 +1438,19 @@ export function createPerfHooks(
           }
         }
       } else {
-        unproducible(type);
-        // Node ignores a type it does not know.
+        // Node ignores unsupported or non-string types in single mode.
         if (typeof type !== 'string' || !SUPPORTED.includes(type)) return;
         this.#entryTypes.add(type);
         if (buffered) {
-          const past = type === 'function' ? [] : timeline.getEntriesByType(type).sort(byStartTime);
-          if (past.length > 0) this.#buffer.push(...past);
-          // Node 22.18 observe.js unconditionally queues an observer notification when buffered: true.
+          if (type !== 'function') {
+            const past = (
+              type === 'resource'
+                ? resourceBuffer.slice()
+                : (Reflect.apply(native.getEntriesByType, timeline, [type]) as PerformanceEntry[])
+            ).sort(byStartTime);
+            for (const entry of past) this.#buffer.push(entry);
+          }
+          // observe.js unconditionally queues an observer notification when buffered is truthy.
           pending.add(this);
           queuePending();
         }
@@ -1248,6 +1462,13 @@ export function createPerfHooks(
     disconnect() {
       observers.delete(this);
       pending.delete(this);
+      activeReady?.delete(this);
+      if (scheduled && pending.size === 0 && clearImmediateFn) {
+        const handle = scheduledHandle;
+        scheduled = false;
+        scheduledHandle = undefined;
+        clearImmediateFn(handle);
+      }
       this.#buffer = [];
       this.#entryTypes.clear();
       this.#mode = undefined;
@@ -1285,6 +1506,19 @@ export function createPerfHooks(
     });
   }
 
+  Object.defineProperty(IntervalHistogram, 'name', {
+    value: 'IntervalHistogram',
+    configurable: true,
+  });
+  Object.defineProperty(PerformanceObserver, 'name', {
+    value: 'PerformanceObserver',
+    configurable: true,
+  });
+  Object.defineProperty(PerformanceObserverEntryList, 'name', {
+    value: 'PerformanceObserverEntryList',
+    configurable: true,
+  });
+
   const moduleExports = {
     Performance: globalThis.Performance,
     PerformanceEntry: globalThis.PerformanceEntry,
@@ -1294,6 +1528,8 @@ export function createPerfHooks(
     PerformanceObserverEntryList,
     PerformanceResourceTiming: globalThis.PerformanceResourceTiming,
     monitorEventLoopDelay,
+    eventLoopUtilization,
+    timerify,
     createHistogram,
     performance: timeline,
   };
@@ -1304,14 +1540,6 @@ export function createPerfHooks(
     configurable: false,
   });
   return moduleExports;
-}
-
-function unproducible(type: unknown) {
-  if (typeof type === 'string' && UNPRODUCIBLE.has(type))
-    throw fault(
-      'ENOSYS',
-      `PerformanceObserver entry type ${type} is not supported in the browser runtime`,
-    );
 }
 
 /** The "Received ..." suffix of Node's argument errors, for the common cases. */

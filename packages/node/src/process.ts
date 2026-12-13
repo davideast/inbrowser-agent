@@ -74,6 +74,7 @@ import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
 import { createLoader, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
+import { validateNumber, validateObject } from './node-errors';
 import { installNullProtoCtorTracking } from './node-internal/internal-binding';
 import { setGuestProcess } from './node-internal/process-ref';
 import {
@@ -674,13 +675,58 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // uv_get_available_memory: with no known constraint it is "identical to
     // uv_get_free_memory()", so this is os.freemem()'s advisory and fails as it does.
     availableMemory: () => advisoryFreeMemory(),
-    // process.md "process.resourceUsage()": every field maps to getrusage, with no
-    // documented unavailable value for CPU time, maxRSS, page faults, block I/O or
-    // context switches, and no browser API reports any of them. Elapsed time is
-    // not CPU time, so nothing is substituted.
-    resourceUsage: () => {
-      throw fault('ENOSYS', 'process.resourceUsage has no browser source');
+    // Advisory profiling: browsers expose no per-worker CPU counters or getrusage.
+    // Like eventLoopUtilization's unmeasured idle and zero external/arrayBuffers
+    // above, user CPU reports elapsed worker time in microseconds and all other
+    // fields are 0 ("not measured") so probes guarding on typeof === 'function'
+    // do not crash on ENOSYS.
+    cpuUsage: (prevValue?: unknown) => {
+      const valid = (value: unknown): value is number =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 0;
+      let prevUser = 0;
+      let prevSystem = 0;
+      if (prevValue) {
+        const userPrev = (prevValue as { user?: unknown }).user;
+        if (!valid(userPrev)) {
+          validateObject(prevValue, 'prevValue');
+          validateNumber(userPrev, 'prevValue.user');
+          throw Object.assign(
+            new RangeError(`The property 'prevValue.user' is invalid. Received ${userPrev}`),
+            { code: 'ERR_INVALID_ARG_VALUE' },
+          );
+        }
+        const systemPrev = (prevValue as { system?: unknown }).system;
+        if (!valid(systemPrev)) {
+          validateNumber(systemPrev, 'prevValue.system');
+          throw Object.assign(
+            new RangeError(`The property 'prevValue.system' is invalid. Received ${systemPrev}`),
+            { code: 'ERR_INVALID_ARG_VALUE' },
+          );
+        }
+        prevUser = userPrev;
+        prevSystem = systemPrev;
+      }
+      const user = Math.max(0, Math.round(performance.now() * 1000));
+      return prevValue ? { user: user - prevUser, system: 0 - prevSystem } : { user, system: 0 };
     },
+    resourceUsage: () => ({
+      userCPUTime: Math.max(0, Math.round(performance.now() * 1000)),
+      systemCPUTime: 0,
+      maxRSS: 0,
+      sharedMemorySize: 0,
+      unsharedDataSize: 0,
+      unsharedStackSize: 0,
+      minorPageFault: 0,
+      majorPageFault: 0,
+      swappedOut: 0,
+      fsRead: 0,
+      fsWrite: 0,
+      ipcSent: 0,
+      ipcReceived: 0,
+      signalsCount: 0,
+      voluntaryContextSwitches: 0,
+      involuntaryContextSwitches: 0,
+    }),
     hrtime: Object.assign(
       (previous?: unknown): [number, number] => {
         const now = hrtimeNs();
@@ -2106,18 +2152,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         }),
       util: () => getUtilBuiltins().util,
       'util/types': () => getUtilBuiltins()['util/types'],
-      perf_hooks: () =>
-        createPerfHooksBuiltin({
-          setImmediate: (callback) => guestTimers.setImmediate(callback),
-          hrtimeNs,
-          setTimeout: guestSetTimeout,
-          clearTimeout: guestClearTimeout,
-          setInterval: guestSetInterval,
-          clearInterval: guestTimers.clearInterval,
-          process,
-          getLoopExit: () => loopExitedAt,
-          bootNow: processBootNow,
-        }),
       diagnostics_channel: () => createDiagnosticsChannelBuiltin(process),
       inspector: () => getInspectorBuiltins().inspector,
       'inspector/promises': () => getInspectorBuiltins().promises,
@@ -2313,9 +2347,38 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       ? await createContextCompiler(asyncContext.modules, boot.contextCompilerWasmURL)
       : undefined;
     asyncContext?.install();
+    // Install perf_hooks eagerly so timerify/eventLoopUtilization/nodeTiming and
+    // Node's global PerformanceObserver are present before entry/preloads run,
+    // even when node:perf_hooks is never imported.
+    const perfHooksBuiltin = createPerfHooksBuiltin({
+      setImmediate: (callback) => guestTimers.setImmediate(callback),
+      clearImmediate: (timer) => guestTimers.clearImmediate(timer),
+      hrtimeNs,
+      setTimeout: guestSetTimeout,
+      clearTimeout: guestClearTimeout,
+      setInterval: guestSetInterval,
+      clearInterval: guestTimers.clearInterval,
+      process,
+      getLoopExit: () => loopExitedAt,
+      bootNow: processBootNow,
+    });
+    Object.defineProperties(globalThis, {
+      PerformanceObserver: {
+        value: perfHooksBuiltin.PerformanceObserver,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      },
+      PerformanceObserverEntryList: {
+        value: perfHooksBuiltin.PerformanceObserverEntryList,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      },
+    });
     let sqliteBuiltin: ReturnType<typeof createSqliteBuiltin> | undefined;
     const loaderBuiltins: Record<string, unknown> = Object.defineProperty(
-      createLoaderBuiltins(),
+      Object.assign(createLoaderBuiltins(), { perf_hooks: perfHooksBuiltin }),
       'sqlite',
       {
         enumerable: true,

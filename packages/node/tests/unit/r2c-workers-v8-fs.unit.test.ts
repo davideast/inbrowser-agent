@@ -598,7 +598,7 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
       }
     });
 
-    it('exports PerformanceResourceTiming and performance.markResourceTiming without altering PerformanceObserver.supportedEntryTypes', () => {
+    it('exports PerformanceResourceTiming and performance.markResourceTiming with resource observable and buffered', () => {
       const perfProto = Object.getPrototypeOf(globalThis.performance) as object;
       const savedMrt = Object.getOwnPropertyDescriptor(perfProto, 'markResourceTiming');
       Reflect.deleteProperty(perfProto, 'markResourceTiming');
@@ -640,9 +640,11 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
         expect(rt.responseEnd).toBe(25);
         expect(rt.encodedBodySize).toBe(64);
         expect(rt.decodedBodySize).toBe(128);
+        expect(perf.getEntriesByType('resource')).toEqual([rt]);
+        perf.clearResourceTimings();
 
         const Obs = ph.PerformanceObserver as { supportedEntryTypes: readonly string[] };
-        expect(Obs.supportedEntryTypes).toEqual(['function', 'mark', 'measure']);
+        expect(Obs.supportedEntryTypes).toEqual(['function', 'mark', 'measure', 'resource']);
       } finally {
         if (savedMrt) Object.defineProperty(perfProto, 'markResourceTiming', savedMrt);
       }
