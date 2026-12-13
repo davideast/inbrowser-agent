@@ -34,6 +34,41 @@ assert.throws(() => vm.runInNewContext('undeclaredName'), ReferenceError);
 assert.throws(() => vm.runInNewContext('process'), ReferenceError);
 assert.strictEqual(vm.runInNewContext('typeof undeclaredName'), 'undefined');
 assert.strictEqual(vm.runInNewContext('typeof process'), 'undefined');
+// typeof on a getter whose body hits an undeclared var must propagate ReferenceError.
+assert.throws(
+  () => vm.runInNewContext('Object.defineProperty(globalThis, "boom", { get() { return nope; } }); typeof boom'),
+  ReferenceError,
+);
+
+// Non-configurable globalThis definitions honor defaults and do not violate proxy invariants.
+const defCtx = vm.createContext({});
+assert.deepStrictEqual(
+  vm.runInContext('Object.defineProperty(globalThis, "nx", { value: 1 }); Object.getOwnPropertyDescriptor(globalThis, "nx")', defCtx),
+  { value: 1, writable: false, enumerable: false, configurable: false },
+);
+assert.strictEqual(Object.getOwnPropertyDescriptor(defCtx, 'nx').configurable, false);
+assert.strictEqual(vm.runInContext('delete globalThis.nx', defCtx), false);
+assert.throws(() => vm.runInContext('"use strict"; nx = 2', defCtx), TypeError);
+assert.strictEqual(
+  vm.runInContext('Object.defineProperty(globalThis, "nw", { value: 3, writable: true, configurable: false }); nw = 4; nw', defCtx),
+  4,
+);
+assert.strictEqual(vm.runInNewContext('globalThis.a + typeof Array', Object.freeze({ a: 1 })), '1function');
+
+// Sequence-expression initializers preserve grouping parens under strict var rewrite.
+assert.strictEqual(vm.runInNewContext('"use strict"; var x = (1, 2); x'), 2);
+assert.strictEqual(vm.runInThisContext('"use strict"; var __vmSeq = (10, 20); __vmSeq'), 20);
+delete globalThis.__vmSeq;
+
+// Direct eval cannot target leaked holder identifiers via fn.toString() probing.
+const probeFn = vm.runInNewContext('(function(){ return eval("1"); })');
+const holderMatch = String(probeFn).match(/__vmScope_[0-9a-f]+/);
+assert.ok(holderMatch);
+assert.throws(() => vm.runInNewContext(holderMatch[0] + '.scope'), /ENOSYS|Reserved/);
+assert.throws(
+  () => vm.runInNewContext('eval(h + ".scope")', { h: holderMatch[0] }),
+  /ENOSYS|Reserved/,
+);
 
 // Strict IIFE in sloppy script enforces undeclared assignment rejection and order.
 const order = [];
@@ -491,6 +526,12 @@ test('repl useGlobal crypto, multiline/editor/load recovery, TLA/strict bindings
 
             const dirSt = await run(["'use strict'; let dx = 1; dy = 2\\n"]);
             assert.match(dirSt.buf, /ReferenceError: dy is not defined/);
+
+            const seq = await run([
+              'let sa = (1, 2); sa\\n',
+              'const sb = (await 3, 4); sb\\n',
+            ]);
+            assert.match(seq.buf, /^> 2\\n> 4\\n> $/);
 
             // Falsy throws and unwrapped outer errors; cb not invoked on thrown eval.
             const falsy = await run([

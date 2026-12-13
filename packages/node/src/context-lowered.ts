@@ -94,6 +94,7 @@ function tryParse(text: string, module: boolean): Node | undefined {
       sourceType: module ? 'module' : 'script',
       allowReturnOutsideFunction: true,
       allowAwaitOutsideFunction: module,
+      allowHashBang: true,
     });
     return isNode(parsed) ? parsed : undefined;
   } catch {

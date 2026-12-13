@@ -327,7 +327,7 @@ export function rewriteTopDeclarations(
           const init = d.init as AstNode | null | undefined;
           const id = d.id as AstNode | undefined;
           if (init && id) {
-            const assign = `${source.slice(id.start, id.end)} = ${source.slice(init.start, init.end)}`;
+            const assign = `${source.slice(id.start, id.end)} = (${source.slice(init.start, init.end)})`;
             parts.push(id.type === 'ObjectPattern' ? `(${assign})` : assign);
           }
         }
@@ -669,7 +669,7 @@ export function rewriteVmRuntime(
       typeof value.argument.name === 'string' &&
       !isSkipped(value.argument.name)
     ) {
-      wrap(value, `${holderKey}.tof(() => `, ')');
+      wrap(value, `${holderKey}.tof(${JSON.stringify(value.argument.name)}, () => `, ')');
       return;
     }
     if (st && ty === 'AssignmentExpression' && value.operator === '=') {

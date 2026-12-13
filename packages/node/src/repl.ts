@@ -367,7 +367,7 @@ function analyzeTla(wrapped: string, block: AstNode, strict: boolean): TlaAnalys
           if (!isAstNode(d.id)) continue;
           if (isAstNode(d.init)) {
             parts.push(
-              `(${wrapped.slice(d.id.start, d.id.end)} = ${wrapped.slice(d.init.start, d.init.end)})`,
+              `(${wrapped.slice(d.id.start, d.id.end)} = (${wrapped.slice(d.init.start, d.init.end)}))`,
             );
           } else if (node.kind !== 'var') {
             parts.push(`(${wrapped.slice(d.id.start, d.id.end)} = undefined)`);
@@ -539,7 +539,7 @@ function prepareReplCode(inputCode: string, strictMode: boolean): PreparedReplCo
         if (isAstNode(d.id)) {
           const idText = rawCode.slice(d.id.start, d.id.end);
           const initText = isAstNode(d.init)
-            ? rawCode.slice(d.init.start, d.init.end)
+            ? `(${rawCode.slice(d.init.start, d.init.end)})`
             : 'undefined';
           assignParts.push(`(${idText} = ${initText})`);
         }

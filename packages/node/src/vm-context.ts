@@ -51,7 +51,7 @@ export interface ScopeHolder {
   source(): string;
   df(name: string, fn: unknown): undefined;
   uv(...names: string[]): undefined;
-  tof(thunk: () => string): string;
+  tof(name: string, thunk: () => string): string;
   sr(setter: (value: unknown) => unknown): { v: unknown };
   nm(value: unknown, name: string): unknown;
   th(value: unknown): unknown;
@@ -268,7 +268,6 @@ export function createVm(host: VmHost) {
   const realGlobal = globalThis;
   const contexts = new WeakMap<object, ContextRecord>();
   const scopes = new WeakSet<object>();
-  const vmRefErrs = new WeakSet<object>();
   const builtinValues = new Map<string, unknown>();
   for (const name of BUILTIN_NAMES) {
     if (name === 'console' || name === 'eval' || name === 'Function') continue;
@@ -468,8 +467,9 @@ export function createVm(host: VmHost) {
       Reflect.apply(desc.set, global, [value]);
       return true;
     }
-    if (typeof key === 'string') rec.uninitVars.delete(key);
-    return Reflect.set(context, key, value);
+    const ok = Reflect.set(context, key, value);
+    if (ok && typeof key === 'string') rec.uninitVars.delete(key);
+    return ok;
   }
 
   function deleteOnContext(context: object, rec: ContextRecord, key: PropertyKey): boolean {
@@ -501,103 +501,115 @@ export function createVm(host: VmHost) {
     const rec = contexts.get(context);
     if (!rec) throw fault('EINVAL', 'Not a vm context');
     if (rec.global) return rec.global;
-    const global: object = new Proxy(
-      {},
-      {
-        get(_target, key) {
-          if (key in context) return Reflect.get(context, key, global);
-          if (typeof key === 'string') {
-            if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) return global;
-            if (rec.uninitVars.has(key)) return undefined;
-            if (hasBuiltin(rec, key)) return builtinValue(context, rec, key);
-          }
-          if (key in Object.prototype) return Reflect.get(Object.prototype, key, global);
-          return undefined;
-        },
-        set: (_target, key, value) => setOnContext(context, rec, global, key, value),
-        has: (_target, key) => resolvable(context, rec, key),
-        deleteProperty: (_target, key) => deleteOnContext(context, rec, key),
-        ownKeys() {
-          const seen = new Set<string | symbol>();
-          const syms: symbol[] = [];
-          for (const k of Reflect.ownKeys(context)) {
-            if (typeof k === 'symbol') syms.push(k);
-            else seen.add(k);
-          }
-          for (const k of rec.uninitVars) seen.add(k);
-          if (!rec.deletedBuiltins.has('globalThis')) seen.add('globalThis');
-          for (const k of BUILTIN_NAMES) if (!rec.deletedBuiltins.has(k)) seen.add(k);
-          for (const s of syms) seen.add(s);
-          return [...seen];
-        },
-        getOwnPropertyDescriptor(_target, key) {
-          const own = Reflect.getOwnPropertyDescriptor(context, key);
-          if (own) return { ...own, configurable: true };
-          if (typeof key !== 'string') return undefined;
-          if (rec.uninitVars.has(key))
-            return { value: undefined, writable: true, enumerable: true, configurable: true };
-          if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis'))
-            return { value: global, writable: true, enumerable: false, configurable: true };
-          if (hasBuiltin(rec, key))
-            return {
-              value: builtinValue(context, rec, key),
-              writable: !NON_WRITABLE.has(key),
+    const shadow: object = Object.create(null);
+    const syncShadow = (key: PropertyKey): PropertyDescriptor | undefined => {
+      const own = Reflect.getOwnPropertyDescriptor(context, key);
+      if (own && !own.configurable) {
+        const cur = Reflect.getOwnPropertyDescriptor(shadow, key);
+        if (
+          !cur ||
+          ('value' in own && (cur.writable !== own.writable || !Object.is(cur.value, own.value)))
+        ) {
+          Reflect.defineProperty(shadow, key, own);
+        }
+      }
+      return own;
+    };
+    const global: object = new Proxy(shadow, {
+      get(_target, key) {
+        if (key in context) return Reflect.get(context, key, global);
+        if (typeof key === 'string') {
+          if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) return global;
+          if (rec.uninitVars.has(key)) return undefined;
+          if (hasBuiltin(rec, key)) return builtinValue(context, rec, key);
+        }
+        if (key in Object.prototype) return Reflect.get(Object.prototype, key, global);
+        return undefined;
+      },
+      set: (_target, key, value) => setOnContext(context, rec, global, key, value),
+      has: (_target, key) => resolvable(context, rec, key),
+      deleteProperty: (_target, key) => deleteOnContext(context, rec, key),
+      ownKeys() {
+        const seen = new Set<string | symbol>();
+        const syms: symbol[] = [];
+        for (const k of Reflect.ownKeys(context)) {
+          if (typeof k === 'symbol') syms.push(k);
+          else seen.add(k);
+        }
+        for (const k of rec.uninitVars) seen.add(k);
+        if (!rec.deletedBuiltins.has('globalThis')) seen.add('globalThis');
+        for (const k of BUILTIN_NAMES) if (!rec.deletedBuiltins.has(k)) seen.add(k);
+        for (const s of syms) seen.add(s);
+        return [...seen];
+      },
+      getOwnPropertyDescriptor(_target, key) {
+        const own = syncShadow(key);
+        if (own) return { ...own };
+        if (typeof key !== 'string') return undefined;
+        if (rec.uninitVars.has(key))
+          return { value: undefined, writable: true, enumerable: true, configurable: true };
+        if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis'))
+          return { value: global, writable: true, enumerable: false, configurable: true };
+        if (hasBuiltin(rec, key))
+          return {
+            value: builtinValue(context, rec, key),
+            writable: !NON_WRITABLE.has(key),
+            enumerable: false,
+            configurable: true,
+          };
+        return undefined;
+      },
+      defineProperty(_target, key, desc) {
+        if (typeof key === 'string' && NON_WRITABLE.has(key)) return false;
+        let full: PropertyDescriptor = desc;
+        if (
+          typeof key === 'string' &&
+          !Object.hasOwn(context, key) &&
+          !('get' in desc) &&
+          !('set' in desc)
+        ) {
+          if (rec.uninitVars.has(key)) {
+            full = {
+              value: undefined,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+              ...desc,
+            };
+          } else if (
+            (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) ||
+            hasBuiltin(rec, key)
+          ) {
+            full = {
+              value: key === 'globalThis' ? global : builtinValue(context, rec, key),
+              writable: true,
               enumerable: false,
               configurable: true,
+              ...desc,
             };
-          return undefined;
-        },
-        defineProperty(_target, key, desc) {
-          if (typeof key === 'string' && NON_WRITABLE.has(key)) return false;
-          let full: PropertyDescriptor = desc;
-          if (
-            typeof key === 'string' &&
-            !Object.hasOwn(context, key) &&
-            !('get' in desc) &&
-            !('set' in desc)
-          ) {
-            if (rec.uninitVars.has(key)) {
-              full = {
-                value: undefined,
-                writable: true,
-                enumerable: true,
-                configurable: true,
-                ...desc,
-              };
-            } else if (
-              (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) ||
-              hasBuiltin(rec, key)
-            ) {
-              full = {
-                value: key === 'globalThis' ? global : builtinValue(context, rec, key),
-                writable: true,
-                enumerable: false,
-                configurable: true,
-                ...desc,
-              };
-            }
           }
-          const ok = Reflect.defineProperty(context, key, full);
-          if (ok && typeof key === 'string') rec.uninitVars.delete(key);
-          return ok;
-        },
-        getPrototypeOf: () => Reflect.getPrototypeOf(context) ?? Object.prototype,
-        setPrototypeOf: (_target, proto) =>
-          proto === null || isObject(proto) ? Reflect.setPrototypeOf(context, proto) : false,
-        // Node: a contextified global object cannot be frozen.
-        preventExtensions() {
-          throw new TypeError('Cannot freeze');
-        },
+        }
+        const ok = Reflect.defineProperty(context, key, full);
+        if (ok) {
+          if (typeof key === 'string') rec.uninitVars.delete(key);
+          syncShadow(key);
+        }
+        return ok;
       },
-    );
+      getPrototypeOf: () => Reflect.getPrototypeOf(context) ?? Object.prototype,
+      setPrototypeOf: (_target, proto) =>
+        proto === null || isObject(proto) ? Reflect.setPrototypeOf(context, proto) : false,
+      // Node: a contextified global object cannot be frozen.
+      preventExtensions() {
+        throw new TypeError('Cannot freeze');
+      },
+    });
     rec.global = global;
     return global;
   }
 
   function refErr(name: string): ReferenceError {
-    const err = new ReferenceError(`${name} is not defined`);
-    vmRefErrs.add(err);
-    return err;
+    return new ReferenceError(`${name} is not defined`);
   }
 
   function checkHoistFns(context: object, names: readonly string[], isEval: boolean): void {
@@ -663,6 +675,7 @@ export function createVm(host: VmHost) {
     const global = globalFor(context);
     const { ctxEval } = ensureEvalBuiltins(context, rec);
     const key = host.holderName;
+    if (plan.source.includes(key)) throw fault('ENOSYS', 'Reserved identifier in VM source');
     if (plan.hoistFns.length > 0) checkHoistFns(context, plan.hoistFns, plan.isEval);
     let source = plan.source;
     if (plan.rewriteVars || plan.rewriteFns) {
@@ -681,6 +694,7 @@ export function createVm(host: VmHost) {
     let entering = true;
     let nextEvalNative = false;
     let pendingStrictSet = false;
+    let probeTypeof: string | undefined;
     const evalStack: { callee: unknown; args: unknown[] }[] = [];
 
     const scope: object = new Proxy(
@@ -688,6 +702,7 @@ export function createVm(host: VmHost) {
       {
         has(_target, name) {
           if (typeof name !== 'string') return false;
+          if (probeTypeof !== undefined && name !== probeTypeof) probeTypeof = undefined;
           if (name === key || name.startsWith(CONTEXT_HELPER_PREFIX)) return false;
           if (name === 'eval' && entering) return false;
           return true;
@@ -695,6 +710,8 @@ export function createVm(host: VmHost) {
         get(_target, name) {
           if (name === Symbol.unscopables) return undefined;
           if (typeof name !== 'string') return undefined;
+          const isProbe = probeTypeof === name;
+          probeTypeof = undefined;
           if (name === 'eval' && nextEvalNative) {
             nextEvalNative = false;
             return host.nativeEval;
@@ -706,15 +723,20 @@ export function createVm(host: VmHost) {
           if (rec.uninitVars.has(name)) return undefined;
           if (hasBuiltin(rec, name)) return builtinValue(context, rec, name);
           if (name in Object.prototype) return Reflect.get(Object.prototype, name, global);
+          if (isProbe) return undefined;
           throw refErr(name);
         },
         set(_target, name, value) {
+          probeTypeof = undefined;
           const strict = pendingStrictSet;
           pendingStrictSet = false;
           if (strict && !resolvable(context, rec, name)) throw refErr(String(name));
           return setOnContext(context, rec, global, name, value);
         },
-        deleteProperty: (_target, name) => deleteOnContext(context, rec, name),
+        deleteProperty(_target, name) {
+          probeTypeof = undefined;
+          return deleteOnContext(context, rec, name);
+        },
       },
     );
     scopes.add(scope);
@@ -751,12 +773,12 @@ export function createVm(host: VmHost) {
         for (const name of names) if (!resolvable(context, rec, name)) rec.uninitVars.add(name);
         return undefined;
       },
-      tof(thunk) {
+      tof(name, thunk) {
+        probeTypeof = name;
         try {
           return thunk();
-        } catch (err) {
-          if (isObject(err) && vmRefErrs.has(err)) return 'undefined';
-          throw err;
+        } finally {
+          probeTypeof = undefined;
         }
       },
       sr(setter) {
@@ -817,6 +839,7 @@ export function createVm(host: VmHost) {
         }
         if (!rec.codeGeneration.strings) throw new EvalError(CODEGEN_MSG);
         if (typeof first !== 'string') return first;
+        if (first.includes(key)) throw fault('ENOSYS', 'Reserved identifier in VM source');
         const program = parseVmScript(first);
         rejectImports(program);
         const innerStrict = st || strictBody(program.body);
