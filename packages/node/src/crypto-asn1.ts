@@ -737,26 +737,28 @@ export function unwrapPem(pemText: string, allowedLabels?: ReadonlySet<string>):
     const label = m[1]!;
     const bodyStart = m.index + m[0].length;
     const endMarker = `-----END ${label}-----`;
-    // Find end marker at start of line; cap before any nested BEGIN.
+    // Find end marker at start of line; bound search to this block's region so many unterminated BEGINs stay O(n).
     const nextBegin = pemText.indexOf('\n-----BEGIN ', bodyStart);
-    const searchLimit = nextBegin === -1 ? pemText.length : nextBegin;
+    const region =
+      nextBegin === -1 ? pemText.slice(bodyStart) : pemText.slice(bodyStart, nextBegin + 1);
     let endIdx = -1;
-    let scan = bodyStart;
-    while (scan < searchLimit) {
-      const hit = pemText.indexOf(endMarker, scan);
-      if (hit === -1 || hit > searchLimit) break;
-      if (hit > 0 && pemText.charCodeAt(hit - 1) === 10) {
+    let scan = 0;
+    while (scan < region.length) {
+      const hit = region.indexOf(endMarker, scan);
+      if (hit === -1) break;
+      if (hit > 0 && region.charCodeAt(hit - 1) === 10) {
         let tail = hit + endMarker.length;
-        while (tail < pemText.length && (pemText[tail] === ' ' || pemText[tail] === '\t')) tail++;
-        if (tail === pemText.length || pemText[tail] === '\r' || pemText[tail] === '\n') {
-          endIdx = hit;
+        while (tail < region.length && (region[tail] === ' ' || region[tail] === '\t')) tail++;
+        if (tail === region.length || region[tail] === '\r' || region[tail] === '\n') {
+          endIdx = bodyStart + hit;
           break;
         }
       }
       scan = hit + 1;
     }
     if (endIdx === -1) {
-      PEM_BEGIN_RE.lastIndex = bodyStart;
+      if (nextBegin === -1) break;
+      PEM_BEGIN_RE.lastIndex = nextBegin + 1;
       m = PEM_BEGIN_RE.exec(pemText);
       continue;
     }

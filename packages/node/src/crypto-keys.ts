@@ -3018,13 +3018,35 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
                       args[0] = { ...alg0, iterations: 1 };
                       baseArgs = args;
                     } else if (effLen > 0 && iters > 0x7fffffff) {
-                      // Defer iteration-limit failure until native validates hash/salt/key/usage.
+                      // Defer iteration-limit failure until native validates hash/salt/key/usage and bit alignment.
                       args = [...args];
                       args[0] = { ...alg0, iterations: 1 };
-                      args[2] = 0;
+                      args[2] = effLen % 8 === 0 ? 0 : 7;
                       baseArgs = args;
                       pbkdf2TooManyIters = true;
                     }
+                  }
+                }
+              }
+            }
+
+            if (name === 'deriveKey' && isCryptoKey(args[1]) && record(args[0])) {
+              const p0 = peekAlgName(args[0]);
+              if (p0 !== undefined && canonicalSubtleAlgName(p0) === 'PBKDF2') {
+                const id = Object.getOwnPropertyDescriptor(args[0], 'iterations');
+                if (
+                  id &&
+                  'value' in id &&
+                  typeof id.value === 'number' &&
+                  Number.isFinite(id.value)
+                ) {
+                  const iters = Math.trunc(id.value);
+                  if (iters > 0x7fffffff && iters <= 0xffffffff) {
+                    const origAlg = args[0];
+                    args = [...args];
+                    args[0] = { ...origAlg, iterations: 1 };
+                    baseArgs = args;
+                    pbkdf2TooManyIters = true;
                   }
                 }
               }
@@ -3105,13 +3127,13 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
                 } else if (pd && 'value' in pd && isCryptoKey(pd.value)) {
                   const bSlots = getCleanCryptoKeySlots(args[1]);
                   const pSlots = getCleanCryptoKeySlots(pd.value);
-                  if (bSlots.algorithm.name !== 'ECDH') {
-                    ecdhPreErr = new DOMException('key algorithm mismatch', 'InvalidAccessError');
-                  } else if (!bSlots.usages.includes(name)) {
+                  if (!bSlots.usages.includes(name)) {
                     ecdhPreErr = new DOMException(
                       `baseKey does not have ${name} usage`,
                       'InvalidAccessError',
                     );
+                  } else if (bSlots.algorithm.name !== 'ECDH') {
+                    ecdhPreErr = new DOMException('key algorithm mismatch', 'InvalidAccessError');
                   } else if (bSlots.type !== 'private') {
                     ecdhPostErr = new DOMException(
                       'baseKey is not a private key',
@@ -3119,7 +3141,7 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
                     );
                   } else if (pSlots.type !== 'public') {
                     ecdhPostErr = new DOMException(
-                      'public is not a public key',
+                      'algorithm.public must be a public key',
                       'InvalidAccessError',
                     );
                   } else if (pSlots.algorithm.name !== 'ECDH') {
@@ -3177,6 +3199,7 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
           const targetAlgName = extIdx !== -1 ? algNameOf(args[targetAlgIdx]) : '';
           const isKdfTarget = targetAlgName === 'HKDF' || targetAlgName === 'PBKDF2';
           wantsNonExtCapture =
+            !pbkdf2TooManyIters &&
             extIdx !== -1 &&
             !args[extIdx] &&
             !isKdfTarget &&
@@ -3310,7 +3333,11 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
 
         pending = pending.catch((err: unknown) => {
           if (ecdhPreErr !== undefined) {
-            if (ecdhPreErr instanceof TypeError || err instanceof DOMException) throw ecdhPreErr;
+            if (
+              ecdhPreErr instanceof TypeError ||
+              (err instanceof DOMException && err.name !== 'NotSupportedError')
+            )
+              throw ecdhPreErr;
           }
           if (
             ecdhPostErr !== undefined &&
