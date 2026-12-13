@@ -1,24 +1,160 @@
-// buffer.isUtf8 and buffer.isAscii (Node 22.18, lib/buffer.js): the input must be
-// a TypedArray (Buffer included) or an ArrayBuffer; a DataView is rejected.
+import { codes } from './node-internal/errors';
+
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const typedArrayTagGetter = Object.getOwnPropertyDescriptor(
+  typedArrayProto,
+  Symbol.toStringTag,
+)?.get;
+const typedArrayBufferGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'buffer')?.get;
+const typedArrayByteOffsetGetter = Object.getOwnPropertyDescriptor(
+  typedArrayProto,
+  'byteOffset',
+)?.get;
+const typedArrayByteLengthGetter = Object.getOwnPropertyDescriptor(
+  typedArrayProto,
+  'byteLength',
+)?.get;
+const typedArrayLengthGetter = Object.getOwnPropertyDescriptor(typedArrayProto, 'length')?.get;
+const dataViewBufferGetter = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.get;
+const dataViewByteOffsetGetter = Object.getOwnPropertyDescriptor(
+  DataView.prototype,
+  'byteOffset',
+)?.get;
+const dataViewByteLengthGetter = Object.getOwnPropertyDescriptor(
+  DataView.prototype,
+  'byteLength',
+)?.get;
+const arrayBufferByteLengthGetter = Object.getOwnPropertyDescriptor(
+  ArrayBuffer.prototype,
+  'byteLength',
+)?.get;
+const sharedArrayBufferByteLengthGetter =
+  typeof SharedArrayBuffer === 'function'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
+
+function applyGetter(getter: (() => unknown) | undefined, value: unknown): unknown {
+  if (!getter || value === null || typeof value !== 'object') return undefined;
+  try {
+    return Reflect.apply(getter, value, []);
+  } catch {
+    return undefined;
+  }
+}
+
+export function isTypedArray(value: unknown): value is ArrayBufferView {
+  return typeof applyGetter(typedArrayTagGetter, value) === 'string';
+}
+
+export function isUint8Array(value: unknown): value is Uint8Array {
+  return applyGetter(typedArrayTagGetter, value) === 'Uint8Array';
+}
+
+export function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  return typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number';
+}
+
+export function isSharedArrayBuffer(value: unknown): value is SharedArrayBuffer {
+  return typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number';
+}
+
+export function isAnyArrayBuffer(value: unknown): value is ArrayBufferLike {
+  return isArrayBuffer(value) || isSharedArrayBuffer(value);
+}
+
+export function getAnyArrayBufferByteLength(value: ArrayBufferLike): number {
+  const ab = applyGetter(arrayBufferByteLengthGetter, value);
+  if (typeof ab === 'number') return ab;
+  const sab = applyGetter(sharedArrayBufferByteLengthGetter, value);
+  if (typeof sab === 'number') return sab;
+  throw new TypeError('Incompatible receiver for ArrayBuffer byteLength');
+}
+
+export function getTypedArrayLength(value: unknown): number {
+  if (!typedArrayLengthGetter) throw new TypeError('Missing TypedArray length getter');
+  return Reflect.apply(typedArrayLengthGetter, value, []) as number;
+}
+
+export function getTypedArrayByteLength(value: unknown): number {
+  if (!typedArrayByteLengthGetter) throw new TypeError('Missing TypedArray byteLength getter');
+  return Reflect.apply(typedArrayByteLengthGetter, value, []) as number;
+}
+
+export function getTypedArrayByteOffset(value: unknown): number {
+  if (!typedArrayByteOffsetGetter) throw new TypeError('Missing TypedArray byteOffset getter');
+  return Reflect.apply(typedArrayByteOffsetGetter, value, []) as number;
+}
+
+export function getTypedArrayBuffer(value: unknown): ArrayBufferLike {
+  if (!typedArrayBufferGetter) throw new TypeError('Missing TypedArray buffer getter');
+  return Reflect.apply(typedArrayBufferGetter, value, []) as ArrayBufferLike;
+}
+
+const EMPTY_BYTES = new Uint8Array(0);
+
+/** Byte view of any TypedArray or DataView; detached/empty views yield an empty Uint8Array. */
+export function viewAsUint8(value: ArrayBufferView): Uint8Array {
+  const taLen = applyGetter(typedArrayByteLengthGetter, value);
+  if (typeof taLen === 'number') {
+    if (taLen === 0) return EMPTY_BYTES;
+    return new Uint8Array(getTypedArrayBuffer(value), getTypedArrayByteOffset(value), taLen);
+  }
+  const dvBuf = applyGetter(dataViewBufferGetter, value);
+  if (dvBuf !== undefined && dataViewByteOffsetGetter) {
+    const dvLen = applyGetter(dataViewByteLengthGetter, value);
+    if (typeof dvLen !== 'number' || dvLen === 0) return EMPTY_BYTES;
+    const offset = Reflect.apply(dataViewByteOffsetGetter, value, []) as number;
+    return new Uint8Array(dvBuf as ArrayBufferLike, offset, dvLen);
+  }
+  return EMPTY_BYTES;
+}
+
+/** Chromium TextDecoder.decode rejects SAB-backed views; copy those into a fresh ArrayBuffer. */
+export function unsharedBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (isSharedArrayBuffer(bytes.buffer)) {
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    return copy;
+  }
+  return bytes as Uint8Array<ArrayBuffer>;
+}
+
+// buffer.isUtf8 and buffer.isAscii accept any TypedArray (Buffer included) or
+// any ArrayBuffer/SharedArrayBuffer; DataViews are rejected. Detached buffers
+// and views report byteLength 0 and are treated as empty.
 function bytesOf(input: unknown): Uint8Array {
-  if (input instanceof ArrayBuffer || input instanceof SharedArrayBuffer)
+  if (isTypedArray(input)) return viewAsUint8(input);
+  if (isAnyArrayBuffer(input)) {
+    if (getAnyArrayBufferByteLength(input) === 0) return EMPTY_BYTES;
     return new Uint8Array(input);
-  if (ArrayBuffer.isView(input) && !(input instanceof DataView))
-    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  throw Object.assign(
-    new TypeError(
-      'The "input" argument must be an instance of ArrayBuffer, Buffer, or TypedArray.',
-    ),
-    { code: 'ERR_INVALID_ARG_TYPE' },
-  );
+  }
+  throw new codes.ERR_INVALID_ARG_TYPE('input', ['ArrayBuffer', 'Buffer', 'TypedArray'], input);
 }
 
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const UTF8_CHUNK_BYTES = 8 * 1024 * 1024;
 
 export function isUtf8(input: unknown): boolean {
   const bytes = bytesOf(input);
+  if (bytes.byteLength === 0) return true;
+  if (bytes.byteLength <= UTF8_CHUNK_BYTES) {
+    try {
+      strictUtf8.decode(unsharedBytes(bytes));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  // Stream large buffers in chunks so oversized valid inputs do not trip V8's
+  // maximum string size and shared-buffer copies stay bounded.
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   try {
-    strictUtf8.decode(bytes);
+    for (let offset = 0; offset < bytes.byteLength; offset += UTF8_CHUNK_BYTES) {
+      const end = Math.min(offset + UTF8_CHUNK_BYTES, bytes.byteLength);
+      decoder.decode(unsharedBytes(bytes.subarray(offset, end)), {
+        stream: end < bytes.byteLength,
+      });
+    }
     return true;
   } catch {
     return false;

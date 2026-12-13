@@ -1523,7 +1523,7 @@ export function createLoader(
         install(Object.getPrototypeOf(sample).constructor, false);
     }
     Object.assign(globalThis, globals, {
-      Buffer,
+      Buffer: 'Buffer' in globals ? globals.Buffer : Buffer,
       global: globalThis,
       [bridgeKey]: bridgeApi,
     });

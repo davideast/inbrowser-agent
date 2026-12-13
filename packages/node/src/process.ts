@@ -5,7 +5,7 @@ import path from 'path-browserify';
 import browserProcess from 'process/browser';
 import { createAsyncContext } from './async-context';
 import { AsyncLocalStorage } from './async-local-storage';
-import { installBufferOutputEncodings } from './buffer-encoding';
+import { getGuestBuffer, installBufferOutputEncodings } from './buffer-encoding';
 import { GuestConsole, writeConsoleAssertion } from './console';
 import { createContextCompiler } from './context-compiler';
 import { installCapture } from './context-hook';
@@ -2315,6 +2315,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       {
         // Node dependencies must not attach browser-worker message handlers to our transport.
         WorkerGlobalScope: undefined,
+        Buffer: getGuestBuffer(),
         process,
         console: consoleBuiltin,
         ...guestTimers,

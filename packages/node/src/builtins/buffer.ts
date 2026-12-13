@@ -1,50 +1,97 @@
-import { Buffer, kMaxLength as bufferMaxLength } from 'buffer';
+import type { Buffer as BaseBuffer } from 'buffer';
 import type { EventEmitter } from 'events';
 import { isAscii, isUtf8 } from '../buffer-checks';
+import { getGuestBuffer, stringLength } from '../buffer-encoding';
 import {
-  SlowBuffer,
+  BUFFER_MAX_LENGTH,
+  BUFFER_MAX_STRING_LENGTH,
+  SlowBuffer as BaseSlowBuffer,
+  type SlowBufferConstructor,
   atob,
   btoa,
+  getInspectMaxBytes,
   installBufferStatics,
   resolveObjectURL,
+  setInspectMaxBytes,
   transcode,
-  validateInspectMaxBytes,
 } from '../buffer-extras';
 
 export interface BufferBuiltinDeps {
-  process?: EventEmitter;
+  process?: EventEmitter & { emitWarning?: unknown; noDeprecation?: unknown };
   retain?: () => () => void;
 }
 
-const kStringMaxLength = 536870888;
+const SLOW_BUFFER_DEPRECATION = 'SlowBuffer() is deprecated. Please use Buffer.allocUnsafeSlow()';
 
-export function createBufferBuiltin(_deps: BufferBuiltinDeps = {}) {
+function makeDeprecatedSlowBuffer(proc: BufferBuiltinDeps['process']): SlowBufferConstructor {
+  let warned = false;
+  function SlowBuffer(size: number): Buffer {
+    if (!warned && proc && !proc.noDeprecation && typeof proc.emitWarning === 'function') {
+      warned = true;
+      Reflect.apply(proc.emitWarning, proc, [
+        SLOW_BUFFER_DEPRECATION,
+        'DeprecationWarning',
+        'DEP0030',
+      ]);
+    }
+    return BaseSlowBuffer(size);
+  }
+  Object.setPrototypeOf(SlowBuffer.prototype, Uint8Array.prototype);
+  Object.setPrototypeOf(SlowBuffer, Uint8Array);
+  return SlowBuffer as unknown as SlowBufferConstructor;
+}
+
+export function createBufferBuiltin(deps: BufferBuiltinDeps = {}) {
   installBufferStatics();
-  let inspectMaxBytes = 50;
+  const Buffer = getGuestBuffer();
+  if (typeof Reflect.get(Buffer, 'stringLength') !== 'function') {
+    Object.defineProperty(Buffer, 'stringLength', {
+      value: stringLength,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  setInspectMaxBytes(50);
 
-  const bufferConstants = {
-    MAX_LENGTH: bufferMaxLength,
-    MAX_STRING_LENGTH: kStringMaxLength,
-  };
+  const SlowBuffer =
+    deps.process && typeof deps.process.emitWarning === 'function'
+      ? makeDeprecatedSlowBuffer(deps.process)
+      : BaseSlowBuffer;
 
-  // Match Node 22.18.0's exact enumerable key order and property descriptors.
+  const bufferConstants = Object.defineProperties(
+    {} as { readonly MAX_LENGTH: number; readonly MAX_STRING_LENGTH: number },
+    {
+      MAX_LENGTH: {
+        value: BUFFER_MAX_LENGTH,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      },
+      MAX_STRING_LENGTH: {
+        value: BUFFER_MAX_STRING_LENGTH,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      },
+    },
+  );
+
+  // Match Node v24.23.0's exact enumerable key order and property descriptors.
   const mod = {
     Buffer,
     SlowBuffer,
     transcode,
     isUtf8,
     isAscii,
-    // The guest Buffer (buffer 6.0.3) refuses sizes above its kMaxLength,
-    // 2^31 - 1; Node 22 reports 2^53 - 1. MAX_STRING_LENGTH is V8's string
-    // limit (2^29 - 24), the engine Node and Chromium share.
-    kMaxLength: bufferMaxLength,
-    kStringMaxLength,
+    kMaxLength: BUFFER_MAX_LENGTH,
+    kStringMaxLength: BUFFER_MAX_STRING_LENGTH,
     btoa,
     atob,
     // Invariant: Object.defineProperties below defines constants, INSPECT_MAX_BYTES, Blob, resolveObjectURL, and File.
   } as {
-    Buffer: typeof Buffer;
-    SlowBuffer: typeof SlowBuffer;
+    Buffer: typeof BaseBuffer;
+    SlowBuffer: SlowBufferConstructor;
     transcode: typeof transcode;
     isUtf8: typeof isUtf8;
     isAscii: typeof isAscii;
@@ -52,7 +99,7 @@ export function createBufferBuiltin(_deps: BufferBuiltinDeps = {}) {
     kStringMaxLength: number;
     btoa: typeof btoa;
     atob: typeof atob;
-    readonly constants: { MAX_LENGTH: number; MAX_STRING_LENGTH: number };
+    readonly constants: { readonly MAX_LENGTH: number; readonly MAX_STRING_LENGTH: number };
     INSPECT_MAX_BYTES: number;
     Blob: typeof globalThis.Blob;
     resolveObjectURL: typeof resolveObjectURL;
@@ -68,10 +115,10 @@ export function createBufferBuiltin(_deps: BufferBuiltinDeps = {}) {
     },
     INSPECT_MAX_BYTES: {
       get() {
-        return inspectMaxBytes;
+        return getInspectMaxBytes();
       },
       set(val: unknown) {
-        inspectMaxBytes = validateInspectMaxBytes(val);
+        setInspectMaxBytes(val);
       },
       enumerable: true,
       configurable: true,

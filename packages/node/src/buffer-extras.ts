@@ -1,5 +1,20 @@
-import { Buffer, kMaxLength } from 'buffer';
-import { invalidArgType, outOfRange, typeList } from './crypto-args';
+import { Buffer } from 'buffer';
+import {
+  getTypedArrayBuffer,
+  getTypedArrayByteLength,
+  getTypedArrayByteOffset,
+  getTypedArrayLength,
+  isTypedArray,
+  isUint8Array,
+  unsharedBytes,
+  viewAsUint8,
+} from './buffer-checks';
+import { codes } from './node-internal/errors';
+
+/** Node v24 kMaxLength (2^53 - 1 on 64-bit). Allocation failures surface from Uint8Array. */
+export const BUFFER_MAX_LENGTH = Number.MAX_SAFE_INTEGER;
+/** V8 maximum string length in UTF-16 code units (2^29 - 24). */
+export const BUFFER_MAX_STRING_LENGTH = 536870888;
 
 export type TranscodeEncoding =
   | 'ascii'
@@ -41,94 +56,58 @@ export function installObjectUrlTracking(): void {
 }
 
 export function resolveObjectURL(id: string): Blob | undefined {
-  if (typeof id !== 'string') {
-    return undefined;
-  }
-  const stored = objectUrlRegistry.get(id);
+  // Match Node's blob: lookup, which string-coerces id via template literal
+  // (so wrapper objects resolve and Symbols throw TypeError).
+  const stored = objectUrlRegistry.get(`${id}`);
   if (!stored) {
     return undefined;
   }
   return new globalThis.Blob([stored], { type: stored.type });
 }
 
-interface TypedArrayLike extends ArrayBufferView {
-  readonly length: number;
-  readonly BYTES_PER_ELEMENT: number;
-}
-
-function isTypedArrayView(value: unknown): value is TypedArrayLike {
-  return ArrayBuffer.isView(value) && !(value instanceof DataView);
-}
-
-function validateCopyIndex(value: number, name: string): number {
+function validateCopyIndex(value: unknown, name: string): number {
   if (typeof value !== 'number') {
-    throw invalidArgType(name, 'of type number', value);
+    throw new codes.ERR_INVALID_ARG_TYPE(name, 'number', value);
   }
   if (!Number.isInteger(value)) {
-    throw outOfRange(name, 'an integer', value);
+    throw new codes.ERR_OUT_OF_RANGE(name, 'an integer', value);
   }
   if (value < 0 || value > Number.MAX_SAFE_INTEGER) {
-    throw outOfRange(name, `>= 0 && <= ${Number.MAX_SAFE_INTEGER}`, value);
+    throw new codes.ERR_OUT_OF_RANGE(name, `>= 0 && <= ${Number.MAX_SAFE_INTEGER}`, value);
   }
   return value;
 }
 
 export function copyBytesFrom(view: ArrayBufferView, offset?: number, length?: number): Buffer {
-  if (!isTypedArrayView(view)) {
-    throw invalidArgType(
-      'view',
-      typeList(
-        [],
-        [
-          'Int8Array',
-          'Uint8Array',
-          'Uint8ClampedArray',
-          'Int16Array',
-          'Uint16Array',
-          'Int32Array',
-          'Uint32Array',
-          'Float32Array',
-          'Float64Array',
-          'BigInt64Array',
-          'BigUint64Array',
-        ],
-      ),
-      view,
-    );
+  if (!isTypedArray(view)) {
+    throw new codes.ERR_INVALID_ARG_TYPE('view', ['TypedArray'], view);
   }
 
-  const viewLength = view.length;
+  const viewLength = getTypedArrayLength(view);
   if (viewLength === 0) {
     return Buffer.alloc(0);
   }
 
   let start = 0;
   let end = viewLength;
-  if (offset !== undefined || length !== undefined) {
-    if (offset !== undefined) {
-      start = validateCopyIndex(offset, 'offset');
-      if (start >= viewLength) {
-        return Buffer.alloc(0);
-      }
-    }
-    if (length !== undefined) {
-      end = start + validateCopyIndex(length, 'length');
-    } else {
-      end = viewLength;
-    }
-    if (end > viewLength) {
-      end = viewLength;
+  if (offset !== undefined) {
+    start = validateCopyIndex(offset, 'offset');
+    if (start >= viewLength) {
+      return Buffer.alloc(0);
     }
   }
-
-  const elementSize = view.BYTES_PER_ELEMENT;
-  const byteOffset = view.byteOffset + start * elementSize;
-  const byteLength = (end - start) * elementSize;
-  if (byteLength <= 0) {
+  if (length !== undefined) {
+    end = Math.min(start + validateCopyIndex(length, 'length'), viewLength);
+  }
+  if (end <= start) {
     return Buffer.alloc(0);
   }
+
+  const elementSize = getTypedArrayByteLength(view) / viewLength;
+  const byteOffset = getTypedArrayByteOffset(view) + start * elementSize;
+  const byteLength = (end - start) * elementSize;
   const copy = new Uint8Array(byteLength);
-  copy.set(new Uint8Array(view.buffer, byteOffset, byteLength));
+  copy.set(new Uint8Array(getTypedArrayBuffer(view), byteOffset, byteLength));
   return Buffer.from(copy.buffer, 0, copy.byteLength);
 }
 
@@ -140,10 +119,10 @@ export interface SlowBufferConstructor {
 
 function slowBufferImpl(size: number): Buffer {
   if (typeof size !== 'number') {
-    throw invalidArgType('size', 'of type number', size);
+    throw new codes.ERR_INVALID_ARG_TYPE('size', 'number', size);
   }
-  if (Number.isNaN(size) || size < 0 || size > kMaxLength) {
-    throw outOfRange('size', `>= 0 && <= ${kMaxLength}`, size);
+  if (Number.isNaN(size) || size < 0 || size > BUFFER_MAX_LENGTH) {
+    throw new codes.ERR_OUT_OF_RANGE('size', `>= 0 && <= ${BUFFER_MAX_LENGTH}`, size);
   }
   return Buffer.allocUnsafeSlow(Math.trunc(size));
 }
@@ -151,33 +130,28 @@ function slowBufferImpl(size: number): Buffer {
 Object.setPrototypeOf(slowBufferImpl.prototype, Uint8Array.prototype);
 Object.setPrototypeOf(slowBufferImpl, Uint8Array);
 
-// Invariant: slowBufferImpl is a plain function whose prototype chain matches Node's SlowBuffer
-// and returns a Buffer regardless of whether it is invoked with `new` or as a function.
+// Invariant: slowBufferImpl is callable with or without `new` and returns a Buffer
+// with Uint8Array prototype wiring matching Node's SlowBuffer stub.
 export const SlowBuffer: SlowBufferConstructor = slowBufferImpl as unknown as SlowBufferConstructor;
-
-function missingInputError(): TypeError {
-  return Object.assign(new TypeError('The "input" argument must be specified'), {
-    code: 'ERR_MISSING_ARGS',
-  });
-}
 
 export function btoa(input: string): string {
   if (arguments.length === 0) {
-    throw missingInputError();
+    throw new codes.ERR_MISSING_ARGS('input');
   }
   return globalThis.btoa(`${input}`);
 }
 
 export function atob(input: string): string {
   if (arguments.length === 0) {
-    throw missingInputError();
+    throw new codes.ERR_MISSING_ARGS('input');
   }
   return globalThis.atob(`${input}`);
 }
 
 function normalizeTranscodeEncoding(enc: unknown): CanonicalTranscodeEncoding | undefined {
-  const lowered = `${enc || ''}`.toLowerCase();
-  switch (lowered) {
+  if (enc == null || enc === '') return 'utf8';
+  if (typeof enc !== 'string') return undefined;
+  switch (enc.toLowerCase()) {
     case 'ascii':
       return 'ascii';
     case 'utf8':
@@ -197,26 +171,30 @@ function normalizeTranscodeEncoding(enc: unknown): CanonicalTranscodeEncoding | 
 }
 
 function icuError(code: 'U_ILLEGAL_ARGUMENT_ERROR' | 'U_INVALID_CHAR_FOUND'): Error {
-  return Object.assign(new Error(`Unable to transcode Buffer [${code}]`), { code });
+  const errno = code === 'U_ILLEGAL_ARGUMENT_ERROR' ? 1 : 10;
+  return Object.assign(new Error(`Unable to transcode Buffer [${code}]`), { code, errno });
 }
 
-const utf8ReplacementDecoder = new TextDecoder('utf-8', { fatal: false });
-const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
-const utf16leReplacementDecoder = new TextDecoder('utf-16le', { fatal: false });
+const utf8ReplacementDecoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
+const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const utf16leReplacementDecoder = new TextDecoder('utf-16le', { fatal: false, ignoreBOM: true });
+const defaultIgnorableRe = /^\p{Default_Ignorable_Code_Point}$/u;
 
 function transcodeToUtf16le(bytes: Uint8Array, from: CanonicalTranscodeEncoding): Buffer {
   if (from === 'utf8') {
+    const safe = unsharedBytes(bytes);
     let decoded: string;
     try {
-      decoded = utf8FatalDecoder.decode(bytes);
+      decoded = utf8FatalDecoder.decode(safe);
     } catch {
       throw icuError('U_INVALID_CHAR_FOUND');
     }
     return Buffer.from(decoded, 'utf16le');
   }
   if (from === 'utf16le') {
-    const evenBytes = bytes.subarray(0, bytes.byteLength & ~1);
-    return Buffer.from(utf16leReplacementDecoder.decode(evenBytes), 'utf16le');
+    // Do not truncate odd trailing bytes: ICU replaces them (and lone surrogates)
+    // with U+FFFD, matching non-fatal WHATWG utf-16le decoding.
+    return Buffer.from(utf16leReplacementDecoder.decode(unsharedBytes(bytes)), 'utf16le');
   }
   // Node's FromASCII and FromLatin1 fast paths to UTF-16LE zero-extend bytes 0x00..0xff.
   const out = Buffer.allocUnsafe(bytes.length * 2);
@@ -227,11 +205,15 @@ function transcodeToUtf16le(bytes: Uint8Array, from: CanonicalTranscodeEncoding)
   return out;
 }
 
-function decodeTranscodeSource(bytes: Uint8Array, encoding: CanonicalTranscodeEncoding): string {
-  if (encoding === 'utf8') {
-    return utf8ReplacementDecoder.decode(bytes);
+function decodeTranscodeSource(
+  bytes: Uint8Array,
+  from: CanonicalTranscodeEncoding,
+  to: CanonicalTranscodeEncoding,
+): string {
+  if (from === 'utf8') {
+    return utf8ReplacementDecoder.decode(unsharedBytes(bytes));
   }
-  if (encoding === 'ascii') {
+  if (from === 'ascii') {
     const chars: string[] = [];
     for (let i = 0; i < bytes.length; i++) {
       const b = bytes[i]!;
@@ -239,31 +221,38 @@ function decodeTranscodeSource(bytes: Uint8Array, encoding: CanonicalTranscodeEn
     }
     return chars.join('');
   }
-  if (encoding === 'latin1') {
+  if (from === 'latin1') {
     const chars: string[] = [];
     for (let i = 0; i < bytes.length; i++) {
       chars.push(String.fromCharCode(bytes[i]!));
     }
     return chars.join('');
   }
-  // utf16le / ucs2: truncate trailing odd byte, reject unpaired surrogates with U_INVALID_CHAR_FOUND
-  const units = bytes.byteLength >> 1;
+  // utf16le / ucs2 to non-utf16le: trailing odd byte is dropped. Going to utf8,
+  // a 1-byte source or unpaired surrogate is U_INVALID_CHAR_FOUND; going to
+  // ascii/latin1, unpaired surrogates substitute with U+FFFD and odd-1 is empty.
+  const strict = to === 'utf8';
+  if (strict && bytes.byteLength === 1) {
+    throw icuError('U_INVALID_CHAR_FOUND');
+  }
+  const units = Math.floor(bytes.byteLength / 2);
   const view = new DataView(bytes.buffer, bytes.byteOffset, units * 2);
   const chars: string[] = [];
   for (let i = 0; i < units; i++) {
     const u = view.getUint16(i * 2, true);
     if (u >= 0xd800 && u <= 0xdbff) {
-      if (i + 1 >= units) {
+      const low = i + 1 < units ? view.getUint16((i + 1) * 2, true) : 0;
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        chars.push(String.fromCharCode(u, low));
+        i++;
+      } else if (strict) {
         throw icuError('U_INVALID_CHAR_FOUND');
+      } else {
+        chars.push('\ufffd');
       }
-      const low = view.getUint16((i + 1) * 2, true);
-      if (low < 0xdc00 || low > 0xdfff) {
-        throw icuError('U_INVALID_CHAR_FOUND');
-      }
-      chars.push(String.fromCharCode(u, low));
-      i++;
     } else if (u >= 0xdc00 && u <= 0xdfff) {
-      throw icuError('U_INVALID_CHAR_FOUND');
+      if (strict) throw icuError('U_INVALID_CHAR_FOUND');
+      chars.push('\ufffd');
     } else {
       chars.push(String.fromCharCode(u));
     }
@@ -282,7 +271,13 @@ function encodeTranscodeTarget(text: string, encoding: CanonicalTranscodeEncodin
   const out: number[] = [];
   for (const ch of text) {
     const cp = ch.codePointAt(0) ?? 0x3f;
-    out.push(cp <= limit ? cp : 0x3f);
+    if (cp <= limit) {
+      out.push(cp);
+    } else if (!defaultIgnorableRe.test(ch)) {
+      // ICU's FROM_U substitute callback skips Default_Ignorable_Code_Point
+      // (including U+FEFF anywhere in input) rather than writing '?'.
+      out.push(0x3f);
+    }
   }
   return Buffer.from(out);
 }
@@ -292,10 +287,10 @@ export function transcode(
   fromEnc: TranscodeEncoding,
   toEnc: TranscodeEncoding,
 ): Buffer {
-  if (!(source instanceof Uint8Array)) {
-    throw invalidArgType('source', typeList([], ['Buffer', 'Uint8Array']), source);
+  if (!isUint8Array(source)) {
+    throw new codes.ERR_INVALID_ARG_TYPE('source', ['Buffer', 'Uint8Array'], source);
   }
-  if (source.length === 0) {
+  if (getTypedArrayLength(source) === 0) {
     return Buffer.alloc(0);
   }
   const from = normalizeTranscodeEncoding(fromEnc);
@@ -303,20 +298,31 @@ export function transcode(
   if (!from || !to) {
     throw icuError('U_ILLEGAL_ARGUMENT_ERROR');
   }
-  const bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  const bytes = viewAsUint8(source);
   if (to === 'utf16le') {
     return transcodeToUtf16le(bytes, from);
   }
-  const decoded = decodeTranscodeSource(bytes, from);
+  const decoded = decodeTranscodeSource(bytes, from, to);
   return encodeTranscodeTarget(decoded, to);
+}
+
+let sharedInspectMaxBytes = 50;
+
+export function getInspectMaxBytes(): number {
+  return sharedInspectMaxBytes;
+}
+
+export function setInspectMaxBytes(val: unknown): number {
+  sharedInspectMaxBytes = validateInspectMaxBytes(val);
+  return sharedInspectMaxBytes;
 }
 
 export function validateInspectMaxBytes(val: unknown): number {
   if (typeof val !== 'number') {
-    throw invalidArgType('INSPECT_MAX_BYTES', 'of type number', val);
+    throw new codes.ERR_INVALID_ARG_TYPE('INSPECT_MAX_BYTES', 'number', val);
   }
   if (Number.isNaN(val) || val < 0) {
-    throw outOfRange('INSPECT_MAX_BYTES', '>= 0', val);
+    throw new codes.ERR_OUT_OF_RANGE('INSPECT_MAX_BYTES', '>= 0', val);
   }
   return val;
 }
