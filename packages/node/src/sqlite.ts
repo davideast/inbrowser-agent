@@ -122,8 +122,6 @@ const COLNAME_DATABASE = 2;
 const COLNAME_TABLE = 3;
 const COLNAME_COLUMN = 4;
 
-const INTERNAL_SESSION_PREFIX = '__inbrowser_sess_';
-
 const LIMIT_KEYS = [
   'length',
   'sqlLength',
@@ -746,6 +744,10 @@ function invokeSqliteAuthorizerRaw(
 interface MemFileEntry {
   data: Uint8Array;
   size: number;
+  name?: string;
+  openCount: number;
+  autoDelete: boolean;
+  ownerSet?: Set<string>;
 }
 
 interface PathLockState {
@@ -1107,9 +1109,27 @@ class SqliteWasmRuntime {
       }
       const copy = new Uint8Array(initial.byteLength);
       copy.set(initial);
-      this.memFiles.set(name, { data: copy, size: copy.byteLength });
+      this.memFiles.set(name, {
+        data: copy,
+        size: copy.byteLength,
+        name,
+        openCount: 0,
+        autoDelete: false,
+      });
     }
     return name;
+  }
+
+  setMemAutoDelete(name: string, ownerSet: Set<string> | null): void {
+    const entry = this.memFiles.get(name);
+    if (!entry) return;
+    if (ownerSet) {
+      entry.autoDelete = true;
+      entry.ownerSet = ownerSet;
+    } else {
+      entry.autoDelete = false;
+      entry.ownerSet = undefined;
+    }
   }
 
   readMemFile(name: string): Uint8Array | null {
@@ -1377,7 +1397,16 @@ class SqliteWasmRuntime {
       f: (fi: number): number => {
         this.unlockFile(fi, SQLITE_LOCK_NONE);
         const fd = this.fileFd(fi);
-        if (this.memFds.delete(fd)) return SQLITE_OK;
+        const mf = this.memFds.get(fd);
+        if (mf) {
+          this.memFds.delete(fd);
+          mf.openCount = Math.max(0, mf.openCount - 1);
+          if (mf.autoDelete && mf.openCount === 0 && mf.name && this.memFiles.get(mf.name) === mf) {
+            mf.ownerSet?.delete(mf.name);
+            this.deleteMemFile(mf.name);
+          }
+          return SQLITE_OK;
+        }
         this.realFds.delete(fd);
         try {
           callFs(this.fs, 'closeSync', fd);
@@ -1418,6 +1447,7 @@ class SqliteWasmRuntime {
       },
       // _proc_exit
       k: (code: number): never => {
+        this.poison();
         throw fault('EIO', `SQLite WebAssembly exited unexpectedly (${code})`, { kind: 'channel' });
       },
       // __emscripten_runtime_keepalive_clear
@@ -1433,6 +1463,7 @@ class SqliteWasmRuntime {
       },
       // __abort_js
       n: (): never => {
+        this.poison();
         throw fault('EIO', 'SQLite WebAssembly aborted', { kind: 'channel' });
       },
       // __localtime_js
@@ -1495,11 +1526,18 @@ class SqliteWasmRuntime {
           if (entry && flags & SQLITE_OPEN_EXCLUSIVE && flags & SQLITE_OPEN_CREATE) return -1;
           if (!entry) {
             if (!(flags & SQLITE_OPEN_CREATE)) return -1;
-            entry = { data: new Uint8Array(4096), size: 0 };
+            entry = {
+              data: new Uint8Array(4096),
+              size: 0,
+              name: fp,
+              openCount: 0,
+              autoDelete: false,
+            };
             this.memFiles.set(fp, entry);
           }
           const fd = this.nextMemFd++;
           if (this.nextMemFd >= INT32_MAX) this.nextMemFd = MEM_FD_BASE;
+          entry.openCount += 1;
           this.memFds.set(fd, entry);
           return fd;
         }
@@ -2088,7 +2126,15 @@ export function createSqliteModule(deps: SqliteDeps) {
       }
     };
 
+    const dbSt = dbCtx.dbState;
+    const ensureLive = (): void => {
+      if (!st.dbCtx || st.stmtPtr === 0 || dbSt.dbPtr === 0 || rt.poisoned) {
+        throw sqliteStateError('statement has been finalized');
+      }
+    };
+
     const bindAtIndex = (paramIdx: number, value: unknown): void => {
+      ensureLive();
       let rc: number;
       if (value === null) {
         if (paramIdx <= st.parsedParams.maxIndex) st.boundLiterals[paramIdx] = 'NULL';
@@ -2119,14 +2165,27 @@ export function createSqliteModule(deps: SqliteDeps) {
           rt.wasm.free(ptr);
         }
       } else if (ArrayBuffer.isView(value)) {
-        // Detached views report byteLength === 0 but throw if re-wrapped via their buffer.
-        const bytes =
-          value.byteLength === 0
-            ? new Uint8Array(0)
-            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        // Detached typed arrays report byteLength 0; detached DataView throws on
+        // byteLength access. Treat either as an empty blob binding.
+        let bytes: Uint8Array;
+        try {
+          bytes =
+            value.byteLength === 0
+              ? new Uint8Array(0)
+              : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        } catch {
+          bytes = new Uint8Array(0);
+        }
+        ensureLive();
         rc = bindBytes(paramIdx, bytes);
       } else if (isArrayBufferLike(value)) {
-        const bytes = value.byteLength === 0 ? new Uint8Array(0) : new Uint8Array(value);
+        let bytes: Uint8Array;
+        try {
+          bytes = value.byteLength === 0 ? new Uint8Array(0) : new Uint8Array(value);
+        } catch {
+          bytes = new Uint8Array(0);
+        }
+        ensureLive();
         rc = bindBytes(paramIdx, bytes);
       } else {
         throw sqliteTypeError(
@@ -2139,56 +2198,64 @@ export function createSqliteModule(deps: SqliteDeps) {
       }
     };
 
-    let anonStart = 0;
-    if (
-      allowNamedObject &&
-      args.length > 0 &&
-      typeof args[0] === 'object' &&
-      args[0] !== null &&
-      !ArrayBuffer.isView(args[0]) &&
-      !isArrayBufferLike(args[0])
-    ) {
-      anonStart = 1;
-      let bareToIndex: Map<string, number> | null = null;
-      if (st.allowBareNamed) {
-        bareToIndex = new Map<string, number>();
-        const bareFirstFull = new Map<string, string>();
-        for (let p = 1; p <= st.parsedParams.maxIndex; p += 1) {
-          const fullName = st.parsedParams.paramNames[p];
-          if (!fullName) continue;
-          const bare = fullName.slice(1);
-          const existingFull = bareFirstFull.get(bare);
-          if (existingFull !== undefined && existingFull !== fullName) {
-            throw sqliteStateError(
-              `Cannot create bare named parameter '${bare}' because of conflicting names '${existingFull}' and '${fullName}'.`,
-            );
+    dbSt.callbackDepth += 1;
+    try {
+      let anonStart = 0;
+      if (
+        allowNamedObject &&
+        args.length > 0 &&
+        typeof args[0] === 'object' &&
+        args[0] !== null &&
+        !ArrayBuffer.isView(args[0]) &&
+        !isArrayBufferLike(args[0])
+      ) {
+        anonStart = 1;
+        let bareToIndex: Map<string, number> | null = null;
+        if (st.allowBareNamed) {
+          bareToIndex = new Map<string, number>();
+          const bareFirstFull = new Map<string, string>();
+          for (let p = 1; p <= st.parsedParams.maxIndex; p += 1) {
+            const fullName = st.parsedParams.paramNames[p];
+            if (!fullName) continue;
+            const bare = fullName.slice(1);
+            const existingFull = bareFirstFull.get(bare);
+            if (existingFull !== undefined && existingFull !== fullName) {
+              throw sqliteStateError(
+                `Cannot create bare named parameter '${bare}' because of conflicting names '${existingFull}' and '${fullName}'.`,
+              );
+            }
+            bareFirstFull.set(bare, fullName);
+            bareToIndex.set(bare, p);
           }
-          bareFirstFull.set(bare, fullName);
-          bareToIndex.set(bare, p);
+        }
+        const entries = Object.entries(args[0]);
+        ensureLive();
+        for (const [key, val] of entries) {
+          let idx = st.parsedParams.namedToIndex.get(key);
+          if (idx === undefined && bareToIndex !== null) {
+            idx = bareToIndex.get(key);
+          }
+          if (idx === undefined) {
+            if (st.allowUnknownNamed) continue;
+            throw sqliteStateError(`Unknown named parameter '${key}'`);
+          }
+          bindAtIndex(idx, val);
         }
       }
-      for (const [key, val] of Object.entries(args[0])) {
-        let idx = st.parsedParams.namedToIndex.get(key);
-        if (idx === undefined && bareToIndex !== null) {
-          idx = bareToIndex.get(key);
-        }
-        if (idx === undefined) {
-          if (st.allowUnknownNamed) continue;
-          throw sqliteStateError(`Unknown named parameter '${key}'`);
-        }
-        bindAtIndex(idx, val);
-      }
-    }
 
-    let anonIdx = 1;
-    for (let i = anonStart; i < args.length; i += 1) {
-      while (anonIdx <= st.parsedParams.maxIndex) {
-        const nm = st.parsedParams.paramNames[anonIdx];
-        if (nm === null || nm === undefined || nm.startsWith('?')) break;
+      let anonIdx = 1;
+      for (let i = anonStart; i < args.length; i += 1) {
+        while (anonIdx <= st.parsedParams.maxIndex) {
+          const nm = st.parsedParams.paramNames[anonIdx];
+          if (nm === null || nm === undefined || nm.startsWith('?')) break;
+          anonIdx += 1;
+        }
+        bindAtIndex(anonIdx, args[i]);
         anonIdx += 1;
       }
-      bindAtIndex(anonIdx, args[i]);
-      anonIdx += 1;
+      ensureLive();
+    } finally {
+      dbSt.callbackDepth -= 1;
     }
   }
 
@@ -2365,6 +2432,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     st.executing += 1;
     try {
       dbCtx.beforeSessionStatement(st.sourceSQL);
+      let ok = false;
       try {
         bindParameters(st, params, allowNamedObject);
         try {
@@ -2372,8 +2440,9 @@ export function createSqliteModule(deps: SqliteDeps) {
         } finally {
           resetStmt(st);
         }
+        ok = true;
       } finally {
-        dbCtx.afterSessionStatement();
+        afterSessionSafe(dbCtx, ok);
       }
       const dbPtr = dbCtx.dbState.dbPtr;
       if (dbPtr === 0) throw sqliteStateError('database is not open');
@@ -2399,18 +2468,24 @@ export function createSqliteModule(deps: SqliteDeps) {
     st.executing += 1;
     try {
       dbCtx.beforeSessionStatement(st.sourceSQL);
+      let ok = false;
       try {
         bindParameters(st, params, allowNamedObject);
         try {
           const rc = stepChecked(st);
-          if (rc !== SQLITE_ROW) return undefined;
+          if (rc !== SQLITE_ROW) {
+            ok = true;
+            return undefined;
+          }
           const colNames = readColumnNames(dbCtx.rt, st.stmtPtr);
-          return readCurrentRow(st, colNames);
+          const row = readCurrentRow(st, colNames);
+          ok = true;
+          return row;
         } finally {
           resetStmt(st);
         }
       } finally {
-        dbCtx.afterSessionStatement();
+        afterSessionSafe(dbCtx, ok);
       }
     } finally {
       st.executing -= 1;
@@ -2428,6 +2503,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     st.executing += 1;
     try {
       dbCtx.beforeSessionStatement(st.sourceSQL);
+      let ok = false;
       try {
         bindParameters(st, params, allowNamedObject);
         let colNames: string[] | null = null;
@@ -2437,12 +2513,13 @@ export function createSqliteModule(deps: SqliteDeps) {
             if (colNames === null) colNames = readColumnNames(dbCtx.rt, st.stmtPtr);
             rows.push(readCurrentRow(st, colNames));
           }
+          ok = true;
           return rows;
         } finally {
           resetStmt(st);
         }
       } finally {
-        dbCtx.afterSessionStatement();
+        afterSessionSafe(dbCtx, ok);
       }
     } finally {
       st.executing -= 1;
@@ -2466,6 +2543,19 @@ export function createSqliteModule(deps: SqliteDeps) {
     };
   }
 
+  function afterSessionSafe(dbCtx: InternalDbContext | null | undefined, ok: boolean): void {
+    if (!dbCtx) return;
+    if (ok) {
+      dbCtx.afterSessionStatement();
+      return;
+    }
+    try {
+      dbCtx.afterSessionStatement();
+    } catch {
+      // Preserve the original step/bind/auth failure when unwinding.
+    }
+  }
+
   function executeStmtIterate(
     st: StatementState,
     params: unknown[],
@@ -2474,10 +2564,17 @@ export function createSqliteModule(deps: SqliteDeps) {
     requireStmtRunnable(st);
     const dbCtx = st.dbCtx!;
     const isAlter = isAlterTableSql(st.sourceSQL);
-    if (!isAlter) dbCtx.beforeSessionStatement();
-    bindParameters(st, params, allowNamedObject);
-    const myEpoch = st.iterEpoch;
-    st.activeIterators += 1;
+    st.executing += 1;
+    let myEpoch: number;
+    try {
+      if (!isAlter) dbCtx.beforeSessionStatement();
+      bindParameters(st, params, allowNamedObject);
+      myEpoch = st.iterEpoch;
+      st.activeIterators += 1;
+    } finally {
+      st.executing -= 1;
+      maybeFinalizeDetached(st);
+    }
     let done = false;
     let colNames: string[] | null = null;
     const holder = { counted: true, epoch: myEpoch, st };
@@ -2530,22 +2627,26 @@ export function createSqliteModule(deps: SqliteDeps) {
             st.dbCtx.beforeSessionStatement(st.sourceSQL);
             colNames = null;
           }
+          let ok = false;
           try {
             const rc = stepChecked(st);
             if (rc === SQLITE_ROW) {
               if (colNames === null) colNames = readColumnNames(st.dbCtx.rt, st.stmtPtr);
-              return makeIterResult(false, readCurrentRow(st, colNames));
+              const res = makeIterResult(false, readCurrentRow(st, colNames));
+              ok = true;
+              return res;
             }
             done = true;
             uncount();
             resetStmt(st);
+            ok = true;
             return makeIterResult(true, null);
           } catch (err) {
             resetStmt(st);
             colNames = null;
             throw err;
           } finally {
-            if (firstStep) st.dbCtx?.afterSessionStatement();
+            if (firstStep) afterSessionSafe(st.dbCtx, ok);
           }
         } finally {
           st.executing -= 1;
@@ -3172,10 +3273,19 @@ export function createSqliteModule(deps: SqliteDeps) {
       if (!cb || st.suppressAuth > 0) return SQLITE_OK;
       if (st.pendingError !== NO_PENDING_ERROR) return SQLITE_DENY;
       const arg4 = rt.readNullableCString(a4);
-      // Skip internal session tracking trigger bodies and side operations.
-      if (arg4 !== null && arg4.startsWith(INTERNAL_SESSION_PREFIX)) return SQLITE_OK;
+      const mgr = st.sessionMgr;
+      // Skip DML/reads originating from this manager's own installed tracking triggers.
+      if (arg4 !== null && mgr?.isInstalledTrigger(arg4)) return SQLITE_OK;
       const arg1 = rt.readNullableCString(a1);
       const arg2 = rt.readNullableCString(a2);
+      if (mgr) {
+        const pref = mgr.internalPrefix;
+        // Block user SQL from forging/dropping/accessing session internals via standard authorizer codes.
+        if (code !== SQLITE_CONSTANTS.SQLITE_SAVEPOINT) {
+          if (arg1 !== null && asciiLower(arg1).startsWith(pref)) return SQLITE_DENY;
+          if (arg2 !== null && asciiLower(arg2).startsWith(pref)) return SQLITE_DENY;
+        }
+      }
       const arg3 = rt.readNullableCString(a3);
       st.callbackDepth += 1;
       st.inAuthorizer += 1;
@@ -3196,6 +3306,10 @@ export function createSqliteModule(deps: SqliteDeps) {
     const { rt } = dbCtx;
     const newSlots =
       entry.scalarSlot !== 0 ? [entry.scalarSlot] : [entry.stepSlot, entry.finalSlot];
+    if (st.sessionMgr && asciiLower(entry.name).startsWith(st.sessionMgr.internalPrefix)) {
+      for (const s of newSlots) rt.removeFunction(s);
+      throw sqliteErrorFromCode(SQLITE_ERROR, 'unable to override internal session function');
+    }
     let namePtr = 0;
     try {
       namePtr = rt.allocCString(entry.name).ptr;
@@ -3261,13 +3375,37 @@ export function createSqliteModule(deps: SqliteDeps) {
     }
   }
 
-  function execInternalRaw(rt: SqliteWasmRuntime, dbPtr: number, pragmaSql: string): number {
-    const { ptr } = rt.allocCString(pragmaSql);
-    try {
-      return rt.wasm.sqlite3_exec(dbPtr, ptr, 0, 0, 0);
-    } finally {
-      rt.wasm.free(ptr);
+  function runWithDefaultLimits<T>(rt: SqliteWasmRuntime, dbPtr: number, fn: () => T): T {
+    if (dbPtr === 0 || rt.poisoned) return fn();
+    let saved: Array<[number, number]> | null = null;
+    for (let i = 0; i < LIMIT_DEFAULTS.length; i += 1) {
+      const cur = rt.getLimit(dbPtr, i);
+      const def = LIMIT_DEFAULTS[i]!;
+      if (cur < def) {
+        if (saved === null) saved = [];
+        saved.push([i, cur]);
+        rt.setLimit(dbPtr, i, def);
+      }
     }
+    if (saved === null) return fn();
+    try {
+      return fn();
+    } finally {
+      if (!rt.poisoned) {
+        for (const [idx, val] of saved) rt.setLimit(dbPtr, idx, val);
+      }
+    }
+  }
+
+  function execInternalRaw(rt: SqliteWasmRuntime, dbPtr: number, pragmaSql: string): number {
+    return runWithDefaultLimits(rt, dbPtr, () => {
+      const { ptr } = rt.allocCString(pragmaSql);
+      try {
+        return rt.wasm.sqlite3_exec(dbPtr, ptr, 0, 0, 0);
+      } finally {
+        rt.wasm.free(ptr);
+      }
+    });
   }
 
   function openDatabaseState(st: DatabaseState): void {
@@ -3320,9 +3458,25 @@ export function createSqliteModule(deps: SqliteDeps) {
 
     const withSuppressedAuth = <T>(fn: () => T): T => {
       st.suppressAuth += 1;
+      const curPtr = st.dbPtr;
+      let saved: Array<[number, number]> | null = null;
+      if (curPtr !== 0 && !rt.poisoned) {
+        for (let i = 0; i < LIMIT_DEFAULTS.length; i += 1) {
+          const cur = rt.getLimit(curPtr, i);
+          const def = LIMIT_DEFAULTS[i]!;
+          if (cur < def) {
+            if (saved === null) saved = [];
+            saved.push([i, cur]);
+            rt.setLimit(curPtr, i, def);
+          }
+        }
+      }
       try {
         return fn();
       } finally {
+        if (saved !== null && !rt.poisoned && st.dbPtr === curPtr) {
+          for (const [idx, val] of saved) rt.setLimit(curPtr, idx, val);
+        }
         st.suppressAuth -= 1;
       }
     };
@@ -3479,73 +3633,79 @@ export function createSqliteModule(deps: SqliteDeps) {
       },
       execRaw: (sql: string): number => {
         if (st.dbPtr === 0) return SQLITE_ERROR;
-        const { ptr } = rt.allocCString(sql);
-        const saved = st.pendingError;
-        st.pendingError = NO_PENDING_ERROR;
-        try {
-          const rc = rt.wasm.sqlite3_exec(st.dbPtr, ptr, 0, 0, 0);
-          const hadPending = st.pendingError !== NO_PENDING_ERROR;
-          st.pendingError = saved;
-          if (hadPending && rc === SQLITE_OK) return SQLITE_AUTH;
-          return rc;
-        } catch (err) {
-          st.pendingError = saved;
-          throw err;
-        } finally {
-          rt.wasm.free(ptr);
-        }
+        return runWithDefaultLimits(rt, st.dbPtr, () => {
+          const { ptr } = rt.allocCString(sql);
+          const saved = st.pendingError;
+          st.pendingError = NO_PENDING_ERROR;
+          try {
+            const rc = rt.wasm.sqlite3_exec(st.dbPtr, ptr, 0, 0, 0);
+            const hadPending = st.pendingError !== NO_PENDING_ERROR;
+            st.pendingError = saved;
+            if (hadPending && rc === SQLITE_OK) return SQLITE_AUTH;
+            return rc;
+          } catch (err) {
+            st.pendingError = saved;
+            throw err;
+          } finally {
+            rt.wasm.free(ptr);
+          }
+        });
       },
       errmsg: (): string =>
         st.dbPtr !== 0 ? rt.readCString(rt.wasm.sqlite3_errmsg(st.dbPtr)) : '',
       queryPragmaRows: (sql: string) => dbCtx.queryPragmaRows(sql),
       prepareRaw: (sql: string): { stmtPtr: number; rc: number } => {
         if (st.dbPtr === 0) return { stmtPtr: 0, rc: SQLITE_ERROR };
-        const { ptr: sqlPtr, byteLength } = rt.allocCString(sql);
-        const stmtOut = rt.wasm.malloc(4);
-        if (!stmtOut) {
-          rt.wasm.free(sqlPtr);
-          return { stmtPtr: 0, rc: SQLITE_ERROR };
-        }
-        const saved = st.pendingError;
-        st.pendingError = NO_PENDING_ERROR;
-        try {
-          let rc = rt.wasm.sqlite3_prepare_v2(st.dbPtr, sqlPtr, byteLength, stmtOut, 0);
-          let stmtPtr = rt.u32()[stmtOut >>> 2]!;
-          const hadPending = st.pendingError !== NO_PENDING_ERROR;
-          st.pendingError = saved;
-          if (hadPending && rc === SQLITE_OK) {
-            if (stmtPtr) rt.wasm.sqlite3_finalize(stmtPtr);
-            stmtPtr = 0;
-            rc = SQLITE_AUTH;
+        return runWithDefaultLimits(rt, st.dbPtr, () => {
+          const { ptr: sqlPtr, byteLength } = rt.allocCString(sql);
+          const stmtOut = rt.wasm.malloc(4);
+          if (!stmtOut) {
+            rt.wasm.free(sqlPtr);
+            return { stmtPtr: 0, rc: SQLITE_ERROR };
           }
-          return { stmtPtr, rc };
-        } catch (err) {
-          st.pendingError = saved;
-          throw err;
-        } finally {
-          rt.wasm.free(stmtOut);
-          rt.wasm.free(sqlPtr);
-        }
+          const saved = st.pendingError;
+          st.pendingError = NO_PENDING_ERROR;
+          try {
+            let rc = rt.wasm.sqlite3_prepare_v2(st.dbPtr, sqlPtr, byteLength, stmtOut, 0);
+            let stmtPtr = rt.u32()[stmtOut >>> 2]!;
+            const hadPending = st.pendingError !== NO_PENDING_ERROR;
+            st.pendingError = saved;
+            if (hadPending && rc === SQLITE_OK) {
+              if (stmtPtr) rt.wasm.sqlite3_finalize(stmtPtr);
+              stmtPtr = 0;
+              rc = SQLITE_AUTH;
+            }
+            return { stmtPtr, rc };
+          } catch (err) {
+            st.pendingError = saved;
+            throw err;
+          } finally {
+            rt.wasm.free(stmtOut);
+            rt.wasm.free(sqlPtr);
+          }
+        });
       },
       stepRaw: (stmtPtr: number): number => {
         if (st.dbPtr === 0) return SQLITE_ERROR;
-        const saved = st.pendingError;
-        st.pendingError = NO_PENDING_ERROR;
-        st.steppingStack.push(stmtPtr);
-        try {
-          const rc = rt.wasm.sqlite3_step(stmtPtr);
-          const hadPending = st.pendingError !== NO_PENDING_ERROR;
-          st.pendingError = saved;
-          if (hadPending && (rc === SQLITE_ROW || rc === SQLITE_DONE || rc === SQLITE_OK)) {
-            return SQLITE_AUTH;
+        return runWithDefaultLimits(rt, st.dbPtr, () => {
+          const saved = st.pendingError;
+          st.pendingError = NO_PENDING_ERROR;
+          st.steppingStack.push(stmtPtr);
+          try {
+            const rc = rt.wasm.sqlite3_step(stmtPtr);
+            const hadPending = st.pendingError !== NO_PENDING_ERROR;
+            st.pendingError = saved;
+            if (hadPending && (rc === SQLITE_ROW || rc === SQLITE_DONE || rc === SQLITE_OK)) {
+              return SQLITE_AUTH;
+            }
+            return rc;
+          } catch (err) {
+            st.pendingError = saved;
+            throw err;
+          } finally {
+            st.steppingStack.pop();
           }
-          return rc;
-        } catch (err) {
-          st.pendingError = saved;
-          throw err;
-        } finally {
-          st.steppingStack.pop();
-        }
+        });
       },
       finalizeRaw: (stmtPtr: number): void => {
         if (stmtPtr !== 0 && st.dbPtr !== 0) {
@@ -3768,15 +3928,25 @@ export function createSqliteModule(deps: SqliteDeps) {
       return;
     }
     if (ArrayBuffer.isView(result)) {
-      const bytes =
-        result.byteLength === 0
-          ? new Uint8Array(0)
-          : new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
+      let bytes: Uint8Array;
+      try {
+        bytes =
+          result.byteLength === 0
+            ? new Uint8Array(0)
+            : new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
+      } catch {
+        bytes = new Uint8Array(0);
+      }
       writeUdfBlob(rt, cx, bytes);
       return;
     }
     if (isArrayBufferLike(result)) {
-      const bytes = result.byteLength === 0 ? new Uint8Array(0) : new Uint8Array(result);
+      let bytes: Uint8Array;
+      try {
+        bytes = result.byteLength === 0 ? new Uint8Array(0) : new Uint8Array(result);
+      } catch {
+        bytes = new Uint8Array(0);
+      }
       writeUdfBlob(rt, cx, bytes);
       return;
     }
@@ -3966,6 +4136,14 @@ export function createSqliteModule(deps: SqliteDeps) {
     return false;
   }
 
+  function anyStatementExecuting(st: DatabaseState): boolean {
+    if (st.steppingStack.length > 0) return true;
+    for (const s of st.statements) {
+      if (s.executing > 0) return true;
+    }
+    return false;
+  }
+
   // Fallback logical copy used for `temp` and for in-transaction / mid-iteration serialize.
   function logicalCopySchemaToMemFile(
     dbCtx: InternalDbContext,
@@ -3982,12 +4160,15 @@ export function createSqliteModule(deps: SqliteDeps) {
     const vtabs = new Set<string>();
     const tables: Array<{ name: string; sql: string; virtual: boolean }> = [];
     const postDdl: string[] = [];
+    const internalTempPrefix = excludeInternalTemp
+      ? (dbCtx.dbState.sessionMgr?.internalPrefix ?? null)
+      : null;
     for (const r of masterRows) {
       const typ = typeof r.type === 'string' ? r.type : '';
       const nm = typeof r.name === 'string' ? r.name : '';
       const sql = typeof r.sql === 'string' ? r.sql : '';
       if (!nm || !sql) continue;
-      if (excludeInternalTemp && nm.startsWith(INTERNAL_SESSION_PREFIX)) continue;
+      if (internalTempPrefix !== null && nm.startsWith(internalTempPrefix)) continue;
       if (asciiLower(nm).startsWith('sqlite_')) continue;
       if (typ === 'table') {
         const isVirt = /^\s*create\s+virtual\s+table\b/i.test(sql);
@@ -4335,10 +4516,15 @@ export function createSqliteModule(deps: SqliteDeps) {
         const lf = asciiLower(nm);
         if (lf === 'main') continue;
         if (lf === 'temp') {
-          const hasUserTemp = dbCtx.queryPragmaRows(
-            `SELECT 1 AS ok FROM temp.sqlite_master WHERE name NOT LIKE ${quoteLiteral(`${INTERNAL_SESSION_PREFIX}%`)} AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' LIMIT 1`,
+          const sessPrefix = st.sessionMgr?.internalPrefix ?? null;
+          const tempRows = dbCtx.queryPragmaRows('SELECT name FROM temp.sqlite_master');
+          const hasUserTemp = tempRows.some(
+            (tr) =>
+              typeof tr.name === 'string' &&
+              !asciiLower(tr.name).startsWith('sqlite_') &&
+              (sessPrefix === null || !tr.name.startsWith(sessPrefix)),
           );
-          if (hasUserTemp.length > 0) {
+          if (hasUserTemp) {
             tempBytes = snapshotSchemaBytes(st, 'temp', true);
           }
           continue;
@@ -4368,8 +4554,20 @@ export function createSqliteModule(deps: SqliteDeps) {
     }
     for (const map of st.aggregateMaps) map.clear();
 
+    // Unmark auto-delete on preserved owned mem files before close unlinks fds.
+    const keepOwned = new Set<string>();
+    for (const ex of extras) {
+      if (ex.owned) {
+        keepOwned.add(ex.file);
+        rt.setMemAutoDelete(ex.file, null);
+      }
+    }
+
     const closeRc = rt.wasm.sqlite3_close_v2(oldDbPtr);
     if (closeRc !== SQLITE_OK) {
+      for (const mp of keepOwned) {
+        if (st.ownedMemPaths.has(mp)) rt.setMemAutoDelete(mp, st.ownedMemPaths);
+      }
       installOrClearAuthorizer(st);
       for (const mp of stagedMemPaths) rt.deleteMemFile(mp);
       dbCtx.throwDbError(closeRc);
@@ -4377,8 +4575,6 @@ export function createSqliteModule(deps: SqliteDeps) {
     st.dbPtr = 0;
 
     // Delete previous unreferenced owned mem files (e.g. from prior deserialize of main).
-    const keepOwned = new Set<string>();
-    for (const ex of extras) if (ex.owned) keepOwned.add(ex.file);
     for (const oldMp of st.ownedMemPaths) {
       if (!keepOwned.has(oldMp)) rt.deleteMemFile(oldMp);
     }
@@ -4433,6 +4629,7 @@ export function createSqliteModule(deps: SqliteDeps) {
         rt.setLimit(newDbPtr, i, savedLimits[i]!);
       }
       installOrClearAuthorizer(st);
+      for (const mp of st.ownedMemPaths) rt.setMemAutoDelete(mp, st.ownedMemPaths);
     } catch (err) {
       if (st.dbPtr !== 0) {
         rt.wasm.sqlite3_close_v2(st.dbPtr);
@@ -4550,7 +4747,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     close: {
       value: function close(this: unknown): void {
         const st = requireOpenDb(this);
-        if (st.callbackDepth > 0 || st.steppingStack.length > 0) {
+        if (st.callbackDepth > 0 || anyStatementExecuting(st)) {
           throw sqliteStateError('database cannot be closed while in a callback');
         }
         closeOpenState(st);
@@ -4628,7 +4825,7 @@ export function createSqliteModule(deps: SqliteDeps) {
               }
             } catch (err) {
               st.pendingError = saved;
-              if (ranBefore) dbCtx.afterSessionStatement();
+              if (ranBefore) afterSessionSafe(dbCtx, false);
               throw err;
             }
             if (ranBefore) dbCtx.afterSessionStatement();
@@ -4736,7 +4933,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     deserialize: {
       value: function deserialize(this: unknown, buffer: unknown, options?: unknown): void {
         const st = requireOpenDb(this);
-        if (st.callbackDepth > 0 || st.steppingStack.length > 0) {
+        if (st.callbackDepth > 0 || anyStatementExecuting(st)) {
           throw sqliteStateError('database cannot be deserialized while in a callback');
         }
         if (!(buffer instanceof Uint8Array)) {
@@ -4765,6 +4962,7 @@ export function createSqliteModule(deps: SqliteDeps) {
           }
         }
         const lowerTarget = asciiLower(target);
+        if (st.dbPtr === 0 || !st.ctx) throw sqliteStateError('database is not open');
         if (lowerTarget === 'temp') {
           throw sqliteErrorFromCode(SQLITE_OK, 'not an error');
         }
@@ -4778,6 +4976,12 @@ export function createSqliteModule(deps: SqliteDeps) {
           throw sqliteErrorFromCode(SQLITE_BUSY, 'database is locked');
         }
         invokeDirectAuthCheck(st, SQLITE_CONSTANTS.SQLITE_ATTACH, 'x', null, null);
+        if (buffer.byteLength === 0) {
+          throw sqliteTypeError(
+            'ERR_INVALID_ARG_VALUE',
+            'The "buffer" argument must not be empty.',
+          );
+        }
         if (lowerTarget === 'main') {
           deserializeMain(st, buffer);
           return;
@@ -4808,6 +5012,7 @@ export function createSqliteModule(deps: SqliteDeps) {
               dbCtx.throwDbError(arc);
             }
             st.ownedMemPaths.add(mp);
+            rt.setMemAutoDelete(mp, st.ownedMemPaths);
           } finally {
             if (prevAttach < LIMIT_DEFAULTS[7]!) rt.setLimit(st.dbPtr, 7, prevAttach);
           }
@@ -5040,6 +5245,11 @@ export function createSqliteModule(deps: SqliteDeps) {
             'The "callback" argument must be a function or null.',
           );
         }
+        if (callback !== null && st.authorizer === null && st.sessionMgr) {
+          // Recreate tracking triggers before enabling enforcement in case user
+          // code inspected/tampered with temp triggers while unguarded.
+          st.sessionMgr.forceReinstallTriggers(st.callbackDepth > 0 || anyStatementStepping(st));
+        }
         st.authorizer = callback as SqliteAuthorizerFn | null;
         installOrClearAuthorizer(st);
         expireAllStatements(st);
@@ -5070,9 +5280,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     createSession: {
       value: function createSession(this: unknown, ...args: unknown[]) {
         const st = requireOpenDbNotAuth(this);
-        const handle = st.ctx!.withSuppressedAuth(() =>
-          getOrCreateSessionManager(st).createSession(args[0]),
-        );
+        const handle = getOrCreateSessionManager(st).createSession(args[0]);
         return Reflect.construct(Session, [kInternalSessionConstruct, handle, st]);
       },
       writable: true,

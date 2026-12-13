@@ -36,15 +36,15 @@ const CONFLICT_CONFLICT = 3;
 const CONFLICT_CONSTRAINT = 4;
 const CONFLICT_FOREIGN_KEY = 5;
 
-const INTERNAL_PREFIX = '__inbrowser_sess_';
-const TRIGGER_PREFIX = '__inbrowser_sess_tr_';
-const LOG_TABLE = '__inbrowser_sess_log';
-const FN_ENCODE = '__inbrowser_sess_enc';
-const FN_CONCAT = '__inbrowser_sess_cat';
-const FN_SEQ = '__inbrowser_sess_seq';
-const FN_STMT = '__inbrowser_sess_stmt';
-const APPLY_SAVEPOINT = '__inbrowser_sess_apply_sp';
-const ROW_SAVEPOINT = '__inbrowser_sess_row_sp';
+function randomInternalPrefix(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return `__inbrowser_sess_${hex}_`;
+}
 
 const FTS5_SHADOW_SUFFIXES = ['_data', '_idx', '_content', '_docsize', '_config'] as const;
 
@@ -497,18 +497,23 @@ function parseChangesetBuffer(buf: Uint8Array): ParsedSection[] {
   return sections;
 }
 
-function buildEncodeExpr(cols: readonly string[], qualifier: string): string {
+function buildEncodeExpr(
+  cols: readonly string[],
+  qualifier: string,
+  fnEncode: string,
+  fnConcat: string,
+): string {
   const refs = cols.map((c) => (qualifier ? `${qualifier}.${quoteIdent(c)}` : quoteIdent(c)));
   if (refs.length <= MAX_UDF_CHUNK_ARGS) {
-    return `${quoteIdent(FN_ENCODE)}(${refs.join(', ')})`;
+    return `${quoteIdent(fnEncode)}(${refs.join(', ')})`;
   }
   const chunks: string[] = [];
   for (let i = 0; i < refs.length; i += MAX_UDF_CHUNK_ARGS) {
-    chunks.push(`${quoteIdent(FN_ENCODE)}(${refs.slice(i, i + MAX_UDF_CHUNK_ARGS).join(', ')})`);
+    chunks.push(`${quoteIdent(fnEncode)}(${refs.slice(i, i + MAX_UDF_CHUNK_ARGS).join(', ')})`);
   }
   let expr = chunks[0]!;
   for (let i = 1; i < chunks.length; i += 1) {
-    expr = `${quoteIdent(FN_CONCAT)}(${expr}, ${chunks[i]!})`;
+    expr = `${quoteIdent(fnConcat)}(${expr}, ${chunks[i]!})`;
   }
   return expr;
 }
@@ -748,6 +753,15 @@ function hasNullPk(vals: readonly SqlEncodedValue[]): boolean {
 }
 
 export class SqliteSessionManager {
+  readonly internalPrefix: string;
+  private readonly triggerPrefix: string;
+  private readonly logTable: string;
+  private readonly fnEncode: string;
+  private readonly fnConcat: string;
+  private readonly fnSeq: string;
+  private readonly fnStmt: string;
+  private readonly applySavepoint: string;
+  private readonly rowSavepoint: string;
   private readonly host: SqliteSessionHost;
   private readonly sessions = new Set<ActiveSession>();
   private readonly installedTriggers = new Map<string, InstalledTriggerSet>();
@@ -763,14 +777,53 @@ export class SqliteSessionManager {
   private dirtyAfterTxClose = false;
   private lastOrphanCheckTempVer = -1;
   private pendingResync = false;
+  private reinstallPending = false;
   private readonly alterStack: boolean[] = [];
 
   constructor(host: SqliteSessionHost) {
     this.host = host;
+    const prefix = randomInternalPrefix();
+    this.internalPrefix = prefix;
+    this.triggerPrefix = `${prefix}tr_`;
+    this.logTable = `${prefix}log`;
+    this.fnEncode = `${prefix}enc`;
+    this.fnConcat = `${prefix}cat`;
+    this.fnSeq = `${prefix}seq`;
+    this.fnStmt = `${prefix}stmt`;
+    this.applySavepoint = `${prefix}apply_sp`;
+    this.rowSavepoint = `${prefix}row_sp`;
   }
 
   hasActiveSessions(): boolean {
     return this.sessions.size > 0;
+  }
+
+  isInstalledTrigger(name: string): boolean {
+    if (this.sessions.size === 0 || !name.startsWith(this.triggerPrefix)) return false;
+    for (const entry of this.installedTriggers.values()) {
+      if (entry.triggerNames.includes(name)) return true;
+    }
+    return false;
+  }
+
+  forceReinstallTriggers(defer: boolean): void {
+    if (this.disposed || !this.host.isDbOpen()) return;
+    if (this.sessions.size === 0 && !this.dirtyAfterTxClose && !this.pendingResync) return;
+    if (defer || this.alterStack.some(Boolean)) {
+      this.reinstallPending = true;
+      this.pendingResync = true;
+      return;
+    }
+    this.host.withSuppressedAuth(() => {
+      this.reinstallPending = false;
+      if (this.sessions.size === 0) {
+        this.teardownTempObjects();
+      } else {
+        this.dropAllTrackedTriggers();
+        this.syncTriggers(true);
+        this.pendingResync = false;
+      }
+    });
   }
 
   needsHooks(): boolean {
@@ -788,15 +841,15 @@ export class SqliteSessionManager {
     }
     if (sql !== undefined && sql.length > 0 && sqlStartsWithAlter(sql)) {
       // Drop our triggers before ALTER TABLE DROP/RENAME COLUMN/TABLE so trigger re-parse does not abort DDL.
-      this.dropAllTrackedTriggers();
       this.pendingResync = true;
+      this.dropAllTrackedTriggers();
       this.alterStack.push(true);
       this.currentStmtId += 1n;
       return;
     }
-    if (sql !== undefined) this.alterStack.push(false);
     this.syncTriggers(this.pendingResync);
     this.pendingResync = false;
+    if (sql !== undefined) this.alterStack.push(false);
     this.currentStmtId += 1n;
   }
 
@@ -820,21 +873,11 @@ export class SqliteSessionManager {
 
   createSession(options: unknown): SessionHandle {
     const { dbName, tableFilter } = parseCreateSessionOptions(options);
+    if (this.disposed || !this.host.isDbOpen()) {
+      throw sqliteStateError('database is not open');
+    }
     const dbLower = asciiLower(dbName);
     const tableFilterLower = tableFilter !== null ? asciiLower(tableFilter) : null;
-    if (tableFilterLower !== null) {
-      const attached = this.getAttachedDbMap();
-      const canonical = attached.get(dbLower);
-      if (canonical !== undefined) {
-        const schema = this.loadDbTableSchemas(canonical).get(tableFilterLower);
-        if (schema?.isVirtualOrShadow) {
-          throw sqliteChangesetError(
-            SQLITE_ERROR,
-            'session tracking is not supported for virtual or shadow tables in this runtime',
-          );
-        }
-      }
-    }
     const session: ActiveSession = {
       dbLower,
       tableFilter,
@@ -843,9 +886,37 @@ export class SqliteSessionManager {
       closed: false,
       invalidated: false,
     };
-    this.sessions.add(session);
-    this.syncTriggers(true);
-    this.pendingResync = false;
+    this.host.withSuppressedAuth(() => {
+      if (tableFilterLower !== null) {
+        const attached = this.getAttachedDbMap();
+        const canonical = attached.get(dbLower);
+        if (canonical !== undefined) {
+          const schema = this.loadDbTableSchemas(canonical).get(tableFilterLower);
+          if (schema?.isVirtualOrShadow) {
+            throw sqliteChangesetError(
+              SQLITE_ERROR,
+              'session tracking is not supported for virtual or shadow tables in this runtime',
+            );
+          }
+        }
+      }
+      this.sessions.add(session);
+      try {
+        this.syncTriggers(true);
+        this.pendingResync = false;
+      } catch (err) {
+        session.closed = true;
+        this.sessions.delete(session);
+        if (this.sessions.size === 0 && this.host.isDbOpen() && !this.disposed) {
+          try {
+            this.teardownTempObjects();
+          } catch {
+            // Preserve the original sync failure.
+          }
+        }
+        throw err;
+      }
+    });
 
     const requireOpenSession = (): void => {
       if (!this.host.isDbOpen()) {
@@ -938,6 +1009,7 @@ export class SqliteSessionManager {
     this.logTableCreated = false;
     this.dirtyAfterTxClose = false;
     this.pendingResync = false;
+    this.reinstallPending = false;
     this.alterStack.length = 0;
     for (const slot of this.internalFnSlots) {
       this.host.removeInternalFnSlot(slot);
@@ -979,7 +1051,7 @@ export class SqliteSessionManager {
       deferWasOn = Number(dRows[0]?.defer_foreign_keys ?? 0) === 1;
     }
 
-    const spRc = this.host.execRaw(`SAVEPOINT ${quoteIdent(APPLY_SAVEPOINT)};`);
+    const spRc = this.host.execRaw(`SAVEPOINT ${quoteIdent(this.applySavepoint)};`);
     if (spRc !== SQLITE_OK) {
       throw this.applyError(spRc);
     }
@@ -990,7 +1062,7 @@ export class SqliteSessionManager {
       rolledBack = true;
       this.host.withSuppressedAuth(() => {
         this.host.execRaw(
-          `ROLLBACK TO ${quoteIdent(APPLY_SAVEPOINT)}; RELEASE ${quoteIdent(APPLY_SAVEPOINT)};`,
+          `ROLLBACK TO ${quoteIdent(this.applySavepoint)}; RELEASE ${quoteIdent(this.applySavepoint)};`,
         );
       });
     };
@@ -1185,7 +1257,7 @@ export class SqliteSessionManager {
         if (drc !== SQLITE_OK) throw this.applyError(drc);
       }
 
-      const relRc = this.host.execRaw(`RELEASE ${quoteIdent(APPLY_SAVEPOINT)};`);
+      const relRc = this.host.execRaw(`RELEASE ${quoteIdent(this.applySavepoint)};`);
       if (relRc !== SQLITE_OK) throw this.applyError(relRc);
       rolledBack = true;
       return true;
@@ -1242,7 +1314,7 @@ export class SqliteSessionManager {
     newVals: readonly SqlEncodedValue[],
   ): number {
     const spRc = this.host.withSuppressedAuth(() =>
-      this.host.execRaw(`SAVEPOINT ${quoteIdent(ROW_SAVEPOINT)};`),
+      this.host.execRaw(`SAVEPOINT ${quoteIdent(this.rowSavepoint)};`),
     );
     if (spRc !== SQLITE_OK) return spRc;
     const drc = this.execBoundMutation(delSql, pkVals);
@@ -1250,7 +1322,7 @@ export class SqliteSessionManager {
       const err = (drc & 0xff) === SQLITE_CONSTRAINT ? null : this.applyError(drc);
       this.host.withSuppressedAuth(() =>
         this.host.execRaw(
-          `ROLLBACK TO ${quoteIdent(ROW_SAVEPOINT)}; RELEASE ${quoteIdent(ROW_SAVEPOINT)};`,
+          `ROLLBACK TO ${quoteIdent(this.rowSavepoint)}; RELEASE ${quoteIdent(this.rowSavepoint)};`,
         ),
       );
       if (err) throw err;
@@ -1261,27 +1333,27 @@ export class SqliteSessionManager {
       const err = (irc & 0xff) === SQLITE_CONSTRAINT ? null : this.applyError(irc);
       this.host.withSuppressedAuth(() =>
         this.host.execRaw(
-          `ROLLBACK TO ${quoteIdent(ROW_SAVEPOINT)}; RELEASE ${quoteIdent(ROW_SAVEPOINT)};`,
+          `ROLLBACK TO ${quoteIdent(this.rowSavepoint)}; RELEASE ${quoteIdent(this.rowSavepoint)};`,
         ),
       );
       if (err) throw err;
       return irc;
     }
     return this.host.withSuppressedAuth(() =>
-      this.host.execRaw(`RELEASE ${quoteIdent(ROW_SAVEPOINT)};`),
+      this.host.execRaw(`RELEASE ${quoteIdent(this.rowSavepoint)};`),
     );
   }
 
   private ensureInternalFunctions(): void {
     if (this.internalFnSlots.length > 0) return;
-    const encSlot = this.host.registerInternalScalarFn(FN_ENCODE, -1, (cx, argc, argv) => {
+    const encSlot = this.host.registerInternalScalarFn(this.fnEncode, -1, (cx, argc, argv) => {
       const vals = new Array<SqlEncodedValue>(argc);
       for (let i = 0; i < argc; i += 1) {
         vals[i] = this.host.readArgSqlVal(argv, i);
       }
       this.host.returnBlob(cx, encodeValueTuple(vals));
     });
-    const catSlot = this.host.registerInternalScalarFn(FN_CONCAT, 2, (cx, _argc, argv) => {
+    const catSlot = this.host.registerInternalScalarFn(this.fnConcat, 2, (cx, _argc, argv) => {
       const a = this.host.readArgSqlVal(argv, 0);
       const b = this.host.readArgSqlVal(argv, 1);
       const ab = a.tag === 4 ? a.bytes : new Uint8Array(0);
@@ -1291,11 +1363,11 @@ export class SqliteSessionManager {
       out.set(bb, ab.byteLength);
       this.host.returnBlob(cx, out);
     });
-    const seqSlot = this.host.registerInternalScalarFn(FN_SEQ, 0, (cx) => {
+    const seqSlot = this.host.registerInternalScalarFn(this.fnSeq, 0, (cx) => {
       this.nextSeq += 1n;
       this.host.returnInt64(cx, this.nextSeq);
     });
-    const stmtSlot = this.host.registerInternalScalarFn(FN_STMT, 0, (cx) => {
+    const stmtSlot = this.host.registerInternalScalarFn(this.fnStmt, 0, (cx) => {
       this.host.returnInt64(cx, this.currentStmtId);
     });
     this.internalFnSlots.push(encSlot, catSlot, seqSlot, stmtSlot);
@@ -1304,14 +1376,14 @@ export class SqliteSessionManager {
   private ensureLogTable(): boolean {
     if (this.logTableCreated) {
       const rows = this.host.queryPragmaRows(
-        `SELECT 1 AS ok FROM temp.sqlite_master WHERE type = 'table' AND name = ${quoteLiteral(LOG_TABLE)}`,
+        `SELECT 1 AS ok FROM temp.sqlite_master WHERE type = 'table' AND name = ${quoteLiteral(this.logTable)}`,
       );
       if (rows.length > 0) return true;
       this.logTableCreated = false;
       this.installedTriggers.clear();
     }
     const rc = this.host.execRaw(
-      `CREATE TEMP TABLE IF NOT EXISTS ${quoteIdent(LOG_TABLE)} (` +
+      `CREATE TEMP TABLE IF NOT EXISTS ${quoteIdent(this.logTable)} (` +
         'seq INTEGER PRIMARY KEY, ' +
         'stmt_id INTEGER NOT NULL, ' +
         'db_name TEXT NOT NULL, ' +
@@ -1330,10 +1402,10 @@ export class SqliteSessionManager {
   private queryExistingInternalTriggers(): Set<string> {
     const out = new Set<string>();
     const rows = this.host.queryPragmaRows(
-      `SELECT name FROM temp.sqlite_master WHERE type = 'trigger' AND name LIKE ${quoteLiteral(`${TRIGGER_PREFIX}%`)}`,
+      "SELECT name FROM temp.sqlite_master WHERE type = 'trigger'",
     );
     for (const r of rows) {
-      if (typeof r.name === 'string' && r.name.startsWith(TRIGGER_PREFIX)) {
+      if (typeof r.name === 'string' && r.name.startsWith(this.triggerPrefix)) {
         out.add(r.name);
       }
     }
@@ -1353,7 +1425,7 @@ export class SqliteSessionManager {
 
   private teardownTempObjects(): void {
     this.dropAllTrackedTriggers();
-    this.host.execRaw(`DROP TABLE IF EXISTS temp.${quoteIdent(LOG_TABLE)};`);
+    this.host.execRaw(`DROP TABLE IF EXISTS temp.${quoteIdent(this.logTable)};`);
     this.logTableCreated = false;
     this.lastOrphanCheckTempVer = this.getSchemaVersion('temp');
     if (!this.host.isInTransaction()) {
@@ -1395,6 +1467,11 @@ export class SqliteSessionManager {
 
   private syncTriggers(force: boolean): void {
     if (this.sessions.size === 0 || this.disposed || !this.host.isDbOpen()) return;
+    if (this.reinstallPending) {
+      this.dropAllTrackedTriggers();
+      this.reinstallPending = false;
+      force = true;
+    }
     if (this.host.isReadOnly()) {
       const onlyMain = [...this.sessions].every((s) => s.dbLower === 'main');
       if (onlyMain) return;
@@ -1540,7 +1617,7 @@ export class SqliteSessionManager {
     for (const row of tables) {
       const tableName = row.name;
       if (typeof tableName !== 'string') continue;
-      if (dbLower === 'temp' && tableName.startsWith(INTERNAL_PREFIX)) continue;
+      if (dbLower === 'temp' && tableName.startsWith(this.internalPrefix)) continue;
 
       const info = this.host.queryPragmaRows(
         `PRAGMA ${quoteIdent(dbName)}.table_info(${quoteIdent(tableName)})`,
@@ -1588,22 +1665,22 @@ export class SqliteSessionManager {
   private installTableTriggers(schema: TableSchema): InstalledTriggerSet | null {
     if (schema.pkColIndices.length === 0) return null;
     const id = ++this.triggerSeq;
-    const trBi = `${TRIGGER_PREFIX}${id}_bi`;
-    const trBu = `${TRIGGER_PREFIX}${id}_bu`;
-    const trAi = `${TRIGGER_PREFIX}${id}_ai`;
-    const trAd = `${TRIGGER_PREFIX}${id}_ad`;
-    const trAu = `${TRIGGER_PREFIX}${id}_au`;
+    const trBi = `${this.triggerPrefix}${id}_bi`;
+    const trBu = `${this.triggerPrefix}${id}_bu`;
+    const trAi = `${this.triggerPrefix}${id}_ai`;
+    const trAd = `${this.triggerPrefix}${id}_ad`;
+    const trAu = `${this.triggerPrefix}${id}_au`;
 
     const qTarget = `${quoteIdent(schema.dbName)}.${quoteIdent(schema.tableName)}`;
-    const qLog = `temp.${quoteIdent(LOG_TABLE)}`;
+    const qLog = `temp.${quoteIdent(this.logTable)}`;
     const dbLit = quoteLiteral(schema.dbLower);
     const tblLit = quoteLiteral(schema.tableName);
     const pkSigLit = quoteLiteral(schema.pkSig);
-    const seqExpr = `${quoteIdent(FN_SEQ)}()`;
-    const stmtExpr = `${quoteIdent(FN_STMT)}()`;
-    const bareEnc = buildEncodeExpr(schema.cols, '');
-    const newEnc = buildEncodeExpr(schema.cols, 'NEW');
-    const oldEnc = buildEncodeExpr(schema.cols, 'OLD');
+    const seqExpr = `${quoteIdent(this.fnSeq)}()`;
+    const stmtExpr = `${quoteIdent(this.fnStmt)}()`;
+    const bareEnc = buildEncodeExpr(schema.cols, '', this.fnEncode, this.fnConcat);
+    const newEnc = buildEncodeExpr(schema.cols, 'NEW', this.fnEncode, this.fnConcat);
+    const oldEnc = buildEncodeExpr(schema.cols, 'OLD', this.fnEncode, this.fnConcat);
 
     const pkNotNullWhen = schema.pkColIndices
       .map((idx) => `NEW.${quoteIdent(schema.cols[idx]!)} IS NOT NULL`)
@@ -1684,7 +1761,7 @@ export class SqliteSessionManager {
     if (session.invalidated) throw schemaChangedError();
     if (!this.logTableCreated) return new Uint8Array(0);
     const exists = this.host.queryPragmaRows(
-      `SELECT 1 AS ok FROM temp.sqlite_master WHERE type = 'table' AND name = ${quoteLiteral(LOG_TABLE)}`,
+      `SELECT 1 AS ok FROM temp.sqlite_master WHERE type = 'table' AND name = ${quoteLiteral(this.logTable)}`,
     );
     if (exists.length === 0) return new Uint8Array(0);
 
@@ -1694,7 +1771,7 @@ export class SqliteSessionManager {
       canonical !== undefined ? this.loadDbTableSchemas(canonical) : new Map<string, TableSchema>();
 
     const sql =
-      `SELECT stmt_id, tbl_name, op, pk_sig, old_vals, new_vals FROM temp.${quoteIdent(LOG_TABLE)} ` +
+      `SELECT stmt_id, tbl_name, op, pk_sig, old_vals, new_vals FROM temp.${quoteIdent(this.logTable)} ` +
       `WHERE seq > ? AND db_name = ? ORDER BY seq ASC`;
     const { stmtPtr, rc: prepRc } = this.host.prepareRaw(sql);
     if (prepRc !== SQLITE_OK || stmtPtr === 0) {

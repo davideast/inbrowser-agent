@@ -669,4 +669,93 @@ describe('sqlite and wasm cstring v24 parity regressions', () => {
     );
     db.close();
   });
+
+  it('prevents authorizer bypass via spoofed session trigger names and survives tight limits', () => {
+    const { DatabaseSync, constants } = makeSqlite();
+    const db = new DatabaseSync(':memory:');
+    db.exec(
+      'CREATE TABLE pub(id INTEGER PRIMARY KEY, v INT);' +
+        'CREATE TABLE secret(id INTEGER PRIMARY KEY, v INT);' +
+        'INSERT INTO secret VALUES (1, 99);',
+    );
+    const sess = db.createSession({ table: 'pub' });
+    db.setAuthorizer((_code, arg1) => {
+      if (arg1 === 'secret') return constants.SQLITE_DENY;
+      return constants.SQLITE_OK;
+    });
+    // CREATE TEMP TRIGGER only authorizes pub; forbidden body is checked on insert with arg4=trigger.
+    db.exec(
+      'CREATE TEMP TRIGGER __inbrowser_sess_foo AFTER INSERT ON pub BEGIN DELETE FROM secret; END;',
+    );
+    expect(() => db.exec('INSERT INTO pub VALUES (1, 1);')).toThrowError(
+      expect.objectContaining({ errcode: 23 }),
+    );
+    db.setAuthorizer(null);
+    expect(db.prepare('SELECT v FROM secret').all()).toEqual([{ v: 99 }]);
+    db.exec('DROP TRIGGER temp.__inbrowser_sess_foo;');
+
+    // Internal session hooks and serialize must not break when user sqlLength/functionArg are tiny.
+    const lims = (db as unknown as { limits: Record<string, number> }).limits;
+    lims.sqlLength = 40;
+    lims.functionArg = 1;
+    lims.exprDepth = 5;
+    db.exec('INSERT INTO pub VALUES (2, 3);');
+    expect(sess.changeset().byteLength).toBeGreaterThan(0);
+    const snap = (db as unknown as { serialize(): Uint8Array }).serialize();
+    expect(snap.byteLength).toBeGreaterThan(0);
+    sess.close();
+    db.close();
+  });
+
+  it('handles detached DataView bind, getter close during bind/iterate, and close across many UDFs', () => {
+    const { DatabaseSync } = makeSqlite();
+    const db = new DatabaseSync(':memory:');
+    const ab = new ArrayBuffer(4);
+    const dv = new DataView(ab);
+    structuredClone(ab, { transfer: [ab] });
+    expect(db.prepare('SELECT ? AS b').get(dv)).toEqual({ b: new Uint8Array(0) });
+
+    const stmt = db.prepare('SELECT :x AS v');
+    const malicious = {
+      get x() {
+        db.close();
+        return 1;
+      },
+    };
+    expect(() => stmt.run(malicious)).toThrowError(
+      expect.objectContaining({
+        code: 'ERR_INVALID_STATE',
+        message: 'database cannot be closed while in a callback',
+      }),
+    );
+    expect(() => stmt.iterate(malicious)).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_STATE' }),
+    );
+    expect(db.isOpen).toBe(true);
+
+    // Register 32 functions (forces wasm table growth) and attempt close inside the last.
+    for (let i = 0; i < 31; i += 1) {
+      db.function(`fn${i}`, (v: number) => v + i);
+    }
+    db.function('fn31', () => {
+      db.close();
+      return 0;
+    });
+    expect(() => db.prepare('SELECT fn0(1) + fn31()').get()).toThrowError(
+      expect.objectContaining({ message: 'database cannot be closed while in a callback' }),
+    );
+    expect(db.prepare('SELECT fn30(2) AS v').get()).toEqual({ v: 32 });
+
+    // Deserialize aux then detach should not fail or retain broken state.
+    db.exec("ATTACH ':memory:' AS aux; CREATE TABLE aux.a(x); INSERT INTO aux.a VALUES (7);");
+    const dbExt = db as unknown as {
+      serialize(name?: string): Uint8Array;
+      deserialize(buf: Uint8Array, opts?: { dbName?: string }): void;
+    };
+    const auxBytes = dbExt.serialize('aux');
+    dbExt.deserialize(auxBytes, { dbName: 'aux' });
+    expect(db.prepare('SELECT x FROM aux.a').all()).toEqual([{ x: 7 }]);
+    db.exec('DETACH DATABASE aux;');
+    db.close();
+  });
 });
