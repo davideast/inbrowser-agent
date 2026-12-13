@@ -3,11 +3,11 @@ import createShaHash from 'sha.js';
 import { fault } from './protocol';
 
 // ASN.1 DER, PEM, JWK, curve scalar multiplication (Ed25519, X25519, P-256,
-// P-384, P-521), and ECDSA DER <-> IEEE P1363 signature conversion shared by
+// P-384, P-521, secp256k1), and ECDSA DER <-> IEEE P1363 signature conversion shared by
 // KeyObject (crypto-keys.ts) and sign/verify (crypto-sign.ts).
 
 export type AsymmetricKeyTypeName = 'rsa' | 'rsa-pss' | 'ec' | 'ed25519' | 'x25519' | 'dh';
-export type EcCurveName = 'prime256v1' | 'secp384r1' | 'secp521r1';
+export type EcCurveName = 'prime256v1' | 'secp256k1' | 'secp384r1' | 'secp521r1';
 export type WebCryptoCurveName = 'P-256' | 'P-384' | 'P-521';
 
 export interface RsaPssParams {
@@ -122,9 +122,10 @@ export const EC_CURVE_INFO: Record<
   EcCurveName,
   {
     oid: string;
-    jwkCrv: WebCryptoCurveName;
+    jwkCrv: WebCryptoCurveName | 'secp256k1';
     coordBytes: number;
     p: bigint;
+    aIsZero?: boolean;
     b: bigint;
     gx: bigint;
     gy: bigint;
@@ -140,6 +141,17 @@ export const EC_CURVE_INFO: Record<
     gx: 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n,
     gy: 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n,
     n: 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n,
+  },
+  secp256k1: {
+    oid: OID_SECP256K1,
+    jwkCrv: 'secp256k1',
+    coordBytes: 32,
+    p: 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn,
+    aIsZero: true,
+    b: 7n,
+    gx: 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n,
+    gy: 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n,
+    n: 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n,
   },
   secp384r1: {
     oid: OID_P384,
@@ -163,7 +175,7 @@ export const EC_CURVE_INFO: Record<
   },
 };
 
-export function normalizeEcCurveName(name: string): EcCurveName | 'secp256k1' | undefined {
+export function normalizeEcCurveName(name: string): EcCurveName | undefined {
   switch (name) {
     case 'prime256v1':
     case 'P-256':
@@ -185,9 +197,7 @@ function curveFromOid(oidHex: string): EcCurveName {
   if (oidHex === OID_P256) return 'prime256v1';
   if (oidHex === OID_P384) return 'secp384r1';
   if (oidHex === OID_P521) return 'secp521r1';
-  if (oidHex === OID_SECP256K1) {
-    throw fault('ENOSYS', 'EC curve secp256k1 is not supported by WebCrypto');
-  }
+  if (oidHex === OID_SECP256K1) return 'secp256k1';
   throw decodeError();
 }
 
@@ -423,20 +433,25 @@ export function deriveX25519PublicKey(seed: Uint8Array): Uint8Array {
 
 type JPoint = [bigint, bigint, bigint];
 
-function jDoubleA3(pt: JPoint, p: bigint): JPoint {
+function jDouble(pt: JPoint, p: bigint, aIsZero: boolean): JPoint {
   const [X1, Y1, Z1] = pt;
   if (Z1 === 0n || Y1 === 0n) return [0n, 1n, 0n];
   const Y1Sq = mod(Y1 * Y1, p);
   const S = mod(4n * X1 * Y1Sq, p);
-  const Z1Sq = mod(Z1 * Z1, p);
-  const M = mod(3n * mod(X1 - Z1Sq, p) * mod(X1 + Z1Sq, p), p);
+  let M: bigint;
+  if (aIsZero) {
+    M = mod(3n * mod(X1 * X1, p), p);
+  } else {
+    const Z1Sq = mod(Z1 * Z1, p);
+    M = mod(3n * mod(X1 - Z1Sq, p) * mod(X1 + Z1Sq, p), p);
+  }
   const X3 = mod(M * M - 2n * S, p);
   const Y3 = mod(M * (S - X3) - 8n * mod(Y1Sq * Y1Sq, p), p);
   const Z3 = mod(2n * Y1 * Z1, p);
   return [X3, Y3, Z3];
 }
 
-function jAddA3(first: JPoint, second: JPoint, p: bigint): JPoint {
+function jAdd(first: JPoint, second: JPoint, p: bigint, aIsZero: boolean): JPoint {
   const [X1, Y1, Z1] = first;
   const [X2, Y2, Z2] = second;
   if (Z1 === 0n) return second;
@@ -447,7 +462,7 @@ function jAddA3(first: JPoint, second: JPoint, p: bigint): JPoint {
   const U2 = mod(X2 * Z1Z1, p);
   const S1 = mod(Y1 * mod(Z2 * Z2Z2, p), p);
   const S2 = mod(Y2 * mod(Z1 * Z1Z1, p), p);
-  if (U1 === U2) return S1 === S2 ? jDoubleA3(first, p) : [0n, 1n, 0n];
+  if (U1 === U2) return S1 === S2 ? jDouble(first, p, aIsZero) : [0n, 1n, 0n];
   const H = mod(U2 - U1, p);
   const I = mod(4n * H * H, p);
   const J = mod(H * I, p);
@@ -464,13 +479,14 @@ export function deriveEcPublicCoords(
   dBytes: Uint8Array,
 ): { x: Uint8Array; y: Uint8Array } {
   const info = EC_CURVE_INFO[curve];
+  const aIsZero = info.aIsZero === true;
   let scalar = bytesToBigInt(dBytes);
   if (scalar <= 0n || scalar >= info.n) throw decodeError();
   let acc: JPoint = [0n, 1n, 0n];
   let cur: JPoint = [info.gx, info.gy, 1n];
   while (scalar > 0n) {
-    if (scalar & 1n) acc = jAddA3(acc, cur, info.p);
-    cur = jDoubleA3(cur, info.p);
+    if (scalar & 1n) acc = jAdd(acc, cur, info.p, aIsZero);
+    cur = jDouble(cur, info.p, aIsZero);
     scalar >>= 1n;
   }
   if (acc[2] === 0n) throw decodeError();
@@ -481,6 +497,11 @@ export function deriveEcPublicCoords(
     x: bigIntToUnsignedBytes(mod(acc[0] * zInv2, info.p), info.coordBytes),
     y: bigIntToUnsignedBytes(mod(acc[1] * zInv3, info.p), info.coordBytes),
   };
+}
+
+function ecRhs(x: bigint, info: (typeof EC_CURVE_INFO)[EcCurveName]): bigint {
+  const x3 = mod(x * x, info.p) * x;
+  return mod(info.aIsZero ? x3 + info.b : x3 - 3n * x + info.b, info.p);
 }
 
 export function isValidEcPoint(
@@ -494,14 +515,13 @@ export function isValidEcPoint(
   const y = bytesToBigInt(yBytes);
   if (x >= info.p || y >= info.p) return false;
   const lhs = mod(y * y, info.p);
-  const rhs = mod(mod(x * x, info.p) * x - 3n * x + info.b, info.p);
-  return lhs === rhs;
+  return lhs === ecRhs(x, info);
 }
 
 /**
  * Decodes an X9.62 uncompressed (`0x04 || x || y`), compressed (`0x02`/`0x03 || x`),
  * or (when `allowHybrid` is true, as in ASN.1 SPKI/SEC1 DER) hybrid (`0x06`/`0x07 || x || y`)
- * EC point on P-256, P-384, or P-521 (all satisfying `p === 3 mod 4`) and validates
+ * EC point on supported prime curves (all satisfying `p === 3 mod 4`) and validates
  * curve membership and parity.
  */
 export function decodeEcPoint(
@@ -528,7 +548,7 @@ export function decodeEcPoint(
     const xBytes = Uint8Array.from(pointBytes.subarray(1));
     const x = bytesToBigInt(xBytes);
     if (x >= info.p) throw decodeError();
-    const rhs = mod(mod(x * x, info.p) * x - 3n * x + info.b, info.p);
+    const rhs = ecRhs(x, info);
     let y = modPow(rhs, (info.p + 1n) >> 2n, info.p);
     if (mod(y * y, info.p) !== rhs) throw decodeError();
     const yParity = BigInt(pointBytes[0] & 1);
@@ -692,19 +712,25 @@ export function wrapPem(label: string, der: Uint8Array): string {
 
 const PEM_BEGIN_RE = /^-----BEGIN ([A-Z0-9 ]+)-----[ \t]*\r?$/gm;
 
+export interface UnwrappedPem {
+  label: string;
+  der: Uint8Array;
+  legacyCipher?: string;
+  legacyIv?: Uint8Array;
+}
+
+const LEGACY_ENC_HEADER_RE =
+  /^\r?\nProc-Type:[ \t]*4,[ \t]*ENCRYPTED[ \t]*\r?\nDEK-Info:[ \t]*([A-Za-z0-9-]+),([0-9A-Fa-f]+)[ \t]*\r?\n[ \t]*\r?\n/;
+
 /**
  * Decodes the first well-formed PEM block matching `allowedLabels` (or any
  * label when omitted), skipping unrecognised preceding blocks in bundles.
- * Encrypted-private-key blocks throw ENOSYS unless bypassed by a non-encrypted
- * accepted block and `skipEncrypted` is true (createPublicKey over `enc + pub`).
+ * Legacy RFC 1421 `Proc-Type: 4,ENCRYPTED` headers on RSA/EC private keys and
+ * `ENCRYPTED PRIVATE KEY` wrappers are returned unencrypted-in-transport for
+ * the caller to decrypt.
  */
-export function unwrapPem(
-  pemText: string,
-  allowedLabels?: ReadonlySet<string>,
-  skipEncrypted = false,
-): { label: string; der: Uint8Array } {
+export function unwrapPem(pemText: string, allowedLabels?: ReadonlySet<string>): UnwrappedPem {
   PEM_BEGIN_RE.lastIndex = 0;
-  let sawEncrypted = false;
   let m: RegExpExecArray | null = PEM_BEGIN_RE.exec(pemText);
   while (m !== null) {
     const label = m[1]!;
@@ -733,19 +759,24 @@ export function unwrapPem(
       m = PEM_BEGIN_RE.exec(pemText);
       continue;
     }
-    const rawBody = pemText.slice(bodyStart, endIdx);
-    const encrypted =
-      label === 'ENCRYPTED PRIVATE KEY' || /Proc-Type:\s*4,\s*ENCRYPTED/i.test(rawBody);
     const allowed = allowedLabels === undefined || allowedLabels.has(label);
-    if (encrypted && allowed) {
-      if (!skipEncrypted) {
-        throw fault('ENOSYS', 'Encrypted PEM keys and passphrases are not supported in WebCrypto');
+    if (allowed) {
+      let rawBody = pemText.slice(bodyStart, endIdx);
+      let legacyCipher: string | undefined;
+      let legacyIv: Uint8Array | undefined;
+      if (
+        (label === 'RSA PRIVATE KEY' || label === 'EC PRIVATE KEY') &&
+        rawBody.includes('Proc-Type:')
+      ) {
+        const hdr = LEGACY_ENC_HEADER_RE.exec(rawBody);
+        if (!hdr || hdr[2]!.length % 2 !== 0) throw decodeError();
+        legacyCipher = hdr[1]!;
+        legacyIv = Uint8Array.from(Buffer.from(hdr[2]!, 'hex'));
+        rawBody = rawBody.slice(hdr[0].length);
       }
-      sawEncrypted = true;
-    } else if (allowed) {
       const body = rawBody.replace(/[\r\n \t]+/g, '');
       if (body.length > 0 && body.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(body)) {
-        return { label, der: Uint8Array.from(Buffer.from(body, 'base64')) };
+        return { label, der: Uint8Array.from(Buffer.from(body, 'base64')), legacyCipher, legacyIv };
       }
       // Also tolerate unpadded valid base64 not mod-4 == 1.
       if (
@@ -754,15 +785,12 @@ export function unwrapPem(
         !body.includes('=') &&
         /^[A-Za-z0-9+/]+$/.test(body)
       ) {
-        return { label, der: Uint8Array.from(Buffer.from(body, 'base64')) };
+        return { label, der: Uint8Array.from(Buffer.from(body, 'base64')), legacyCipher, legacyIv };
       }
       throw decodeError();
     }
     PEM_BEGIN_RE.lastIndex = endIdx + endMarker.length;
     m = PEM_BEGIN_RE.exec(pemText);
-  }
-  if (sawEncrypted) {
-    throw fault('ENOSYS', 'Encrypted PEM keys and passphrases are not supported in WebCrypto');
   }
   throw decodeError();
 }

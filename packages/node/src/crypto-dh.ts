@@ -343,7 +343,7 @@ export function validateDhKeyGenOptions(options: Record<string, unknown>): DhKey
       throw invalidArgType('options.prime', dhPrimeTypes, prime);
     }
   } else if (primeLength != null) {
-    validateInteger(primeLength, 'options.primeLength', -0x80000000, 0x7fffffff);
+    validateInteger(primeLength, 'options.primeLength', 0, 0x7fffffff);
   } else {
     throw nodeError(
       TypeError,
@@ -352,9 +352,7 @@ export function validateDhKeyGenOptions(options: Record<string, unknown>): DhKey
     );
   }
   const gen =
-    generator == null
-      ? 2
-      : validateInteger(generator, 'options.generator', -0x80000000, 0x7fffffff);
+    generator == null ? 2 : validateInteger(generator, 'options.generator', 0, 0x7fffffff);
   if (prime != null) {
     const vb = viewBytes(prime) ?? new Uint8Array(0);
     let nz = 0;

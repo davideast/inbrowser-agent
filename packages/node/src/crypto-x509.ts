@@ -1190,6 +1190,7 @@ const EC_NIST_NAMES: Record<string, string> = {
 
 const EC_BITS: Record<string, number> = {
   prime256v1: 256,
+  secp256k1: 256,
   secp384r1: 384,
   secp521r1: 521,
 };
