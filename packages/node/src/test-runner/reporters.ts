@@ -543,7 +543,17 @@ class SpecFormatter {
           }
         }
         out += `${indent}${symbol} ${readEventName(data)} (${details.durationMs}ms)${suffix}\n`;
-        if (rawEvent.type === 'test:fail' && !hadPrintedHeader && details.type !== 'suite') {
+        const errFailureType =
+          isRecord(details.error) && typeof details.error.failureType === 'string'
+            ? details.error.failureType
+            : undefined;
+        const isIgnoredDirective =
+          (skipVal !== undefined && skipVal !== false) ||
+          (todoVal !== undefined && todoVal !== false);
+        const isOnlySubtestWrapper =
+          errFailureType === 'subtestsFailed' ||
+          (errFailureType === undefined && (hadPrintedHeader || details.type === 'suite'));
+        if (rawEvent.type === 'test:fail' && !isIgnoredDirective && !isOnlySubtestWrapper) {
           this.#failedTests.push({
             name: readEventName(data),
             message: readErrorMessage(details.error),

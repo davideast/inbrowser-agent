@@ -5,7 +5,11 @@ export type TestFailureType =
   | 'hookFailed'
   | 'subtestsFailed'
   | 'cancelledByParent'
+  | 'testAborted'
   | 'testTimeoutFailure'
+  | 'callbackAndPromisePresent'
+  | 'multipleCallbackInvocations'
+  | 'parentAlreadyFinished'
   | 'uncaughtException'
   | 'unhandledRejection';
 
@@ -234,19 +238,23 @@ export function createInvalidState(message: string): CodedError {
   return Object.assign(err, { code: 'ERR_INVALID_STATE' });
 }
 
+export function isTestFailureError(value: unknown): value is TestFailureError {
+  return (
+    value instanceof Error &&
+    'code' in value &&
+    value.code === 'ERR_TEST_FAILURE' &&
+    'failureType' in value &&
+    typeof value.failureType === 'string'
+  );
+}
+
 export function createTestFailureError(
   cause: unknown,
   failureType: TestFailureType,
+  forceWrap = false,
 ): TestFailureError {
-  if (
-    cause instanceof Error &&
-    'code' in cause &&
-    cause.code === 'ERR_TEST_FAILURE' &&
-    'failureType' in cause &&
-    typeof cause.failureType === 'string'
-  ) {
-    // Invariant: narrowed to an existing ERR_TEST_FAILURE Error object above.
-    return cause as TestFailureError;
+  if (!forceWrap && isTestFailureError(cause)) {
+    return cause;
   }
   const message =
     cause instanceof Error
