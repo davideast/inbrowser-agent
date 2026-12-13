@@ -1,3 +1,5 @@
+import { Buffer } from 'buffer';
+import * as nodeCrypto from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { createCryptoBuiltin } from '../../src/builtins/crypto';
 
@@ -57,5 +59,32 @@ describe('SubtleCrypto supports, getPublicKey, raw aliases, and illegal construc
       'deriveBits',
     ]);
     expect(hkdf.algorithm.name).toBe('HKDF');
+  });
+
+  it('round-trips explicit standard-curve EC params with node and rejects tampered params', () => {
+    const c = makeCrypto();
+    for (const curve of ['P-256', 'secp256k1'] as const) {
+      const kp = c.generateKeyPairSync('ec', { namedCurve: curve, paramEncoding: 'explicit' }) as {
+        publicKey: {
+          export(o: unknown): Buffer | Record<string, string>;
+          equals(x: unknown): boolean;
+        };
+        privateKey: {
+          export(o: unknown): Buffer;
+          toCryptoKey(a: unknown, e: boolean, u: string[]): CryptoKey;
+        };
+      };
+      const spki = kp.publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
+      expect(spki.byteLength).toBeGreaterThan(300);
+      const npk = nodeCrypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+      expect(Buffer.from(npk.export({ type: 'spki', format: 'der' })).equals(spki)).toBe(true);
+      const re = c.createPublicKey({ key: spki, format: 'der', type: 'spki' });
+      expect(re.equals(kp.publicKey)).toBe(true);
+      if (curve === 'P-256') {
+        const bad = Buffer.from(spki);
+        bad[108] ^= 0x01; // flip b coefficient
+        expect(() => c.createPublicKey({ key: bad, format: 'der', type: 'spki' })).toThrow();
+      }
+    }
   });
 });

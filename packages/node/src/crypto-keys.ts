@@ -1358,7 +1358,7 @@ export class PublicKeyObject extends AsymmetricKeyObject {
     }
     if (format === 'jwk') return exportPublicJwk(slot.data);
     const encType: 'spki' | 'pkcs1' = type === 'pkcs1' ? 'pkcs1' : 'spki';
-    const der = encodePublicKeyDer(slot.data, encType);
+    const der = encodePublicKeyDer(slot.data, encType, true);
     if (format === 'der') return der;
     return wrapPem(encType === 'pkcs1' ? 'RSA PUBLIC KEY' : 'PUBLIC KEY', der);
   }
@@ -1404,7 +1404,7 @@ function exportPublicWithParsed(
 ): string | Buffer | Record<string, string> {
   if (parsed.format === 'jwk') return exportPublicJwk(data);
   const encType: 'spki' | 'pkcs1' = parsed.type === 'pkcs1' ? 'pkcs1' : 'spki';
-  const der = encodePublicKeyDer(data, encType);
+  const der = encodePublicKeyDer(data, encType, true);
   if (parsed.format === 'der') return der;
   return wrapPem(encType === 'pkcs1' ? 'RSA PUBLIC KEY' : 'PUBLIC KEY', der);
 }
@@ -1421,7 +1421,7 @@ function exportPrivateWithParsed(
   }
   const encType: 'pkcs8' | 'pkcs1' | 'sec1' =
     parsed.type === 'pkcs1' || parsed.type === 'sec1' ? parsed.type : 'pkcs8';
-  const der = encodePrivateKeyDer(data, encType);
+  const der = encodePrivateKeyDer(data, encType, true);
   if (parsed.cipher && parsed.passphrase !== undefined) {
     if (encType === 'pkcs8') {
       const encDer = encryptPkcs8Der(der, parsed.cipher, parsed.passphrase);
@@ -2803,6 +2803,8 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
         let hmacBadLen = false;
         let deriveKeyNoUsage = false;
         let deriveKeyZeroHmac = false;
+        let ecdhPreErr: Error | undefined;
+        let ecdhPostErr: DOMException | undefined;
         let kdfFallbackBits: number | undefined;
         let baseArgs = args;
         try {
@@ -3032,6 +3034,72 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
                 if (ld && 'value' in ld && ld.value === 0) deriveKeyZeroHmac = true;
               }
             }
+
+            if (
+              (name === 'deriveBits' || name === 'deriveKey') &&
+              isCryptoKey(args[1]) &&
+              record(args[0])
+            ) {
+              const p0 = peekAlgName(args[0]);
+              if (p0 !== undefined && canonicalSubtleAlgName(p0) === 'ECDH') {
+                const pd = Object.getOwnPropertyDescriptor(args[0], 'public');
+                const pubAbsent =
+                  pd === undefined
+                    ? !('public' in args[0])
+                    : 'value' in pd && pd.value === undefined;
+                if (pubAbsent) {
+                  ecdhPreErr = nodeError(
+                    TypeError,
+                    'ERR_MISSING_OPTION',
+                    "Failed to normalize algorithm: passed algorithm cannot be converted to 'EcdhKeyDeriveParams' because 'public' is required in 'EcdhKeyDeriveParams'.",
+                  );
+                } else if (pd && 'value' in pd && !isCryptoKey(pd.value)) {
+                  ecdhPreErr = nodeError(
+                    TypeError,
+                    'ERR_INVALID_ARG_TYPE',
+                    'Failed to normalize algorithm: public in passed algorithm is not of type CryptoKey.',
+                  );
+                } else if (pd && 'value' in pd && isCryptoKey(pd.value)) {
+                  const bSlots = getCleanCryptoKeySlots(args[1]);
+                  const pSlots = getCleanCryptoKeySlots(pd.value);
+                  if (bSlots.algorithm.name !== 'ECDH') {
+                    ecdhPreErr = new DOMException('key algorithm mismatch', 'InvalidAccessError');
+                  } else if (!bSlots.usages.includes(name)) {
+                    ecdhPreErr = new DOMException(
+                      `baseKey does not have ${name} usage`,
+                      'InvalidAccessError',
+                    );
+                  } else if (bSlots.type !== 'private') {
+                    ecdhPostErr = new DOMException(
+                      'baseKey is not a private key',
+                      'InvalidAccessError',
+                    );
+                  } else if (pSlots.type !== 'public') {
+                    ecdhPostErr = new DOMException(
+                      'public is not a public key',
+                      'InvalidAccessError',
+                    );
+                  } else if (pSlots.algorithm.name !== 'ECDH') {
+                    ecdhPostErr = new DOMException('key algorithm mismatch', 'InvalidAccessError');
+                  } else if (
+                    (bSlots.algorithm as EcKeyAlgorithm).namedCurve !==
+                    (pSlots.algorithm as EcKeyAlgorithm).namedCurve
+                  ) {
+                    ecdhPostErr = new DOMException('Named curve mismatch', 'InvalidAccessError');
+                  } else if (name === 'deriveBits' && typeof args[2] === 'number') {
+                    const bc = (bSlots.algorithm as EcKeyAlgorithm).namedCurve;
+                    const max =
+                      bc === 'P-256' ? 256 : bc === 'P-384' ? 384 : bc === 'P-521' ? 528 : -1;
+                    if (max > 0 && args[2] > max) {
+                      ecdhPostErr = new DOMException(
+                        'derived bit length is too small',
+                        'OperationError',
+                      );
+                    }
+                  }
+                }
+              }
+            }
           }
 
           if (name === 'importKey') {
@@ -3198,6 +3266,16 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
         }
 
         pending = pending.catch((err: unknown) => {
+          if (ecdhPreErr !== undefined) {
+            if (ecdhPreErr instanceof TypeError || err instanceof DOMException) throw ecdhPreErr;
+          }
+          if (
+            ecdhPostErr !== undefined &&
+            err instanceof DOMException &&
+            err.name === ecdhPostErr.name
+          ) {
+            throw ecdhPostErr;
+          }
           if (err instanceof TypeError && !('code' in err)) {
             const msg = err.message;
             if (/arguments? required/i.test(msg)) {
@@ -3612,7 +3690,7 @@ export function createKeyGen(
         publicExponent: number;
         pss: ReturnType<typeof resolveRsaPssKeygenParams>;
       }
-    | { kind: 'ec'; curve: EcCurveName }
+    | { kind: 'ec'; curve: EcCurveName; explicit: boolean }
     | { kind: 'ed25519' | 'x25519' }
     | { kind: 'dh'; dhPlan: unknown };
 
@@ -3716,16 +3794,17 @@ export function createKeyGen(
       if (paramEncoding != null && paramEncoding !== 'named' && paramEncoding !== 'explicit') {
         throw invalidArgValue('options.paramEncoding', paramEncoding);
       }
-      if (paramEncoding === 'explicit') {
-        throw fault('ENOSYS', 'Explicit EC curve parameter encoding is not supported in WebCrypto');
-      }
       const normalized = normalizeEcCurveName(rawCurve);
       if (normalized === undefined) {
         throw Object.assign(new TypeError('Invalid EC curve name'), {
           code: 'ERR_CRYPTO_INVALID_CURVE',
         });
       }
-      return { plan: { kind: 'ec', curve: normalized }, pubEnc, privEnc };
+      return {
+        plan: { kind: 'ec', curve: normalized, explicit: paramEncoding === 'explicit' },
+        pubEnc,
+        privEnc,
+      };
     }
 
     if (keyType === 'ed25519' || keyType === 'x25519') {
@@ -3757,7 +3836,11 @@ export function createKeyGen(
     if (plan.kind === 'rsa' || plan.kind === 'rsa-pss') {
       return generateRsaPrivateSync(plan.kind, plan.modulusLength, plan.publicExponent, plan.pss);
     }
-    if (plan.kind === 'ec') return generateEcPrivateSync(plan.curve);
+    if (plan.kind === 'ec') {
+      const priv = generateEcPrivateSync(plan.curve);
+      if (plan.explicit && priv.kind === 'ec') priv.explicitParams = true;
+      return priv;
+    }
     if (plan.kind === 'ed25519' || plan.kind === 'x25519') {
       const d = fillRandomBytes(32);
       const x = plan.kind === 'ed25519' ? deriveEd25519PublicKey(d) : deriveX25519PublicKey(d);

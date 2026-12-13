@@ -37,6 +37,7 @@ export interface EcPublicData {
   namedCurve: EcCurveName;
   x: Uint8Array;
   y: Uint8Array;
+  explicitParams?: boolean;
 }
 
 export interface EcPrivateData extends EcPublicData {
@@ -931,18 +932,120 @@ export function resolveRsaPssKeygenParams(options: {
 
 // --- Key encoding (Public & Private -> DER) ---
 
-export function encodePublicKeyDer(data: ParsedPublicKey, encodingType: 'spki' | 'pkcs1'): Buffer {
+const OID_PRIME_FIELD = '2a8648ce3d0101';
+const EC_SEEDS: Partial<Record<EcCurveName, string>> = {
+  prime256v1: 'c49d360886e704936a6678e1139d26b7819f7e90',
+  secp384r1: 'a335926aa319a27a1d00896a6773a4827acdac73',
+  secp521r1: 'd09e8800291cb85396cc6717393284aaa0da64ba',
+};
+
+function encodeEcParams(curve: EcCurveName, explicit: boolean): Uint8Array {
+  const info = EC_CURVE_INFO[curve];
+  if (!explicit) return derOid(info.oid);
+  const a = info.aIsZero ? 0n : info.p - 3n;
+  const seed = EC_SEEDS[curve];
+  const curveItems = [
+    derOctetString(bigIntToUnsignedBytes(a, info.coordBytes)),
+    derOctetString(bigIntToUnsignedBytes(info.b, info.coordBytes)),
+  ];
+  if (seed !== undefined) curveItems.push(derBitString(Uint8Array.from(Buffer.from(seed, 'hex'))));
+  const base = concatBytes(
+    Uint8Array.of(0x04),
+    bigIntToUnsignedBytes(info.gx, info.coordBytes),
+    bigIntToUnsignedBytes(info.gy, info.coordBytes),
+  );
+  return derSequence(
+    derIntegerBigInt(1n),
+    derSequence(derOid(OID_PRIME_FIELD), derIntegerBigInt(info.p)),
+    derSequence(...curveItems),
+    derOctetString(base),
+    derIntegerBigInt(info.n),
+    derIntegerBigInt(1n),
+  );
+}
+
+function decodeEcParams(node: TlvNode): { namedCurve: EcCurveName; explicitParams?: boolean } {
+  if (node.tag === 0x06) return { namedCurve: curveFromOid(oidHex(node)) };
+  if (node.tag !== 0x30) throw decodeError();
+  const kids = readChildren(node.content);
+  if (kids.length < 5 || kids.length > 6) throw decodeError();
+  if (kids[0].content.byteLength > 2 || readUnsignedInteger(kids[0]) !== 1n) throw decodeError();
+  if (kids[1].tag !== 0x30 || kids[2].tag !== 0x30 || kids[3].tag !== 0x04) throw decodeError();
+  const field = readChildren(kids[1].content);
+  if (field.length !== 2 || oidHex(field[0]) !== OID_PRIME_FIELD) {
+    throw fault('ENOSYS', 'Non-prime or malformed explicit EC parameters are not supported');
+  }
+  if (field[1].content.byteLength > 132 || kids[4].content.byteLength > 132) {
+    throw fault('ENOSYS', 'Unsupported explicit EC curve parameters');
+  }
+  const p = readUnsignedInteger(field[1]);
+  let matched: EcCurveName | undefined;
+  for (const name of Object.keys(EC_CURVE_INFO) as EcCurveName[]) {
+    if (EC_CURVE_INFO[name].p === p) {
+      matched = name;
+      break;
+    }
+  }
+  if (!matched) throw fault('ENOSYS', 'Unsupported explicit EC curve parameters');
+  const info = EC_CURVE_INFO[matched];
+  const curveKids = readChildren(kids[2].content);
+  if (
+    (curveKids.length !== 2 && curveKids.length !== 3) ||
+    curveKids[0].tag !== 0x04 ||
+    curveKids[1].tag !== 0x04 ||
+    curveKids[0].content.byteLength !== info.coordBytes ||
+    curveKids[1].content.byteLength !== info.coordBytes
+  ) {
+    throw decodeError();
+  }
+  const expectedA = info.aIsZero ? 0n : info.p - 3n;
+  if (
+    bytesToBigInt(curveKids[0].content) !== expectedA ||
+    bytesToBigInt(curveKids[1].content) !== info.b
+  ) {
+    throw fault('ENOSYS', 'Unsupported explicit EC curve parameters');
+  }
+  if (curveKids.length === 3) {
+    const seedBytes = readBitStringBytes(curveKids[2]);
+    const expectedSeed = EC_SEEDS[matched];
+    if (!expectedSeed || Buffer.from(seedBytes).toString('hex') !== expectedSeed) {
+      throw decodeError();
+    }
+  }
+  const basePt = decodeEcPoint(matched, kids[3].content);
+  if (bytesToBigInt(basePt.x) !== info.gx || bytesToBigInt(basePt.y) !== info.gy) {
+    throw fault('ENOSYS', 'Unsupported explicit EC curve parameters');
+  }
+  if (readUnsignedInteger(kids[4]) !== info.n) {
+    throw fault('ENOSYS', 'Unsupported explicit EC curve parameters');
+  }
+  if (
+    kids.length === 6 &&
+    (kids[5].content.byteLength > 2 || readUnsignedInteger(kids[5]) !== 1n)
+  ) {
+    throw decodeError();
+  }
+  return { namedCurve: matched, explicitParams: true };
+}
+
+export function encodePublicKeyDer(
+  data: ParsedPublicKey,
+  encodingType: 'spki' | 'pkcs1',
+  honorExplicit = false,
+): Buffer {
   if (encodingType === 'pkcs1') {
     if (data.kind !== 'rsa') throw decodeError();
     return Buffer.from(derSequence(derIntegerBigInt(data.n), derIntegerBigInt(data.e)));
   }
   switch (data.kind) {
     case 'ec': {
-      const curveOid = EC_CURVE_INFO[data.namedCurve].oid;
       const uncompressed = concatBytes(Uint8Array.of(0x04), data.x, data.y);
       return Buffer.from(
         derSequence(
-          derSequence(derOid(OID_EC_PUBLIC_KEY), derOid(curveOid)),
+          derSequence(
+            derOid(OID_EC_PUBLIC_KEY),
+            encodeEcParams(data.namedCurve, honorExplicit && data.explicitParams === true),
+          ),
           derBitString(uncompressed),
         ),
       );
@@ -973,6 +1076,7 @@ export function encodePublicKeyDer(data: ParsedPublicKey, encodingType: 'spki' |
 export function encodePrivateKeyDer(
   data: ParsedPrivateKey,
   encodingType: 'pkcs8' | 'pkcs1' | 'sec1',
+  honorExplicit = false,
 ): Buffer {
   if (encodingType === 'pkcs1') {
     if (data.kind !== 'rsa') throw decodeError();
@@ -992,20 +1096,21 @@ export function encodePrivateKeyDer(
   }
   if (encodingType === 'sec1') {
     if (data.kind !== 'ec') throw decodeError();
-    const curveOid = EC_CURVE_INFO[data.namedCurve].oid;
     const uncompressed = concatBytes(Uint8Array.of(0x04), data.x, data.y);
     return Buffer.from(
       derSequence(
         derIntegerBigInt(1n),
         derOctetString(data.d),
-        derExplicit(0, derOid(curveOid)),
+        derExplicit(
+          0,
+          encodeEcParams(data.namedCurve, honorExplicit && data.explicitParams === true),
+        ),
         derExplicit(1, derBitString(uncompressed)),
       ),
     );
   }
   switch (data.kind) {
     case 'ec': {
-      const curveOid = EC_CURVE_INFO[data.namedCurve].oid;
       const uncompressed = concatBytes(Uint8Array.of(0x04), data.x, data.y);
       const innerSec1 = derSequence(
         derIntegerBigInt(1n),
@@ -1015,7 +1120,10 @@ export function encodePrivateKeyDer(
       return Buffer.from(
         derSequence(
           derIntegerBigInt(0n),
-          derSequence(derOid(OID_EC_PUBLIC_KEY), derOid(curveOid)),
+          derSequence(
+            derOid(OID_EC_PUBLIC_KEY),
+            encodeEcParams(data.namedCurve, honorExplicit && data.explicitParams === true),
+          ),
           derOctetString(innerSec1),
         ),
       );
@@ -1170,9 +1278,11 @@ export function decodeSpkiDer(der: Uint8Array): ParsedPublicKey {
   }
   if (algOid === OID_EC_PUBLIC_KEY) {
     if (algItems.length !== 2) throw decodeError();
-    const namedCurve = curveFromOid(oidHex(algItems[1]));
+    const { namedCurve, explicitParams } = decodeEcParams(algItems[1]);
     const { x, y } = decodeEcPoint(namedCurve, pubBytes);
-    return { kind: 'ec', namedCurve, x, y };
+    return explicitParams
+      ? { kind: 'ec', namedCurve, x, y, explicitParams }
+      : { kind: 'ec', namedCurve, x, y };
   }
   if (algOid === OID_ED25519 || algOid === OID_X25519) {
     if (algItems.length !== 1 || pubBytes.byteLength !== 32) throw decodeError();
@@ -1181,13 +1291,18 @@ export function decodeSpkiDer(der: Uint8Array): ParsedPublicKey {
   throw decodeError();
 }
 
-function decodeSec1Der(der: Uint8Array, explicitCurve?: EcCurveName): EcPrivateData {
+function decodeSec1Der(
+  der: Uint8Array,
+  explicitCurve?: EcCurveName,
+  outerExplicit?: boolean,
+): EcPrivateData {
   const outer = readExactTlv(der, 0x30);
   const items = readChildren(outer.content);
   if (items.length < 2 || items.length > 4) throw decodeError();
   if (readUnsignedInteger(items[0]) !== 1n || items[1].tag !== 0x04) throw decodeError();
   const rawD = items[1].content;
   let curve = explicitCurve;
+  let explicitParams = outerExplicit;
   let pubBits: Uint8Array | undefined;
   let lastTag = -1;
   for (let i = 2; i < items.length; i++) {
@@ -1195,10 +1310,10 @@ function decodeSec1Der(der: Uint8Array, explicitCurve?: EcCurveName): EcPrivateD
     if ((t !== 0xa0 && t !== 0xa1) || t <= lastTag) throw decodeError();
     lastTag = t;
     if (t === 0xa0) {
-      const oidNode = readExactTlv(items[i].content, 0x06);
-      const innerCurve = curveFromOid(oidHex(oidNode));
-      if (explicitCurve !== undefined && innerCurve !== explicitCurve) throw decodeError();
-      curve = innerCurve;
+      const inner = decodeEcParams(readExactTlv(items[i].content));
+      if (explicitCurve !== undefined && inner.namedCurve !== explicitCurve) throw decodeError();
+      curve = inner.namedCurve;
+      if (explicitCurve === undefined) explicitParams = inner.explicitParams;
     } else {
       const bsNode = readExactTlv(items[i].content, 0x03);
       pubBits = readBitStringBytes(bsNode);
@@ -1217,7 +1332,9 @@ function decodeSec1Der(der: Uint8Array, explicitCurve?: EcCurveName): EcPrivateD
     const parsed = decodeEcPoint(curve, pubBits);
     if (!bytesEqual(parsed.x, derived.x) || !bytesEqual(parsed.y, derived.y)) throw decodeError();
   }
-  return { kind: 'ec', namedCurve: curve, d, x: derived.x, y: derived.y };
+  return explicitParams
+    ? { kind: 'ec', namedCurve: curve, d, x: derived.x, y: derived.y, explicitParams }
+    : { kind: 'ec', namedCurve: curve, d, x: derived.x, y: derived.y };
 }
 
 export function decodePkcs8Der(der: Uint8Array): ParsedPrivateKey {
@@ -1273,8 +1390,8 @@ export function decodePkcs8Der(der: Uint8Array): ParsedPrivateKey {
   }
   if (algOid === OID_EC_PUBLIC_KEY) {
     if (algItems.length !== 2) throw decodeError();
-    const curve = curveFromOid(oidHex(algItems[1]));
-    return decodeSec1Der(privOctets, curve);
+    const params = decodeEcParams(algItems[1]);
+    return decodeSec1Der(privOctets, params.namedCurve, params.explicitParams);
   }
   if (algOid === OID_ED25519 || algOid === OID_X25519) {
     if (algItems.length !== 1) throw decodeError();
@@ -1312,7 +1429,9 @@ export function publicFromPrivateData(priv: ParsedPrivateKey): ParsedPublicKey {
     case 'rsa-pss':
       return { kind: priv.kind, n: priv.n, e: priv.e, pss: priv.pss };
     case 'ec':
-      return { kind: 'ec', namedCurve: priv.namedCurve, x: priv.x, y: priv.y };
+      return priv.explicitParams
+        ? { kind: 'ec', namedCurve: priv.namedCurve, x: priv.x, y: priv.y, explicitParams: true }
+        : { kind: 'ec', namedCurve: priv.namedCurve, x: priv.x, y: priv.y };
     case 'ed25519':
     case 'x25519':
       return { kind: priv.kind, x: priv.x };
