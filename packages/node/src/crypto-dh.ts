@@ -6,13 +6,13 @@ import { Buffer } from 'buffer';
 import {
   invalidArgType,
   stringBytes,
+  textEncoding,
   typeList,
   validateInteger,
   validateString,
   viewBytes,
 } from './crypto-args';
 import { bigIntToUnsignedBytes, bitLengthBigInt, bytesToBigInt, modPow } from './crypto-asn1';
-import { encodeOutput } from './crypto-hmac';
 import { inspectKeyObjectSlot, isKeyObject } from './crypto-keys';
 import { isProbablePrime } from './crypto-prime';
 import {
@@ -20,6 +20,7 @@ import {
   type FullEcCurveName,
   decodeEcPointAnyCurve,
   encodeEcPointBytes,
+  encodeStrictOutput as encodeOutput,
   jacobianMul,
   mod,
   modInvPrime,
@@ -52,41 +53,64 @@ const MODP_GROUP_PRIMES_HEX: Record<string, string> = {
     'ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca18217c32905e462e36ce3be39e772c180e86039b2783a2ec07a28fb5c55df06f4c52c9de2bcbf6955817183995497cea956ae515d2261898fa051015728e5a8aaac42dad33170d04507a33a85521abdf1cba64ecfb850458dbef0a8aea71575d060c7db3970f85a6e1e4c7abf5ae8cdb0933d71e8c94e04a25619dcee3d2261ad2ee6bf12ffa06d98a0864d87602733ec86a64521f2b18177b200cbbe117577a615d6c770988c0bad946e208e24fa074e5ab3143db5bfce0fd108e4b82d120a92108011a723c12a787e6d788719a10bdba5b2699c327186af4e23c1a946834b6150bda2583e9ca2ad44ce8dbbbc2db04de8ef92e8efc141fbecaa6287c59474e6bc05d99b2964fa090c3a2233ba186515be7ed1f612970cee2d7afb81bdd762170481cd0069127d5b05aa993b4ea988d8fddc186ffb7dc90a6c08f4df435c93402849236c3fab4d27c7026c1d4dcb2602646dec9751e763dba37bdf8ff9406ad9e530ee5db382f413001aeb06a53ed9027d831179727b0865a8918da3edbebcf9b14ed44ce6cbaced4bb1bdb7f1447e6cc254b332051512bd7af426fb8f401378cd2bf5983ca01c64b92ecf032ea15d1721d03f482d7ce6e74fef6d55e702f46980c82b5a84031900b1c9e59e7c97fbec7e8f323a97a7e36cc88be0f1d45b7ff585ac54bd407b22b4154aacc8f6d7ebf48e1d814cc5ed20f8037e0a79715eef29be32806a1d58bb7c5da76f550aa3d8a1fbff0eb19ccb1a313d55cda56c9ec2ef29632387fe8d76e3c0468043e8f663f4860ee12bf2d5b0b7474d6e694f91e6dbe115974a3926f12fee5e438777cb6a932df8cd8bec4d073b931ba3bc832b68d9dd300741fa7bf8afc47ed2576f6936ba424663aab639c5ae4f5683423b4742bf1c978238f16cbe39d652de3fdb8befc848ad922222e04a4037c0713eb57a81a23f0c73473fc646cea306b4bcbc8862f8385ddfa9d4b7fa2c087e879683303ed5bdd3a062b3cf5b3a278a66d2a13f83f44f82ddf310ee074ab6a364597e899a0255dc164f31cc50846851df9ab48195ded7ea1b1d510bd7ee74d73faf36bc31ecfa268359046f4eb879f924009438b481c6cd7889a002ed5ee382bc9190da6fc026e479558e4475677e9aa9e3050e2765694dfc81f56e880b96e7160c980dd98edd3dfffffffffffffffff',
 };
 
+const browserGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+const MAX_DH_BITS = 10000;
+const MAX_DH_GEN_BITS = 4096;
+
+// Avoid re-running expensive Miller-Rabin on standard MODP or generated safe primes.
+const KNOWN_SAFE_PRIMES = new Set<bigint>(
+  Object.values(MODP_GROUP_PRIMES_HEX).map((hex) => BigInt(`0x${hex}`)),
+);
+const RECENT_SAFE_PRIMES = new Set<bigint>();
+function rememberSafePrime(p: bigint): void {
+  if (RECENT_SAFE_PRIMES.size >= 8) RECENT_SAFE_PRIMES.clear();
+  RECENT_SAFE_PRIMES.add(p);
+}
+
 const bufOrStringTypes = typeList(['string'], ['ArrayBuffer', 'Buffer', 'TypedArray', 'DataView']);
 
 function toInputBytes(value: unknown, name: string, encoding?: unknown): Uint8Array {
   if (typeof value === 'string') {
+    if (value.length > MAX_DH_BITS * 2) {
+      throw Object.assign(new Error('modulus or value too large'), {
+        code: 'ERR_OSSL_DH_MODULUS_TOO_LARGE',
+      });
+    }
     return stringBytes(value, encoding);
   }
   const view = viewBytes(value);
-  if (view !== undefined) return view;
+  if (view !== undefined) {
+    if (view.byteLength > Math.ceil(MAX_DH_BITS / 8) + 8) {
+      // Allow leading-zero padding but still bounded overall work.
+      let nz = 0;
+      while (nz < view.byteLength && view[nz] === 0) nz++;
+      if (view.byteLength - nz > Math.ceil(MAX_DH_BITS / 8)) {
+        throw Object.assign(new Error('modulus or value too large'), {
+          code: 'ERR_OSSL_DH_MODULUS_TOO_LARGE',
+        });
+      }
+      return nz === view.byteLength ? new Uint8Array(0) : view.subarray(nz);
+    }
+    return view;
+  }
   throw invalidArgType(name, bufOrStringTypes, value);
 }
 
 function checkDhParams(p: bigint, g: bigint): number {
   let flags = 0;
-  if (p < 3n || (p & 1n) === 0n || !isProbablePrime(p, 16)) {
-    flags |= DH_CHECK_P_NOT_PRIME;
-  } else {
-    const q = (p - 1n) >> 1n;
-    if (!isProbablePrime(q, 16)) {
+  if (!KNOWN_SAFE_PRIMES.has(p) && !RECENT_SAFE_PRIMES.has(p)) {
+    if (p < 3n || (p & 1n) === 0n || !isProbablePrime(p, 0)) {
+      flags |= DH_CHECK_P_NOT_PRIME;
+    } else if (!isProbablePrime((p - 1n) >> 1n, 0)) {
       flags |= DH_CHECK_P_NOT_SAFE_PRIME;
+    } else {
+      rememberSafePrime(p);
     }
   }
   if (g <= 1n || g >= p - 1n) {
     flags |= DH_NOT_SUITABLE_GENERATOR;
-  } else if (g === 2n) {
-    if (p % 24n !== 11n && p % 24n !== 23n) {
-      flags |= DH_NOT_SUITABLE_GENERATOR;
-    }
-  } else if (g === 5n) {
-    const r = p % 10n;
-    if (r !== 3n && r !== 7n) {
-      flags |= DH_NOT_SUITABLE_GENERATOR;
-    }
-  } else {
-    flags |= DH_UNABLE_TO_CHECK_GENERATOR;
   }
+  if (bitLengthBigInt(p) < 512) flags |= 128;
   return flags;
 }
 
@@ -126,62 +150,133 @@ const SMALL_ODD_PRIMES: readonly bigint[] = [
   139n,
 ];
 
-function generateDhSafePrime(bits: number, g: bigint): bigint {
-  if (bits < 2) {
-    throw Object.assign(new Error('bits too small'), { code: 'ERR_OSSL_BN_BITS_TOO_SMALL' });
+// Cached table for fast safe-prime step sieving.
+let sievePrimes: Int32Array | undefined;
+function getSievePrimes(): Int32Array {
+  if (sievePrimes) return sievePrimes;
+  const lim = 32768;
+  const sv = new Uint8Array(lim + 1);
+  const out: number[] = [];
+  for (let i = 2; i <= lim; i++) {
+    if (sv[i] === 0) {
+      if (i > 2) out.push(i);
+      for (let j = i * i; j <= lim; j += i) sv[j] = 1;
+    }
   }
-  const byteLen = Math.ceil(bits / 8);
-  const topBitOffset = (bits - 1) % 8;
-  const topByteMask = (1 << (topBitOffset + 1)) - 1;
-  const topTwoBits =
-    topBitOffset >= 1 ? (1 << topBitOffset) | (1 << (topBitOffset - 1)) : 1 << topBitOffset;
-  const buf = new Uint8Array(byteLen);
+  sievePrimes = Int32Array.from(out);
+  return sievePrimes;
+}
 
-  let modulus = 2n;
-  let targetRem = 1n;
+function modTooSmall(): Error {
+  return Object.assign(new Error('error:0280007E:Diffie-Hellman routines::modulus too small'), {
+    code: 'ERR_OSSL_DH_MODULUS_TOO_SMALL',
+  });
+}
+
+function badGenerator(): Error {
+  return Object.assign(new Error('error:02800065:Diffie-Hellman routines::bad generator'), {
+    code: 'ERR_OSSL_DH_BAD_GENERATOR',
+  });
+}
+
+function generateDhSafePrime(bits: number, g: bigint): bigint {
+  // OpenSSL 3 enforces >= 512 for DH operations; we allow down to 16 for
+  // internal/lightweight usage but 16 still guarantees non-degenerate 11-mod-24 safe primes and private exponents.
+  if (bits < 16) throw modTooSmall();
+  if (bits > MAX_DH_GEN_BITS) {
+    throw Object.assign(new Error('modulus too large for sync JS safe-prime generation'), {
+      code: 'ERR_OSSL_DH_MODULUS_TOO_LARGE',
+    });
+  }
+  if (g >= 1n << BigInt(bits - 1)) throw badGenerator();
+
+  let modulus = 4n;
+  let targetRem = 3n;
   if (g === 2n) {
     modulus = 24n;
     targetRem = 11n;
   } else if (g === 5n) {
-    modulus = 10n;
+    modulus = 20n;
     targetRem = 3n;
   }
 
-  for (;;) {
-    globalThis.crypto.getRandomValues(buf);
-    buf[0] = (buf[0] & topByteMask) | topTwoBits;
-    buf[byteLen - 1] |= 1;
-    let p = bytesToBigInt(buf);
-    const rem = p % modulus;
-    const delta = (targetRem - rem + modulus) % modulus;
-    p += delta;
-    if ((p & 1n) === 0n) p += modulus;
-    if (bitLengthBigInt(p) !== bits) continue;
+  const upper = 1n << BigInt(bits);
+  const minVal = (1n << BigInt(bits - 1)) | (1n << BigInt(bits - 2));
+  const byteLen = Math.ceil(bits / 8);
+  const topMask = (1 << (((bits - 1) % 8) + 1)) - 1;
+  const buf = new Uint8Array(byteLen);
+  const spn = bits >= 64 ? getSievePrimes() : null;
+  const modNum = Number(modulus);
+  const rems = spn ? new Int32Array(spn.length) : null;
+  const steps = spn ? new Int32Array(spn.length) : null;
+  if (spn && steps) {
+    for (let i = 0; i < spn.length; i++) steps[i] = modNum % spn[i]!;
+  }
 
-    let composite = false;
-    const q = (p - 1n) >> 1n;
-    for (const sp of SMALL_ODD_PRIMES) {
-      if ((p > sp && p % sp === 0n) || (q > sp && q % sp === 0n)) {
-        composite = true;
-        break;
+  for (let outer = 0; outer < 10000; outer++) {
+    browserGetRandomValues(buf);
+    buf[0]! &= topMask;
+    let p = bytesToBigInt(buf) | minVal;
+    const rem = p % modulus;
+    p += targetRem >= rem ? targetRem - rem : modulus - (rem - targetRem);
+    if (spn && rems && steps) {
+      for (let i = 0; i < spn.length; i++) rems[i] = Number(p % BigInt(spn[i]!));
+      for (let inner = 0; inner < 100_000 && p < upper; inner++) {
+        let ok = true;
+        for (let i = 0; i < spn.length; i++) {
+          const rv = rems[i]!;
+          if (rv === 0 || rv === 1) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok && isProbablePrime((p - 1n) >> 1n, 0) && isProbablePrime(p, 0)) {
+          rememberSafePrime(p);
+          return p;
+        }
+        p += modulus;
+        for (let i = 0; i < spn.length; i++) {
+          let nv = rems[i]! + steps[i]!;
+          if (nv >= spn[i]!) nv -= spn[i]!;
+          rems[i] = nv;
+        }
+      }
+    } else {
+      while (p < upper) {
+        if (isProbablePrime((p - 1n) >> 1n, 0) && isProbablePrime(p, 0)) {
+          rememberSafePrime(p);
+          return p;
+        }
+        p += modulus;
       }
     }
-    if (composite) continue;
-    if (!isProbablePrime(q, 8)) continue;
-    if (!isProbablePrime(p, 8)) continue;
-    return p;
   }
+  throw modTooSmall();
+}
+
+function recommendedExpBits(pBits: number): number {
+  // NIST SP 800-56A / OpenSSL ifc_ffc private-key lengths (twice target security bits), well under p-1 but cryptographically sufficient.
+  if (pBits >= 7680) return 384;
+  if (pBits >= 3072) return 275;
+  if (pBits >= 2048) return 225;
+  if (pBits >= 1024) return 160;
+  return pBits;
 }
 
 function randomPrivateExponent(p: bigint): bigint {
-  const bits = bitLengthBigInt(p);
+  if (p <= 4n) {
+    throw Object.assign(new Error('Key generation failed'), {
+      code: 'ERR_CRYPTO_OPERATION_FAILED',
+    });
+  }
+  const bits = Math.min(bitLengthBigInt(p), recommendedExpBits(bitLengthBigInt(p)));
   const byteLen = Math.ceil(bits / 8);
   const topBits = byteLen * 8 - bits;
   const topMask = topBits > 0 ? 0xff >>> topBits : 0xff;
   const buf = new Uint8Array(byteLen);
   for (;;) {
-    globalThis.crypto.getRandomValues(buf);
-    buf[0] &= topMask;
+    browserGetRandomValues(buf);
+    buf[0]! &= topMask;
     const x = bytesToBigInt(buf);
     if (x >= 2n && x < p - 1n) return x;
   }
@@ -195,6 +290,112 @@ function bigIntFixedPaddedBuffer(value: bigint, byteLen: number): Buffer {
     rem >>= 8n;
   }
   return Buffer.from(out);
+}
+
+export interface DhKeyGenPlan {
+  group?: string;
+  prime?: bigint;
+  primeLength?: number;
+  generator: bigint;
+}
+
+const dhPrimeTypes = typeList([], ['Buffer', 'TypedArray', 'DataView']);
+
+export function validateDhKeyGenOptions(options: Record<string, unknown>): DhKeyGenPlan {
+  const { group, primeLength, prime, generator } = options;
+  if (group != null) {
+    if (prime != null) {
+      throw nodeError(
+        TypeError,
+        'ERR_INCOMPATIBLE_OPTION_PAIR',
+        'Option "group" cannot be used in combination with option "prime"',
+      );
+    }
+    if (primeLength != null) {
+      throw nodeError(
+        TypeError,
+        'ERR_INCOMPATIBLE_OPTION_PAIR',
+        'Option "group" cannot be used in combination with option "primeLength"',
+      );
+    }
+    if (generator != null) {
+      throw nodeError(
+        TypeError,
+        'ERR_INCOMPATIBLE_OPTION_PAIR',
+        'Option "group" cannot be used in combination with option "generator"',
+      );
+    }
+    const gName = validateString(group, 'options.group');
+    if (!Object.hasOwn(MODP_GROUP_PRIMES_HEX, gName)) {
+      throw nodeError(Error, 'ERR_CRYPTO_UNKNOWN_DH_GROUP', 'Unknown DH group');
+    }
+    return { group: gName, generator: 2n };
+  }
+  if (prime != null) {
+    if (primeLength != null) {
+      throw nodeError(
+        TypeError,
+        'ERR_INCOMPATIBLE_OPTION_PAIR',
+        'Option "prime" cannot be used in combination with option "primeLength"',
+      );
+    }
+    if (!ArrayBuffer.isView(prime)) {
+      throw invalidArgType('options.prime', dhPrimeTypes, prime);
+    }
+  } else if (primeLength != null) {
+    validateInteger(primeLength, 'options.primeLength', -0x80000000, 0x7fffffff);
+  } else {
+    throw nodeError(
+      TypeError,
+      'ERR_MISSING_OPTION',
+      'At least one of the group, prime, or primeLength options is required',
+    );
+  }
+  const gen =
+    generator == null
+      ? 2
+      : validateInteger(generator, 'options.generator', -0x80000000, 0x7fffffff);
+  if (prime != null) {
+    const vb = viewBytes(prime) ?? new Uint8Array(0);
+    let nz = 0;
+    while (nz < vb.byteLength && vb[nz] === 0) nz++;
+    if (vb.byteLength - nz > Math.ceil(MAX_DH_BITS / 8)) {
+      throw Object.assign(new Error('modulus or value too large'), {
+        code: 'ERR_OSSL_DH_MODULUS_TOO_LARGE',
+      });
+    }
+    const p = nz === vb.byteLength ? 0n : bytesToBigInt(vb.subarray(nz));
+    return { prime: p, generator: BigInt(gen) };
+  }
+  return { primeLength: primeLength as number, generator: BigInt(gen) };
+}
+
+export function runDhKeyGen(plan: DhKeyGenPlan): { p: bigint; g: bigint; x: bigint; y: bigint } {
+  const g = plan.generator;
+  if (g < 2n) throw badGenerator();
+  let p: bigint;
+  if (plan.group !== undefined) {
+    p = BigInt(`0x${MODP_GROUP_PRIMES_HEX[plan.group]!}`);
+  } else if (plan.prime !== undefined) {
+    p = plan.prime;
+    if (bitLengthBigInt(p) < 512) throw modTooSmall();
+    if (bitLengthBigInt(p) > MAX_DH_BITS) {
+      throw Object.assign(new Error('modulus too large'), {
+        code: 'ERR_OSSL_DH_MODULUS_TOO_LARGE',
+      });
+    }
+    if (g >= p - 1n) throw badGenerator();
+  } else {
+    const bits = plan.primeLength!;
+    if (bits < 512) throw modTooSmall();
+    p = generateDhSafePrime(bits, g);
+  }
+  for (let tries = 0; tries < 16; tries++) {
+    const x = randomPrivateExponent(p);
+    const y = modPow(g, x, p);
+    if (y > 1n && y < p - 1n) return { p, g, x, y };
+  }
+  throw Object.assign(new Error('Key generation failed'), { code: 'ERR_CRYPTO_OPERATION_FAILED' });
 }
 
 interface DhSlot {
@@ -278,16 +479,21 @@ function dhComputeSecret(
   inputEncoding?: unknown,
   outputEncoding?: unknown,
 ): Buffer | string {
-  if (slot.priv === undefined) {
+  const peerBytes = toInputBytes(otherPublicKey, 'otherPublicKey', inputEncoding);
+  const peerY = bytesToBigInt(peerBytes);
+  if (peerY <= 1n) {
     throw Object.assign(new Error('Supplied key is too small'), {
       code: 'ERR_CRYPTO_INVALID_KEYLEN',
     });
   }
-  const peerBytes = toInputBytes(otherPublicKey, 'otherPublicKey', inputEncoding);
-  const peerY = bytesToBigInt(peerBytes);
-  if (peerY <= 1n || peerY >= slot.p - 1n) {
-    throw Object.assign(new Error('Supplied key is invalid for this prime'), {
-      code: 'ERR_OSSL_DH_INVALID_PUBKEY',
+  if (peerY >= slot.p - 1n) {
+    throw Object.assign(new Error('Supplied key is too large'), {
+      code: 'ERR_CRYPTO_INVALID_KEYLEN',
+    });
+  }
+  if (slot.priv === undefined || slot.p <= 4n) {
+    throw Object.assign(new Error('Failed to compute shared secret'), {
+      code: 'ERR_CRYPTO_OPERATION_FAILED',
     });
   }
   const secret = modPow(peerY, slot.priv, slot.p);
@@ -354,8 +560,8 @@ function x25519SharedSecret(seed: Uint8Array, peerUBytes: Uint8Array): Buffer {
     rem >>= 8n;
   }
   if (allZero) {
-    throw Object.assign(new Error('error:0300009A:digital envelope routines::peer error'), {
-      code: 'ERR_OSSL_EVP_PEER_ERROR',
+    throw Object.assign(new Error('error:1C8000A4:Provider routines::failed during derivation'), {
+      code: 'ERR_OSSL_FAILED_DURING_DERIVATION',
     });
   }
   return out;
@@ -383,10 +589,9 @@ function resolveStrictEcdhCurve(curveName: unknown): FullEcCurveName {
 function resolvePointFormat(format: unknown): 'uncompressed' | 'compressed' | 'hybrid' {
   if (format === undefined || format === 'uncompressed') return 'uncompressed';
   if (format === 'compressed' || format === 'hybrid') return format;
-  if (typeof format !== 'string') {
-    throw invalidArgType('format', typeList(['string', 'undefined'], []), format);
-  }
-  throw invalidArgValue('format', format, `must be one of: 'compressed', 'hybrid', 'uncompressed'`);
+  throw Object.assign(new TypeError(`Invalid ECDH format: ${String(format)}`), {
+    code: 'ERR_CRYPTO_ECDH_INVALID_FORMAT',
+  });
 }
 
 interface EcdhSlot {
@@ -452,6 +657,11 @@ export function createDiffieHellmanExports() {
         configurable: true,
         value: function generateKeys(this: object, encoding?: unknown) {
           const slot = requireDh(map, this, clsName);
+          if (slot.p <= 4n || slot.g <= 1n || slot.g >= slot.p - 1n) {
+            throw Object.assign(new Error('Key generation failed'), {
+              code: 'ERR_CRYPTO_OPERATION_FAILED',
+            });
+          }
           if (slot.priv === undefined) {
             slot.priv = randomPrivateExponent(slot.p);
           }
@@ -529,7 +739,7 @@ export function createDiffieHellmanExports() {
     }
     const groupName = validateString(name, 'groupName');
     if (!Object.prototype.hasOwnProperty.call(MODP_GROUP_PRIMES_HEX, groupName)) {
-      throw Object.assign(new Error('Unknown group'), {
+      throw Object.assign(new Error('Unknown DH group'), {
         code: 'ERR_CRYPTO_UNKNOWN_DH_GROUP',
       });
     }
@@ -583,19 +793,21 @@ export function createDiffieHellmanExports() {
     let actualGenEnc = genEncoding;
 
     if (typeof sizeOrKey === 'number') {
-      validateInteger(sizeOrKey, 'sizeOrKey', 0, 0x7fffffff);
-      actualGenEnc = actualGen;
+      validateInteger(sizeOrKey, 'sizeOrKey', -0x80000000, 0x7fffffff);
       actualGen = actualKeyEnc;
       actualKeyEnc = undefined;
+      actualGenEnc = undefined;
+      if (actualGen !== undefined && typeof actualGen !== 'number') {
+        throw Object.assign(new TypeError('Second argument must be an int32'), {
+          code: 'ERR_INVALID_ARG_TYPE',
+        });
+      }
     } else if (
       actualKeyEnc !== undefined &&
-      typeof actualKeyEnc !== 'string' &&
-      !Buffer.isEncoding(String(actualKeyEnc))
+      (typeof actualKeyEnc !== 'string' ||
+        (actualKeyEnc !== 'buffer' &&
+          (textEncoding(actualKeyEnc) === undefined || textEncoding(actualKeyEnc) === 'buffer')))
     ) {
-      actualGenEnc = actualGen;
-      actualGen = actualKeyEnc;
-      actualKeyEnc = undefined;
-    } else if (typeof actualKeyEnc === 'string' && !Buffer.isEncoding(actualKeyEnc)) {
       actualGenEnc = actualGen;
       actualGen = actualKeyEnc;
       actualKeyEnc = undefined;
@@ -604,8 +816,9 @@ export function createDiffieHellmanExports() {
     let g = 2n;
     if (actualGen !== undefined) {
       if (typeof actualGen === 'number') {
-        validateInteger(actualGen, 'generator', 0, 0x7fffffff);
-        g = BigInt(actualGen);
+        validateInteger(actualGen, 'generator', -0x80000000, 0x7fffffff);
+        // Historical node/openssl: numeric 0 (and -0) defaults to DH_GENERATOR_2.
+        g = actualGen === 0 ? 2n : BigInt(actualGen);
       } else if (typeof actualGen === 'string' || viewBytes(actualGen) !== undefined) {
         g = bytesToBigInt(toInputBytes(actualGen, 'generator', actualGenEnc));
       } else {
@@ -616,25 +829,24 @@ export function createDiffieHellmanExports() {
         );
       }
     }
-    if (g < 2n) {
-      throw Object.assign(new Error('generator must be >= 2'), {
-        code: 'ERR_OSSL_DH_BAD_GENERATOR',
-      });
-    }
 
     let p: bigint;
     let verifyError: number;
     if (typeof sizeOrKey === 'number') {
+      if (sizeOrKey < 16) throw modTooSmall();
+      if (g < 2n) throw badGenerator();
       p = generateDhSafePrime(sizeOrKey, g);
-      verifyError = 0;
+      verifyError = sizeOrKey < 512 ? 128 : 0;
     } else {
       const pBytes = toInputBytes(sizeOrKey, 'sizeOrKey', actualKeyEnc);
+      if (g < 2n) throw badGenerator();
       p = bytesToBigInt(pBytes);
-      if (p < 2n) {
-        throw Object.assign(new Error('modulus too small'), {
-          code: 'ERR_OSSL_DH_MODULUS_TOO_SMALL',
+      if (bitLengthBigInt(p) > MAX_DH_BITS || bitLengthBigInt(g) > MAX_DH_BITS) {
+        throw Object.assign(new Error('modulus or value too large'), {
+          code: 'ERR_OSSL_DH_MODULUS_TOO_LARGE',
         });
       }
+      if (bitLengthBigInt(p) >= 512 && g >= p) throw badGenerator();
       verifyError = checkDhParams(p, g);
     }
 
@@ -696,10 +908,10 @@ export function createDiffieHellmanExports() {
     const privObj = options.privateKey;
     const pubObj = options.publicKey;
     if (!isKeyObject(privObj)) {
-      throw invalidArgType('options.privateKey', 'KeyObject', privObj);
+      throw invalidArgType('options.privateKey', 'an instance of KeyObject', privObj);
     }
     if (!isKeyObject(pubObj)) {
-      throw invalidArgType('options.publicKey', 'KeyObject', pubObj);
+      throw invalidArgType('options.publicKey', 'an instance of KeyObject', pubObj);
     }
     const privInsp = inspectKeyObjectSlot(privObj);
     const pubInsp = inspectKeyObjectSlot(pubObj);
@@ -766,9 +978,15 @@ export function createDiffieHellmanExports() {
           { code: 'ERR_OSSL_MISMATCHING_DOMAIN_PARAMETERS' },
         );
       }
-      if (pubData.y <= 1n || pubData.y >= privData.p - 1n) {
+      if (
+        bitLengthBigInt(privData.p) > MAX_DH_BITS ||
+        privData.x <= 0n ||
+        privData.x >= privData.p ||
+        pubData.y <= 1n ||
+        pubData.y >= privData.p - 1n
+      ) {
         throw Object.assign(new Error('Supplied key is invalid for this prime'), {
-          code: 'ERR_OSSL_DH_INVALID_PUBKEY',
+          code: 'ERR_CRYPTO_OPERATION_FAILED',
         });
       }
       const secret = modPow(pubData.y, privData.x, privData.p);
@@ -815,18 +1033,34 @@ export function createDiffieHellmanExports() {
         outputEncoding?: unknown,
       ) {
         const slot = requireEcdh(this);
-        if (slot.priv === undefined) {
-          throw Object.assign(new Error('Failed to compute ECDH key'), {
+        const peerBytes = toInputBytes(otherPublicKey, 'otherPublicKey', inputEncoding);
+        const curve = EC_FULL_CURVES[slot.curveName];
+        if (slot.priv !== undefined && slot.pub) {
+          const expected = jacobianMul(curve, curve.gx, curve.gy, slot.priv);
+          if (!expected || expected[0] !== slot.pub[0] || expected[1] !== slot.pub[1]) {
+            throw Object.assign(new RangeError('Invalid key pair'), {
+              code: 'ERR_CRYPTO_INVALID_KEYPAIR',
+            });
+          }
+        }
+        let qx: bigint;
+        let qy: bigint;
+        try {
+          [qx, qy] = decodeEcPointAnyCurve(curve, peerBytes);
+        } catch {
+          throw Object.assign(new Error('Public key is not valid for specified curve'), {
             code: 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY',
           });
         }
-        const curve = EC_FULL_CURVES[slot.curveName];
-        const peerBytes = toInputBytes(otherPublicKey, 'otherPublicKey', inputEncoding);
-        const [qx, qy] = decodeEcPointAnyCurve(curve, peerBytes);
+        if (slot.priv === undefined) {
+          throw Object.assign(new Error('Failed to compute ECDH key'), {
+            code: 'ERR_CRYPTO_OPERATION_FAILED',
+          });
+        }
         const shared = jacobianMul(curve, qx, qy, slot.priv);
         if (!shared) {
           throw Object.assign(new Error('Failed to compute ECDH key'), {
-            code: 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY',
+            code: 'ERR_CRYPTO_OPERATION_FAILED',
           });
         }
         const out = Buffer.from(bigIntToUnsignedBytes(shared[0], curve.coordBytes));
@@ -864,7 +1098,13 @@ export function createDiffieHellmanExports() {
         const slot = requireEcdh(this);
         const curve = EC_FULL_CURVES[slot.curveName];
         const bytes = toInputBytes(publicKey, 'publicKey', encoding);
-        slot.pub = decodeEcPointAnyCurve(curve, bytes);
+        try {
+          slot.pub = decodeEcPointAnyCurve(curve, bytes);
+        } catch {
+          throw Object.assign(new Error('Failed to convert Buffer to EC_POINT'), {
+            code: 'ERR_CRYPTO_OPERATION_FAILED',
+          });
+        }
         return this;
       },
     },
@@ -893,7 +1133,7 @@ export function createDiffieHellmanExports() {
         const topMask = topBits > 0 ? 0xff >>> topBits : 0xff;
         const buf = new Uint8Array(byteLen);
         for (;;) {
-          globalThis.crypto.getRandomValues(buf);
+          browserGetRandomValues(buf);
           buf[0] &= topMask;
           const d = bytesToBigInt(buf);
           if (d >= 1n && d < curve.n) {
@@ -944,9 +1184,24 @@ export function createDiffieHellmanExports() {
       const fmt = resolvePointFormat(format);
       const curveParams = EC_FULL_CURVES[curveName];
       const inBytes = toInputBytes(key, 'key', inputEncoding);
-      const [x, y] = decodeEcPointAnyCurve(curveParams, inBytes);
+      if (outputEncoding && outputEncoding !== 'buffer') {
+        const tn = textEncoding(outputEncoding);
+        if (tn === undefined || tn === 'buffer') {
+          throw Object.assign(new TypeError(`Unknown encoding: ${String(outputEncoding)}`), {
+            code: 'ERR_UNKNOWN_ENCODING',
+          });
+        }
+      }
+      let x: bigint;
+      let y: bigint;
+      try {
+        [x, y] = decodeEcPointAnyCurve(curveParams, inBytes);
+      } catch {
+        throw Object.assign(new Error('Failed to convert Buffer to EC_POINT'), {
+          code: 'ERR_CRYPTO_OPERATION_FAILED',
+        });
+      }
       const out = encodeEcPointBytes(curveParams, x, y, fmt);
-      if (outputEncoding === undefined || outputEncoding === 'buffer') return out;
       return encodeOutput(out, outputEncoding);
     },
   });

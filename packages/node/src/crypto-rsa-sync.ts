@@ -7,6 +7,7 @@ import type { Writable } from 'stream';
 import shaHash from 'sha.js';
 import {
   decodeText,
+  encodeText,
   invalidArgType,
   stringBytes,
   textEncoding,
@@ -27,9 +28,10 @@ import {
   ecdsaP1363ToDer,
   modPow,
   publicFromPrivateData,
+  validateRsaPrivateBounds,
+  validateRsaPublicBounds,
 } from './crypto-asn1';
 import { fipsEnabled } from './crypto-fips';
-import { encodeOutput } from './crypto-hmac';
 import {
   inspectKeyObjectSlot,
   resolvePrivateForSign,
@@ -38,12 +40,28 @@ import {
 import { invalidArgValue, nodeError } from './node-errors';
 import { fault, record } from './protocol';
 
+const browserGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
+
 const RSA_PKCS1_PADDING = 1;
 const RSA_NO_PADDING = 3;
 const RSA_PKCS1_OAEP_PADDING = 4;
 const RSA_PKCS1_PSS_PADDING = 6;
 const RSA_PSS_SALTLEN_DIGEST = -1;
 const RSA_PSS_SALTLEN_MAX_SIGN = -2;
+const RSA_PSS_SALTLEN_MAX = -3;
+const RSA_PSS_SALTLEN_AUTO_DIGEST_MAX = -4;
+
+/** Like `if (enc && enc !== 'buffer') buf.toString(enc)` with strict ERR_UNKNOWN_ENCODING. */
+export function encodeStrictOutput(buf: Buffer, encoding: unknown): Buffer | string {
+  if (!encoding || encoding === 'buffer') return buf;
+  if (typeof encoding === 'string') {
+    const lower = textEncoding(encoding);
+    if (lower !== undefined && lower !== 'buffer') return encodeText(buf, lower);
+  }
+  throw Object.assign(new TypeError(`Unknown encoding: ${String(encoding)}`), {
+    code: 'ERR_UNKNOWN_ENCODING',
+  });
+}
 
 export type ShaDigestName = 'sha1' | 'sha224' | 'sha256' | 'sha384' | 'sha512';
 export type FullEcCurveName = EcCurveName | 'secp256k1';
@@ -340,10 +358,9 @@ function edDecompress(enc: Uint8Array): EdExtPoint | null {
   const y2 = mod(y * y, P25519);
   const u = mod(y2 - 1n, P25519);
   const v = mod(ED_D * y2 + 1n, P25519);
-  let x = mod(u * modPow(v, (P25519 + 3n) >> 3n, P25519) * modInvPrime(v, P25519), P25519);
-  // Direct RFC 8032 §5.1.3 candidate x = (u / v)^((p + 3) / 8)
+  // RFC 8032 section 5.1.3 candidate x = (u / v)^((p + 3) / 8)
   const uOverV = mod(u * modInvPrime(v, P25519), P25519);
-  x = modPow(uOverV, (P25519 + 3n) >> 3n, P25519);
+  let x = modPow(uOverV, (P25519 + 3n) >> 3n, P25519);
   if (mod(x * x, P25519) !== uOverV) {
     x = mod(x * ED_SQRT_M1, P25519);
     if (mod(x * x, P25519) !== uOverV) return null;
@@ -377,10 +394,44 @@ function bytesLeToBigInt(bytes: Uint8Array): bigint {
   return out;
 }
 
+const ED25519_DOM2_PREFIX = Buffer.from('SigEd25519 no Ed25519 collisions', 'ascii');
+
+function ed25519Dom2(context: Uint8Array | undefined): Buffer | undefined {
+  if (!context || context.byteLength === 0) return undefined;
+  const out = Buffer.alloc(ED25519_DOM2_PREFIX.length + 2 + context.byteLength);
+  ED25519_DOM2_PREFIX.copy(out, 0);
+  out[ED25519_DOM2_PREFIX.length] = 0; // phflag = 0 for Ed25519ctx
+  out[ED25519_DOM2_PREFIX.length + 1] = context.byteLength;
+  out.set(context, ED25519_DOM2_PREFIX.length + 2);
+  return out;
+}
+
+function isSmallOrderEd(pt: EdExtPoint): boolean {
+  // Cofactor is 8: three doublings land on identity iff the point is low-order.
+  let p = edAddExt(pt, pt);
+  p = edAddExt(p, p);
+  p = edAddExt(p, p);
+  return mod(p[0], P25519) === 0n && mod(p[1] - p[2], P25519) === 0n;
+}
+
+/** Rejects malformed encodings and pure small-order pub/R/zero-S for async verify preflight. */
+export function isEd25519VerifySafe(pubKeyBytes: Uint8Array, sigBytes: Uint8Array): boolean {
+  if (sigBytes.byteLength !== 64 || pubKeyBytes.byteLength !== 32) return false;
+  let S = 0n;
+  for (let i = 32; i < 64; i++) S |= BigInt(sigBytes[i]!) << BigInt(8 * (i - 32));
+  if (S === 0n || S >= ED_L) return false;
+  const A = edDecompress(pubKeyBytes);
+  if (!A || isSmallOrderEd(A)) return false;
+  const R = edDecompress(sigBytes.subarray(0, 32));
+  if (!R || isSmallOrderEd(R)) return false;
+  return true;
+}
+
 export function ed25519SignSync(
   seed: Uint8Array,
   message: Uint8Array,
   pubKeyBytes?: Uint8Array,
+  context?: Uint8Array,
 ): Buffer {
   const base: EdExtPoint = [ED_BX, ED_BY, 1n, mod(ED_BX * ED_BY, P25519)];
   const h = shaHash('sha512')
@@ -396,11 +447,16 @@ export function ed25519SignSync(
     pubKeyBytes && pubKeyBytes.byteLength === 32
       ? pubKeyBytes
       : edCompress(edScalarMulExt(base, a));
+  const dom = ed25519Dom2(context);
   const msgBuf = Buffer.from(message.buffer, message.byteOffset, message.byteLength);
-  const rDigest = shaHash('sha512').update(prefix).update(msgBuf).digest();
+  const rh = shaHash('sha512');
+  if (dom) rh.update(dom);
+  const rDigest = rh.update(prefix).update(msgBuf).digest();
   const r = bytesLeToBigInt(rDigest) % ED_L;
   const rEnc = edCompress(edScalarMulExt(base, r));
-  const kDigest = shaHash('sha512')
+  const kh = shaHash('sha512');
+  if (dom) kh.update(dom);
+  const kDigest = kh
     .update(Buffer.from(rEnc.buffer, rEnc.byteOffset, rEnc.byteLength))
     .update(Buffer.from(pubEnc.buffer, pubEnc.byteOffset, pubEnc.byteLength))
     .update(msgBuf)
@@ -421,17 +477,21 @@ export function ed25519VerifySync(
   pubKeyBytes: Uint8Array,
   message: Uint8Array,
   sigBytes: Uint8Array,
+  context?: Uint8Array,
 ): boolean {
   if (sigBytes.byteLength !== 64 || pubKeyBytes.byteLength !== 32) return false;
   const rEnc = sigBytes.subarray(0, 32);
   const sEnc = sigBytes.subarray(32, 64);
   let S = 0n;
   for (let i = 0; i < 32; i++) S |= BigInt(sEnc[i]) << BigInt(8 * i);
-  if (S >= ED_L) return false;
+  if (S === 0n || S >= ED_L) return false;
   const A = edDecompress(pubKeyBytes);
   const R = edDecompress(rEnc);
-  if (!A || !R) return false;
-  const hDigest = shaHash('sha512')
+  if (!A || !R || isSmallOrderEd(A) || isSmallOrderEd(R)) return false;
+  const dom = ed25519Dom2(context);
+  const hh = shaHash('sha512');
+  if (dom) hh.update(dom);
+  const hDigest = hh
     .update(Buffer.from(rEnc.buffer, rEnc.byteOffset, rEnc.byteLength))
     .update(Buffer.from(pubKeyBytes.buffer, pubKeyBytes.byteOffset, pubKeyBytes.byteLength))
     .update(Buffer.from(message.buffer, message.byteOffset, message.byteLength))
@@ -462,7 +522,7 @@ function randomScalarBelow(n: bigint): bigint {
   const topBits = byteLen * 8 - bitLengthBigInt(n);
   const topMask = topBits > 0 ? 0xff >>> topBits : 0xff;
   for (;;) {
-    globalThis.crypto.getRandomValues(buf);
+    browserGetRandomValues(buf);
     buf[0] &= topMask;
     const k = bytesToBigInt(buf);
     if (k >= 1n && k < n) return k;
@@ -477,6 +537,11 @@ export function ecdsaSignSync(
 ): Buffer {
   const curve = EC_FULL_CURVES[curveName];
   const d = bytesToBigInt(dBytes);
+  if (d <= 0n || d >= curve.n) {
+    throw Object.assign(new Error('Invalid EC private key'), {
+      code: 'ERR_CRYPTO_OPERATION_FAILED',
+    });
+  }
   const z = truncateHashForCurve(digestBytes, curve.n);
   for (;;) {
     const k = randomScalarBelow(curve.n);
@@ -534,7 +599,21 @@ export function ecdsaVerifySync(
 
 // --- Synchronous RSA Primitives (CRT, PKCS#1 v1.5, PSS, OAEP) ---
 
-function rsaPrivateExp(priv: RsaPrivateData, c: bigint): bigint {
+function modInvGeneral(a: bigint, m: bigint): bigint | null {
+  let oldR = mod(a, m);
+  let r = m;
+  let oldS = 1n;
+  let s = 0n;
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  if (oldR !== 1n) return null;
+  return oldS < 0n ? oldS + m : oldS;
+}
+
+function rsaPrivateExpRaw(priv: RsaPrivateData, c: bigint): bigint {
   if (priv.p > 1n && priv.q > 1n && priv.dp > 0n && priv.dq > 0n && priv.qi > 0n) {
     const m1 = modPow(c % priv.p, priv.dp, priv.p);
     const m2 = modPow(c % priv.q, priv.dq, priv.q);
@@ -545,6 +624,22 @@ function rsaPrivateExp(priv: RsaPrivateData, c: bigint): bigint {
     }
   }
   return modPow(c, priv.d, priv.n);
+}
+
+function rsaPrivateExp(priv: RsaPrivateData, c: bigint): bigint {
+  // Blind c with r^e mod n to decorrelate ciphertext from CRT reductions
+  // (JS BigInt modexp itself remains variable-time on secret exponents).
+  if (priv.n > 3n && c > 0n && bitLengthBigInt(priv.e) <= 64) {
+    for (let tries = 0; tries < 4; tries++) {
+      const r = randomScalarBelow(priv.n);
+      if (r <= 1n) continue;
+      const rInv = modInvGeneral(r, priv.n);
+      if (rInv === null) continue;
+      const blinded = (c * modPow(r, priv.e, priv.n)) % priv.n;
+      return (rsaPrivateExpRaw(priv, blinded) * rInv) % priv.n;
+    }
+  }
+  return rsaPrivateExpRaw(priv, c);
 }
 
 export function mgf1Sha(hashName: ShaDigestName, seed: Uint8Array, maskLen: number): Uint8Array {
@@ -586,24 +681,118 @@ const DIGEST_BYTE_SIZES: Record<ShaDigestName, number> = {
   sha512: 64,
 };
 
-const ERR_KEYTYPE_UNSUPPORTED_MSG =
-  'error:03000096:digital envelope routines::operation not supported for this keytype';
-const ERR_DIGEST_NOT_ALLOWED = 'error:1C8000AE:Provider routines::digest not allowed';
-const ERR_ILLEGAL_PADDING = 'error:1C8000A5:Provider routines::illegal or unsupported padding mode';
-const ERR_PSS_SALTLEN_TOO_SMALL = 'error:1C8000AC:Provider routines::pss saltlen too small';
-const ERR_DATA_TOO_LARGE = 'error:0200006E:rsa routines::data too large for key size';
-const ERR_DATA_TOO_LARGE_MODULUS = 'error:0200006C:rsa routines::data too large for modulus';
-const ERR_DATA_NOT_MODULUS_LEN = 'error:0200006B:rsa routines::data greater than mod len';
-const ERR_OAEP_DECODING = 'error:02000079:rsa routines::oaep decoding error';
-const ERR_PKCS1_DECODING = 'error:02000072:rsa routines::block type is not 01';
-
-function keytypeUnsupportedError(): Error {
-  return Object.assign(new Error(ERR_KEYTYPE_UNSUPPORTED_MSG), {
-    code: 'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE',
-  });
+function osslErr(message: string, code: string): Error {
+  return Object.assign(new Error(message), { code });
 }
 
-function resolveSyncRsaSignPlan(
+export function keytypeUnsupportedError(): Error {
+  return osslErr(
+    'error:03000096:digital envelope routines::operation not supported for this keytype',
+    'ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE',
+  );
+}
+
+export function digestNotAllowedError(): Error {
+  return osslErr(
+    'error:1C8000AE:Provider routines::digest not allowed',
+    'ERR_OSSL_DIGEST_NOT_ALLOWED',
+  );
+}
+
+export function illegalPaddingError(): Error {
+  return osslErr(
+    'error:1C8000A5:Provider routines::illegal or unsupported padding mode',
+    'ERR_OSSL_ILLEGAL_OR_UNSUPPORTED_PADDING_MODE',
+  );
+}
+
+export function invalidSaltLengthError(): Error {
+  return osslErr(
+    'error:1C800070:Provider routines::invalid salt length',
+    'ERR_OSSL_INVALID_SALT_LENGTH',
+  );
+}
+
+export function saltLenTooSmallError(): Error {
+  return osslErr(
+    'error:1C8000AC:Provider routines::pss saltlen too small',
+    'ERR_OSSL_PSS_SALTLEN_TOO_SMALL',
+  );
+}
+
+export function dataTooLargeError(): Error {
+  return osslErr(
+    'error:0200006E:rsa routines::data too large for key size',
+    'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE',
+  );
+}
+
+function digestTooBigError(): Error {
+  return osslErr(
+    'error:02000070:rsa routines::digest too big for rsa key',
+    'ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY',
+  );
+}
+
+function dataTooLargeModulusError(): Error {
+  return osslErr(
+    'error:02000084:rsa routines::data too large for modulus',
+    'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_MODULUS',
+  );
+}
+
+function dataGreaterThanModLenError(): Error {
+  return osslErr(
+    'error:0200006C:rsa routines::data greater than mod len',
+    'ERR_OSSL_RSA_DATA_GREATER_THAN_MOD_LEN',
+  );
+}
+
+function dataTooSmallError(): Error {
+  return osslErr('error:0200006F:rsa routines::data too small', 'ERR_OSSL_RSA_DATA_TOO_SMALL');
+}
+
+function dataTooSmallForKeyError(): Error {
+  return osslErr(
+    'error:0200007A:rsa routines::data too small for key size',
+    'ERR_OSSL_RSA_DATA_TOO_SMALL_FOR_KEY_SIZE',
+  );
+}
+
+function unknownPaddingError(): Error {
+  return osslErr(
+    'error:02000076:rsa routines::unknown padding type',
+    'ERR_OSSL_RSA_UNKNOWN_PADDING_TYPE',
+  );
+}
+
+function oaepDecodingError(): Error {
+  return osslErr(
+    'error:02000079:rsa routines::oaep decoding error',
+    'ERR_OSSL_RSA_OAEP_DECODING_ERROR',
+  );
+}
+
+function pkcs1DecodingError(): Error {
+  return osslErr(
+    'error:0200006A:rsa routines::block type is not 01',
+    'ERR_OSSL_RSA_BLOCK_TYPE_IS_NOT_01',
+  );
+}
+
+function unsupportedOpError(): Error {
+  return osslErr('Unsupported crypto operation', 'ERR_CRYPTO_UNSUPPORTED_OPERATION');
+}
+
+export interface SyncRsaPlan {
+  usePss: boolean;
+  saltLength: number | 'auto';
+  mgf1Hash: ShaDigestName;
+  /** True when a verify call exceeds modulus capacity and must return false. */
+  verifyReject: boolean;
+}
+
+export function resolveSyncRsaSignPlan(
   keyKind: 'rsa' | 'rsa-pss',
   modulusBits: number,
   pssConstraint: RsaPublicData['pss'],
@@ -611,75 +800,96 @@ function resolveSyncRsaSignPlan(
   rsaPadding: number | undefined,
   pssSaltLength: number | undefined,
   mode: 'sign' | 'verify',
-): { usePss: boolean; saltLength: number | 'auto'; mgf1Hash: ShaDigestName } {
+): SyncRsaPlan {
   const hLen = DIGEST_BYTE_SIZES[digestName];
+  let mgf1Hash: ShaDigestName = digestName;
+  const constrained = keyKind === 'rsa-pss' && pssConstraint !== undefined;
   if (keyKind === 'rsa-pss') {
     if (pssConstraint?.hashAlgorithm && pssConstraint.hashAlgorithm !== digestName) {
-      throw new Error(ERR_DIGEST_NOT_ALLOWED);
+      throw digestNotAllowedError();
     }
     if (rsaPadding !== undefined && rsaPadding !== RSA_PKCS1_PSS_PADDING) {
-      throw new Error(ERR_ILLEGAL_PADDING);
+      throw illegalPaddingError();
     }
     const mgf1Raw = pssConstraint?.mgf1HashAlgorithm ?? digestName;
-    const mgf1Hash: ShaDigestName =
+    if (
       mgf1Raw === 'sha1' ||
       mgf1Raw === 'sha224' ||
       mgf1Raw === 'sha256' ||
       mgf1Raw === 'sha384' ||
       mgf1Raw === 'sha512'
-        ? mgf1Raw
-        : digestName;
-    const maxSalt = Math.ceil((modulusBits - 1) / 8) - hLen - 2;
-    let resolvedSalt: number | 'auto';
-    if (pssSaltLength === undefined) {
-      resolvedSalt =
-        mode === 'sign'
-          ? (pssConstraint?.saltLength ?? maxSalt)
-          : (pssConstraint?.saltLength ?? 'auto');
-    } else if (pssSaltLength === RSA_PSS_SALTLEN_DIGEST) {
-      resolvedSalt = hLen;
-    } else if (pssSaltLength === RSA_PSS_SALTLEN_MAX_SIGN) {
-      resolvedSalt = mode === 'sign' ? maxSalt : 'auto';
-    } else if (pssSaltLength < -2) {
-      throw new Error(ERR_PSS_SALTLEN_TOO_SMALL);
-    } else {
-      resolvedSalt = pssSaltLength;
+    ) {
+      mgf1Hash = mgf1Raw;
     }
-    if (typeof resolvedSalt === 'number') {
-      if (pssConstraint?.saltLength !== undefined && resolvedSalt < pssConstraint.saltLength) {
-        throw new Error(ERR_PSS_SALTLEN_TOO_SMALL);
-      }
-      if (resolvedSalt > maxSalt) {
-        throw new Error(ERR_DATA_TOO_LARGE);
-      }
+  } else {
+    const padding = rsaPadding ?? RSA_PKCS1_PADDING;
+    if (padding === RSA_PKCS1_PADDING) {
+      return { usePss: false, saltLength: 0, mgf1Hash: digestName, verifyReject: false };
     }
-    return { usePss: true, saltLength: resolvedSalt, mgf1Hash };
+    if (padding !== RSA_PKCS1_PSS_PADDING) {
+      throw illegalPaddingError();
+    }
   }
 
-  const padding = rsaPadding ?? RSA_PKCS1_PADDING;
-  if (padding === RSA_PKCS1_PADDING) {
-    return { usePss: false, saltLength: 0, mgf1Hash: digestName };
-  }
-  if (padding !== RSA_PKCS1_PSS_PADDING) {
-    throw new Error(ERR_ILLEGAL_PADDING);
-  }
-  const maxSalt = Math.ceil((modulusBits - 1) / 8) - hLen - 2;
+  const maxSalt = Math.ceil(Math.max(0, modulusBits - 1) / 8) - hLen - 2;
   let resolvedSalt: number | 'auto';
   if (pssSaltLength === undefined) {
-    resolvedSalt = mode === 'sign' ? maxSalt : 'auto';
+    if (constrained && pssConstraint?.saltLength !== undefined) {
+      resolvedSalt = pssConstraint.saltLength;
+    } else if (mode === 'verify') {
+      resolvedSalt = 'auto';
+    } else if (keyKind === 'rsa-pss') {
+      resolvedSalt = Math.min(hLen, maxSalt);
+    } else {
+      resolvedSalt = maxSalt;
+    }
   } else if (pssSaltLength === RSA_PSS_SALTLEN_DIGEST) {
     resolvedSalt = hLen;
   } else if (pssSaltLength === RSA_PSS_SALTLEN_MAX_SIGN) {
-    resolvedSalt = mode === 'sign' ? maxSalt : 'auto';
-  } else if (pssSaltLength < -2) {
-    throw new Error(ERR_PSS_SALTLEN_TOO_SMALL);
+    if (mode === 'sign') {
+      if (constrained) throw invalidSaltLengthError();
+      resolvedSalt = maxSalt;
+    } else {
+      resolvedSalt = 'auto';
+    }
+  } else if (pssSaltLength === RSA_PSS_SALTLEN_MAX) {
+    resolvedSalt = maxSalt;
+  } else if (pssSaltLength === RSA_PSS_SALTLEN_AUTO_DIGEST_MAX) {
+    if (mode === 'sign') {
+      if (constrained) throw invalidSaltLengthError();
+      resolvedSalt = Math.min(hLen, maxSalt);
+    } else {
+      resolvedSalt = 'auto';
+    }
+  } else if (pssSaltLength < 0) {
+    throw invalidSaltLengthError();
   } else {
     resolvedSalt = pssSaltLength;
   }
-  if (typeof resolvedSalt === 'number' && resolvedSalt > maxSalt) {
-    throw new Error(ERR_DATA_TOO_LARGE);
+
+  if (
+    typeof resolvedSalt === 'number' &&
+    constrained &&
+    pssConstraint?.saltLength !== undefined &&
+    resolvedSalt < pssConstraint.saltLength &&
+    pssSaltLength !== RSA_PSS_SALTLEN_MAX
+  ) {
+    throw saltLenTooSmallError();
   }
-  return { usePss: true, saltLength: resolvedSalt, mgf1Hash: digestName };
+  const tooBig =
+    maxSalt < 0 ||
+    (typeof resolvedSalt === 'number' && (resolvedSalt < 0 || resolvedSalt > maxSalt)) ||
+    (typeof resolvedSalt === 'number' &&
+      constrained &&
+      pssConstraint?.saltLength !== undefined &&
+      resolvedSalt < pssConstraint.saltLength);
+  if (tooBig) {
+    if (mode === 'verify') {
+      return { usePss: true, saltLength: 0, mgf1Hash, verifyReject: true };
+    }
+    throw dataTooLargeError();
+  }
+  return { usePss: true, saltLength: resolvedSalt, mgf1Hash, verifyReject: false };
 }
 
 export function rsaSignSync(
@@ -689,6 +899,7 @@ export function rsaSignSync(
   rsaPadding?: number,
   pssSaltLength?: number,
 ): Buffer {
+  if (!validateRsaPrivateBounds(priv)) throw keytypeUnsupportedError();
   const modulusBits = bitLengthBigInt(priv.n);
   const k = Math.ceil(modulusBits / 8);
   const plan = resolveSyncRsaSignPlan(
@@ -704,7 +915,7 @@ export function rsaSignSync(
   if (!plan.usePss) {
     const prefix = PKCS1_DIGEST_PREFIX_WITH_NULL[digestName];
     const tLen = prefix.byteLength + mHash.byteLength;
-    if (k < tLen + 11) throw new Error(ERR_DATA_TOO_LARGE);
+    if (k < tLen + 11) throw digestTooBigError();
     const em = new Uint8Array(k);
     em[0] = 0x00;
     em[1] = 0x01;
@@ -714,6 +925,7 @@ export function rsaSignSync(
     em.set(prefix, 3 + psLen);
     em.set(mHash, 3 + psLen + prefix.byteLength);
     const m = bytesToBigInt(em);
+    if (m >= priv.n) throw digestTooBigError();
     const s = rsaPrivateExp(priv, m);
     return Buffer.from(bigIntToUnsignedBytes(s, k));
   }
@@ -721,12 +933,12 @@ export function rsaSignSync(
   // EMSA-PSS-ENCODE (RFC 8017 §9.1.1)
   const emBits = modulusBits - 1;
   const emLen = Math.ceil(emBits / 8);
-  // Safe: resolveSyncRsaSignPlan(..., 'sign') always resolves saltLength to a number.
+  // Safe: resolveSyncRsaSignPlan(..., 'sign') always resolves saltLength to a non-negative number.
   const sLen = plan.saltLength as number;
   const hLen = mHash.byteLength;
-  if (emLen < hLen + sLen + 2) throw new Error(ERR_DATA_TOO_LARGE);
+  if (sLen < 0 || emLen < hLen + sLen + 2) throw dataTooLargeError();
   const salt = new Uint8Array(sLen);
-  if (sLen > 0) globalThis.crypto.getRandomValues(salt);
+  if (sLen > 0) browserGetRandomValues(salt);
   const mPrime = new Uint8Array(8 + hLen + sLen);
   mPrime.set(mHash, 8);
   mPrime.set(salt, 8 + hLen);
@@ -759,7 +971,7 @@ export function rsaVerifySync(
   rsaPadding?: number,
   pssSaltLength?: number,
 ): boolean {
-  const modulusBits = bitLengthBigInt(pub.n);
+  const modulusBits = pub.n > 0n ? bitLengthBigInt(pub.n) : 0;
   const k = Math.ceil(modulusBits / 8);
   const plan = resolveSyncRsaSignPlan(
     pub.kind,
@@ -770,12 +982,14 @@ export function rsaVerifySync(
     pssSaltLength,
     'verify',
   );
-  if (sigBytes.byteLength !== k) return false;
+  if (plan.verifyReject || !validateRsaPublicBounds(pub.n, pub.e)) return false;
+  if (sigBytes.byteLength === 0 || sigBytes.byteLength > k) return false;
   const s = bytesToBigInt(sigBytes);
   if (s < 0n || s >= pub.n) return false;
   const m = modPow(s, pub.e, pub.n);
 
   if (!plan.usePss) {
+    if (k < 11) return false;
     let em: Uint8Array;
     try {
       em = bigIntToUnsignedBytes(m, k);
@@ -856,31 +1070,26 @@ const STREAM_SIGN_DIGESTS: Record<string, ShaDigestName> = {
   'rsa-sha1-2': 'sha1',
   sha1withrsaencryption: 'sha1',
   'ssl3-sha1': 'sha1',
-  'ecdsa-with-sha1': 'sha1',
   sha224: 'sha224',
   'sha-224': 'sha224',
   'sha2-224': 'sha224',
   'rsa-sha224': 'sha224',
   sha224withrsaencryption: 'sha224',
-  'ecdsa-with-sha224': 'sha224',
   sha256: 'sha256',
   'sha-256': 'sha256',
   'sha2-256': 'sha256',
   'rsa-sha256': 'sha256',
   sha256withrsaencryption: 'sha256',
-  'ecdsa-with-sha256': 'sha256',
   sha384: 'sha384',
   'sha-384': 'sha384',
   'sha2-384': 'sha384',
   'rsa-sha384': 'sha384',
   sha384withrsaencryption: 'sha384',
-  'ecdsa-with-sha384': 'sha384',
   sha512: 'sha512',
   'sha-512': 'sha512',
   'sha2-512': 'sha512',
   'rsa-sha512': 'sha512',
   sha512withrsaencryption: 'sha512',
-  'ecdsa-with-sha512': 'sha512',
 };
 
 const NATIVE_ONLY_STREAM_DIGESTS = new Set(
@@ -1120,10 +1329,12 @@ export function createStreamingSignVerify(WritableClass: typeof Writable): {
           sig = rsaSignSync(priv, st.digestName, mHash, rsaPadding, pssSaltLength);
         } else if (priv.kind === 'ec') {
           sig = ecdsaSignSync(priv.namedCurve, priv.d, mHash, dsaEncoding);
+        } else if (priv.kind === 'ed25519') {
+          throw unsupportedOpError();
         } else {
           throw keytypeUnsupportedError();
         }
-        return encodeOutput(sig, outputEncoding || undefined);
+        return encodeStrictOutput(sig, outputEncoding);
       },
     },
   });
@@ -1214,6 +1425,7 @@ export function createStreamingSignVerify(WritableClass: typeof Writable): {
         if (pub.kind === 'ec') {
           return ecdsaVerifySync(pub.namedCurve, pub.x, pub.y, mHash, sigBytes, dsaEncoding);
         }
+        if (pub.kind === 'ed25519') throw unsupportedOpError();
         throw keytypeUnsupportedError();
       },
     },
@@ -1236,14 +1448,19 @@ export function createStreamingSignVerify(WritableClass: typeof Writable): {
 const OAEP_DIGESTS: Record<string, ShaDigestName> = {
   sha1: 'sha1',
   'sha-1': 'sha1',
+  'ssl3-sha1': 'sha1',
   sha224: 'sha224',
   'sha-224': 'sha224',
+  'sha2-224': 'sha224',
   sha256: 'sha256',
   'sha-256': 'sha256',
+  'sha2-256': 'sha256',
   sha384: 'sha384',
   'sha-384': 'sha384',
+  'sha2-384': 'sha384',
   sha512: 'sha512',
   'sha-512': 'sha512',
+  'sha2-512': 'sha512',
 };
 
 function resolveOaepHash(name: string): ShaDigestName {
@@ -1297,7 +1514,7 @@ function parseRsaCipherOptions(
       }
       throw keytypeUnsupportedError();
     }
-    if (priv.kind !== 'rsa') {
+    if (priv.kind !== 'rsa' || !validateRsaPrivateBounds(priv)) {
       throw keytypeUnsupportedError();
     }
     return { pub: priv, priv, padding, oaepHash, oaepLabel, encoding };
@@ -1310,7 +1527,7 @@ function parseRsaCipherOptions(
     (inspected.privateData
       ? publicFromPrivateData(inspected.privateData)
       : inspected.pairedPublicData);
-  if (!pub || pub.kind !== 'rsa') {
+  if (!pub || pub.kind !== 'rsa' || !validateRsaPublicBounds(pub.n, pub.e)) {
     throw keytypeUnsupportedError();
   }
   return { pub, padding, oaepHash, oaepLabel, encoding };
@@ -1324,7 +1541,7 @@ function oaepEncode(
 ): Uint8Array {
   const hLen = DIGEST_BYTE_SIZES[hashName];
   if (msg.byteLength > k - 2 * hLen - 2) {
-    throw new Error(ERR_DATA_TOO_LARGE);
+    throw dataTooLargeError();
   }
   const lHash = shaHash(hashName)
     .update(Buffer.from(label.buffer, label.byteOffset, label.byteLength))
@@ -1336,7 +1553,7 @@ function oaepEncode(
   db.set(msg, dbLen - msg.byteLength);
 
   const seed = new Uint8Array(hLen);
-  globalThis.crypto.getRandomValues(seed);
+  browserGetRandomValues(seed);
   const dbMask = mgf1Sha(hashName, seed, dbLen);
   const maskedDb = new Uint8Array(dbLen);
   for (let i = 0; i < dbLen; i++) maskedDb[i] = db[i] ^ dbMask[i];
@@ -1354,51 +1571,66 @@ function oaepEncode(
 function oaepDecode(em: Uint8Array, k: number, hashName: ShaDigestName, label: Uint8Array): Buffer {
   const hLen = DIGEST_BYTE_SIZES[hashName];
   if (k < 2 * hLen + 2 || em.byteLength !== k) {
-    throw new Error(ERR_OAEP_DECODING);
+    throw oaepDecodingError();
   }
   const lHash = shaHash(hashName)
     .update(Buffer.from(label.buffer, label.byteOffset, label.byteLength))
     .digest();
-  const y = em[0];
+  const y = em[0]!;
   const maskedSeed = em.subarray(1, 1 + hLen);
   const maskedDb = em.subarray(1 + hLen);
   const dbLen = k - hLen - 1;
   const seedMask = mgf1Sha(hashName, maskedDb, hLen);
   const seed = new Uint8Array(hLen);
-  for (let i = 0; i < hLen; i++) seed[i] = maskedSeed[i] ^ seedMask[i];
+  for (let i = 0; i < hLen; i++) seed[i] = maskedSeed[i]! ^ seedMask[i]!;
   const dbMask = mgf1Sha(hashName, seed, dbLen);
   const db = new Uint8Array(dbLen);
-  for (let i = 0; i < dbLen; i++) db[i] = maskedDb[i] ^ dbMask[i];
+  for (let i = 0; i < dbLen; i++) db[i] = maskedDb[i]! ^ dbMask[i]!;
 
-  let bad = y !== 0 ? 1 : 0;
+  // Branchless/non-early-exit lHash and PS || 0x01 check to avoid Manger oracle timing.
+  let bad = y;
   for (let i = 0; i < hLen; i++) {
-    bad |= db[i] ^ lHash[i];
+    bad |= db[i]! ^ lHash[i]!;
   }
-  let idx = hLen;
-  while (idx < dbLen && db[idx] === 0x00) idx++;
-  if (idx >= dbLen || db[idx] !== 0x01) bad = 1;
+  let looking = -1; // all-ones while still scanning PS
+  let badSep = 0;
+  let msgStart = 0;
+  for (let i = hLen; i < dbLen; i++) {
+    const b = db[i]!;
+    const isZero = ((b - 1) >> 8) & ~(b >> 8); // 0 if b!=0 else -1
+    const isOne = (((b ^ 1) - 1) >> 8) & ~((b ^ 1) >> 8);
+    const take = looking & isOne;
+    msgStart = (msgStart & ~take) | ((i + 1) & take);
+    badSep |= looking & ~isZero & ~isOne;
+    looking &= isZero;
+  }
+  bad |= badSep | (looking & 1);
   if (bad !== 0) {
-    throw new Error(ERR_OAEP_DECODING);
+    throw oaepDecodingError();
   }
-  return Buffer.from(db.subarray(idx + 1));
+  return Buffer.from(db.subarray(msgStart));
 }
 
 function pkcs1Type2Pad(msg: Uint8Array, k: number): Uint8Array {
   if (msg.byteLength > k - 11) {
-    throw new Error(ERR_DATA_TOO_LARGE);
+    throw dataTooLargeError();
   }
   const psLen = k - msg.byteLength - 3;
   const em = new Uint8Array(k);
   em[0] = 0x00;
   em[1] = 0x02;
-  const rnd = new Uint8Array(psLen);
+  const ps = em.subarray(2, 2 + psLen);
+  browserGetRandomValues(ps);
+  const refill = new Uint8Array(16);
+  let ri = refill.length;
   for (let i = 0; i < psLen; i++) {
-    let b = 0;
-    while (b === 0) {
-      globalThis.crypto.getRandomValues(rnd.subarray(i, i + 1));
-      b = rnd[i];
+    while (ps[i] === 0) {
+      if (ri >= refill.length) {
+        browserGetRandomValues(refill);
+        ri = 0;
+      }
+      ps[i] = refill[ri++]!;
     }
-    em[2 + i] = b;
   }
   em[2 + psLen] = 0x00;
   em.set(msg, 3 + psLen);
@@ -1407,7 +1639,7 @@ function pkcs1Type2Pad(msg: Uint8Array, k: number): Uint8Array {
 
 function pkcs1Type1Pad(msg: Uint8Array, k: number): Uint8Array {
   if (msg.byteLength > k - 11) {
-    throw new Error(ERR_DATA_TOO_LARGE);
+    throw dataTooLargeError();
   }
   const psLen = k - msg.byteLength - 3;
   const em = new Uint8Array(k);
@@ -1421,12 +1653,12 @@ function pkcs1Type1Pad(msg: Uint8Array, k: number): Uint8Array {
 
 function pkcs1Type1Unpad(em: Uint8Array, k: number): Buffer {
   if (em.byteLength !== k || em[0] !== 0x00 || em[1] !== 0x01) {
-    throw new Error(ERR_PKCS1_DECODING);
+    throw pkcs1DecodingError();
   }
   let idx = 2;
   while (idx < k && em[idx] === 0xff) idx++;
   if (idx < 10 || idx >= k || em[idx] !== 0x00) {
-    throw new Error(ERR_PKCS1_DECODING);
+    throw pkcs1DecodingError();
   }
   return Buffer.from(em.subarray(idx + 1));
 }
@@ -1446,13 +1678,14 @@ export function createRsaCipher() {
     } else if (padding === RSA_PKCS1_PADDING) {
       em = pkcs1Type2Pad(msg, k);
     } else if (padding === RSA_NO_PADDING) {
-      if (msg.byteLength !== k) throw new Error(ERR_DATA_NOT_MODULUS_LEN);
+      if (msg.byteLength > k) throw dataTooLargeError();
+      if (msg.byteLength < k) throw dataTooSmallForKeyError();
       em = msg;
     } else {
-      throw new Error(ERR_ILLEGAL_PADDING);
+      throw unknownPaddingError();
     }
     const m = bytesToBigInt(em);
-    if (m >= pub.n) throw new Error(ERR_DATA_TOO_LARGE_MODULUS);
+    if (m >= pub.n) throw dataTooLargeModulusError();
     const c = modPow(m, pub.e, pub.n);
     return Buffer.from(bigIntToUnsignedBytes(c, k));
   }
@@ -1471,38 +1704,41 @@ export function createRsaCipher() {
       );
     }
     const ct = getArrayBufferOrViewBytes(buffer, 'buffer', encoding);
+    if (padding !== RSA_PKCS1_OAEP_PADDING && padding !== RSA_NO_PADDING) {
+      throw unknownPaddingError();
+    }
     const rPriv = priv!;
     const k = Math.ceil(bitLengthBigInt(rPriv.n) / 8);
-    if (ct.byteLength !== k) throw new Error(ERR_DATA_NOT_MODULUS_LEN);
+    if (ct.byteLength === 0) throw dataTooSmallError();
+    if (ct.byteLength > k) throw dataGreaterThanModLenError();
     const c = bytesToBigInt(ct);
-    if (c >= rPriv.n) throw new Error(ERR_DATA_TOO_LARGE_MODULUS);
+    if (c >= rPriv.n) throw dataTooLargeModulusError();
     const m = rsaPrivateExp(rPriv, c);
     const em = bigIntToUnsignedBytes(m, k);
     if (padding === RSA_PKCS1_OAEP_PADDING) {
       return oaepDecode(em, k, oaepHash, oaepLabel);
     }
-    if (padding === RSA_NO_PADDING) {
-      return Buffer.from(em);
-    }
-    throw new Error(ERR_ILLEGAL_PADDING);
+    return Buffer.from(em);
   }
 
   function privateEncrypt(privateKey: unknown, buffer: unknown): Buffer {
     const { priv, padding, encoding } = parseRsaCipherOptions(privateKey, RSA_PKCS1_PADDING, true);
     const msg = getArrayBufferOrViewBytes(buffer, 'buffer', encoding);
+    if (padding !== RSA_PKCS1_PADDING && padding !== RSA_NO_PADDING) {
+      throw illegalPaddingError();
+    }
     const rPriv = priv!;
     const k = Math.ceil(bitLengthBigInt(rPriv.n) / 8);
     let em: Uint8Array;
     if (padding === RSA_PKCS1_PADDING) {
       em = pkcs1Type1Pad(msg, k);
-    } else if (padding === RSA_NO_PADDING) {
-      if (msg.byteLength !== k) throw new Error(ERR_DATA_NOT_MODULUS_LEN);
-      em = msg;
     } else {
-      throw new Error(ERR_ILLEGAL_PADDING);
+      if (msg.byteLength > k) throw dataTooLargeError();
+      if (msg.byteLength < k) throw dataTooSmallForKeyError();
+      em = msg;
     }
     const m = bytesToBigInt(em);
-    if (m >= rPriv.n) throw new Error(ERR_DATA_TOO_LARGE_MODULUS);
+    if (m >= rPriv.n) throw dataTooLargeModulusError();
     const c = rsaPrivateExp(rPriv, m);
     return Buffer.from(bigIntToUnsignedBytes(c, k));
   }
@@ -1510,19 +1746,20 @@ export function createRsaCipher() {
   function publicDecrypt(key: unknown, buffer: unknown): Buffer {
     const { pub, padding, encoding } = parseRsaCipherOptions(key, RSA_PKCS1_PADDING, false);
     const ct = getArrayBufferOrViewBytes(buffer, 'buffer', encoding);
+    if (padding !== RSA_PKCS1_PADDING && padding !== RSA_NO_PADDING) {
+      throw illegalPaddingError();
+    }
     const k = Math.ceil(bitLengthBigInt(pub.n) / 8);
-    if (ct.byteLength !== k) throw new Error(ERR_DATA_NOT_MODULUS_LEN);
+    if (ct.byteLength === 0) throw dataTooSmallError();
+    if (ct.byteLength > k) throw dataGreaterThanModLenError();
     const c = bytesToBigInt(ct);
-    if (c >= pub.n) throw new Error(ERR_DATA_TOO_LARGE_MODULUS);
+    if (c >= pub.n) throw dataTooLargeModulusError();
     const m = modPow(c, pub.e, pub.n);
     const em = bigIntToUnsignedBytes(m, k);
     if (padding === RSA_PKCS1_PADDING) {
       return pkcs1Type1Unpad(em, k);
     }
-    if (padding === RSA_NO_PADDING) {
-      return Buffer.from(em);
-    }
-    throw new Error(ERR_ILLEGAL_PADDING);
+    return Buffer.from(em);
   }
 
   return { publicEncrypt, privateDecrypt, privateEncrypt, publicDecrypt };

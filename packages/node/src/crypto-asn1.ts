@@ -81,17 +81,42 @@ const OID_X448 = '2b656f';
 const OID_DSA = '2a8648ce380401';
 const OID_DH = '2a864886f70d010301';
 
-const HASH_OIDS: Record<string, { oid: string; size: number }> = {
-  sha1: { oid: '2b0e03021a', size: 20 },
-  sha224: { oid: '608648016503040204', size: 28 },
-  sha256: { oid: '608648016503040201', size: 32 },
-  sha384: { oid: '608648016503040202', size: 48 },
-  sha512: { oid: '608648016503040203', size: 64 },
-};
+const HASH_OIDS: Record<string, { oid: string; size: number }> = Object.assign(
+  Object.create(null),
+  {
+    sha1: { oid: '2b0e03021a', size: 20 },
+    sha224: { oid: '608648016503040204', size: 28 },
+    sha256: { oid: '608648016503040201', size: 32 },
+    sha384: { oid: '608648016503040202', size: 48 },
+    sha512: { oid: '608648016503040203', size: 64 },
+  },
+) as Record<string, { oid: string; size: number }>;
 
-const OID_TO_HASH: Record<string, string> = Object.fromEntries(
-  Object.entries(HASH_OIDS).map(([name, info]) => [info.oid, name]),
-);
+const OID_TO_HASH: Record<string, string> = Object.assign(
+  Object.create(null),
+  Object.fromEntries(Object.entries(HASH_OIDS).map(([name, info]) => [info.oid, name])),
+) as Record<string, string>;
+
+const PSS_HASH_ALIASES: Record<string, string> = Object.assign(Object.create(null), {
+  sha1: 'sha1',
+  'sha-1': 'sha1',
+  'ssl3-sha1': 'sha1',
+  sha224: 'sha224',
+  'sha-224': 'sha224',
+  'sha2-224': 'sha224',
+  sha256: 'sha256',
+  'sha-256': 'sha256',
+  'sha2-256': 'sha256',
+  sha384: 'sha384',
+  'sha-384': 'sha384',
+  'sha2-384': 'sha384',
+  sha512: 'sha512',
+  'sha-512': 'sha512',
+  'sha2-512': 'sha512',
+}) as Record<string, string>;
+
+export const MAX_RSA_MODULUS_BITS = 16384;
+export const MAX_DH_KEY_BITS = 10000;
 
 export const EC_CURVE_INFO: Record<
   EcCurveName,
@@ -103,6 +128,7 @@ export const EC_CURVE_INFO: Record<
     b: bigint;
     gx: bigint;
     gy: bigint;
+    n: bigint;
   }
 > = {
   prime256v1: {
@@ -113,6 +139,7 @@ export const EC_CURVE_INFO: Record<
     b: 0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604bn,
     gx: 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n,
     gy: 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n,
+    n: 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n,
   },
   secp384r1: {
     oid: OID_P384,
@@ -122,6 +149,7 @@ export const EC_CURVE_INFO: Record<
     b: 0xb3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aefn,
     gx: 0xaa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7n,
     gy: 0x3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5fn,
+    n: 0xffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973n,
   },
   secp521r1: {
     oid: OID_P521,
@@ -131,6 +159,7 @@ export const EC_CURVE_INFO: Record<
     b: 0x0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00n,
     gx: 0x00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66n,
     gy: 0x011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650n,
+    n: 0x01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409n,
   },
 };
 
@@ -168,8 +197,9 @@ export function decodeError(): Error {
   });
 }
 
-export function invalidJwkError(): TypeError {
-  return Object.assign(new TypeError('Invalid JWK data'), { code: 'ERR_CRYPTO_INVALID_JWK' });
+export function invalidJwkError(kind?: 'RSA' | 'EC' | 'OKP' | 'secret'): TypeError {
+  const msg = kind ? `Invalid JWK ${kind} key` : 'Invalid JWK data';
+  return Object.assign(new TypeError(msg), { code: 'ERR_CRYPTO_INVALID_JWK' });
 }
 
 export function toBase64Url(bytes: Uint8Array): string {
@@ -183,12 +213,19 @@ export function toBase64Url(bytes: Uint8Array): string {
 export function fromBase64Url(text: string): Uint8Array {
   if (text.length === 0) return new Uint8Array(0);
   if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(text)) throw invalidJwkError();
-  const normalized = text.replace(/-/g, '+').replace(/_/g, '/');
+  const stripped = text.replace(/=+$/g, '');
+  if (stripped.length % 4 === 1) throw invalidJwkError();
+  const normalized = stripped.replace(/-/g, '+').replace(/_/g, '/');
   const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
   return Uint8Array.from(Buffer.from(padded, 'base64'));
 }
 
 export function bytesToBigInt(bytes: Uint8Array): bigint {
+  if (bytes.byteLength > 32) {
+    return BigInt(
+      `0x${Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('hex')}`,
+    );
+  }
   let value = 0n;
   for (let i = 0; i < bytes.length; i++) {
     value = (value << 8n) | BigInt(bytes[i]);
@@ -220,13 +257,11 @@ export function bigIntToUnsignedBytes(value: bigint, fixedLength?: number): Uint
 }
 
 export function bitLengthBigInt(value: bigint): number {
-  let rem = value;
-  let bits = 0;
-  while (rem > 0n) {
-    rem >>= 1n;
-    bits++;
-  }
-  return bits;
+  if (value <= 0n) return 0;
+  const hex = value.toString(16);
+  const first = Number.parseInt(hex[0]!, 16);
+  const topBits = first >= 8 ? 4 : first >= 4 ? 3 : first >= 2 ? 2 : 1;
+  return (hex.length - 1) * 4 + topBits;
 }
 
 export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -257,8 +292,23 @@ function mod(a: bigint, p: bigint): bigint {
 }
 
 export function modPow(base: bigint, exp: bigint, p: bigint): bigint {
-  let result = 1n;
+  if (p <= 0n || exp < 0n) throw new RangeError('Invalid modPow arguments');
+  if (p === 1n) return 0n;
   let b = mod(base, p);
+  if (exp === 0n) return 1n;
+  if (b === 2n) {
+    const bs = exp.toString(2);
+    let r = 1n;
+    for (let i = 0; i < bs.length; i++) {
+      r = (r * r) % p;
+      if (bs.charCodeAt(i) === 49) {
+        r <<= 1n;
+        if (r >= p) r -= p;
+      }
+    }
+    return r;
+  }
+  let result = 1n;
   let e = exp;
   while (e > 0n) {
     if (e & 1n) result = (result * b) % p;
@@ -371,26 +421,42 @@ export function deriveX25519PublicKey(seed: Uint8Array): Uint8Array {
   return out;
 }
 
-type WeierstrassPoint = [bigint, bigint] | null;
+type JPoint = [bigint, bigint, bigint];
 
-function weierstrassAdd(
-  first: WeierstrassPoint,
-  second: WeierstrassPoint,
-  p: bigint,
-): WeierstrassPoint {
-  if (!first) return second;
-  if (!second) return first;
-  const [x1, y1] = first;
-  const [x2, y2] = second;
-  if (x1 === x2) {
-    if (mod(y1 + y2, p) === 0n) return null;
-    const slope = mod((3n * x1 * x1 - 3n) * modInv(2n * y1, p), p);
-    const x3 = mod(slope * slope - 2n * x1, p);
-    return [x3, mod(slope * (x1 - x3) - y1, p)];
-  }
-  const slope = mod((y2 - y1) * modInv(x2 - x1, p), p);
-  const x3 = mod(slope * slope - x1 - x2, p);
-  return [x3, mod(slope * (x1 - x3) - y1, p)];
+function jDoubleA3(pt: JPoint, p: bigint): JPoint {
+  const [X1, Y1, Z1] = pt;
+  if (Z1 === 0n || Y1 === 0n) return [0n, 1n, 0n];
+  const Y1Sq = mod(Y1 * Y1, p);
+  const S = mod(4n * X1 * Y1Sq, p);
+  const Z1Sq = mod(Z1 * Z1, p);
+  const M = mod(3n * mod(X1 - Z1Sq, p) * mod(X1 + Z1Sq, p), p);
+  const X3 = mod(M * M - 2n * S, p);
+  const Y3 = mod(M * (S - X3) - 8n * mod(Y1Sq * Y1Sq, p), p);
+  const Z3 = mod(2n * Y1 * Z1, p);
+  return [X3, Y3, Z3];
+}
+
+function jAddA3(first: JPoint, second: JPoint, p: bigint): JPoint {
+  const [X1, Y1, Z1] = first;
+  const [X2, Y2, Z2] = second;
+  if (Z1 === 0n) return second;
+  if (Z2 === 0n) return first;
+  const Z1Z1 = mod(Z1 * Z1, p);
+  const Z2Z2 = mod(Z2 * Z2, p);
+  const U1 = mod(X1 * Z2Z2, p);
+  const U2 = mod(X2 * Z1Z1, p);
+  const S1 = mod(Y1 * mod(Z2 * Z2Z2, p), p);
+  const S2 = mod(Y2 * mod(Z1 * Z1Z1, p), p);
+  if (U1 === U2) return S1 === S2 ? jDoubleA3(first, p) : [0n, 1n, 0n];
+  const H = mod(U2 - U1, p);
+  const I = mod(4n * H * H, p);
+  const J = mod(H * I, p);
+  const r = mod(2n * (S2 - S1), p);
+  const V = mod(U1 * I, p);
+  const X3 = mod(r * r - J - 2n * V, p);
+  const Y3 = mod(r * (V - X3) - 2n * S1 * J, p);
+  const Z3 = mod(mod((Z1 + Z2) * (Z1 + Z2) - Z1Z1 - Z2Z2, p) * H, p);
+  return [X3, Y3, Z3];
 }
 
 export function deriveEcPublicCoords(
@@ -399,18 +465,21 @@ export function deriveEcPublicCoords(
 ): { x: Uint8Array; y: Uint8Array } {
   const info = EC_CURVE_INFO[curve];
   let scalar = bytesToBigInt(dBytes);
-  if (scalar <= 0n || scalar >= info.p) throw decodeError();
-  let acc: WeierstrassPoint = null;
-  let cur: WeierstrassPoint = [info.gx, info.gy];
+  if (scalar <= 0n || scalar >= info.n) throw decodeError();
+  let acc: JPoint = [0n, 1n, 0n];
+  let cur: JPoint = [info.gx, info.gy, 1n];
   while (scalar > 0n) {
-    if (scalar & 1n) acc = weierstrassAdd(acc, cur, info.p);
-    cur = weierstrassAdd(cur, cur, info.p);
+    if (scalar & 1n) acc = jAddA3(acc, cur, info.p);
+    cur = jDoubleA3(cur, info.p);
     scalar >>= 1n;
   }
-  if (!acc) throw decodeError();
+  if (acc[2] === 0n) throw decodeError();
+  const zInv = modInv(acc[2], info.p);
+  const zInv2 = mod(zInv * zInv, info.p);
+  const zInv3 = mod(zInv2 * zInv, info.p);
   return {
-    x: bigIntToUnsignedBytes(acc[0], info.coordBytes),
-    y: bigIntToUnsignedBytes(acc[1], info.coordBytes),
+    x: bigIntToUnsignedBytes(mod(acc[0] * zInv2, info.p), info.coordBytes),
+    y: bigIntToUnsignedBytes(mod(acc[1] * zInv3, info.p), info.coordBytes),
   };
 }
 
@@ -536,8 +605,10 @@ export interface TlvNode {
 }
 
 export function readTlv(buf: Uint8Array, offset: number): TlvNode {
-  if (offset >= buf.byteLength || offset + 2 > buf.byteLength) throw decodeError();
+  if (offset < 0 || offset >= buf.byteLength || offset + 2 > buf.byteLength) throw decodeError();
   const tag = buf[offset];
+  // None of our schemas use multi-byte tags; reject to prevent mis-framing.
+  if ((tag & 0x1f) === 0x1f) throw decodeError();
   const firstLen = buf[offset + 1];
   let headerEnd = offset + 2;
   let length = 0;
@@ -550,13 +621,13 @@ export function readTlv(buf: Uint8Array, offset: number): TlvNode {
       throw decodeError();
     }
     for (let i = 0; i < count; i++) {
-      length = (length << 8) | buf[headerEnd + i];
+      length = length * 256 + buf[headerEnd + i];
     }
     if (length < 0x80) throw decodeError();
     headerEnd += count;
   }
   const end = headerEnd + length;
-  if (end > buf.byteLength) throw decodeError();
+  if (!Number.isSafeInteger(end) || end > buf.byteLength) throw decodeError();
   return { tag, content: buf.subarray(headerEnd, end), next: end };
 }
 
@@ -595,12 +666,16 @@ export function readBitStringBytes(node: TlvNode): Uint8Array {
 }
 
 export function oidHex(node: TlvNode): string {
-  if (node.tag !== 0x06) throw decodeError();
-  return Buffer.from(
-    node.content.buffer,
-    node.content.byteOffset,
-    node.content.byteLength,
-  ).toString('hex');
+  const c = node.content;
+  if (node.tag !== 0x06 || c.byteLength === 0 || (c[c.byteLength - 1] & 0x80) !== 0) {
+    throw decodeError();
+  }
+  let atStart = true;
+  for (let i = 0; i < c.byteLength; i++) {
+    if (atStart && c[i] === 0x80) throw decodeError();
+    atStart = (c[i] & 0x80) === 0;
+  }
+  return Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('hex');
 }
 
 // --- PEM framing ---
@@ -615,19 +690,107 @@ export function wrapPem(label: string, der: Uint8Array): string {
   return lines.join('\n');
 }
 
-export function unwrapPem(pemText: string): { label: string; der: Uint8Array } {
-  if (
-    pemText.includes('-----BEGIN ENCRYPTED PRIVATE KEY-----') ||
-    /Proc-Type:\s*4,\s*ENCRYPTED/i.test(pemText)
-  ) {
+const PEM_BEGIN_RE = /^-----BEGIN ([A-Z0-9 ]+)-----[ \t]*\r?$/gm;
+
+/**
+ * Decodes the first well-formed PEM block matching `allowedLabels` (or any
+ * label when omitted), skipping unrecognised preceding blocks in bundles.
+ * Encrypted-private-key blocks throw ENOSYS unless bypassed by a non-encrypted
+ * accepted block and `skipEncrypted` is true (createPublicKey over `enc + pub`).
+ */
+export function unwrapPem(
+  pemText: string,
+  allowedLabels?: ReadonlySet<string>,
+  skipEncrypted = false,
+): { label: string; der: Uint8Array } {
+  PEM_BEGIN_RE.lastIndex = 0;
+  let sawEncrypted = false;
+  let m: RegExpExecArray | null = PEM_BEGIN_RE.exec(pemText);
+  while (m !== null) {
+    const label = m[1]!;
+    const bodyStart = m.index + m[0].length;
+    const endMarker = `-----END ${label}-----`;
+    // Find end marker at start of line; cap before any nested BEGIN.
+    const nextBegin = pemText.indexOf('\n-----BEGIN ', bodyStart);
+    const searchLimit = nextBegin === -1 ? pemText.length : nextBegin;
+    let endIdx = -1;
+    let scan = bodyStart;
+    while (scan < searchLimit) {
+      const hit = pemText.indexOf(endMarker, scan);
+      if (hit === -1 || hit > searchLimit) break;
+      if (hit > 0 && pemText.charCodeAt(hit - 1) === 10) {
+        let tail = hit + endMarker.length;
+        while (tail < pemText.length && (pemText[tail] === ' ' || pemText[tail] === '\t')) tail++;
+        if (tail === pemText.length || pemText[tail] === '\r' || pemText[tail] === '\n') {
+          endIdx = hit;
+          break;
+        }
+      }
+      scan = hit + 1;
+    }
+    if (endIdx === -1) {
+      PEM_BEGIN_RE.lastIndex = bodyStart;
+      m = PEM_BEGIN_RE.exec(pemText);
+      continue;
+    }
+    const rawBody = pemText.slice(bodyStart, endIdx);
+    const encrypted =
+      label === 'ENCRYPTED PRIVATE KEY' || /Proc-Type:\s*4,\s*ENCRYPTED/i.test(rawBody);
+    const allowed = allowedLabels === undefined || allowedLabels.has(label);
+    if (encrypted && allowed) {
+      if (!skipEncrypted) {
+        throw fault('ENOSYS', 'Encrypted PEM keys and passphrases are not supported in WebCrypto');
+      }
+      sawEncrypted = true;
+    } else if (allowed) {
+      const body = rawBody.replace(/[\r\n \t]+/g, '');
+      if (body.length > 0 && body.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(body)) {
+        return { label, der: Uint8Array.from(Buffer.from(body, 'base64')) };
+      }
+      // Also tolerate unpadded valid base64 not mod-4 == 1.
+      if (
+        body.length > 0 &&
+        body.length % 4 !== 1 &&
+        !body.includes('=') &&
+        /^[A-Za-z0-9+/]+$/.test(body)
+      ) {
+        return { label, der: Uint8Array.from(Buffer.from(body, 'base64')) };
+      }
+      throw decodeError();
+    }
+    PEM_BEGIN_RE.lastIndex = endIdx + endMarker.length;
+    m = PEM_BEGIN_RE.exec(pemText);
+  }
+  if (sawEncrypted) {
     throw fault('ENOSYS', 'Encrypted PEM keys and passphrases are not supported in WebCrypto');
   }
-  const match = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]+?)-----END \1-----/.exec(pemText);
-  if (!match) throw decodeError();
-  const label = match[1];
-  const body = match[2].replace(/[\r\n\s]+/g, '');
-  if (body.length === 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(body)) throw decodeError();
-  return { label, der: Uint8Array.from(Buffer.from(body, 'base64')) };
+  throw decodeError();
+}
+
+/** Lightweight SPKI extractor from certificate DER for public-key imports. */
+export function extractSpkiFromCertDer(der: Uint8Array, allowTrailing = false): Uint8Array {
+  const outer = allowTrailing ? readTlv(der, 0) : readExactTlv(der, 0x30);
+  if (outer.tag !== 0x30) throw decodeError();
+  const top = readChildren(outer.content);
+  if (top.length !== 3 || top[0].tag !== 0x30 || top[1].tag !== 0x30 || top[2].tag !== 0x03) {
+    throw decodeError();
+  }
+  const tbs = top[0].content;
+  let cursor = 0;
+  let idx = 0;
+  let spkiIdx = 5;
+  while (cursor < tbs.byteLength) {
+    const start = cursor;
+    const child = readTlv(tbs, cursor);
+    if (idx === 0 && child.tag === 0xa0) spkiIdx = 6;
+    if (idx === spkiIdx) {
+      if (child.tag !== 0x30) throw decodeError();
+      return tbs.subarray(start, child.next);
+    }
+    cursor = child.next;
+    idx++;
+  }
+  throw decodeError();
 }
 
 // --- RSA-PSS AlgorithmIdentifier codec ---
@@ -659,18 +822,29 @@ function encodeRsaPssAlgorithmIdentifier(pss: RsaPssParams | undefined): Uint8Ar
   return derSequence(derOid(OID_RSASSA_PSS), derSequence(...parts));
 }
 
+function hasNullOrMissingParam(items: TlvNode[]): boolean {
+  return (
+    items.length === 1 ||
+    (items.length === 2 && items[1].tag === 0x05 && items[1].content.byteLength === 0)
+  );
+}
+
 function decodeRsaPssParams(algChildren: TlvNode[]): RsaPssParams | undefined {
+  if (algChildren.length > 2) throw decodeError();
   if (algChildren.length < 2) return undefined;
   const paramNode = algChildren[1];
   if (paramNode.tag !== 0x30) throw decodeError();
   let hashAlgorithm = 'sha1';
   let mgf1HashAlgorithm = 'sha1';
   let saltLength = 20;
+  let lastTag = -1;
   for (const field of readChildren(paramNode.content)) {
+    if (field.tag < 0xa0 || field.tag > 0xa3 || field.tag <= lastTag) throw decodeError();
+    lastTag = field.tag;
     if (field.tag === 0xa0) {
       const hashSeq = readExactTlv(field.content, 0x30);
       const items = readChildren(hashSeq.content);
-      if (items.length < 1) throw decodeError();
+      if (!hasNullOrMissingParam(items)) throw decodeError();
       const name = OID_TO_HASH[oidHex(items[0])];
       if (!name) throw fault('ENOSYS', 'Unsupported RSA-PSS hash OID');
       hashAlgorithm = name;
@@ -681,13 +855,18 @@ function decodeRsaPssParams(algChildren: TlvNode[]): RsaPssParams | undefined {
         throw decodeError();
       }
       const inner = readChildren(items[1].content);
-      if (inner.length < 1) throw decodeError();
+      if (!hasNullOrMissingParam(inner)) throw decodeError();
       const name = OID_TO_HASH[oidHex(inner[0])];
       if (!name) throw fault('ENOSYS', 'Unsupported RSA-PSS MGF1 hash OID');
       mgf1HashAlgorithm = name;
     } else if (field.tag === 0xa2) {
       const saltInt = readExactTlv(field.content, 0x02);
-      saltLength = Number(readUnsignedInteger(saltInt));
+      const big = readUnsignedInteger(saltInt);
+      if (big > 0x7fffffffn) throw decodeError();
+      saltLength = Number(big);
+    } else {
+      const tr = readExactTlv(field.content, 0x02);
+      if (readUnsignedInteger(tr) !== 1n) throw decodeError();
     }
   }
   return { hashAlgorithm, mgf1HashAlgorithm, saltLength };
@@ -702,15 +881,15 @@ export function resolveRsaPssKeygenParams(options: {
   if (hashAlgorithm === undefined && mgf1HashAlgorithm === undefined && saltLength === undefined) {
     return undefined;
   }
-  const hashName = (hashAlgorithm ?? 'sha1').toLowerCase();
-  const hashInfo = HASH_OIDS[hashName];
-  if (!hashInfo) {
+  const hashName = PSS_HASH_ALIASES[(hashAlgorithm ?? 'sha1').toLowerCase()];
+  const hashInfo = hashName ? HASH_OIDS[hashName] : undefined;
+  if (!hashName || !hashInfo) {
     throw Object.assign(new TypeError(`Invalid digest: ${hashAlgorithm}`), {
       code: 'ERR_CRYPTO_INVALID_DIGEST',
     });
   }
-  const mgf1Name = (mgf1HashAlgorithm ?? hashName).toLowerCase();
-  if (!HASH_OIDS[mgf1Name]) {
+  const mgf1Name = PSS_HASH_ALIASES[(mgf1HashAlgorithm ?? hashName).toLowerCase()];
+  if (!mgf1Name || !HASH_OIDS[mgf1Name]) {
     throw Object.assign(new TypeError(`Invalid MGF1 digest: ${mgf1HashAlgorithm}`), {
       code: 'ERR_CRYPTO_INVALID_DIGEST',
     });
@@ -858,6 +1037,38 @@ export function encodePrivateKeyDer(
 
 // --- Key decoding (DER -> ParsedPublicKey / ParsedPrivateKey) ---
 
+export function validateRsaPublicBounds(n: bigint, e: bigint): boolean {
+  if (n <= 1n || (n & 1n) === 0n) return false;
+  if (e < 3n || (e & 1n) === 0n || e >= n) return false;
+  const nBits = bitLengthBigInt(n);
+  if (nBits > MAX_RSA_MODULUS_BITS) return false;
+  if (nBits > 3072 && bitLengthBigInt(e) > 64) return false;
+  return true;
+}
+
+export function validateRsaPrivateBounds(data: Omit<RsaPrivateData, 'kind' | 'pss'>): boolean {
+  const { n, e, d, p, q, dp, dq, qi } = data;
+  if (!validateRsaPublicBounds(n, e)) return false;
+  if (d <= 1n || d >= n) return false;
+  if (p <= 1n || q <= 1n || p === q || (p & 1n) === 0n || (q & 1n) === 0n) return false;
+  if (bitLengthBigInt(p) + bitLengthBigInt(q) > MAX_RSA_MODULUS_BITS + 1) return false;
+  if (p * q !== n) return false;
+  const pm1 = p - 1n;
+  const qm1 = q - 1n;
+  if ((e * d) % pm1 !== 1n || (e * d) % qm1 !== 1n) return false;
+  if (dp <= 0n || dp >= p || dp !== d % pm1) return false;
+  if (dq <= 0n || dq >= q || dq !== d % qm1) return false;
+  if (qi <= 0n || qi >= p || (qi * q) % p !== 1n) return false;
+  return true;
+}
+
+function readBoundedUnsigned(node: TlvNode, maxBits: number): bigint {
+  if (node.tag !== 0x02 || node.content.byteLength > (maxBits >>> 3) + 2) throw decodeError();
+  const v = readUnsignedInteger(node);
+  if (bitLengthBigInt(v) > maxBits) throw decodeError();
+  return v;
+}
+
 function parseRsaPkcs1Public(
   der: Uint8Array,
   kind: 'rsa' | 'rsa-pss',
@@ -866,7 +1077,10 @@ function parseRsaPkcs1Public(
   const seq = readExactTlv(der, 0x30);
   const items = readChildren(seq.content);
   if (items.length !== 2) throw decodeError();
-  return { kind, n: readUnsignedInteger(items[0]), e: readUnsignedInteger(items[1]), pss };
+  const n = readBoundedUnsigned(items[0], MAX_RSA_MODULUS_BITS);
+  const e = readBoundedUnsigned(items[1], MAX_RSA_MODULUS_BITS);
+  if (!validateRsaPublicBounds(n, e)) throw decodeError();
+  return { kind, n, e, pss };
 }
 
 function parseRsaPkcs1Private(
@@ -876,21 +1090,23 @@ function parseRsaPkcs1Private(
 ): RsaPrivateData {
   const seq = readExactTlv(der, 0x30);
   const items = readChildren(seq.content);
-  if (items.length < 9) throw decodeError();
+  if (items.length !== 9) throw decodeError();
   const version = readUnsignedInteger(items[0]);
   if (version !== 0n) throw decodeError();
-  return {
+  const out: RsaPrivateData = {
     kind,
-    n: readUnsignedInteger(items[1]),
-    e: readUnsignedInteger(items[2]),
-    d: readUnsignedInteger(items[3]),
-    p: readUnsignedInteger(items[4]),
-    q: readUnsignedInteger(items[5]),
-    dp: readUnsignedInteger(items[6]),
-    dq: readUnsignedInteger(items[7]),
-    qi: readUnsignedInteger(items[8]),
+    n: readBoundedUnsigned(items[1], MAX_RSA_MODULUS_BITS),
+    e: readBoundedUnsigned(items[2], MAX_RSA_MODULUS_BITS),
+    d: readBoundedUnsigned(items[3], MAX_RSA_MODULUS_BITS),
+    p: readBoundedUnsigned(items[4], MAX_RSA_MODULUS_BITS),
+    q: readBoundedUnsigned(items[5], MAX_RSA_MODULUS_BITS),
+    dp: readBoundedUnsigned(items[6], MAX_RSA_MODULUS_BITS),
+    dq: readBoundedUnsigned(items[7], MAX_RSA_MODULUS_BITS),
+    qi: readBoundedUnsigned(items[8], MAX_RSA_MODULUS_BITS),
     pss,
   };
+  if (!validateRsaPrivateBounds(out)) throw decodeError();
+  return out;
 }
 
 export function decodeSpkiDer(der: Uint8Array): ParsedPublicKey {
@@ -906,29 +1122,32 @@ export function decodeSpkiDer(der: Uint8Array): ParsedPublicKey {
     throw fault('ENOSYS', 'Asymmetric key algorithm is not supported in WebCrypto');
   }
   if (algOid === OID_DH) {
-    if (algItems.length < 2 || algItems[1].tag !== 0x30) throw decodeError();
+    if (algItems.length !== 2 || algItems[1].tag !== 0x30) throw decodeError();
     const dhParams = readChildren(algItems[1].content);
-    if (dhParams.length < 2) throw decodeError();
-    const p = readUnsignedInteger(dhParams[0]);
-    const g = readUnsignedInteger(dhParams[1]);
+    if (dhParams.length < 2 || dhParams.length > 3) throw decodeError();
+    const p = readBoundedUnsigned(dhParams[0], MAX_DH_KEY_BITS);
+    const g = readBoundedUnsigned(dhParams[1], MAX_DH_KEY_BITS);
+    if (dhParams.length === 3) readBoundedUnsigned(dhParams[2], 32);
     const yNode = readExactTlv(pubBytes, 0x02);
-    const y = readUnsignedInteger(yNode);
+    const y = readBoundedUnsigned(yNode, MAX_DH_KEY_BITS);
+    if (p <= 4n || g <= 1n || g >= p - 1n || y <= 1n || y >= p - 1n) throw decodeError();
     return { kind: 'dh', p, g, y };
   }
   if (algOid === OID_RSA_ENCRYPTION) {
+    if (!hasNullOrMissingParam(algItems)) throw decodeError();
     return parseRsaPkcs1Public(pubBytes, 'rsa');
   }
   if (algOid === OID_RSASSA_PSS) {
     return parseRsaPkcs1Public(pubBytes, 'rsa-pss', decodeRsaPssParams(algItems));
   }
   if (algOid === OID_EC_PUBLIC_KEY) {
-    if (algItems.length < 2) throw decodeError();
+    if (algItems.length !== 2) throw decodeError();
     const namedCurve = curveFromOid(oidHex(algItems[1]));
     const { x, y } = decodeEcPoint(namedCurve, pubBytes);
     return { kind: 'ec', namedCurve, x, y };
   }
   if (algOid === OID_ED25519 || algOid === OID_X25519) {
-    if (pubBytes.byteLength !== 32) throw decodeError();
+    if (algItems.length !== 1 || pubBytes.byteLength !== 32) throw decodeError();
     return { kind: algOid === OID_ED25519 ? 'ed25519' : 'x25519', x: Uint8Array.from(pubBytes) };
   }
   throw decodeError();
@@ -937,38 +1156,64 @@ export function decodeSpkiDer(der: Uint8Array): ParsedPublicKey {
 function decodeSec1Der(der: Uint8Array, explicitCurve?: EcCurveName): EcPrivateData {
   const outer = readExactTlv(der, 0x30);
   const items = readChildren(outer.content);
-  if (items.length < 2) throw decodeError();
+  if (items.length < 2 || items.length > 4) throw decodeError();
   if (readUnsignedInteger(items[0]) !== 1n || items[1].tag !== 0x04) throw decodeError();
   const rawD = items[1].content;
   let curve = explicitCurve;
   let pubBits: Uint8Array | undefined;
+  let lastTag = -1;
   for (let i = 2; i < items.length; i++) {
-    if (items[i].tag === 0xa0) {
+    const t = items[i].tag;
+    if ((t !== 0xa0 && t !== 0xa1) || t <= lastTag) throw decodeError();
+    lastTag = t;
+    if (t === 0xa0) {
       const oidNode = readExactTlv(items[i].content, 0x06);
-      curve = curveFromOid(oidHex(oidNode));
-    } else if (items[i].tag === 0xa1) {
+      const innerCurve = curveFromOid(oidHex(oidNode));
+      if (explicitCurve !== undefined && innerCurve !== explicitCurve) throw decodeError();
+      curve = innerCurve;
+    } else {
       const bsNode = readExactTlv(items[i].content, 0x03);
       pubBits = readBitStringBytes(bsNode);
     }
   }
   if (!curve) throw decodeError();
-  const coordLen = EC_CURVE_INFO[curve].coordBytes;
-  if (rawD.byteLength > coordLen) throw decodeError();
+  const info = EC_CURVE_INFO[curve];
+  const coordLen = info.coordBytes;
+  if (rawD.byteLength === 0 || rawD.byteLength > coordLen) throw decodeError();
   const d =
     rawD.byteLength === coordLen
       ? Uint8Array.from(rawD)
       : bigIntToUnsignedBytes(bytesToBigInt(rawD), coordLen);
-  const { x, y } =
-    pubBits !== undefined ? decodeEcPoint(curve, pubBits) : deriveEcPublicCoords(curve, d);
-  return { kind: 'ec', namedCurve: curve, d, x, y };
+  const derived = deriveEcPublicCoords(curve, d);
+  if (pubBits !== undefined) {
+    const parsed = decodeEcPoint(curve, pubBits);
+    if (!bytesEqual(parsed.x, derived.x) || !bytesEqual(parsed.y, derived.y)) throw decodeError();
+  }
+  return { kind: 'ec', namedCurve: curve, d, x: derived.x, y: derived.y };
 }
 
 export function decodePkcs8Der(der: Uint8Array): ParsedPrivateKey {
   const outer = readExactTlv(der, 0x30);
   const top = readChildren(outer.content);
-  if (top.length < 3 || top[1].tag !== 0x30 || top[2].tag !== 0x04) throw decodeError();
+  if (top.length < 3 || top.length > 5 || top[1].tag !== 0x30 || top[2].tag !== 0x04) {
+    throw decodeError();
+  }
   const version = readUnsignedInteger(top[0]);
   if (version !== 0n && version !== 1n) throw decodeError();
+  let extraPubKey: Uint8Array | undefined;
+  let lastExtra = -1;
+  for (let i = 3; i < top.length; i++) {
+    const t = top[i].tag;
+    if (t === 0xa0 && lastExtra < 0xa0) {
+      lastExtra = 0xa0;
+    } else if (t === 0x81 && version === 1n && lastExtra < 0xa1) {
+      lastExtra = 0xa1;
+      if (top[i].content.byteLength < 1 || top[i].content[0] !== 0) throw decodeError();
+      extraPubKey = top[i].content.subarray(1);
+    } else {
+      throw decodeError();
+    }
+  }
   const algItems = readChildren(top[1].content);
   if (algItems.length < 1) throw decodeError();
   const algOid = oidHex(algItems[0]);
@@ -978,34 +1223,39 @@ export function decodePkcs8Der(der: Uint8Array): ParsedPrivateKey {
     throw fault('ENOSYS', 'Asymmetric key algorithm is not supported in WebCrypto');
   }
   if (algOid === OID_DH) {
-    if (algItems.length < 2 || algItems[1].tag !== 0x30) throw decodeError();
+    if (algItems.length !== 2 || algItems[1].tag !== 0x30) throw decodeError();
     const dhParams = readChildren(algItems[1].content);
-    if (dhParams.length < 2) throw decodeError();
-    const p = readUnsignedInteger(dhParams[0]);
-    const g = readUnsignedInteger(dhParams[1]);
+    if (dhParams.length < 2 || dhParams.length > 3) throw decodeError();
+    const p = readBoundedUnsigned(dhParams[0], MAX_DH_KEY_BITS);
+    const g = readBoundedUnsigned(dhParams[1], MAX_DH_KEY_BITS);
+    if (dhParams.length === 3) readBoundedUnsigned(dhParams[2], 32);
     const xNode = readExactTlv(privOctets, 0x02);
-    const x = readUnsignedInteger(xNode);
-    if (p <= 1n) throw decodeError();
+    const x = readBoundedUnsigned(xNode, MAX_DH_KEY_BITS);
+    if (p <= 4n || g <= 1n || g >= p - 1n || x <= 0n || x >= p) throw decodeError();
     const y = modPow(g, x, p);
+    if (y <= 1n || y >= p - 1n) throw decodeError();
     return { kind: 'dh', p, g, x, y };
   }
   if (algOid === OID_RSA_ENCRYPTION) {
+    if (!hasNullOrMissingParam(algItems)) throw decodeError();
     return parseRsaPkcs1Private(privOctets, 'rsa');
   }
   if (algOid === OID_RSASSA_PSS) {
     return parseRsaPkcs1Private(privOctets, 'rsa-pss', decodeRsaPssParams(algItems));
   }
   if (algOid === OID_EC_PUBLIC_KEY) {
-    if (algItems.length < 2) throw decodeError();
+    if (algItems.length !== 2) throw decodeError();
     const curve = curveFromOid(oidHex(algItems[1]));
     return decodeSec1Der(privOctets, curve);
   }
   if (algOid === OID_ED25519 || algOid === OID_X25519) {
+    if (algItems.length !== 1) throw decodeError();
     const inner = readExactTlv(privOctets, 0x04);
     if (inner.content.byteLength !== 32) throw decodeError();
     const d = Uint8Array.from(inner.content);
     const kind = algOid === OID_ED25519 ? 'ed25519' : 'x25519';
     const x = kind === 'ed25519' ? deriveEd25519PublicKey(d) : deriveX25519PublicKey(d);
+    if (extraPubKey !== undefined && !bytesEqual(extraPubKey, x)) throw decodeError();
     return { kind, d, x };
   }
   throw decodeError();
