@@ -1,6 +1,6 @@
 import type { TestRunnerBuiltinsDeps } from '../builtins/test-runner';
 import { type MockTracker, createMockTracker } from './mock';
-import type { SnapshotManager, SnapshotSerializer } from './snapshot';
+import type { SnapshotManager, SnapshotSerializer, SnapshotSession } from './snapshot';
 import {
   type WaitForOptions,
   createInvalidArgType,
@@ -22,6 +22,7 @@ export interface ContextBackingNode {
   readonly builtinsTarget: Record<string, unknown> | undefined;
   readonly assertRegistry: AssertRegistry;
   readonly snapshotManager: SnapshotManager;
+  readonly snapshotSession: SnapshotSession;
   addDiagnostic(message: string): void;
   setPlan(count: number, waitOption?: boolean | number): void;
   recordAssertion(): void;
@@ -53,6 +54,14 @@ export class AssertRegistry {
     }
     // Invariant: narrowed fn to a callable function above.
     this.#custom.set(name, fn as (this: TestContext, ...args: unknown[]) => unknown);
+  }
+
+  checkpoint(): () => void {
+    const saved = new Map(this.#custom);
+    return () => {
+      this.#custom.clear();
+      for (const [k, v] of saved) this.#custom.set(k, v);
+    };
   }
 
   createNamespace(): Record<string, unknown> {
@@ -107,7 +116,7 @@ export class AssertRegistry {
     ): void => {
       node.recordAssertion();
       node.snapshotManager.assertSnapshot(
-        { fullName: ctx.fullName, filePath: ctx.filePath },
+        { fullName: ctx.fullName, filePath: ctx.filePath, session: node.snapshotSession },
         value,
         options,
       );
@@ -119,7 +128,7 @@ export class AssertRegistry {
       options?: { serializers?: ReadonlyArray<SnapshotSerializer> },
     ): void => {
       node.recordAssertion();
-      node.snapshotManager.assertFileSnapshot(value, snapshotPath, options);
+      node.snapshotManager.assertFileSnapshot(value, snapshotPath, options, node.snapshotSession);
     };
 
     for (const [customName, customFn] of this.#custom.entries()) {

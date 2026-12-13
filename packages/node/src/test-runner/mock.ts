@@ -1,22 +1,36 @@
+import { isBuiltin } from '../builtin-modules';
 import type { TestRunnerBuiltinsDeps } from '../builtins/test-runner';
+import { hasExecArgvFlag } from '../exec-argv';
+import { createTimerPromises } from '../timer-promises';
 import {
   createInvalidArgType,
   createInvalidArgValue,
   createInvalidState,
+  createOutOfRange,
+  extractCallerLocation,
   getProcessExecArgv,
   isRecord,
 } from './types';
 
 type AnyFn = (this: unknown, ...args: unknown[]) => unknown;
 
+const kCustomPromisifiedSymbol = Symbol.for('nodejs.util.promisify.custom');
+const TIMEOUT_MAX = 2_147_483_647;
+const BAD_EXPORTS_MESSAGE =
+  'Cannot create mock because named exports cannot be applied to the provided default export.';
+
 function isAnyFn(value: unknown): value is AnyFn {
   return typeof value === 'function';
 }
 
-function readRawTimesOption(record: Record<string, unknown>): { times?: number } {
-  if (!('times' in record) || record.times === undefined) return {};
-  const times = validateTimesOption(record.times);
-  return { times };
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && !Array.isArray(value);
+}
+
+function validateObjectArg(value: unknown, name: string): asserts value is Record<string, unknown> {
+  if (!isPlainObject(value)) {
+    throw createInvalidArgType(name, 'of type object', value);
+  }
 }
 
 export interface MockCallRecord {
@@ -37,10 +51,13 @@ export interface MockMethodOptions extends MockFunctionOptions {
   setter?: boolean;
 }
 
-function validateTimesOption(times: unknown): number | undefined {
-  if (times === undefined) return undefined;
-  if (typeof times !== 'number' || !Number.isInteger(times) || times < 1) {
-    throw createInvalidArgValue('options.times', times, 'must be an integer greater than 0');
+function validateTimesOption(times: unknown): number {
+  if (times === undefined || times === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
+  if (typeof times !== 'number') {
+    throw createInvalidArgType('options.times', 'of type number', times);
+  }
+  if (!Number.isSafeInteger(times) || times < 1) {
+    throw createOutOfRange('options.times', '>= 1 && <= 9007199254740991', times);
   }
   return times;
 }
@@ -49,13 +66,15 @@ export class MockFunctionContext {
   readonly #calls: MockCallRecord[] = [];
   readonly #original: AnyFn;
   #implementation: AnyFn;
-  #remainingTimes: number | undefined;
+  readonly #times: number;
   readonly #onceImplementations = new Map<number, AnyFn>();
+  readonly #unhook: (() => void) | undefined;
 
-  constructor(original: AnyFn, implementation: AnyFn, times: number | undefined) {
+  constructor(original: AnyFn, implementation: AnyFn, times: number, unhook?: () => void) {
     this.#original = original;
     this.#implementation = implementation;
-    this.#remainingTimes = times;
+    this.#times = times;
+    this.#unhook = unhook;
   }
 
   get calls(): MockCallRecord[] {
@@ -68,93 +87,77 @@ export class MockFunctionContext {
 
   mockImplementation(implementation: AnyFn): void {
     if (typeof implementation !== 'function') {
-      throw createInvalidArgType('implementation', 'Function', implementation);
+      throw createInvalidArgType('implementation', 'of type function', implementation);
     }
     this.#implementation = implementation;
-    this.#remainingTimes = undefined;
   }
 
   mockImplementationOnce(implementation: AnyFn, onCall?: number): void {
     if (typeof implementation !== 'function') {
-      throw createInvalidArgType('implementation', 'Function', implementation);
+      throw createInvalidArgType('implementation', 'of type function', implementation);
     }
     const currentCallCount = this.#calls.length;
     let targetCall = currentCallCount;
     if (onCall !== undefined) {
-      if (typeof onCall !== 'number' || !Number.isInteger(onCall) || onCall < currentCallCount) {
-        throw createInvalidArgValue(
-          'onCall',
-          onCall,
-          `must be an integer greater than or equal to ${currentCallCount}`,
-        );
+      if (typeof onCall !== 'number') {
+        throw createInvalidArgType('onCall', 'of type number', onCall);
+      }
+      if (!Number.isSafeInteger(onCall) || onCall < currentCallCount) {
+        throw createOutOfRange('onCall', `>= ${currentCallCount} && <= 9007199254740991`, onCall);
       }
       targetCall = onCall;
-    } else {
-      while (this.#onceImplementations.has(targetCall)) {
-        targetCall += 1;
-      }
     }
     this.#onceImplementations.set(targetCall, implementation);
   }
 
   restore(): void {
-    this.#implementation = this.#original;
-    this.#remainingTimes = undefined;
-    this.#onceImplementations.clear();
+    if (this.#unhook) {
+      this.#unhook();
+    } else {
+      this.#implementation = this.#original;
+    }
   }
 
   resetCalls(): void {
     this.#calls.length = 0;
   }
 
-  invoke(thisArg: unknown, args: unknown[], newTarget: unknown): unknown {
+  invoke(thisArg: unknown, args: unknown[], target: unknown, newTarget: unknown): unknown {
     const callIdx = this.#calls.length;
-    let activeFn: AnyFn;
     const onceFn = this.#onceImplementations.get(callIdx);
-    if (onceFn !== undefined) {
-      this.#onceImplementations.delete(callIdx);
-      activeFn = onceFn;
-    } else if (this.#remainingTimes !== undefined) {
-      if (this.#remainingTimes > 0) {
-        this.#remainingTimes -= 1;
-        activeFn = this.#implementation;
-        if (this.#remainingTimes === 0) {
-          this.#implementation = this.#original;
-          this.#remainingTimes = undefined;
-        }
-      } else {
-        activeFn = this.#original;
-      }
-    } else {
-      activeFn = this.#implementation;
+    const activeFn = onceFn ?? this.#implementation;
+    if (callIdx + 1 === this.#times) {
+      this.restore();
     }
+    if (onceFn !== undefined) this.#onceImplementations.delete(callIdx);
 
-    const stack = new Error();
-    const baseRecord: Record<string, unknown> = Object.create(null);
-    const record: MockCallRecord = Object.assign(baseRecord, {
-      arguments: args,
-      error: undefined,
-      result: undefined,
-      stack,
-      target: newTarget,
-      this: thisArg,
-    });
-    this.#calls.push(record);
-
+    const capturedArgs = [...args];
+    let result: unknown;
+    let error: unknown;
     try {
-      const result =
+      result =
         newTarget !== undefined
           ? Reflect.construct(
               activeFn,
-              args,
+              capturedArgs,
               typeof newTarget === 'function' ? newTarget : activeFn,
             )
-          : Reflect.apply(activeFn, thisArg, args);
-      record.result = result;
+          : Reflect.apply(activeFn, thisArg, capturedArgs);
       return result;
     } catch (err) {
-      record.error = err;
+      error = err;
       throw err;
+    } finally {
+      const baseRecord: Record<string, unknown> = Object.create(null);
+      const record: MockCallRecord = Object.assign(baseRecord, {
+        arguments: capturedArgs,
+        error,
+        result,
+        stack: new Error(),
+        target: newTarget !== undefined ? target : undefined,
+        this: newTarget !== undefined ? result : thisArg,
+      });
+      this.#calls.push(record);
     }
   }
 }
@@ -164,11 +167,11 @@ function createMockProxy(
   ctx: MockFunctionContext,
 ): AnyFn & { mock: MockFunctionContext } {
   const proxy = new Proxy(baseFn, {
-    apply(_target, thisArg, argArray) {
-      return ctx.invoke(thisArg, argArray, undefined);
+    apply(target, thisArg, argArray) {
+      return ctx.invoke(thisArg, argArray, target, undefined);
     },
-    construct(_target, argArray, newTarget) {
-      const out = ctx.invoke(undefined, argArray, newTarget);
+    construct(target, argArray, newTarget) {
+      const out = ctx.invoke(undefined, argArray, target, newTarget);
       return isRecord(out) || typeof out === 'function' ? out : {};
     },
     get(target, prop, receiver) {
@@ -195,24 +198,69 @@ function createMockProxy(
   return proxy as AnyFn & { mock: MockFunctionContext };
 }
 
-type TimerApiName = 'setTimeout' | 'setInterval' | 'setImmediate' | 'Date';
-const SUPPORTED_TIMER_APIS = new Set<string>(['setTimeout', 'setInterval', 'setImmediate', 'Date']);
+type TimerApiName =
+  | 'setTimeout'
+  | 'setInterval'
+  | 'setImmediate'
+  | 'Date'
+  | 'scheduler.wait'
+  | 'AbortSignal.timeout';
+
+const DEFAULT_TIMER_APIS: ReadonlyArray<TimerApiName> = [
+  'setTimeout',
+  'setInterval',
+  'setImmediate',
+  'Date',
+  'scheduler.wait',
+  'AbortSignal.timeout',
+];
+const SUPPORTED_TIMER_APIS = new Set<string>(DEFAULT_TIMER_APIS);
+const currentlyMockedApis = new Set<string>();
+const realDateGetTime = Date.prototype.getTime;
+
+function tryGetDateTime(value: unknown): number | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  try {
+    return realDateGetTime.call(value);
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeDelay(delay: unknown, isInterval: boolean): number {
+  if (delay === undefined) return isInterval ? 1 : 0;
+  const num = typeof delay === 'number' ? delay : Number(delay);
+  if (!Number.isFinite(num) || num < 0 || num > TIMEOUT_MAX) return 1;
+  const truncated = Math.trunc(num);
+  if (isInterval && truncated < 1) return 1;
+  return truncated;
+}
 
 interface ScheduledMockTimer {
   id: number;
   runAt: number;
   order: number;
+  delay: number;
+  immediate: boolean;
   interval: number | undefined;
   callback: (...args: unknown[]) => void;
   args: unknown[];
   cleared: boolean;
+  queued: boolean;
   refed: boolean;
+}
+
+interface HandleOwner {
+  refreshEntry(entry: ScheduledMockTimer): void;
+  closeEntry(entry: ScheduledMockTimer): void;
 }
 
 class MockTimerHandle {
   readonly #entry: ScheduledMockTimer;
-  constructor(entry: ScheduledMockTimer) {
+  readonly #owner: HandleOwner;
+  constructor(entry: ScheduledMockTimer, owner: HandleOwner) {
     this.#entry = entry;
+    this.#owner = owner;
   }
   get entry(): ScheduledMockTimer {
     return this.#entry;
@@ -229,10 +277,18 @@ class MockTimerHandle {
     return this;
   }
   refresh(): this {
+    this.#owner.refreshEntry(this.#entry);
+    return this;
+  }
+  close(): this {
+    this.#owner.closeEntry(this.#entry);
     return this;
   }
   [Symbol.dispose](): void {
-    this.#entry.cleared = true;
+    this.#owner.closeEntry(this.#entry);
+  }
+  [Symbol.toPrimitive](): number {
+    return this.#entry.id;
   }
 }
 
@@ -253,8 +309,24 @@ export class MockTimers {
   #now = 0;
   #nextId = 1;
   #nextOrder = 1;
+  #executing: ScheduledMockTimer | undefined;
   readonly #queue: ScheduledMockTimer[] = [];
   readonly #patches: SavedPropertyPatch[] = [];
+  readonly #claimedApis: string[] = [];
+  readonly #handleOwner: HandleOwner = {
+    refreshEntry: (entry) => {
+      if (!this.#enabled) return;
+      if (entry.queued) this.#dequeue(entry);
+      entry.cleared = false;
+      entry.runAt = this.#now + entry.delay;
+      entry.order = this.#nextOrder++;
+      this.#insertSorted(entry);
+    },
+    closeEntry: (entry) => {
+      entry.cleared = true;
+      if (entry.queued) this.#dequeue(entry);
+    },
+  };
 
   constructor(deps: TestRunnerBuiltinsDeps) {
     this.#deps = deps;
@@ -262,39 +334,42 @@ export class MockTimers {
 
   enable(options?: MockTimersEnableOptions | ReadonlyArray<TimerApiName>): void {
     if (this.#enabled) {
-      throw createInvalidState('MockTimers is already enabled');
+      throw createInvalidState('MockTimers is already enabled!');
     }
 
-    let apis: ReadonlyArray<string> = ['setTimeout', 'setInterval', 'setImmediate', 'Date'];
+    let apis: ReadonlyArray<unknown> = DEFAULT_TIMER_APIS;
     let initialNow = 0;
 
     if (Array.isArray(options)) {
       apis = options;
     } else if (options !== undefined) {
       if (!isRecord(options)) {
-        throw createInvalidArgType('options', 'Object', options);
+        throw createInvalidArgType('options', 'of type object', options);
       }
-      if (options.apis !== undefined) {
+      if (options.apis !== undefined && options.apis !== null) {
         if (!Array.isArray(options.apis)) {
-          throw createInvalidArgType('options.apis', 'Array', options.apis);
+          throw createInvalidArgType('options.apis', 'an instance of Array', options.apis);
         }
         apis = options.apis;
       }
-      if (options.now !== undefined) {
-        if (options.now instanceof Date) {
-          const ts = options.now.getTime();
-          if (Number.isNaN(ts) || ts < 0) {
-            throw createInvalidArgValue('options.now', options.now, 'must be a non-negative epoch');
+      if (options.now !== undefined && options.now !== null) {
+        const dateTs = tryGetDateTime(options.now);
+        if (dateTs !== undefined) {
+          if (!Number.isFinite(dateTs)) {
+            throw createInvalidArgValue('options.now', options.now, 'must be a valid Date');
           }
-          initialNow = ts;
-        } else if (
-          typeof options.now === 'number' &&
-          Number.isFinite(options.now) &&
-          options.now >= 0
-        ) {
+          initialNow = dateTs;
+        } else if (typeof options.now === 'number') {
+          if (!Number.isFinite(options.now) || options.now < 0) {
+            throw createInvalidArgValue(
+              'options.now',
+              options.now,
+              'must be a non-negative finite number',
+            );
+          }
           initialNow = options.now;
         } else {
-          throw createInvalidArgType('options.now', 'number or Date', options.now);
+          throw createInvalidArgType('options.now', 'of type number or Date', options.now);
         }
       }
     }
@@ -302,188 +377,219 @@ export class MockTimers {
     const enabledSet = new Set<TimerApiName>();
     for (const api of apis) {
       if (typeof api !== 'string' || !SUPPORTED_TIMER_APIS.has(api)) {
-        throw createInvalidArgValue(
-          'options.apis',
-          api,
-          'must be one of setTimeout, setInterval, setImmediate, Date',
-        );
+        throw createInvalidArgValue('options.apis', api, `option ${String(api)} is not supported`);
       }
       // Invariant: validated api against SUPPORTED_TIMER_APIS above.
       enabledSet.add(api as TimerApiName);
+    }
+    const patchSchedulerWait = enabledSet.has('setTimeout') || enabledSet.has('scheduler.wait');
+    const claimSet = new Set<string>(enabledSet);
+    if (patchSchedulerWait) claimSet.add('scheduler.wait');
+    for (const api of claimSet) {
+      if (currentlyMockedApis.has(api)) {
+        throw createInvalidState(`${api} is already being mocked!`);
+      }
     }
 
     this.#enabled = true;
     this.#now = initialNow;
     this.#queue.length = 0;
 
-    const patchProperty = (holder: object, key: PropertyKey, value: unknown): void => {
-      const existing = Object.getOwnPropertyDescriptor(holder, key);
-      this.#patches.push({ holder, key, descriptor: existing });
-      Object.defineProperty(holder, key, {
-        value,
-        writable: true,
-        enumerable: existing?.enumerable ?? true,
-        configurable: true,
-      });
-    };
-
-    let timersMod: Record<string, unknown> | undefined;
-    let timersPromisesMod: Record<string, unknown> | undefined;
     try {
-      const mod = this.#deps.loadModule('node:timers');
-      if (isRecord(mod)) timersMod = mod;
-    } catch {
-      // Optional in isolated test stubs.
-    }
-    try {
-      const mod = this.#deps.loadModule('node:timers/promises');
-      if (isRecord(mod)) timersPromisesMod = mod;
-    } catch {
-      // Optional in isolated test stubs.
-    }
+      for (const api of claimSet) {
+        currentlyMockedApis.add(api);
+        this.#claimedApis.push(api);
+      }
 
-    if (enabledSet.has('setTimeout')) {
+      const patchProperty = (holder: object, key: PropertyKey, value: unknown): void => {
+        const existing = Object.getOwnPropertyDescriptor(holder, key);
+        this.#patches.push({ holder, key, descriptor: existing });
+        Object.defineProperty(holder, key, {
+          value,
+          writable: true,
+          enumerable: existing?.enumerable ?? true,
+          configurable: true,
+        });
+      };
+
+      let timersMod: Record<string, unknown> | undefined;
+      let timersPromisesMod: Record<string, unknown> | undefined;
+      try {
+        const mod = this.#deps.loadModule('node:timers');
+        if (isRecord(mod)) timersMod = mod;
+      } catch {
+        // Optional in isolated test stubs.
+      }
+      try {
+        const mod = this.#deps.loadModule('node:timers/promises');
+        if (isRecord(mod)) timersPromisesMod = mod;
+      } catch {
+        // Optional in isolated test stubs.
+      }
+
       const mockSetTimeout = (
         callback: (...args: unknown[]) => void,
-        delay = 0,
+        delay?: unknown,
         ...args: unknown[]
       ): MockTimerHandle => {
         if (typeof callback !== 'function') {
-          throw createInvalidArgType('callback', 'Function', callback);
+          throw createInvalidArgType('callback', 'of type function', callback);
         }
-        const normalizedDelay =
-          typeof delay === 'number' && Number.isFinite(delay) && delay > 0 ? delay : 0;
-        return this.#schedule(callback, this.#now + normalizedDelay, undefined, args);
+        const ms = normalizeDelay(delay, false);
+        return this.#schedule(callback, ms, false, undefined, args);
       };
+      const origClearTimeout = globalThis.clearTimeout;
       const mockClearTimeout = (handle: unknown): void => {
-        this.#cancelHandle(handle);
+        if (!this.#cancelHandle(handle) && typeof origClearTimeout === 'function') {
+          Reflect.apply(origClearTimeout, globalThis, [handle]);
+        }
       };
 
-      patchProperty(globalThis, 'setTimeout', mockSetTimeout);
-      patchProperty(globalThis, 'clearTimeout', mockClearTimeout);
-      if (timersMod) {
-        patchProperty(timersMod, 'setTimeout', mockSetTimeout);
-        patchProperty(timersMod, 'clearTimeout', mockClearTimeout);
-      }
-      if (timersPromisesMod) {
-        const mockPromisesSetTimeout = (
-          delay = 0,
-          value?: unknown,
-          opts?: { signal?: AbortSignal },
-        ): Promise<unknown> =>
-          new Promise((resolve, reject) => {
-            if (opts?.signal?.aborted) {
-              const abortErr = Object.assign(new Error('The operation was aborted'), {
-                code: 'ABORT_ERR',
-                name: 'AbortError',
-              });
-              reject(abortErr);
-              return;
-            }
-            const handle = mockSetTimeout(() => resolve(value), delay);
-            opts?.signal?.addEventListener(
-              'abort',
-              () => {
-                mockClearTimeout(handle);
-                const abortErr = Object.assign(new Error('The operation was aborted'), {
-                  code: 'ABORT_ERR',
-                  name: 'AbortError',
-                });
-                reject(abortErr);
-              },
-              { once: true },
-            );
-          });
-        patchProperty(timersPromisesMod, 'setTimeout', mockPromisesSetTimeout);
-        if (isRecord(timersPromisesMod.scheduler)) {
-          patchProperty(
-            timersPromisesMod.scheduler,
-            'wait',
-            (delay = 0, opts?: { signal?: AbortSignal }) =>
-              mockPromisesSetTimeout(delay, undefined, opts),
-          );
-        }
-      }
-    }
-
-    if (enabledSet.has('setInterval')) {
       const mockSetInterval = (
         callback: (...args: unknown[]) => void,
-        delay = 1,
+        delay?: unknown,
         ...args: unknown[]
       ): MockTimerHandle => {
         if (typeof callback !== 'function') {
-          throw createInvalidArgType('callback', 'Function', callback);
+          throw createInvalidArgType('callback', 'of type function', callback);
         }
-        const interval =
-          typeof delay === 'number' && Number.isFinite(delay) && delay > 0 ? delay : 1;
-        return this.#schedule(callback, this.#now + interval, interval, args);
+        const ms = normalizeDelay(delay, true);
+        return this.#schedule(callback, ms, false, ms, args);
       };
+      const origClearInterval = globalThis.clearInterval;
       const mockClearInterval = (handle: unknown): void => {
-        this.#cancelHandle(handle);
+        if (!this.#cancelHandle(handle) && typeof origClearInterval === 'function') {
+          Reflect.apply(origClearInterval, globalThis, [handle]);
+        }
       };
 
-      patchProperty(globalThis, 'setInterval', mockSetInterval);
-      patchProperty(globalThis, 'clearInterval', mockClearInterval);
-      if (timersMod) {
-        patchProperty(timersMod, 'setInterval', mockSetInterval);
-        patchProperty(timersMod, 'clearInterval', mockClearInterval);
-      }
-    }
-
-    if (enabledSet.has('setImmediate')) {
       const mockSetImmediate = (
         callback: (...args: unknown[]) => void,
         ...args: unknown[]
       ): MockTimerHandle => {
         if (typeof callback !== 'function') {
-          throw createInvalidArgType('callback', 'Function', callback);
+          throw createInvalidArgType('callback', 'of type function', callback);
         }
-        return this.#schedule(callback, this.#now, undefined, args);
+        return this.#schedule(callback, 0, true, undefined, args);
       };
+      const origClearImmediate = Reflect.get(globalThis, 'clearImmediate');
       const mockClearImmediate = (handle: unknown): void => {
-        this.#cancelHandle(handle);
+        if (!this.#cancelHandle(handle) && typeof origClearImmediate === 'function') {
+          Reflect.apply(origClearImmediate, globalThis, [handle]);
+        }
       };
 
-      patchProperty(globalThis, 'setImmediate', mockSetImmediate);
-      patchProperty(globalThis, 'clearImmediate', mockClearImmediate);
-      if (timersMod) {
-        patchProperty(timersMod, 'setImmediate', mockSetImmediate);
-        patchProperty(timersMod, 'clearImmediate', mockClearImmediate);
+      const mockPromises = createTimerPromises<MockTimerHandle>(
+        (cb, delay) => mockSetTimeout(cb, delay),
+        (timer) => {
+          this.#cancelHandle(timer);
+        },
+        {
+          scheduleImmediate: (cb) => mockSetImmediate(cb),
+          cancelImmediate: (timer) => {
+            this.#cancelHandle(timer);
+          },
+          scheduleInterval: (cb, delay) => mockSetInterval(cb, delay),
+          cancelInterval: (timer) => {
+            this.#cancelHandle(timer);
+          },
+        },
+      );
+
+      Object.defineProperty(mockSetTimeout, kCustomPromisifiedSymbol, {
+        configurable: true,
+        enumerable: true,
+        value: mockPromises.setTimeout,
+      });
+      Object.defineProperty(mockSetImmediate, kCustomPromisifiedSymbol, {
+        configurable: true,
+        enumerable: true,
+        value: mockPromises.setImmediate,
+      });
+
+      if (enabledSet.has('setTimeout')) {
+        patchProperty(globalThis, 'setTimeout', mockSetTimeout);
+        patchProperty(globalThis, 'clearTimeout', mockClearTimeout);
+        if (timersMod) {
+          patchProperty(timersMod, 'setTimeout', mockSetTimeout);
+          patchProperty(timersMod, 'clearTimeout', mockClearTimeout);
+        }
+        if (timersPromisesMod) {
+          patchProperty(timersPromisesMod, 'setTimeout', mockPromises.setTimeout);
+        }
       }
-      if (timersPromisesMod && 'setImmediate' in timersPromisesMod) {
-        patchProperty(
-          timersPromisesMod,
-          'setImmediate',
-          (value?: unknown) =>
-            new Promise((resolve) => {
-              mockSetImmediate(() => resolve(value));
-            }),
+
+      if (patchSchedulerWait && timersPromisesMod && isRecord(timersPromisesMod.scheduler)) {
+        patchProperty(timersPromisesMod.scheduler, 'wait', (delay?: unknown, opts?: unknown) =>
+          mockPromises.setTimeout(delay, undefined, opts),
         );
       }
-    }
 
-    if (enabledSet.has('Date')) {
-      const RealDate = globalThis.Date;
-      const getNow = (): number => this.#now;
-      const MockDate = new Proxy(RealDate, {
-        construct(target, argArray, newTarget) {
-          if (argArray.length === 0) {
-            return Reflect.construct(target, [getNow()], newTarget);
+      if (enabledSet.has('setInterval')) {
+        patchProperty(globalThis, 'setInterval', mockSetInterval);
+        patchProperty(globalThis, 'clearInterval', mockClearInterval);
+        if (timersMod) {
+          patchProperty(timersMod, 'setInterval', mockSetInterval);
+          patchProperty(timersMod, 'clearInterval', mockClearInterval);
+        }
+        if (timersPromisesMod) {
+          patchProperty(timersPromisesMod, 'setInterval', mockPromises.setInterval);
+        }
+      }
+
+      if (enabledSet.has('setImmediate')) {
+        patchProperty(globalThis, 'setImmediate', mockSetImmediate);
+        patchProperty(globalThis, 'clearImmediate', mockClearImmediate);
+        if (timersMod) {
+          patchProperty(timersMod, 'setImmediate', mockSetImmediate);
+          patchProperty(timersMod, 'clearImmediate', mockClearImmediate);
+        }
+        if (timersPromisesMod) {
+          patchProperty(timersPromisesMod, 'setImmediate', mockPromises.setImmediate);
+        }
+      }
+
+      if (enabledSet.has('AbortSignal.timeout') && typeof AbortSignal === 'function') {
+        patchProperty(AbortSignal, 'timeout', function timeout(delay: unknown): AbortSignal {
+          if (typeof delay !== 'number') {
+            throw createInvalidArgType('delay', 'of type number', delay);
           }
-          return Reflect.construct(target, argArray, newTarget);
-        },
-        apply(target) {
-          return new target(getNow()).toString();
-        },
-        get(target, prop, receiver) {
-          if (prop === 'now') {
-            return () => getNow();
+          if (!Number.isInteger(delay) || delay < 0 || delay > 4_294_967_295) {
+            throw createOutOfRange('delay', '>= 0 && <= 4294967295', delay);
           }
-          return Reflect.get(target, prop, receiver);
-        },
-      });
-      patchProperty(globalThis, 'Date', MockDate);
+          const controller = new AbortController();
+          mockSetTimeout(() => {
+            controller.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+          }, delay);
+          return controller.signal;
+        });
+      }
+
+      if (enabledSet.has('Date')) {
+        const RealDate = globalThis.Date;
+        const getNow = (): number => this.#now;
+        const MockDate = new Proxy(RealDate, {
+          construct(target, argArray, newTarget) {
+            if (argArray.length === 0) {
+              return Reflect.construct(target, [getNow()], newTarget);
+            }
+            return Reflect.construct(target, argArray, newTarget);
+          },
+          apply(target) {
+            return new target(getNow()).toString();
+          },
+          get(target, prop, receiver) {
+            if (prop === 'now') {
+              return () => getNow();
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+        patchProperty(globalThis, 'Date', MockDate);
+      }
+    } catch (err) {
+      this.reset();
+      throw err;
     }
   }
 
@@ -492,22 +598,64 @@ export class MockTimers {
     if (typeof milliseconds !== 'number' || !Number.isFinite(milliseconds) || milliseconds < 0) {
       throw createInvalidArgValue('milliseconds', milliseconds, 'must be a non-negative number');
     }
-    const targetTime = this.#now + milliseconds;
-    this.#advanceTo(targetTime, false);
-    this.#now = targetTime;
+    this.#now += milliseconds;
+    const maxIterations = 10_000;
+    let iterations = 0;
+    while (this.#enabled && this.#queue.length > 0) {
+      const next = this.#queue[0];
+      if (next.cleared) {
+        this.#queue.shift();
+        next.queued = false;
+        continue;
+      }
+      if (next.runAt > this.#now) break;
+      this.#queue.shift();
+      next.queued = false;
+      iterations += 1;
+      if (iterations > maxIterations) {
+        throw createInvalidState('MockTimers exceeded maximum synchronous timer iterations');
+      }
+      const prevExecuting = this.#executing;
+      this.#executing = next;
+      try {
+        next.callback(...next.args);
+      } finally {
+        this.#executing = prevExecuting;
+        if (this.#enabled && next.interval !== undefined && !next.cleared && !next.queued) {
+          next.runAt += next.interval;
+          next.order = this.#nextOrder++;
+          this.#insertSorted(next);
+        }
+      }
+    }
   }
 
   runAll(): void {
     this.#ensureEnabled();
-    this.#advanceTo(Number.POSITIVE_INFINITY, true);
+    let maxRunAt = Number.NEGATIVE_INFINITY;
+    let found = false;
+    for (const entry of this.#queue) {
+      if (entry.cleared) continue;
+      found = true;
+      if (entry.runAt > maxRunAt) maxRunAt = entry.runAt;
+    }
+    if (!found) return;
+    this.tick(Math.max(0, maxRunAt - this.#now));
   }
 
-  setTime(milliseconds: number): void {
-    this.#ensureEnabled();
-    if (typeof milliseconds !== 'number' || !Number.isFinite(milliseconds) || milliseconds < 0) {
-      throw createInvalidArgValue('milliseconds', milliseconds, 'must be a non-negative number');
+  setTime(milliseconds = 0): void {
+    if (typeof milliseconds !== 'number') {
+      throw createInvalidArgType('time', 'of type number', milliseconds);
     }
+    if (!Number.isFinite(milliseconds) || milliseconds < 0) {
+      throw createInvalidArgValue('time', milliseconds, 'must be a non-negative number');
+    }
+    this.#ensureEnabled();
     this.#now = milliseconds;
+  }
+
+  isEnabled(): boolean {
+    return this.#enabled;
   }
 
   reset(): void {
@@ -521,6 +669,12 @@ export class MockTimers {
       }
     }
     this.#patches.length = 0;
+    for (const api of this.#claimedApis) currentlyMockedApis.delete(api);
+    this.#claimedApis.length = 0;
+    for (const entry of this.#queue) {
+      entry.queued = false;
+      entry.cleared = true;
+    }
     this.#queue.length = 0;
     this.#enabled = false;
     this.#now = 0;
@@ -540,67 +694,70 @@ export class MockTimers {
 
   #schedule(
     callback: (...args: unknown[]) => void,
-    runAt: number,
+    delay: number,
+    immediate: boolean,
     interval: number | undefined,
     args: unknown[],
   ): MockTimerHandle {
     const entry: ScheduledMockTimer = {
       id: this.#nextId++,
-      runAt,
+      runAt: this.#now + delay,
       order: this.#nextOrder++,
+      delay,
+      immediate,
       interval,
       callback,
       args,
       cleared: false,
+      queued: false,
       refed: true,
     };
     this.#insertSorted(entry);
-    return new MockTimerHandle(entry);
+    return new MockTimerHandle(entry, this.#handleOwner);
   }
 
   #insertSorted(entry: ScheduledMockTimer): void {
     let idx = this.#queue.length;
     while (idx > 0) {
       const prev = this.#queue[idx - 1];
-      if (prev.runAt < entry.runAt || (prev.runAt === entry.runAt && prev.order <= entry.order)) {
-        break;
+      if (prev.runAt < entry.runAt) break;
+      if (prev.runAt === entry.runAt) {
+        if (prev.immediate && !entry.immediate) break;
+        if (prev.immediate === entry.immediate && prev.order <= entry.order) break;
       }
       idx -= 1;
     }
     this.#queue.splice(idx, 0, entry);
+    entry.queued = true;
   }
 
-  #cancelHandle(handle: unknown): void {
+  #dequeue(entry: ScheduledMockTimer): void {
+    const idx = this.#queue.indexOf(entry);
+    if (idx >= 0) this.#queue.splice(idx, 1);
+    entry.queued = false;
+  }
+
+  #cancelHandle(handle: unknown): boolean {
     if (handle instanceof MockTimerHandle) {
-      handle.entry.cleared = true;
+      this.#handleOwner.closeEntry(handle.entry);
+      return true;
     }
-  }
-
-  #advanceTo(limitTime: number, stopIntervalLoop: boolean): void {
-    const maxIterations = 10_000;
-    let iterations = 0;
-    while (this.#queue.length > 0) {
-      const next = this.#queue[0];
-      if (next.cleared) {
-        this.#queue.shift();
-        continue;
+    if (typeof handle === 'number') {
+      if (this.#executing && this.#executing.id === handle) {
+        this.#executing.cleared = true;
+        if (this.#executing.queued) this.#dequeue(this.#executing);
+        return true;
       }
-      if (next.runAt > limitTime) {
-        break;
+      const idx = this.#queue.findIndex((entry) => entry.id === handle);
+      if (idx >= 0) {
+        const entry = this.#queue[idx];
+        entry.cleared = true;
+        entry.queued = false;
+        this.#queue.splice(idx, 1);
+        return true;
       }
-      this.#queue.shift();
-      this.#now = next.runAt;
-      iterations += 1;
-      if (iterations > maxIterations) {
-        throw createInvalidState('MockTimers exceeded maximum synchronous timer iterations');
-      }
-      if (next.interval !== undefined && !next.cleared && !stopIntervalLoop) {
-        next.runAt = this.#now + next.interval;
-        next.order = this.#nextOrder++;
-        this.#insertSorted(next);
-      }
-      next.callback(...next.args);
     }
+    return false;
   }
 }
 
@@ -634,22 +791,25 @@ export interface MockModuleOptions {
   cache?: boolean;
   defaultExport?: unknown;
   namedExports?: Record<string, unknown>;
+  exports?: Record<string, unknown>;
 }
 
-interface RestorableProperty {
-  target: object;
-  key: PropertyKey;
-  hadOwn: boolean;
-  descriptor: PropertyDescriptor | undefined;
+interface Restorable {
+  restore(): void;
+}
+
+function makeDefaultOriginal(): AnyFn {
+  function original(): undefined {
+    return undefined;
+  }
+  return original;
 }
 
 export class MockTracker {
   protected readonly deps: TestRunnerBuiltinsDeps;
   protected readonly builtinsTarget: Record<string, unknown> | undefined;
   #timers: MockTimers | undefined;
-  readonly #contexts: MockFunctionContext[] = [];
-  readonly #propertyRestores: RestorableProperty[] = [];
-  readonly #moduleContexts: MockModuleContext[] = [];
+  readonly #restorables: Restorable[] = [];
 
   constructor(deps: TestRunnerBuiltinsDeps, builtinsTarget?: Record<string, unknown>) {
     this.deps = deps;
@@ -666,41 +826,44 @@ export class MockTracker {
     implementation?: unknown,
     options?: MockFunctionOptions,
   ): AnyFn & { mock: MockFunctionContext } {
-    let origFn: AnyFn = () => undefined;
-    let implFn: AnyFn | undefined;
-    let opts: MockFunctionOptions | undefined;
+    let origVal: unknown = original;
+    let implVal: unknown = implementation;
+    let optsVal: unknown = options;
 
-    if (original !== undefined) {
-      if (isRecord(original)) {
-        opts = readRawTimesOption(original);
-      } else if (isAnyFn(original)) {
-        origFn = original;
-      } else {
-        throw createInvalidArgType('original', 'Function', original);
-      }
+    if (isRecord(origVal)) {
+      optsVal = origVal;
+      origVal = undefined;
+      implVal = undefined;
+    } else if (isRecord(implVal)) {
+      optsVal = implVal;
+      implVal = undefined;
     }
 
-    if (implementation !== undefined) {
-      if (isRecord(implementation) && opts === undefined) {
-        opts = readRawTimesOption(implementation);
-      } else if (isAnyFn(implementation)) {
-        implFn = implementation;
-      } else {
-        throw createInvalidArgType('implementation', 'Function', implementation);
-      }
+    const origFn: AnyFn =
+      origVal === undefined
+        ? makeDefaultOriginal()
+        : isAnyFn(origVal)
+          ? origVal
+          : (() => {
+              throw createInvalidArgType('original', 'of type function', origVal);
+            })();
+    const implFn: AnyFn =
+      implVal === undefined
+        ? origFn
+        : isAnyFn(implVal)
+          ? implVal
+          : (() => {
+              throw createInvalidArgType('implementation', 'of type function', implVal);
+            })();
+    let optsRecord: Record<string, unknown> = {};
+    if (optsVal !== undefined) {
+      validateObjectArg(optsVal, 'options');
+      optsRecord = optsVal;
     }
 
-    if (options !== undefined) {
-      if (!isRecord(options)) {
-        throw createInvalidArgType('options', 'Object', options);
-      }
-      opts = options;
-    }
-
-    const times = validateTimesOption(opts?.times);
-    const activeImpl = implFn ?? origFn;
-    const ctx = new MockFunctionContext(origFn, activeImpl, times);
-    this.#contexts.push(ctx);
+    const times = validateTimesOption(optsRecord.times);
+    const ctx = new MockFunctionContext(origFn, implFn, times);
+    this.#restorables.push(ctx);
     return createMockProxy(origFn, ctx);
   }
 
@@ -710,38 +873,45 @@ export class MockTracker {
     implementation?: unknown,
     options?: MockMethodOptions,
   ): AnyFn & { mock: MockFunctionContext } {
-    if ((typeof object !== 'object' || object === null) && typeof object !== 'function') {
-      throw createInvalidArgType('object', 'Object or Function', object);
-    }
     if (typeof methodName !== 'string' && typeof methodName !== 'symbol') {
-      throw createInvalidArgType('methodName', 'string or symbol', methodName);
+      throw createInvalidArgType('methodName', 'of type string or symbol', methodName);
+    }
+    if ((typeof object !== 'object' || object === null) && typeof object !== 'function') {
+      throw createInvalidArgType('object', 'of type object', object);
     }
 
+    let implVal: unknown = implementation;
+    let optsVal: unknown = options;
+    if (isRecord(implVal)) {
+      optsVal = implVal;
+      implVal = undefined;
+    }
     let implFn: AnyFn | undefined;
+    if (implVal !== undefined) {
+      if (!isAnyFn(implVal)) {
+        throw createInvalidArgType('implementation', 'of type function', implVal);
+      }
+      implFn = implVal;
+    }
     let optsRecord: Record<string, unknown> = {};
-
-    if (implementation !== undefined) {
-      if (isRecord(implementation) && options === undefined) {
-        optsRecord = implementation;
-      } else if (isAnyFn(implementation)) {
-        implFn = implementation;
-      } else {
-        throw createInvalidArgType('implementation', 'Function', implementation);
-      }
-    }
-    if (options !== undefined) {
-      if (!isRecord(options)) {
-        throw createInvalidArgType('options', 'Object', options);
-      }
-      optsRecord = options;
+    if (optsVal !== undefined) {
+      validateObjectArg(optsVal, 'options');
+      optsRecord = optsVal;
     }
 
-    const isGetter = Boolean(optsRecord.getter);
-    const isSetter = Boolean(optsRecord.setter);
+    const isGetter = optsRecord.getter === undefined ? false : optsRecord.getter;
+    const isSetter = optsRecord.setter === undefined ? false : optsRecord.setter;
+    if (typeof isGetter !== 'boolean') {
+      throw createInvalidArgType('options.getter', 'of type boolean', isGetter);
+    }
+    if (typeof isSetter !== 'boolean') {
+      throw createInvalidArgType('options.setter', 'of type boolean', isSetter);
+    }
+    const times = validateTimesOption(optsRecord.times);
     if (isGetter && isSetter) {
       throw createInvalidArgValue(
         'options.setter',
-        optsRecord.setter,
+        isSetter,
         "cannot be used with 'options.getter'",
       );
     }
@@ -756,56 +926,55 @@ export class MockTracker {
       }
     }
 
-    if (!resolvedDesc) {
-      throw createInvalidArgValue(
-        'methodName',
-        methodName,
-        'must be an existing property on the object',
-      );
+    const originalVal: unknown = isGetter
+      ? resolvedDesc?.get
+      : isSetter
+        ? resolvedDesc?.set
+        : resolvedDesc?.value;
+    if (!isAnyFn(originalVal) || !resolvedDesc) {
+      throw createInvalidArgValue('methodName', originalVal, 'must be a method');
     }
 
-    const times = validateTimesOption(optsRecord.times);
+    let restored = false;
+    const unhook = (): void => {
+      if (restored) return;
+      restored = true;
+      if (ownDesc === undefined) {
+        Reflect.deleteProperty(object, methodName);
+      } else {
+        Object.defineProperty(object, methodName, ownDesc);
+      }
+    };
+
+    const ctx = new MockFunctionContext(originalVal, implFn ?? originalVal, times, unhook);
+    const proxy = createMockProxy(originalVal, ctx);
+    const configurable = ownDesc ? Boolean(ownDesc.configurable) : true;
+    const enumerable = Boolean(resolvedDesc.enumerable);
 
     if (isGetter) {
-      const origGetter: AnyFn = isAnyFn(resolvedDesc.get)
-        ? resolvedDesc.get
-        : () => resolvedDesc.value;
-      const proxy = this.#createTrackedMock(origGetter, implFn, times);
-      this.#recordPropertyRestore(object, methodName, ownDesc);
       Object.defineProperty(object, methodName, {
         get: proxy,
         set: resolvedDesc.set,
-        enumerable: resolvedDesc.enumerable ?? true,
-        configurable: true,
+        enumerable,
+        configurable,
       });
-      return proxy;
-    }
-
-    if (isSetter) {
-      const origSetter: AnyFn = isAnyFn(resolvedDesc.set) ? resolvedDesc.set : () => undefined;
-      const proxy = this.#createTrackedMock(origSetter, implFn, times);
-      this.#recordPropertyRestore(object, methodName, ownDesc);
+    } else if (isSetter) {
       Object.defineProperty(object, methodName, {
         get: resolvedDesc.get,
         set: proxy,
-        enumerable: resolvedDesc.enumerable ?? true,
-        configurable: true,
+        enumerable,
+        configurable,
       });
-      return proxy;
+    } else {
+      Object.defineProperty(object, methodName, {
+        value: proxy,
+        writable: Boolean(resolvedDesc.writable),
+        enumerable,
+        configurable,
+      });
     }
 
-    if (!isAnyFn(resolvedDesc.value)) {
-      throw createInvalidArgType('methodName', 'method', resolvedDesc.value);
-    }
-    const origMethod = resolvedDesc.value;
-    const proxy = this.#createTrackedMock(origMethod, implFn, times);
-    this.#recordPropertyRestore(object, methodName, ownDesc);
-    Object.defineProperty(object, methodName, {
-      value: proxy,
-      writable: resolvedDesc.writable ?? true,
-      enumerable: resolvedDesc.enumerable ?? false,
-      configurable: true,
-    });
+    this.#restorables.push(ctx);
     return proxy;
   }
 
@@ -815,13 +984,25 @@ export class MockTracker {
     implementation?: unknown,
     options?: MockFunctionOptions,
   ): AnyFn & { mock: MockFunctionContext } {
-    if (isRecord(implementation) && options === undefined) {
-      return this.method(object, methodName, undefined, {
-        ...readRawTimesOption(implementation),
-        getter: true,
-      });
+    let implVal: unknown = implementation;
+    let optsVal: unknown = options;
+    if (isRecord(implVal)) {
+      optsVal = implVal;
+      implVal = undefined;
     }
-    return this.method(object, methodName, implementation, { ...options, getter: true });
+    let baseOpts: Record<string, unknown> = {};
+    if (optsVal !== undefined) {
+      validateObjectArg(optsVal, 'options');
+      baseOpts = optsVal;
+    }
+    const getterVal = baseOpts.getter === undefined ? true : baseOpts.getter;
+    if (getterVal === false) {
+      throw createInvalidArgValue('options.getter', getterVal, 'cannot be false');
+    }
+    return this.method(object, methodName, implVal, {
+      ...baseOpts,
+      getter: getterVal as boolean,
+    });
   }
 
   setter(
@@ -830,110 +1011,285 @@ export class MockTracker {
     implementation?: unknown,
     options?: MockFunctionOptions,
   ): AnyFn & { mock: MockFunctionContext } {
-    if (isRecord(implementation) && options === undefined) {
-      return this.method(object, methodName, undefined, {
-        ...readRawTimesOption(implementation),
-        setter: true,
-      });
+    let implVal: unknown = implementation;
+    let optsVal: unknown = options;
+    if (isRecord(implVal)) {
+      optsVal = implVal;
+      implVal = undefined;
     }
-    return this.method(object, methodName, implementation, { ...options, setter: true });
+    let baseOpts: Record<string, unknown> = {};
+    if (optsVal !== undefined) {
+      validateObjectArg(optsVal, 'options');
+      baseOpts = optsVal;
+    }
+    const setterVal = baseOpts.setter === undefined ? true : baseOpts.setter;
+    if (setterVal === false) {
+      throw createInvalidArgValue('options.setter', setterVal, 'cannot be false');
+    }
+    return this.method(object, methodName, implVal, {
+      ...baseOpts,
+      setter: setterVal as boolean,
+    });
   }
 
   restoreAll(): void {
-    for (const ctx of this.#contexts) {
-      ctx.restore();
+    for (let i = this.#restorables.length - 1; i >= 0; i -= 1) {
+      this.#restorables[i].restore();
     }
-    for (let i = this.#propertyRestores.length - 1; i >= 0; i -= 1) {
-      const entry = this.#propertyRestores[i];
-      if (!entry.hadOwn || entry.descriptor === undefined) {
-        Reflect.deleteProperty(entry.target, entry.key);
-      } else {
-        Object.defineProperty(entry.target, entry.key, entry.descriptor);
-      }
-    }
-    this.#propertyRestores.length = 0;
   }
 
   reset(): void {
     this.restoreAll();
-    for (let i = this.#moduleContexts.length - 1; i >= 0; i -= 1) {
-      this.#moduleContexts[i].restore();
-    }
-    this.#moduleContexts.length = 0;
     this.#timers?.reset();
-    this.#contexts.length = 0;
+    this.#restorables.length = 0;
   }
 
-  protected registerModuleContext(ctx: MockModuleContext): MockModuleContext {
-    this.#moduleContexts.push(ctx);
-    return ctx;
+  checkpoint(): { count: number; timersEnabled: boolean } {
+    return {
+      count: this.#restorables.length,
+      timersEnabled: this.#timers?.isEnabled() === true,
+    };
   }
 
-  #createTrackedMock(
-    origFn: AnyFn,
-    implFn: AnyFn | undefined,
-    times: number | undefined,
-  ): AnyFn & { mock: MockFunctionContext } {
-    const ctx = new MockFunctionContext(origFn, implFn ?? origFn, times);
-    this.#contexts.push(ctx);
-    return createMockProxy(origFn, ctx);
+  resetSince(mark: { count: number; timersEnabled: boolean }): void {
+    for (let i = this.#restorables.length - 1; i >= mark.count; i -= 1) {
+      this.#restorables[i].restore();
+    }
+    if (this.#restorables.length > mark.count) {
+      this.#restorables.length = mark.count;
+    }
+    if (!mark.timersEnabled && this.#timers?.isEnabled()) {
+      this.#timers.reset();
+    }
   }
 
-  #recordPropertyRestore(
-    target: object,
-    key: PropertyKey,
-    ownDesc: PropertyDescriptor | undefined,
-  ): void {
-    this.#propertyRestores.push({
-      target,
-      key,
-      hadOwn: ownDesc !== undefined,
-      descriptor: ownDesc,
-    });
+  protected registerRestorable<T extends Restorable>(item: T): T {
+    this.#restorables.push(item);
+    return item;
   }
 }
 
+interface NormalizedModuleMock {
+  cache: boolean;
+  keys: string[];
+  hasDefault: boolean;
+  getValue: (key: string) => unknown;
+}
+
+function normalizeModuleMockOptions(options: unknown): NormalizedModuleMock {
+  let optsRecord: Record<string, unknown> = {};
+  if (options !== undefined) {
+    validateObjectArg(options, 'options');
+    optsRecord = options;
+  }
+  const cache = optsRecord.cache === undefined ? false : optsRecord.cache;
+  if (typeof cache !== 'boolean') {
+    throw createInvalidArgType('options.cache', 'of type boolean', cache);
+  }
+  if (optsRecord.exports !== undefined) {
+    validateObjectArg(optsRecord.exports, 'options.exports');
+    if (optsRecord.namedExports !== undefined) {
+      throw createInvalidArgValue(
+        'options.exports',
+        optsRecord.exports,
+        "cannot be used with 'options.namedExports'",
+      );
+    }
+    if (Object.hasOwn(optsRecord, 'defaultExport') || optsRecord.defaultExport !== undefined) {
+      throw createInvalidArgValue(
+        'options.exports',
+        optsRecord.exports,
+        "cannot be used with 'options.defaultExport'",
+      );
+    }
+    const exportsObj = optsRecord.exports;
+    const keys = Object.keys(exportsObj);
+    return {
+      cache,
+      keys,
+      hasDefault: keys.includes('default'),
+      getValue: (key) => Reflect.get(exportsObj, key),
+    };
+  }
+  const rawNamed = optsRecord.namedExports;
+  let namedObj: Record<string, unknown> = {};
+  if (rawNamed !== undefined) {
+    validateObjectArg(rawNamed, 'options.namedExports');
+    namedObj = rawNamed;
+  }
+  const hasExplicitDefault = 'defaultExport' in optsRecord;
+  const defaultVal = optsRecord.defaultExport;
+  const keys = Object.keys(namedObj);
+  if (hasExplicitDefault && !keys.includes('default')) keys.unshift('default');
+  return {
+    cache,
+    keys,
+    hasDefault: keys.includes('default'),
+    getValue: (key) =>
+      hasExplicitDefault && key === 'default' ? defaultVal : Reflect.get(namedObj, key),
+  };
+}
+
+function instantiateCjsMock(spec: NormalizedModuleMock): unknown {
+  const otherKeys = spec.keys.filter((k) => k !== 'default');
+  if (spec.hasDefault) {
+    const def = spec.getValue('default');
+    if (otherKeys.length > 0) {
+      if (typeof def !== 'object' || def === null) {
+        throw new Error(BAD_EXPORTS_MESSAGE);
+      }
+      for (const key of otherKeys) {
+        const val = spec.getValue(key);
+        if (key === '__proto__') {
+          Object.defineProperty(def, key, {
+            value: val,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } else {
+          Reflect.set(def, key, val);
+        }
+      }
+    }
+    return def;
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of otherKeys) {
+    Object.defineProperty(out, key, {
+      value: spec.getValue(key),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
+function instantiateEsmMock(spec: NormalizedModuleMock): Record<string, unknown> {
+  const out: Record<string, unknown> = Object.create(null);
+  for (const key of spec.keys) {
+    out[key] = spec.getValue(key);
+  }
+  return out;
+}
+
+function isCjsLikeFormat(format: string): boolean {
+  return (
+    format === 'builtin' ||
+    format === 'commonjs' ||
+    format === 'commonjs-typescript' ||
+    format === 'require-commonjs' ||
+    format === 'commonjs-sync'
+  );
+}
+
+let nextModuleMockId = 1;
+const fallbackMockedByTarget = new WeakMap<object, Set<string>>();
+
 class ExperimentalModuleMockTracker extends MockTracker {
   module(specifier: unknown, options?: MockModuleOptions): MockModuleContext {
-    if (typeof specifier !== 'string') {
-      throw createInvalidArgType('specifier', 'string', specifier);
-    }
-    if (options !== undefined && !isRecord(options)) {
-      throw createInvalidArgType('options', 'Object', options);
-    }
-    const namedExports = options?.namedExports ?? {};
-    if (!isRecord(namedExports)) {
-      throw createInvalidArgType('options.namedExports', 'Object', namedExports);
-    }
-    const hasDefault = options !== undefined && 'defaultExport' in options;
-    let synthesizedExports: unknown;
-    if (hasDefault) {
-      const defVal = options.defaultExport;
-      if (isRecord(defVal) || typeof defVal === 'function') {
-        for (const [k, v] of Object.entries(namedExports)) {
-          Reflect.set(defVal, k, v);
-        }
-        synthesizedExports = defVal;
-      } else {
-        synthesizedExports = defVal;
-      }
+    let spec: string;
+    if (typeof specifier === 'string') {
+      spec = specifier;
+    } else if (specifier instanceof URL) {
+      spec = specifier.href;
     } else {
-      synthesizedExports = { ...namedExports };
+      throw createInvalidArgType('specifier', 'of type string or an instance of URL', specifier);
+    }
+    const normalized = normalizeModuleMockOptions(options);
+    const callerFile = this.#resolveCallerFile();
+
+    if (spec.startsWith('node:') && !isBuiltin(spec)) {
+      const err = new Error(`Cannot find package '${spec.slice(5)}' imported from ${callerFile}`);
+      throw Object.assign(err, { code: 'ERR_MODULE_NOT_FOUND' });
     }
 
-    const bare = specifier.startsWith('node:') ? specifier.slice(5) : specifier;
+    const loaderMocks = this.deps.moduleMocks;
+    if (loaderMocks) {
+      const resolved = loaderMocks.resolve(spec, callerFile);
+      if (
+        resolved.format === 'addon' ||
+        (resolved.format !== 'builtin' &&
+          resolved.format !== 'module' &&
+          resolved.format !== 'module-typescript' &&
+          resolved.format !== 'commonjs' &&
+          resolved.format !== 'commonjs-typescript' &&
+          resolved.format !== 'json' &&
+          resolved.format !== 'typescript')
+      ) {
+        throw createInvalidArgValue('format', resolved.format, 'is not a mockable module format');
+      }
+      if (loaderMocks.has(resolved.url) || (resolved.cjsUrl && loaderMocks.has(resolved.cjsUrl))) {
+        throw createInvalidState(`Cannot mock '${spec}'. The module is already mocked.`);
+      }
+      const urls = resolved.cjsUrl ? [resolved.url, resolved.cjsUrl] : [resolved.url];
+      const mockId = nextModuleMockId++;
+      let version = 0;
+      const esmIdentities: string[] = [];
+      let cachedCjs: { value: unknown } | undefined;
+      const getCjsValue = (): unknown => {
+        if (normalized.cache && cachedCjs) return cachedCjs.value;
+        const value = instantiateCjsMock(normalized);
+        if (normalized.cache) cachedCjs = { value };
+        return value;
+      };
+      const uninstall = loaderMocks.install(urls, {
+        cache: normalized.cache,
+        loadCjs: () => getCjsValue(),
+        getEsm: (format) => {
+          const cjsLike = isCjsLikeFormat(format);
+          const v = normalized.cache ? 0 : version++;
+          const identity = `test-mock:///${mockId}/${cjsLike ? 'c' : 'm'}/${v}`;
+          if (!esmIdentities.includes(identity)) esmIdentities.push(identity);
+          return {
+            identity,
+            keys: normalized.keys.slice(),
+            cjsLike,
+            load: cjsLike ? getCjsValue : () => instantiateEsmMock(normalized),
+          };
+        },
+      });
+      return this.registerRestorable(
+        new MockModuleContext(() => {
+          uninstall();
+          cachedCjs = undefined;
+          loaderMocks.cleanupEsm(esmIdentities);
+          esmIdentities.length = 0;
+        }),
+      );
+    }
+
+    // Fallback for isolated stubs without a full loader integration.
+    const bare = spec.startsWith('node:') ? spec.slice(5) : spec;
     const builtinsTarget = this.builtinsTarget;
-    if (builtinsTarget && (specifier.startsWith('node:') || Object.hasOwn(builtinsTarget, bare))) {
+    if (
+      builtinsTarget &&
+      isBuiltin(spec) &&
+      (spec.startsWith('node:') || Object.hasOwn(builtinsTarget, bare))
+    ) {
+      let claimed = fallbackMockedByTarget.get(builtinsTarget);
+      if (!claimed) {
+        claimed = new Set();
+        fallbackMockedByTarget.set(builtinsTarget, claimed);
+      }
+      const key = `node:${bare}`;
+      if (claimed.has(key)) {
+        throw createInvalidState(`Cannot mock '${spec}'. The module is already mocked.`);
+      }
+      const synthesized = instantiateCjsMock(normalized);
+      claimed.add(key);
       const prevDesc = Object.getOwnPropertyDescriptor(builtinsTarget, bare);
       Object.defineProperty(builtinsTarget, bare, {
-        value: synthesizedExports,
+        value: synthesized,
         writable: true,
         enumerable: prevDesc?.enumerable ?? true,
         configurable: true,
       });
       this.#syncBuiltinEsmIfAvailable();
-      return this.registerModuleContext(
+      return this.registerRestorable(
         new MockModuleContext(() => {
+          claimed.delete(key);
           if (prevDesc === undefined) {
             Reflect.deleteProperty(builtinsTarget, bare);
           } else {
@@ -946,11 +1302,7 @@ class ExperimentalModuleMockTracker extends MockTracker {
 
     const modBuiltin = this.#tryLoadModuleBuiltin();
     if (modBuiltin && typeof modBuiltin.createRequire === 'function') {
-      const baseDir = this.deps.cwd();
-      const parentFile = baseDir.endsWith('/')
-        ? `${baseDir}__mock__.cjs`
-        : `${baseDir}/__mock__.cjs`;
-      const req = modBuiltin.createRequire(parentFile);
+      const req = Reflect.apply(modBuiltin.createRequire, modBuiltin, [callerFile]);
       if (
         (typeof req === 'function' || isRecord(req)) &&
         'resolve' in req &&
@@ -958,35 +1310,61 @@ class ExperimentalModuleMockTracker extends MockTracker {
         'cache' in req &&
         isRecord(req.cache)
       ) {
-        const resolved = String(req.resolve(specifier));
+        const resolved = String(Reflect.apply(req.resolve, req, [spec]));
         const cacheObj = req.cache;
         const hadPrev = Object.hasOwn(cacheObj, resolved);
         const prevEntry = cacheObj[resolved];
-        cacheObj[resolved] = {
-          id: resolved,
-          filename: resolved,
-          loaded: true,
-          exports: synthesizedExports,
-        };
-        return this.registerModuleContext(
+        const synthesized = instantiateCjsMock(normalized);
+        let stub: Record<string, unknown>;
+        if (typeof modBuiltin === 'function') {
+          try {
+            stub = Reflect.construct(modBuiltin, [resolved]) as Record<string, unknown>;
+          } catch {
+            stub = { id: resolved, children: [] };
+          }
+        } else {
+          stub = { id: resolved, children: [] };
+        }
+        stub.filename = resolved;
+        stub.loaded = true;
+        stub.exports = synthesized;
+        if (!Array.isArray(stub.paths)) stub.paths = [];
+        cacheObj[resolved] = stub;
+        return this.registerRestorable(
           new MockModuleContext(() => {
-            if (hadPrev) {
-              cacheObj[resolved] = prevEntry;
-            } else {
-              Reflect.deleteProperty(cacheObj, resolved);
-            }
+            if (hadPrev) cacheObj[resolved] = prevEntry;
+            else Reflect.deleteProperty(cacheObj, resolved);
           }),
         );
       }
     }
 
-    throw createInvalidState(`Cannot mock module '${specifier}' in current loader state`);
+    throw createInvalidState(`Cannot mock module '${spec}' in current loader state`);
+  }
+
+  #resolveCallerFile(): string {
+    const loc = extractCallerLocation();
+    if (loc.file) return loc.file;
+    if (typeof this.deps.entryFile === 'string' && this.deps.entryFile.startsWith('/')) {
+      return this.deps.entryFile;
+    }
+    const baseDir = this.deps.cwd();
+    return baseDir.endsWith('/') ? `${baseDir}__mock__.mjs` : `${baseDir}/__mock__.mjs`;
   }
 
   #tryLoadModuleBuiltin(): Record<string, unknown> | undefined {
     try {
-      const mod = this.deps.loadModule('node:module');
-      return isRecord(mod) ? mod : undefined;
+      let mod: unknown;
+      if (this.builtinsTarget) {
+        if (!Object.hasOwn(this.builtinsTarget, 'module')) return undefined;
+        mod = this.builtinsTarget.module;
+      } else {
+        mod = this.deps.loadModule('node:module');
+      }
+      if (isRecord(mod) || typeof mod === 'function') {
+        return mod as unknown as Record<string, unknown>;
+      }
+      return undefined;
     } catch {
       return undefined;
     }
@@ -996,7 +1374,7 @@ class ExperimentalModuleMockTracker extends MockTracker {
     const mod = this.#tryLoadModuleBuiltin();
     if (mod && typeof mod.syncBuiltinESMExports === 'function') {
       try {
-        mod.syncBuiltinESMExports();
+        Reflect.apply(mod.syncBuiltinESMExports, mod, []);
       } catch {
         // Ignore if loader ESM cache has not materialized this builtin yet.
       }
@@ -1008,7 +1386,7 @@ export function createMockTracker(
   deps: TestRunnerBuiltinsDeps,
   builtinsTarget?: Record<string, unknown>,
 ): MockTracker {
-  if (getProcessExecArgv(deps).includes('--experimental-test-module-mocks')) {
+  if (hasExecArgvFlag(getProcessExecArgv(deps), '--experimental-test-module-mocks')) {
     return new ExperimentalModuleMockTracker(deps, builtinsTarget);
   }
   return new MockTracker(deps, builtinsTarget);

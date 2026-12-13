@@ -560,7 +560,7 @@ describe('Slice 2: Mocking engine (MockTracker, MockFunctionContext, MockTimers,
       clearInterval(iv);
       await Promise.resolve();
 
-      expect(fired).toEqual(['imm-1', 'iv@1025', 't-40', 'iv@1050']);
+      expect(fired).toEqual(['imm-1', 'iv@1060', 't-40', 'iv@1060']);
       expect(promisedValue).toBe('resolved-50');
       expect(Date.now()).toBe(1_060);
 
@@ -612,7 +612,7 @@ describe('Slice 2: Mocking engine (MockTracker, MockFunctionContext, MockTimers,
 });
 
 describe('Slice 3: node:test/reporters (tap, spec, dot, junit, lcov) & TestsStream', () => {
-  it('matches Node 22.18.0 property descriptors, typeof, and constructibility for all 5 reporters', () => {
+  it('matches Node v24 property descriptors, typeof, and constructibility for all 5 reporters', () => {
     const env = createHarnessEnv();
     const reporters = env.target['test/reporters'] as Record<string, unknown>;
 
@@ -628,12 +628,14 @@ describe('Slice 3: node:test/reporters (tap, spec, dot, junit, lcov) & TestsStre
     }
 
     const lcovDesc = Object.getOwnPropertyDescriptor(reporters, 'lcov');
-    expect(typeof lcovDesc?.get).toBe('function');
-    expect(lcovDesc?.set).toBeUndefined();
+    expect(lcovDesc?.writable).toBe(false);
     expect(lcovDesc?.enumerable).toBe(true);
     expect(lcovDesc?.configurable).toBe(true);
-    const lcovA = reporters.lcov;
-    const lcovB = reporters.lcov;
+    expect(typeof lcovDesc?.value).toBe('function');
+    expect(isConstructible(lcovDesc?.value)).toBe(true);
+    const lcovFn = reporters.lcov as { (): unknown; new (): unknown };
+    const lcovA = lcovFn();
+    const lcovB = new lcovFn();
     expect(typeof lcovA).toBe('object');
     expect(lcovA).not.toBeNull();
     expect(lcovA).not.toBe(lcovB);
@@ -657,7 +659,7 @@ describe('Slice 3: node:test/reporters (tap, spec, dot, junit, lcov) & TestsStre
       dot: (source: AsyncIterable<unknown>) => AsyncGenerator<string>;
       junit: (source: AsyncIterable<unknown>) => AsyncGenerator<string>;
       spec: new () => nodeStream.Transform;
-      lcov: nodeStream.Transform;
+      lcov: () => nodeStream.Transform;
     };
 
     const sampleEvents = [
@@ -938,11 +940,12 @@ describe('Slice 4: Programmatic run(options?) & snapshot / fileSnapshot', () => 
       return origLoad(id, parent);
     };
 
+    expect(() => testMod.run({ cwd: '/work', watch: true })).toThrow(/watch mode is not supported/);
+
     const observedNamedEvents = new Set<string>();
     const stream = testMod.run({
       cwd: '/work',
       shard: { index: 1, total: 2 },
-      watch: true,
       setup: (root: { emitEvent: (ev: { type: string; data: unknown }) => void }) => {
         root.emitEvent({ type: 'test:stdout', data: { file: '/work/a.test.cjs', message: 'out' } });
         root.emitEvent({ type: 'test:stderr', data: { file: '/work/a.test.cjs', message: 'err' } });
@@ -950,6 +953,7 @@ describe('Slice 4: Programmatic run(options?) & snapshot / fileSnapshot', () => 
           type: 'test:coverage',
           data: { nesting: 0, summary: { workingDirectory: '/work', files: [] } },
         });
+        root.emitEvent({ type: 'test:watch:drained', data: undefined });
       },
     });
 
