@@ -2,18 +2,36 @@ import { parse } from 'acorn';
 import { fault, record } from './protocol';
 
 /** Keep direct eval syntactically direct; compile only its string argument. */
-export function prepareContextSource(source: string, helper: string): string {
+export function prepareContextSource(source: string, helper: string, module = false): string {
   if (!/\beval\b/.test(source)) return source;
-  const tree = parse(source, {
-    ecmaVersion: 'latest',
-    sourceType: 'module',
-    allowReturnOutsideFunction: true,
-  });
-  const edits: { position: number; end?: number; text: string }[] = [];
+  let tree: unknown;
+  try {
+    tree = parse(source, {
+      ecmaVersion: 'latest',
+      sourceType: module ? 'module' : 'script',
+      allowReturnOutsideFunction: !module,
+      allowAwaitOutsideFunction: module,
+    });
+  } catch (error) {
+    if (module) throw error;
+    // CJS/Function bodies may contain top-level `using` accepted in module parse.
+    try {
+      tree = parse(source, {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        allowReturnOutsideFunction: true,
+      });
+    } catch {
+      throw error;
+    }
+  }
+  const edits: { position: number; end?: number; text: string; rank: number }[] = [];
+  let seq = 0;
   const seen = new Set<object>();
-  function visit(value: unknown, parent?: Record<string, unknown>, mutation = false) {
+  type Kind = 'expr' | 'mutate' | 'bind';
+  function visit(value: unknown, parent?: Record<string, unknown>, kind: Kind = 'expr') {
     if (Array.isArray(value)) {
-      for (const item of value) visit(item, parent, mutation);
+      for (const item of value) visit(item, parent, kind);
       return;
     }
     if (!record(value) || seen.has(value)) return;
@@ -21,7 +39,7 @@ export function prepareContextSource(source: string, helper: string): string {
     const replace = (text: string) => {
       if (typeof value.start !== 'number' || typeof value.end !== 'number')
         throw fault('EPROTO', 'Missing syntax positions');
-      edits.push({ position: value.start, end: value.end, text });
+      edits.push({ position: value.start, end: value.end, text, rank: 0 });
     };
     if (
       value.type === 'MemberExpression' &&
@@ -31,37 +49,46 @@ export function prepareContextSource(source: string, helper: string): string {
       record(value.property) &&
       (value.computed ? value.property.value === 'eval' : value.property.name === 'eval')
     ) {
-      if (mutation)
+      if (kind === 'mutate')
         throw fault('ENOSYS', 'Eval mutation is unsupported in experimental async context');
       replace(helper + '.indirect');
       return;
     }
     if (value.type === 'Identifier' && value.name === 'eval') {
-      // Property names are not references to the global eval binding.
-      if (parent?.type === 'MemberExpression' && parent.property === value && !parent.computed)
-        return;
+      const ptype = parent?.type;
+      // Non-reference positions: property/member/class-field/method names, labels,
+      // and import/export external names or attributes (local eval bindings in
+      // import/export are already strict-mode syntax errors).
+      if (ptype === 'MemberExpression' && parent?.property === value && !parent.computed) return;
       if (
-        parent?.type === 'Property' &&
-        parent.key === value &&
-        !parent.computed &&
-        !parent.shorthand
+        (ptype === 'Property' || ptype === 'MethodDefinition' || ptype === 'PropertyDefinition') &&
+        parent?.key === value &&
+        !parent.computed
       )
         return;
-      if (mutation)
-        throw fault('ENOSYS', 'Eval mutation is unsupported in experimental async context');
       if (
-        parent?.type !== 'CallExpression' ||
-        parent.callee !== value ||
-        parent.optional === true
-      ) {
-        if (parent?.type === 'MemberExpression' && parent.property === value && !parent.computed)
-          return;
-        if (parent?.type === 'Property' && parent.key === value && !parent.computed) {
-          if (parent.shorthand) replace('eval: ' + helper + '.indirect');
+        (ptype === 'LabeledStatement' ||
+          ptype === 'BreakStatement' ||
+          ptype === 'ContinueStatement') &&
+        parent?.label === value
+      )
+        return;
+      if (
+        ptype === 'ImportSpecifier' ||
+        ptype === 'ExportSpecifier' ||
+        ptype === 'ExportAllDeclaration' ||
+        ptype === 'ImportAttribute'
+      )
+        return;
+      if (kind === 'bind')
+        throw fault('ENOSYS', 'Shadowed eval is unsupported in experimental async context');
+      if (kind === 'mutate')
+        throw fault('ENOSYS', 'Eval mutation is unsupported in experimental async context');
+      if (ptype !== 'CallExpression' || parent?.callee !== value || parent.optional === true) {
+        if (ptype === 'Property' && parent?.value === value && parent.shorthand === true) {
+          replace('eval: ' + helper + '.indirect');
           return;
         }
-        if (parent?.type === 'VariableDeclarator' && parent.id === value)
-          throw fault('ENOSYS', 'Shadowed eval is unsupported in experimental async context');
         replace(helper + '.indirect');
         return;
       }
@@ -75,30 +102,60 @@ export function prepareContextSource(source: string, helper: string): string {
         typeof args[0].end !== 'number'
       )
         throw fault('ENOSYS', 'Experimental direct eval requires one argument');
+      const id = ++seq;
       edits.push(
-        { position: args[0].start, text: helper + '(eval,' },
-        { position: args[0].end, text: ')' },
+        { position: args[0].start, text: helper + '(eval,', rank: -1_000_000 + id },
+        { position: args[0].end, text: ')', rank: -2_000_000 - id },
       );
+      return;
     }
+    const ty = value.type;
     for (const [key, child] of Object.entries(value)) {
-      const target =
-        (key === 'left' &&
-          [
-            'AssignmentExpression',
-            'AssignmentPattern',
-            'ForInStatement',
-            'ForOfStatement',
-          ].includes(String(value.type))) ||
-        (key === 'argument' &&
-          (value.type === 'UpdateExpression' ||
-            (value.type === 'UnaryExpression' && value.operator === 'delete')));
-      if (typeof child === 'object' && child !== null) visit(child, value, mutation || target);
+      if (typeof child !== 'object' || child === null) continue;
+      let next: Kind = 'expr';
+      if (
+        (ty === 'VariableDeclarator' && key === 'id') ||
+        ((ty === 'FunctionDeclaration' ||
+          ty === 'FunctionExpression' ||
+          ty === 'ArrowFunctionExpression') &&
+          (key === 'id' || key === 'params')) ||
+        ((ty === 'ClassDeclaration' || ty === 'ClassExpression') && key === 'id') ||
+        (ty === 'CatchClause' && key === 'param')
+      ) {
+        next = 'bind';
+      } else if (
+        (ty === 'AssignmentExpression' && key === 'left') ||
+        ((ty === 'ForInStatement' || ty === 'ForOfStatement') &&
+          key === 'left' &&
+          (!record(child) || child.type !== 'VariableDeclaration')) ||
+        (ty === 'UpdateExpression' && key === 'argument') ||
+        (ty === 'UnaryExpression' && value.operator === 'delete' && key === 'argument')
+      ) {
+        next = 'mutate';
+      } else if (
+        kind !== 'expr' &&
+        ((ty === 'ArrayPattern' && key === 'elements') ||
+          (ty === 'ObjectPattern' && key === 'properties') ||
+          (ty === 'Property' && key === 'value') ||
+          (ty === 'RestElement' && key === 'argument') ||
+          (ty === 'AssignmentPattern' && key === 'left'))
+      ) {
+        next = kind;
+      }
+      visit(child, value, next);
     }
   }
   visit(tree);
-  for (const edit of edits.sort((a, b) => b.position - a.position))
-    source = source.slice(0, edit.position) + edit.text + source.slice(edit.end ?? edit.position);
-  return source;
+  if (edits.length === 0) return source;
+  edits.sort((a, b) => a.position - b.position || a.rank - b.rank);
+  let out = '';
+  let cur = 0;
+  for (const edit of edits) {
+    if (edit.position < cur) continue;
+    out += source.slice(cur, edit.position) + edit.text;
+    cur = edit.end ?? edit.position;
+  }
+  return out + source.slice(cur);
 }
 
 type Node = Record<string, unknown> & { type: string; start: number; end: number };

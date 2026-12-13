@@ -33,6 +33,8 @@ export interface CompileOptions {
   generated?: boolean;
   module?: number;
   script?: { name: string; lineOffset: number };
+  /** True for vm-context sources whose eval calls are intercepted by vm itself. */
+  vmEvalHandled?: boolean;
 }
 
 /** Prefix of the global the compiled source calls; vm context scopes let it through. */
@@ -144,7 +146,7 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
     if (options.module !== undefined) {
       const prepared = prepareModuleSource(source, helper, mark, options.module);
       modules.define(options.module, prepared.topLevelAwait);
-      const compiled = lower(prepared.source, filename, true);
+      const compiled = lower(prepared.source, filename, true, false);
       return {
         source: prepared.topLevelAwait
           ? compiled.source.replace(marked, 'await ')
@@ -159,16 +161,17 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
         if (item.t === 2)
           source = source.slice(0, item.ss) + helper + '.import' + source.slice(item.d);
     }
-    return { ...lower(source, filename, false), firstLineShift: 0 };
+    return { ...lower(source, filename, false, options.vmEvalHandled === true), firstLineShift: 0 };
   }
   function lower(
     source: string,
     filename: string,
     module: boolean,
+    skipEval: boolean,
   ): { source: string } & Pick<ScriptOrigin, 'insertions'> {
     if (!/\b(?:async|await|eval)\b/.test(source)) return { source };
     checkSource(source);
-    source = prepareContextSource(source, helper);
+    if (!skipEval) source = prepareContextSource(source, helper, module);
     if (!/\b(?:async|await)\b/.test(source)) return { source };
     checkSource(source);
     if (failed) throw fault('EPIPE', 'Context compiler is unavailable');
@@ -195,5 +198,5 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
     const actual = encoder.encode(source).length;
     if (actual > sourceLimit) throw sourceTooLarge(sourceLimit, actual);
   }
-  return compile;
+  return Object.assign(compile, { adjust: scripts.adjust });
 }

@@ -1,28 +1,42 @@
 import { CONTEXT_HELPER_PREFIX } from './context-compiler';
-import { fault } from './protocol';
+import { encoder, fault } from './protocol';
+import { resourceLimits } from './resource-policy';
 import {
+  type PreparedThisSource,
+  type SnapshotScriptOptions,
   type VmContextSource,
   addedDeclarations,
   checkVmSource,
+  localizeAddedVars,
+  parseVmScript,
   prepareVmContextSource,
   prepareVmFunctionSource,
-  prepareVmSource,
+  prepareVmThisSource,
+  rejectImports,
+  rewriteTopDeclarations,
+  rewriteVmRuntime,
+  scriptDeclarations,
+  strictBody,
 } from './vm-source';
 
 /**
  * Same-realm approximation of vm contexts (docs/reference/architecture.md, vm
  * section). A Worker cannot create a realm synchronously, so a "context" is the
  * guest's object used as the scope of free identifiers: evaluation runs inside
- * `with (scope)` where `scope` is a Proxy that decides, per identifier, whether
- * the context object, the realm's standard built-ins, or neither answers.
+ * `with (scope)` where `scope` is a Proxy that resolves context properties and
+ * standard built-ins and throws ReferenceError for undeclared/realm-only names.
  */
 
 /** What the loader provides: compilation and the two evaluation entry points. */
 export interface VmHost {
   /** The async-context compiler when experimental mode is on, else identity. */
-  compile(source: string): string;
+  compile(source: string, vmEvalHandled?: boolean): string;
   /** Indirect eval in the process realm. */
   evaluate(source: string): unknown;
+  /** The process realm's intrinsic eval, supplied to direct-eval rewrites inside contexts. */
+  nativeEval: (source: string) => unknown;
+  /** Validates `new Function(...args)` parameter/body boundaries using the realm's intrinsic Function. */
+  validateFunction(args: string[]): void;
   /**
    * Sloppy `with (holder.scope) return eval(holder.source())` with `this` bound;
    * `eval` there is the realm's intrinsic, so the call is a direct eval.
@@ -35,90 +49,101 @@ export interface VmHost {
 export interface ScopeHolder {
   scope: object;
   source(): string;
-  begin(): undefined;
-  hoist(...values: unknown[]): undefined;
+  df(name: string, fn: unknown): undefined;
+  uv(...names: string[]): undefined;
+  tof(thunk: () => string): string;
+  sr(setter: (value: unknown) => unknown): { v: unknown };
+  nm(value: unknown, name: string): unknown;
+  th(value: unknown): unknown;
+  st(value: unknown): unknown;
+  ds(callee: unknown, args: unknown[]): boolean;
+  dp(st: boolean, ts: boolean, iw: boolean, top: boolean): unknown;
+  dni(): unknown;
+  dnp(): unknown[];
 }
 
 /**
  * Own property names of a fresh context's global object in Node v24.23.0 (observed:
  * `vm.runInNewContext('Object.getOwnPropertyNames(globalThis)')`). Free
- * identifiers with these names fall through to this realm's object of the same
- * name, so contexts share built-ins with the process (a documented divergence).
- * `globalThis` is routed to the context's global proxy by `globalFor`/scope `has`.
- * Other realm globals (process, Buffer, timers, fetch, URLPattern, ...) are not
- * visible, as in Node. Newer standard primordials are gated on host-realm presence
- * so older engines degrade to undefined/ReferenceError as top-level code would.
+ * identifiers with these names resolve to this realm's object of the same name
+ * (writes and deletes stay on the context), so contexts share built-ins with
+ * the process (a documented divergence). Other realm globals (process, Buffer,
+ * timers, fetch, URLPattern, ...) are hidden, as in Node. Newer standard
+ * primordials are gated on host-realm presence.
  */
-const BUILTINS = new Set(
-  [
-    'Object',
-    'Function',
-    'Array',
-    'Number',
-    'parseFloat',
-    'parseInt',
-    'Infinity',
-    'NaN',
-    'undefined',
-    'Boolean',
-    'String',
-    'Symbol',
-    'Date',
-    'Promise',
-    'RegExp',
-    'Error',
-    'AggregateError',
-    'EvalError',
-    'RangeError',
-    'ReferenceError',
-    'SuppressedError',
-    'SyntaxError',
-    'TypeError',
-    'URIError',
-    'JSON',
-    'Math',
-    'Intl',
-    'ArrayBuffer',
-    'Atomics',
-    'Uint8Array',
-    'Int8Array',
-    'Uint16Array',
-    'Int16Array',
-    'Uint32Array',
-    'Int32Array',
-    'Float16Array',
-    'Float32Array',
-    'Float64Array',
-    'Uint8ClampedArray',
-    'BigUint64Array',
-    'BigInt64Array',
-    'DataView',
-    'Map',
-    'BigInt',
-    'Set',
-    'WeakMap',
-    'WeakSet',
-    'Proxy',
-    'Reflect',
-    'FinalizationRegistry',
-    'WeakRef',
-    'DisposableStack',
-    'AsyncDisposableStack',
-    'decodeURI',
-    'decodeURIComponent',
-    'encodeURI',
-    'encodeURIComponent',
-    'escape',
-    'unescape',
-    'eval',
-    'isFinite',
-    'isNaN',
-    'console',
-    'Iterator',
-    'SharedArrayBuffer',
-    'WebAssembly',
-  ].filter((name) => name in globalThis),
-);
+const BUILTIN_NAMES = [
+  'Object',
+  'Function',
+  'Array',
+  'Number',
+  'parseFloat',
+  'parseInt',
+  'Infinity',
+  'NaN',
+  'undefined',
+  'Boolean',
+  'String',
+  'Symbol',
+  'Date',
+  'Promise',
+  'RegExp',
+  'Error',
+  'AggregateError',
+  'EvalError',
+  'RangeError',
+  'ReferenceError',
+  'SuppressedError',
+  'SyntaxError',
+  'TypeError',
+  'URIError',
+  'JSON',
+  'Math',
+  'Intl',
+  'ArrayBuffer',
+  'Atomics',
+  'Uint8Array',
+  'Int8Array',
+  'Uint16Array',
+  'Int16Array',
+  'Uint32Array',
+  'Int32Array',
+  'Float16Array',
+  'Float32Array',
+  'Float64Array',
+  'Uint8ClampedArray',
+  'BigUint64Array',
+  'BigInt64Array',
+  'DataView',
+  'Map',
+  'BigInt',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Proxy',
+  'Reflect',
+  'FinalizationRegistry',
+  'WeakRef',
+  'DisposableStack',
+  'AsyncDisposableStack',
+  'decodeURI',
+  'decodeURIComponent',
+  'encodeURI',
+  'encodeURIComponent',
+  'escape',
+  'unescape',
+  'eval',
+  'isFinite',
+  'isNaN',
+  'console',
+  'Iterator',
+  'SharedArrayBuffer',
+  'WebAssembly',
+].filter((name) => name in globalThis);
+
+const BUILTINS = new Set(BUILTIN_NAMES);
+const NON_WRITABLE = new Set(['undefined', 'NaN', 'Infinity']);
+const CODEGEN_MSG = 'Code generation from strings disallowed for this context';
+const WASM_CODEGEN_MSG = 'Wasm code generation disallowed by embedder';
 
 const USE_MAIN_CONTEXT_DEFAULT_LOADER = Symbol('vm_dynamic_import_main_context_default');
 const DONT_CONTEXTIFY = Symbol('vm_context_no_contextify');
@@ -161,16 +186,94 @@ function validateObject(value: unknown, name: string): asserts value is Record<s
   if (!isObject(value) || Array.isArray(value)) throw invalidType(name, 'of type object', value);
 }
 
+function findDescriptor(obj: object, key: PropertyKey): PropertyDescriptor | undefined {
+  let cur: object | null = obj;
+  while (cur !== null) {
+    const desc = Reflect.getOwnPropertyDescriptor(cur, key);
+    if (desc) return desc;
+    cur = Reflect.getPrototypeOf(cur);
+  }
+  return undefined;
+}
+
+function makeBlockedWasm(base: unknown): unknown {
+  if (!isObject(base)) return base;
+  const CompileErr =
+    typeof WebAssembly !== 'undefined' && typeof WebAssembly.CompileError === 'function'
+      ? WebAssembly.CompileError
+      : Error;
+  const deny = (api: string): never => {
+    throw new CompileErr(`WebAssembly.${api}(): ${WASM_CODEGEN_MSG}`);
+  };
+  const asyncDeny = (api: string): Promise<never> =>
+    Promise.reject(new CompileErr(`WebAssembly.${api}(): ${WASM_CODEGEN_MSG}`));
+  const BaseModule: unknown = Reflect.get(base, 'Module');
+  const blocked: Record<string, unknown> = {
+    Module: function Module() {
+      deny('Module');
+    },
+    compile: () => asyncDeny('compile'),
+    compileStreaming: () => asyncDeny('compileStreaming'),
+    instantiateStreaming: () => asyncDeny('instantiateStreaming'),
+    instantiate: (source: unknown, imports?: unknown) => {
+      if (typeof BaseModule === 'function' && source instanceof BaseModule) {
+        const inst: unknown = Reflect.get(base, 'instantiate');
+        if (typeof inst === 'function') return Reflect.apply(inst, base, [source, imports]);
+      }
+      return asyncDeny('instantiate');
+    },
+  };
+  if (typeof BaseModule === 'function') {
+    Object.defineProperty(blocked.Module, 'prototype', { value: BaseModule.prototype });
+    for (const k of ['exports', 'imports', 'customSections']) {
+      const v: unknown = Reflect.get(BaseModule, k);
+      if (v !== undefined) Reflect.set(blocked.Module as object, k, v);
+    }
+  }
+  return new Proxy(base, {
+    get(target, key, receiver) {
+      if (typeof key === 'string' && Object.hasOwn(blocked, key)) return blocked[key];
+      return Reflect.get(target, key, receiver === undefined ? target : target);
+    },
+  });
+}
+
 interface ContextRecord {
   name: string | undefined;
   origin: string | undefined;
-  /** Accepted and recorded; not enforced (a documented divergence). */
+  /** Enforced on direct/indirect `eval`, `Function`, and `WebAssembly` reached via context builtins; `.constructor` chains still share the outer realm. */
   codeGeneration: { strings: boolean; wasm: boolean };
+  uninitVars: Set<string>;
+  nonDeletable: Set<string>;
+  deletedBuiltins: Set<string>;
   global?: object;
+  ctxEval?: (value: unknown) => unknown;
+  ctxFunction?: FunctionConstructor;
+  blockedWasm?: unknown;
+}
+
+interface EvalPlan {
+  source: string;
+  label: string;
+  rewriteVars: boolean;
+  rewriteFns: boolean;
+  hoistVars: readonly string[];
+  hoistFns: readonly string[];
+  nonDeletable: boolean;
+  isEval: boolean;
+  declared: ReadonlySet<string>;
 }
 
 export function createVm(host: VmHost) {
+  const realGlobal = globalThis;
   const contexts = new WeakMap<object, ContextRecord>();
+  const scopes = new WeakSet<object>();
+  const vmRefErrs = new WeakSet<object>();
+  const builtinValues = new Map<string, unknown>();
+  for (const name of BUILTIN_NAMES) {
+    if (name === 'console' || name === 'eval' || name === 'Function') continue;
+    builtinValues.set(name, Reflect.get(realGlobal, name));
+  }
 
   /**
    * Validates context options under Node's property names (`options.name` for
@@ -179,7 +282,7 @@ export function createVm(host: VmHost) {
   function contextOptions(
     options: Record<string, unknown>,
     names: { name: string; origin: string; codeGeneration: string },
-  ): Omit<ContextRecord, 'global'> {
+  ): ContextRecord {
     const name = options[names.name];
     if (name !== undefined && typeof name !== 'string')
       throw invalidType(`options.${names.name}`, 'of type string', name);
@@ -219,7 +322,14 @@ export function createVm(host: VmHost) {
       throw invalidType('options.importModuleDynamically', 'of type function', dynamic);
     if (dynamic !== undefined)
       throw fault('ENOSYS', 'VM dynamic import callbacks are not implemented');
-    return { name, origin, codeGeneration };
+    return {
+      name,
+      origin,
+      codeGeneration,
+      uninitVars: new Set(),
+      nonDeletable: new Set(),
+      deletedBuiltins: new Set(),
+    };
   }
 
   function contextify(
@@ -232,9 +342,9 @@ export function createVm(host: VmHost) {
     if (contextObject !== undefined && !isObject(contextObject))
       throw invalidType('object', 'of type object', contextObject);
     if (contextObject !== undefined && contexts.has(contextObject)) return contextObject;
-    const record = contextOptions(options, names);
+    const rec = contextOptions(options, names);
     const context = contextObject ?? {};
-    contexts.set(context, record);
+    contexts.set(context, rec);
     return context;
   }
 
@@ -244,130 +354,557 @@ export function createVm(host: VmHost) {
     return value;
   }
 
-  /**
-   * The context's `globalThis` and top-level `this`: like Node's global proxy it
-   * is not the context object, but reads and writes reach it, and the standard
-   * built-ins are visible through it.
-   */
-  function globalFor(context: object): object {
-    const record = contexts.get(context);
-    if (!record) throw fault('EINVAL', 'Not a vm context');
-    if (record.global) return record.global;
-    const global: object = new Proxy(context, {
-      get(target, key) {
-        if (key in target) return Reflect.get(target, key);
-        if (key === 'globalThis') return global;
-        if (typeof key === 'string' && BUILTINS.has(key)) return Reflect.get(globalThis, key);
-        return undefined;
+  function ensureEvalBuiltins(
+    context: object,
+    rec: ContextRecord,
+  ): { ctxEval: (value: unknown) => unknown; ctxFunction: FunctionConstructor } {
+    if (rec.ctxEval && rec.ctxFunction)
+      return { ctxEval: rec.ctxEval, ctxFunction: rec.ctxFunction };
+    const ctxEval = {
+      eval(value: unknown): unknown {
+        if (!rec.codeGeneration.strings) throw new EvalError(CODEGEN_MSG);
+        if (typeof value !== 'string') return value;
+        const program = parseVmScript(value);
+        rejectImports(program);
+        const strict = strictBody(program.body);
+        const decls = scriptDeclarations(program);
+        if (!strict && decls.nested)
+          throw fault('ENOSYS', 'VM context scripts with block-level function declarations');
+        return evaluateIn(context, {
+          source: value,
+          label: '',
+          rewriteVars: false,
+          rewriteFns: !strict && decls.functions.length > 0,
+          hoistVars: strict ? [] : decls.vars,
+          hoistFns: strict ? [] : decls.functions,
+          nonDeletable: false,
+          isEval: true,
+          declared: new Set([...decls.vars, ...decls.functions]),
+        });
       },
-      set: (target, key, value) => Reflect.set(target, key, value),
-      has: (target, key) =>
-        key in target || key === 'globalThis' || (typeof key === 'string' && BUILTINS.has(key)),
-      // Node: a contextified global object cannot be frozen.
-      preventExtensions() {
-        throw new TypeError('Cannot freeze');
-      },
+    }.eval;
+    // biome-ignore lint/complexity/useArrowFunction: must be constructible via new Function
+    const ctxFunction = function (...args: unknown[]): unknown {
+      if (!rec.codeGeneration.strings) throw new EvalError(CODEGEN_MSG);
+      const strs = args.map((a) => `${a as string}`);
+      const params = strs.slice(0, -1).join(',');
+      const body = strs.length > 0 ? strs[strs.length - 1] : '';
+      const src = `(function(${params}\n) {\n${body}\n})`;
+      if (encoder.encode(src).length > resourceLimits().modules.sourceBytes)
+        throw fault('E2BIG', 'VM source exceeds 8 MiB');
+      host.validateFunction(strs);
+      rejectImports(parseVmScript(src));
+      const fn = evaluateIn(context, {
+        source: src,
+        label: '',
+        rewriteVars: false,
+        rewriteFns: false,
+        hoistVars: [],
+        hoistFns: [],
+        nonDeletable: false,
+        isEval: true,
+        declared: new Set(),
+      });
+      if (typeof fn === 'function')
+        Object.defineProperty(
+          fn,
+          'name',
+          Object.assign(Object.create(null) as PropertyDescriptor, {
+            configurable: true,
+            value: 'anonymous',
+          }),
+        );
+      return fn;
+    } as unknown as FunctionConstructor;
+    Object.defineProperty(ctxFunction, 'prototype', {
+      value: Function.prototype,
+      writable: false,
+      enumerable: false,
+      configurable: false,
     });
-    record.global = global;
-    return global;
+    Object.defineProperty(ctxFunction, 'name', { configurable: true, value: 'Function' });
+    Object.defineProperty(ctxFunction, 'length', { configurable: true, value: 1 });
+    rec.ctxEval = ctxEval;
+    rec.ctxFunction = ctxFunction;
+    return { ctxEval, ctxFunction };
+  }
+
+  function builtinValue(context: object, rec: ContextRecord, name: string): unknown {
+    if (name === 'eval') return ensureEvalBuiltins(context, rec).ctxEval;
+    if (name === 'Function') return ensureEvalBuiltins(context, rec).ctxFunction;
+    if (name === 'console') return Reflect.get(realGlobal, 'console');
+    if (name === 'WebAssembly' && !rec.codeGeneration.wasm) {
+      rec.blockedWasm ??= makeBlockedWasm(builtinValues.get('WebAssembly'));
+      return rec.blockedWasm;
+    }
+    return builtinValues.get(name);
+  }
+
+  function hasBuiltin(rec: ContextRecord, name: string): boolean {
+    return BUILTINS.has(name) && !rec.deletedBuiltins.has(name);
+  }
+
+  function resolvable(context: object, rec: ContextRecord, key: PropertyKey): boolean {
+    if (key in context) return true;
+    if (typeof key !== 'string') return key in Object.prototype;
+    if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) return true;
+    if (rec.uninitVars.has(key)) return true;
+    if (hasBuiltin(rec, key)) return true;
+    return key in Object.prototype;
+  }
+
+  function setOnContext(
+    context: object,
+    rec: ContextRecord,
+    global: object,
+    key: PropertyKey,
+    value: unknown,
+  ): boolean {
+    if (typeof key === 'string' && NON_WRITABLE.has(key)) return false;
+    const desc = findDescriptor(context, key);
+    if (desc && ('get' in desc || 'set' in desc)) {
+      if (typeof desc.set !== 'function') return false;
+      if (typeof key === 'string') rec.uninitVars.delete(key);
+      Reflect.apply(desc.set, global, [value]);
+      return true;
+    }
+    if (typeof key === 'string') rec.uninitVars.delete(key);
+    return Reflect.set(context, key, value);
+  }
+
+  function deleteOnContext(context: object, rec: ContextRecord, key: PropertyKey): boolean {
+    if (typeof key === 'string') {
+      if (NON_WRITABLE.has(key)) return false;
+      if (
+        rec.nonDeletable.has(key) &&
+        (Object.hasOwn(context, key) ||
+          rec.uninitVars.has(key) ||
+          hasBuiltin(rec, key) ||
+          (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')))
+      )
+        return false;
+    }
+    if (Object.hasOwn(context, key) && !Reflect.deleteProperty(context, key)) return false;
+    if (typeof key === 'string') {
+      rec.uninitVars.delete(key);
+      if (BUILTINS.has(key) || key === 'globalThis') rec.deletedBuiltins.add(key);
+    }
+    return true;
   }
 
   /**
-   * Runs prepared source with `context` as the scope of free identifiers.
-   * `functions` are hoisted onto the context before the body runs; `strict`
-   * decides how unknown identifiers fail.
+   * The context's `globalThis` and top-level `this`: like Node's global proxy it
+   * is not the context object, but reads and writes reach it, and the standard
+   * built-ins are exposed as own properties through it.
    */
-  function evaluateIn(
+  function globalFor(context: object): object {
+    const rec = contexts.get(context);
+    if (!rec) throw fault('EINVAL', 'Not a vm context');
+    if (rec.global) return rec.global;
+    const global: object = new Proxy(
+      {},
+      {
+        get(_target, key) {
+          if (key in context) return Reflect.get(context, key, global);
+          if (typeof key === 'string') {
+            if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) return global;
+            if (rec.uninitVars.has(key)) return undefined;
+            if (hasBuiltin(rec, key)) return builtinValue(context, rec, key);
+          }
+          if (key in Object.prototype) return Reflect.get(Object.prototype, key, global);
+          return undefined;
+        },
+        set: (_target, key, value) => setOnContext(context, rec, global, key, value),
+        has: (_target, key) => resolvable(context, rec, key),
+        deleteProperty: (_target, key) => deleteOnContext(context, rec, key),
+        ownKeys() {
+          const seen = new Set<string | symbol>();
+          const syms: symbol[] = [];
+          for (const k of Reflect.ownKeys(context)) {
+            if (typeof k === 'symbol') syms.push(k);
+            else seen.add(k);
+          }
+          for (const k of rec.uninitVars) seen.add(k);
+          if (!rec.deletedBuiltins.has('globalThis')) seen.add('globalThis');
+          for (const k of BUILTIN_NAMES) if (!rec.deletedBuiltins.has(k)) seen.add(k);
+          for (const s of syms) seen.add(s);
+          return [...seen];
+        },
+        getOwnPropertyDescriptor(_target, key) {
+          const own = Reflect.getOwnPropertyDescriptor(context, key);
+          if (own) return { ...own, configurable: true };
+          if (typeof key !== 'string') return undefined;
+          if (rec.uninitVars.has(key))
+            return { value: undefined, writable: true, enumerable: true, configurable: true };
+          if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis'))
+            return { value: global, writable: true, enumerable: false, configurable: true };
+          if (hasBuiltin(rec, key))
+            return {
+              value: builtinValue(context, rec, key),
+              writable: !NON_WRITABLE.has(key),
+              enumerable: false,
+              configurable: true,
+            };
+          return undefined;
+        },
+        defineProperty(_target, key, desc) {
+          if (typeof key === 'string' && NON_WRITABLE.has(key)) return false;
+          let full: PropertyDescriptor = desc;
+          if (
+            typeof key === 'string' &&
+            !Object.hasOwn(context, key) &&
+            !('get' in desc) &&
+            !('set' in desc)
+          ) {
+            if (rec.uninitVars.has(key)) {
+              full = {
+                value: undefined,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+                ...desc,
+              };
+            } else if (
+              (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) ||
+              hasBuiltin(rec, key)
+            ) {
+              full = {
+                value: key === 'globalThis' ? global : builtinValue(context, rec, key),
+                writable: true,
+                enumerable: false,
+                configurable: true,
+                ...desc,
+              };
+            }
+          }
+          const ok = Reflect.defineProperty(context, key, full);
+          if (ok && typeof key === 'string') rec.uninitVars.delete(key);
+          return ok;
+        },
+        getPrototypeOf: () => Reflect.getPrototypeOf(context) ?? Object.prototype,
+        setPrototypeOf: (_target, proto) =>
+          proto === null || isObject(proto) ? Reflect.setPrototypeOf(context, proto) : false,
+        // Node: a contextified global object cannot be frozen.
+        preventExtensions() {
+          throw new TypeError('Cannot freeze');
+        },
+      },
+    );
+    rec.global = global;
+    return global;
+  }
+
+  function refErr(name: string): ReferenceError {
+    const err = new ReferenceError(`${name} is not defined`);
+    vmRefErrs.add(err);
+    return err;
+  }
+
+  function checkHoistFns(context: object, names: readonly string[], isEval: boolean): void {
+    for (const name of names) {
+      const bad =
+        NON_WRITABLE.has(name) ||
+        (() => {
+          const d = Reflect.getOwnPropertyDescriptor(context, name);
+          return Boolean(
+            d && !d.configurable && ('get' in d || 'set' in d || !d.writable || !d.enumerable),
+          );
+        })();
+      if (bad) {
+        const msg = `Identifier '${name}' has already been declared`;
+        throw isEval ? new TypeError(msg) : new SyntaxError(msg);
+      }
+    }
+  }
+
+  function applyHoistVars(
     context: object,
-    prepared: { source: string; strict: boolean; functions: string[]; declared: Set<string> },
-  ): unknown {
+    rec: ContextRecord,
+    vars: readonly string[],
+    fns: readonly string[],
+    nonDeletable: boolean,
+  ): void {
+    for (const name of vars) {
+      if (!resolvable(context, rec, name)) rec.uninitVars.add(name);
+      if (nonDeletable) rec.nonDeletable.add(name);
+    }
+    if (nonDeletable) for (const name of fns) rec.nonDeletable.add(name);
+  }
+
+  function compileAndRewrite(
+    source: string,
+    declared: ReadonlySet<string>,
+    st: boolean,
+    ts: boolean,
+    iw: boolean,
+    top: boolean,
+  ): string {
+    let compiled = host.compile(source, true);
+    let added: ReadonlySet<string> = new Set<string>();
+    if (compiled !== source) {
+      added = addedDeclarations(compiled, declared);
+      if (added.size > 0) compiled = localizeAddedVars(compiled, added);
+    }
+    return rewriteVmRuntime(
+      compiled,
+      host.holderName,
+      added,
+      CONTEXT_HELPER_PREFIX,
+      st,
+      ts,
+      iw,
+      top,
+    );
+  }
+
+  function evaluateIn(context: object, plan: EvalPlan): unknown {
+    const rec = contexts.get(context);
+    if (!rec) throw fault('EINVAL', 'Not a vm context');
     const global = globalFor(context);
+    const { ctxEval } = ensureEvalBuiltins(context, rec);
     const key = host.holderName;
-    let source = prepared.source;
-    if (prepared.functions.length)
-      source = `${key}.hoist(${key}.begin(),${prepared.functions.join(',')});` + source;
-    const compiled = host.compile(source);
-    // Declarations the compiler added (lowering helpers) stay in the evaluation's
-    // own variable scope instead of landing on the context.
-    const internal =
-      compiled === source ? new Set<string>() : addedDeclarations(compiled, prepared.declared);
-    const strict = prepared.strict;
+    if (plan.hoistFns.length > 0) checkHoistFns(context, plan.hoistFns, plan.isEval);
+    let source = plan.source;
+    if (plan.rewriteVars || plan.rewriteFns) {
+      source = rewriteTopDeclarations(
+        source,
+        parseVmScript(source),
+        plan.rewriteVars,
+        plan.rewriteFns,
+        key,
+      );
+    }
+    const rewritten = compileAndRewrite(source, plan.declared, false, true, false, true);
+    const finalSource = rewritten + plan.label;
+    applyHoistVars(context, rec, plan.hoistVars, plan.hoistFns, plan.nonDeletable);
+
     let entering = true;
-    let hoisting = false;
-    const hoisted = new Set(prepared.functions);
-    const scope = new Proxy(context, {
-      has(target, name) {
-        if (typeof name !== 'string') return false;
-        if (name === key || internal.has(name) || name.startsWith(CONTEXT_HELPER_PREFIX))
-          return false;
-        // The evaluator's own `eval` call and the prologue's function references
-        // resolve past the scope.
-        if (name === 'eval' && entering) return false;
-        if (hoisting && hoisted.has(name)) return false;
-        if (name in target || name === 'globalThis') return true;
-        if (BUILTINS.has(name)) return false;
-        // Sloppy code: an unknown identifier belongs to the context, so an
-        // assignment creates a context property. Strict code: only a realm-only
-        // global needs catching here so that it throws instead of resolving.
-        return strict ? name in globalThis : true;
+    let nextEvalNative = false;
+    let pendingStrictSet = false;
+    const evalStack: { callee: unknown; args: unknown[] }[] = [];
+
+    const scope: object = new Proxy(
+      {},
+      {
+        has(_target, name) {
+          if (typeof name !== 'string') return false;
+          if (name === key || name.startsWith(CONTEXT_HELPER_PREFIX)) return false;
+          if (name === 'eval' && entering) return false;
+          return true;
+        },
+        get(_target, name) {
+          if (name === Symbol.unscopables) return undefined;
+          if (typeof name !== 'string') return undefined;
+          if (name === 'eval' && nextEvalNative) {
+            nextEvalNative = false;
+            return host.nativeEval;
+          }
+          // Bare `undefined` ignores sandbox shadowing in v24 (unlike globalThis.undefined).
+          if (name === 'undefined') return undefined;
+          if (name in context) return Reflect.get(context, name, global);
+          if (name === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) return global;
+          if (rec.uninitVars.has(name)) return undefined;
+          if (hasBuiltin(rec, name)) return builtinValue(context, rec, name);
+          if (name in Object.prototype) return Reflect.get(Object.prototype, name, global);
+          throw refErr(name);
+        },
+        set(_target, name, value) {
+          const strict = pendingStrictSet;
+          pendingStrictSet = false;
+          if (strict && !resolvable(context, rec, name)) throw refErr(String(name));
+          return setOnContext(context, rec, global, name, value);
+        },
+        deleteProperty: (_target, name) => deleteOnContext(context, rec, name),
       },
-      get(target, name) {
-        if (name === Symbol.unscopables) return undefined;
-        if (name in target) return Reflect.get(target, name);
-        if (name === 'globalThis') return global;
-        if (strict) throw new ReferenceError(`${String(name)} is not defined`);
-        return undefined;
-      },
-      set(target, name, value) {
-        if (strict && !(name in target)) throw new ReferenceError(`${String(name)} is not defined`);
-        return Reflect.set(target, name, value);
-      },
-    });
+    );
+    scopes.add(scope);
+
     return host.evaluateInScope(global, {
       scope,
       source() {
         entering = false;
-        return compiled;
+        return finalSource;
       },
-      begin() {
-        hoisting = true;
-        return undefined;
-      },
-      hoist(_begin: unknown, ...values: unknown[]) {
-        hoisting = false;
-        prepared.functions.forEach((name, index) => {
-          const existing = Object.getOwnPropertyDescriptor(context, name);
-          if (existing && !existing.configurable) Reflect.set(context, name, values[index]);
-          else
-            Object.defineProperty(context, name, {
-              value: values[index],
-              writable: true,
-              enumerable: true,
+      df(name, fn) {
+        if (typeof fn === 'function')
+          Object.defineProperty(
+            fn,
+            'name',
+            Object.assign(Object.create(null) as PropertyDescriptor, {
               configurable: true,
-            });
-        });
+              value: name,
+            }),
+          );
+        rec.uninitVars.delete(name);
+        const existing = Object.getOwnPropertyDescriptor(context, name);
+        if (existing && !existing.configurable) Reflect.set(context, name, fn);
+        else
+          Object.defineProperty(context, name, {
+            value: fn,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
         return undefined;
+      },
+      uv(...names) {
+        for (const name of names) if (!resolvable(context, rec, name)) rec.uninitVars.add(name);
+        return undefined;
+      },
+      tof(thunk) {
+        try {
+          return thunk();
+        } catch (err) {
+          if (isObject(err) && vmRefErrs.has(err)) return 'undefined';
+          throw err;
+        }
+      },
+      sr(setter) {
+        return {
+          get v(): unknown {
+            return undefined;
+          },
+          set v(val: unknown) {
+            pendingStrictSet = true;
+            try {
+              setter(val);
+            } finally {
+              pendingStrictSet = false;
+            }
+          },
+        };
+      },
+      nm(value, name) {
+        if (typeof value === 'function' && value.name === '')
+          Object.defineProperty(
+            value,
+            'name',
+            Object.assign(Object.create(null) as PropertyDescriptor, {
+              configurable: true,
+              value: name,
+            }),
+          );
+        return value;
+      },
+      th(value) {
+        if (
+          value === null ||
+          value === undefined ||
+          value === realGlobal ||
+          (isObject(value) && scopes.has(value))
+        )
+          return global;
+        return value;
+      },
+      st(value) {
+        return isObject(value) && scopes.has(value) ? undefined : value;
+      },
+      ds(callee, args) {
+        evalStack.push({ callee, args });
+        if (callee === ctxEval) {
+          nextEvalNative = true;
+          return true;
+        }
+        return callee === host.nativeEval;
+      },
+      dp(st, ts, iw, top) {
+        const frame = evalStack.pop();
+        const first = frame?.args[0];
+        if (nextEvalNative) {
+          // Local/with-bound `eval` was ctxEval so scope didn't swap in nativeEval.
+          nextEvalNative = false;
+          return first;
+        }
+        if (!rec.codeGeneration.strings) throw new EvalError(CODEGEN_MSG);
+        if (typeof first !== 'string') return first;
+        const program = parseVmScript(first);
+        rejectImports(program);
+        const innerStrict = st || strictBody(program.body);
+        let src = first;
+        let declared: ReadonlySet<string> = new Set<string>();
+        let uvPrefix = '';
+        if (top && !innerStrict) {
+          const decls = scriptDeclarations(program);
+          if (decls.nested)
+            throw fault('ENOSYS', 'VM context scripts with block-level function declarations');
+          declared = new Set([...decls.vars, ...decls.functions]);
+          if (decls.functions.length > 0) {
+            checkHoistFns(context, decls.functions, true);
+            src = rewriteTopDeclarations(src, program, false, true, key);
+          }
+          if (decls.vars.length > 0) {
+            const uniq = [...new Set(decls.vars)];
+            uvPrefix = `void ${key}.uv(${uniq.map((n) => JSON.stringify(n)).join(',')});`;
+          }
+        } else if (/\b(?:async|await)\b/.test(first)) {
+          const decls = scriptDeclarations(program);
+          declared = new Set([...decls.vars, ...decls.functions]);
+        }
+        return uvPrefix + compileAndRewrite(src, declared, innerStrict, ts, iw, top);
+      },
+      dni() {
+        const frame = evalStack.pop();
+        const callee = frame?.callee;
+        if (typeof callee !== 'function') throw new TypeError('eval is not a function');
+        return Reflect.apply(callee, undefined, frame?.args ?? []);
+      },
+      dnp() {
+        return evalStack.pop()?.args ?? [];
       },
     });
   }
 
-  const evaluateHere = (code: unknown, options: unknown): unknown =>
-    host.evaluate(host.compile(prepareVmSource(code, options)));
+  function evaluateContext(context: object, prepared: VmContextSource): unknown {
+    return evaluateIn(context, {
+      source: prepared.source,
+      label: prepared.label,
+      rewriteVars: prepared.strict && prepared.vars.length > 0,
+      rewriteFns: prepared.functions.length > 0,
+      hoistVars: prepared.vars,
+      hoistFns: prepared.functions,
+      nonDeletable: true,
+      isEval: false,
+      declared: prepared.declared,
+    });
+  }
 
-  /** Run options (timeout, breakOnSigint, displayErrors) are not implemented. */
+  function evaluatePreparedHere(prepared: PreparedThisSource): unknown {
+    let compiled = host.compile(prepared.source);
+    if (compiled !== prepared.source) {
+      const added = addedDeclarations(compiled, prepared.declared);
+      if (added.size > 0) compiled = localizeAddedVars(compiled, added);
+    }
+    if (prepared.strict) {
+      for (const name of prepared.vars) {
+        if (!Object.hasOwn(realGlobal, name))
+          Object.defineProperty(realGlobal, name, {
+            value: undefined,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+      }
+    }
+    return host.evaluate(compiled + prepared.label);
+  }
+
+  /** Run options other than undefined/no-op defaults and displayErrors are not implemented. */
   function runOptions(options: unknown): Record<string, unknown> {
     if (options === undefined) return {};
     validateObject(options, 'options');
     return options;
   }
   function rejectRunOptions(options: Record<string, unknown>): void {
-    if (
-      Object.getPrototypeOf(options) !== Object.prototype &&
-      Object.getPrototypeOf(options) !== null
-    )
+    const proto = Object.getPrototypeOf(options);
+    if (proto !== Object.prototype && proto !== null)
       throw fault('ENOSYS', 'VM options with custom prototypes are not implemented');
-    for (const key of Reflect.ownKeys(options))
+    for (const key of Reflect.ownKeys(options)) {
+      const val: unknown = Reflect.get(options, key);
+      if (typeof key === 'string' && val === undefined) continue;
+      if (key === 'displayErrors' && typeof val === 'boolean') continue;
+      if (key === 'breakOnSigint' && val === false) continue;
       throw fault('ENOSYS', `Unsupported VM option ${String(key)}`);
+    }
   }
 
   const NEW_CONTEXT = {
@@ -391,35 +928,37 @@ export function createVm(host: VmHost) {
     return { context: options, script };
   }
 
-  const coerce = (code: unknown): string => (typeof code === 'string' ? code : `${String(code)}`);
+  // Template coercion invokes ToString directly so Symbols throw TypeError like v24.
+  const coerce = (code: unknown): string => (typeof code === 'string' ? code : `${code as string}`);
 
   class Script {
     readonly #code: string;
-    readonly #options: unknown;
+    readonly #snap: SnapshotScriptOptions;
+    #thisPrepared: PreparedThisSource | undefined;
     #context: VmContextSource | undefined;
     readonly cachedDataRejected = undefined;
     readonly sourceMapURL = undefined;
     constructor(code: unknown, options?: unknown) {
       this.#code = coerce(code);
-      this.#options = options;
-      checkVmSource(this.#code, options);
+      this.#snap = checkVmSource(this.#code, options);
     }
     runInThisContext(options?: unknown): unknown {
       rejectRunOptions(runOptions(options));
-      return evaluateHere(this.#code, this.#options);
+      this.#thisPrepared ??= prepareVmThisSource(this.#code, undefined, this.#snap);
+      return evaluatePreparedHere(this.#thisPrepared);
     }
     runInContext(contextifiedObject: unknown, options?: unknown): unknown {
       const context = requireContext(contextifiedObject);
       rejectRunOptions(runOptions(options));
-      this.#context ??= prepareVmContextSource(this.#code, this.#options);
-      return evaluateIn(context, this.#context);
+      this.#context ??= prepareVmContextSource(this.#code, undefined, this.#snap);
+      return evaluateContext(context, this.#context);
     }
     runInNewContext(contextObject?: unknown, options?: unknown): unknown {
       const { context, script } = splitNewContext(runOptions(options));
       const created = contextify(contextObject, context, NEW_CONTEXT);
       rejectRunOptions(typeof script === 'object' ? script : {});
-      this.#context ??= prepareVmContextSource(this.#code, this.#options);
-      return evaluateIn(created, this.#context);
+      this.#context ??= prepareVmContextSource(this.#code, undefined, this.#snap);
+      return evaluateContext(created, this.#context);
     }
     createCachedData(): never {
       throw fault('ENOSYS', 'VM code cache data is not implemented');
@@ -431,10 +970,11 @@ export function createVm(host: VmHost) {
     const names = params === undefined ? [] : params;
     if (!Array.isArray(names)) throw invalidType('params', 'an instance of Array', names);
     const list: string[] = [];
-    names.forEach((name: unknown, index) => {
+    for (let index = 0; index < names.length; index++) {
+      const name: unknown = names[index];
       if (typeof name !== 'string') throw invalidType(`params[${index}]`, 'of type string', name);
       list.push(name);
-    });
+    }
     const settings = options === undefined ? {} : options;
     validateObject(settings, 'options');
     const filename = settings.filename === undefined ? '' : settings.filename;
@@ -448,64 +988,83 @@ export function createVm(host: VmHost) {
     const extensions = settings.contextExtensions ?? [];
     if (!Array.isArray(extensions))
       throw invalidType('options.contextExtensions', 'an instance of Array', extensions);
-    extensions.forEach((extension: unknown, index) => {
+    for (let index = 0; index < extensions.length; index++) {
+      const extension: unknown = extensions[index];
       if (!isObject(extension))
         throw invalidType(`options.contextExtensions[${index}]`, 'of type object', extension);
-    });
+    }
     if (extensions.length)
       throw fault('ENOSYS', 'VM compileFunction context extensions are not implemented');
     if (settings.importModuleDynamically !== undefined)
       throw fault('ENOSYS', 'VM dynamic import callbacks are not implemented');
     // Other keys are ignored, as Node ignores them.
     const prepared = prepareVmFunctionSource(code, list, filename, settings);
-    if (parsing === undefined) return host.evaluate(host.compile(prepared.source));
-    return evaluateIn(parsing, { ...prepared, functions: [] });
+    if (parsing === undefined) {
+      let compiled = host.compile(prepared.source);
+      if (compiled !== prepared.source) {
+        const added = addedDeclarations(compiled, prepared.declared);
+        if (added.size > 0) compiled = localizeAddedVars(compiled, added);
+      }
+      return host.evaluate(compiled + prepared.label);
+    }
+    return evaluateIn(parsing, {
+      source: prepared.source,
+      label: prepared.label,
+      rewriteVars: false,
+      rewriteFns: false,
+      hoistVars: [],
+      hoistFns: [],
+      nonDeletable: false,
+      isEval: false,
+      declared: prepared.declared,
+    });
+  }
+
+  function createScript(code: unknown, options?: unknown): Script {
+    return new Script(code, options);
+  }
+  function createContext(contextObject?: unknown, options?: unknown): object {
+    if (contextObject !== undefined && isObject(contextObject) && contexts.has(contextObject))
+      return contextObject;
+    if (
+      contextObject !== undefined &&
+      contextObject !== DONT_CONTEXTIFY &&
+      !isObject(contextObject)
+    )
+      throw invalidType('object', 'of type object', contextObject);
+    const settings = options === undefined ? {} : options;
+    validateObject(settings, 'options');
+    return contextify(contextObject, settings, {
+      name: 'name',
+      origin: 'origin',
+      codeGeneration: 'codeGeneration',
+    });
+  }
+  function isContext(object: unknown): boolean {
+    if (!isObject(object)) throw invalidType('object', 'of type object', object);
+    return contexts.has(object);
+  }
+  function runInThisContext(code: unknown, options?: unknown): unknown {
+    return evaluatePreparedHere(prepareVmThisSource(coerce(code), options));
+  }
+  function runInContext(code: unknown, contextifiedObject: unknown, options?: unknown): unknown {
+    const context = requireContext(contextifiedObject);
+    return evaluateContext(context, prepareVmContextSource(coerce(code), options));
+  }
+  function runInNewContext(code: unknown, contextObject?: unknown, options?: unknown): unknown {
+    const { context, script } = splitNewContext(options);
+    const created = contextify(contextObject, context, NEW_CONTEXT);
+    return evaluateContext(created, prepareVmContextSource(coerce(code), script));
   }
 
   return {
     Script,
-    createScript: (code: unknown, options?: unknown) => new Script(code, options),
-    createContext(contextObject?: unknown, options?: unknown): object {
-      if (contextObject !== undefined && isObject(contextObject) && contexts.has(contextObject))
-        return contextObject;
-      if (
-        contextObject !== undefined &&
-        contextObject !== DONT_CONTEXTIFY &&
-        !isObject(contextObject)
-      )
-        throw invalidType('object', 'of type object', contextObject);
-      const settings = options === undefined ? {} : options;
-      validateObject(settings, 'options');
-      return contextify(contextObject, settings, {
-        name: 'name',
-        origin: 'origin',
-        codeGeneration: 'codeGeneration',
-      });
-    },
-    isContext(object: unknown): boolean {
-      if (!isObject(object)) throw invalidType('object', 'of type object', object);
-      return contexts.has(object);
-    },
-    runInThisContext: function runInThisContext(code: unknown, options?: unknown): unknown {
-      return evaluateHere(code, options);
-    },
-    runInContext: function runInContext(
-      code: unknown,
-      contextifiedObject: unknown,
-      options?: unknown,
-    ): unknown {
-      const context = requireContext(contextifiedObject);
-      return evaluateIn(context, prepareVmContextSource(coerce(code), options));
-    },
-    runInNewContext: function runInNewContext(
-      code: unknown,
-      contextObject?: unknown,
-      options?: unknown,
-    ): unknown {
-      const { context, script } = splitNewContext(options);
-      const created = contextify(contextObject, context, NEW_CONTEXT);
-      return evaluateIn(created, prepareVmContextSource(coerce(code), script));
-    },
+    createScript,
+    createContext,
+    isContext,
+    runInThisContext,
+    runInContext,
+    runInNewContext,
     compileFunction,
     constants: Object.freeze(
       Object.assign(Object.create(null), { USE_MAIN_CONTEXT_DEFAULT_LOADER, DONT_CONTEXTIFY }),
