@@ -1028,10 +1028,11 @@ function stringLengthUtf8(bytes: Uint8Array): number {
       continue;
     }
     const isLast = end === bytes.byteLength;
-    total += decoder.decode(unsharedBytes(bytes.subarray(off, end)), {
+    const chunk = unsharedBytes(bytes.subarray(off, end));
+    total += decoder.decode(chunk, {
       stream: !isLast,
     }).length;
-    pending = !isLast && bytes[end - 1]! >= 0x80;
+    pending = !isLast && chunk[chunk.byteLength - 1]! >= 0x80;
   }
   return total;
 }
@@ -1288,15 +1289,25 @@ function writeBigImpl(
 
 const arrayIndexRe = /^(?:0|[1-9]\d*)$/;
 
-function ownNonIndexKeys(value: object, showHidden: boolean): PropertyKey[] {
+const MAX_INSPECT_OWN_NAMES_LEN = 65536;
+
+function ownNonIndexKeys(value: Uint8Array, showHidden: boolean): PropertyKey[] {
   const keys: PropertyKey[] = [];
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (arrayIndexRe.test(key) && Number(key) <= 4294967294) continue;
-    if (!showHidden) {
-      const desc = Object.getOwnPropertyDescriptor(value, key);
-      if (!desc?.enumerable) continue;
+  // Pure JS lacks V8's C++ non-index enumeration: getOwnPropertyNames allocates
+  // a string per typed-array element, so bound it and skip the leading indices.
+  const taLen = isTypedArray(value) ? getTypedArrayLength(value) : -1;
+  if (taLen <= MAX_INSPECT_OWN_NAMES_LEN) {
+    const names = Object.getOwnPropertyNames(value);
+    const start = taLen >= 0 ? taLen : 0;
+    for (let i = start; i < names.length; i++) {
+      const key = names[i]!;
+      if (taLen < 0 && arrayIndexRe.test(key) && Number(key) <= 4294967294) continue;
+      if (!showHidden) {
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        if (!desc?.enumerable) continue;
+      }
+      keys.push(key);
     }
-    keys.push(key);
   }
   for (const sym of Object.getOwnPropertySymbols(value)) {
     if (!showHidden) {
@@ -1382,7 +1393,25 @@ function hasPendingDeprecation(proc: ReturnType<typeof activeProcess>): boolean 
   return false;
 }
 
+function classifyGuestFrame(name: string): boolean | undefined {
+  if (name.startsWith('guest:')) {
+    return /[\\/]node_modules[\\/]/.test(name);
+  }
+  const modIdx = name.indexOf('/__modules__/');
+  if (modIdx !== -1) {
+    let decoded = name.slice(modIdx);
+    try {
+      decoded = decodeURIComponent(decoded);
+    } catch {
+      // Fall back to undecoded substring check.
+    }
+    return /[\\/]node_modules[\\/]/.test(decoded);
+  }
+  return undefined;
+}
+
 function isCallerInsideNodeModules(): boolean {
+  const hadOwnPrepare = Object.prototype.hasOwnProperty.call(Error, 'prepareStackTrace');
   const prev = Error.prepareStackTrace;
   const prevLimit = Error.stackTraceLimit;
   try {
@@ -1393,24 +1422,31 @@ function isCallerInsideNodeModules(): boolean {
     const frames = holder.stack;
     if (Array.isArray(frames)) {
       for (const frame of frames) {
+        if (!frame || typeof frame !== 'object') continue;
+        const cs = frame as NodeJS.CallSite & { getScriptNameOrSourceURL?: () => string | null };
         const name: unknown =
-          frame && typeof (frame as NodeJS.CallSite).getFileName === 'function'
-            ? (frame as NodeJS.CallSite).getFileName()
-            : undefined;
-        if (typeof name === 'string' && name.startsWith('guest:')) {
-          return /[\\/]node_modules[\\/]/.test(name);
+          (typeof cs.getScriptNameOrSourceURL === 'function'
+            ? cs.getScriptNameOrSourceURL()
+            : undefined) || (typeof cs.getFileName === 'function' ? cs.getFileName() : undefined);
+        if (typeof name === 'string') {
+          const hit = classifyGuestFrame(name);
+          if (hit !== undefined) return hit;
         }
       }
     } else if (typeof frames === 'string') {
       // Nested inside another prepareStackTrace: V8 bypasses ours and formats a string.
-      const match = /guest:[^\s)]+/.exec(frames);
-      if (match) return /[\\/]node_modules[\\/]/.test(match[0]);
+      const match = /(?:guest:|https?:\/\/[^\s)]*\/__modules__\/)[^\s)]+/.exec(frames);
+      if (match) return classifyGuestFrame(match[0]) ?? false;
     }
     return false;
   } catch {
     return false;
   } finally {
-    Error.prepareStackTrace = prev;
+    if (hadOwnPrepare) {
+      Error.prepareStackTrace = prev;
+    } else {
+      Reflect.deleteProperty(Error, 'prepareStackTrace');
+    }
     Error.stackTraceLimit = prevLimit;
   }
 }
@@ -1550,31 +1586,34 @@ function patchPrototype(proto: object, isBufferFn: (value: unknown) => boolean):
             ? (targetStart as number)
             : toInteger(targetStart, 0);
       if (ts < 0) throw new codes.ERR_OUT_OF_RANGE('targetStart', '>= 0', ts);
-      const srcLen = this.byteLength;
       const ss =
         sourceStart === undefined
           ? 0
           : Number.isInteger(sourceStart)
             ? (sourceStart as number)
             : toInteger(sourceStart, 0);
+      const srcLen = this.byteLength;
       if (ss < 0 || ss > srcLen) {
         throw new codes.ERR_OUT_OF_RANGE('sourceStart', `>= 0 && <= ${srcLen}`, ss);
       }
       let se =
         sourceEnd === undefined
-          ? srcLen
+          ? this.byteLength
           : Number.isInteger(sourceEnd)
             ? (sourceEnd as number)
             : toInteger(sourceEnd, 0);
       if (se < 0) throw new codes.ERR_OUT_OF_RANGE('sourceEnd', '>= 0', se);
-      const tgtLen = target.byteLength;
-      if (ts >= tgtLen || ss >= se) return 0;
+      const srcView = viewAsUint8(this);
+      const tgtView = viewAsUint8(target);
+      const liveSrcLen = srcView.byteLength;
+      const tgtLen = tgtView.byteLength;
+      if (ts >= tgtLen || ss >= se || ss >= liveSrcLen) return 0;
       if (se - ss > tgtLen - ts) se = ss + tgtLen - ts;
       let nb = se - ss;
-      const remaining = srcLen - ss;
+      const remaining = liveSrcLen - ss;
       if (nb > remaining) nb = remaining;
       if (nb <= 0) return 0;
-      viewAsUint8(target).set(viewAsUint8(this).subarray(ss, ss + nb), ts);
+      tgtView.set(srcView.subarray(ss, ss + nb), ts);
       return nb;
     },
     indexOf: function (

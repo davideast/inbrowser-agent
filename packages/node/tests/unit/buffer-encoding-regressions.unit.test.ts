@@ -1,5 +1,6 @@
 import type { Buffer as NodeBuffer } from 'buffer';
 import { createRequire } from 'node:module';
+import { inspect as nodeInspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { isAscii, isUtf8 } from '../../src/buffer-checks';
 import { patchBufferConstructor, stringLength } from '../../src/buffer-encoding';
@@ -115,8 +116,32 @@ describe('buffer encoding and v24 parity regressions', () => {
       ) => string;
       expect(inspectFn.call(Buf.from('1234'))).toBe('<Buffer 31 32 ... 2 more bytes>');
       expect(inspectFn.call(Buf.from('123'))).toBe('<Buffer 31 32 ... 1 more byte>');
+      // Large buffer inspect with ctx must not enumerate millions of index properties.
+      const big = Buf.alloc(2_000_000);
+      const sym = Symbol('tag');
+      Reflect.set(big, sym, 42);
+      const t0 = performance.now();
+      const bigOut = Reflect.apply(inspectFn, big, [
+        2,
+        { showHidden: false, depth: 2 },
+        nodeInspect,
+      ]);
+      expect(performance.now() - t0).toBeLessThan(500);
+      expect(bigOut).toContain('... 1999998 more bytes');
+      expect(bigOut).toContain('Symbol(tag)');
+      expect(bigOut).toContain(': 42');
     } finally {
       setInspectMaxBytes(50);
+    }
+
+    // Legacy Buffer() deprecation probe must not leave an own undefined prepareStackTrace.
+    const prevDesc = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace');
+    Reflect.deleteProperty(Error, 'prepareStackTrace');
+    try {
+      expect(Reflect.construct(Buf, [2]).length).toBe(2);
+      expect(Object.hasOwn(Error, 'prepareStackTrace')).toBe(false);
+    } finally {
+      if (prevDesc) Object.defineProperty(Error, 'prepareStackTrace', prevDesc);
     }
 
     const blob = new Blob(['ok'], { type: 'text/plain' });
