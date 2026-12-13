@@ -36,6 +36,7 @@ import {
   validateInteger,
   validateString,
   viewBytes,
+  warnCryptoKeyDeprecated,
   wrapCallback,
 } from './crypto-args';
 import {
@@ -966,7 +967,7 @@ export class KeyObject {
     if (!isCryptoKey(key)) {
       throw invalidArgType('key', 'an instance of CryptoKey', key);
     }
-    return cloneKeyObjectForClonedCryptoKey(keyObjectFromCryptoKey(key), key);
+    return cloneKeyObjectForClonedCryptoKey(keyObjectFromCryptoKey(key, false), key);
   }
 
   equals(otherKeyObject: unknown): boolean {
@@ -1454,6 +1455,7 @@ export function extractSecretKeyBytes(key: unknown, encoding: unknown): Uint8Arr
     return slot.bytes;
   }
   if (isCryptoKey(key)) {
+    warnCryptoKeyDeprecated();
     const cleanType = getCleanCryptoKeySlots(key).type;
     if (cleanType !== 'secret') throw invalidKeyObjectType(cleanType, 'secret');
     const ko = keyObjectFromCryptoKey(key);
@@ -1565,17 +1567,27 @@ function parseJwkInput(jwk: unknown, isPublic: boolean): ParsedPublicKey | Parse
     const normalized = normalizeEcCurveName(crvStr);
     if (!normalized) throw invalidJwkError('EC');
     const info = EC_CURVE_INFO[normalized];
-    const x = decodeJwkB64(xStr, 'EC', 128);
-    const y = decodeJwkB64(yStr, 'EC', 128);
+    const xRaw = decodeJwkB64(xStr, 'EC', 128);
+    const yRaw = decodeJwkB64(yStr, 'EC', 128);
+    if (xRaw.byteLength === 0 || yRaw.byteLength === 0) throw invalidJwkError('EC');
+    const xi = bytesToBigInt(xRaw);
+    const yi = bytesToBigInt(yRaw);
+    if (xi >= info.p || yi >= info.p) throw invalidJwkError('EC');
+    const x =
+      xRaw.byteLength === info.coordBytes ? xRaw : bigIntToUnsignedBytes(xi, info.coordBytes);
+    const y =
+      yRaw.byteLength === info.coordBytes ? yRaw : bigIntToUnsignedBytes(yi, info.coordBytes);
     if (!isValidEcPoint(normalized, x, y)) throw invalidJwkError('EC');
     if (dStr === undefined) return { kind: 'ec', namedCurve: normalized, x, y };
     const rawD = decodeJwkB64(dStr, 'EC', 128);
-    if (rawD.byteLength !== info.coordBytes) throw invalidJwkError('EC');
+    if (rawD.byteLength === 0) throw invalidJwkError('EC');
     const di = bytesToBigInt(rawD);
     if (di <= 0n || di >= info.n) throw invalidJwkError('EC');
-    const derived = deriveEcPublicCoords(normalized, rawD);
+    const dNorm =
+      rawD.byteLength === info.coordBytes ? rawD : bigIntToUnsignedBytes(di, info.coordBytes);
+    const derived = deriveEcPublicCoords(normalized, dNorm);
     if (!bytesEqual(derived.x, x) || !bytesEqual(derived.y, y)) throw invalidJwkError('EC');
-    return { kind: 'ec', namedCurve: normalized, d: rawD, x, y };
+    return { kind: 'ec', namedCurve: normalized, d: dNorm, x, y };
   }
 
   // RSA (bound decoded fields to MAX_RSA_MODULUS_BITS + a little slack for leading zeros).
@@ -2007,7 +2019,8 @@ function fallbackNonExtractableFromCryptoKey(ck: CryptoKey): KeyObject {
   return ko;
 }
 
-function keyObjectFromCryptoKey(ck: CryptoKey): KeyObject {
+function keyObjectFromCryptoKey(ck: CryptoKey, warnDeprecated = true): KeyObject {
+  if (warnDeprecated) warnCryptoKeyDeprecated();
   const existing = cryptoKeyCache.get(ck);
   if (existing) return existing;
   return fallbackNonExtractableFromCryptoKey(ck);
@@ -2927,6 +2940,36 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
                   args = [...args];
                   args[1] = {};
                   baseArgs = args;
+                } else if ((canon === 'ECDSA' || canon === 'ECDH') && record(kd)) {
+                  const crvD = Object.getOwnPropertyDescriptor(kd, 'crv');
+                  const curve =
+                    crvD && 'value' in crvD && typeof crvD.value === 'string'
+                      ? normalizeEcCurveName(crvD.value)
+                      : undefined;
+                  if (curve && curve !== 'secp256k1') {
+                    const info = EC_CURVE_INFO[curve];
+                    let patched: Record<string, unknown> | undefined;
+                    for (const fld of ['x', 'y', 'd'] as const) {
+                      const fd = Object.getOwnPropertyDescriptor(kd, fld);
+                      if (!fd || !('value' in fd) || typeof fd.value !== 'string') continue;
+                      if (fd.value.length === 0 || fd.value.length > 128) continue;
+                      try {
+                        const raw = fromBase64Url(fd.value);
+                        if (raw.byteLength === 0 || raw.byteLength === info.coordBytes) continue;
+                        const bi = bytesToBigInt(raw);
+                        if (bi >= info.p) continue;
+                        if (!patched) patched = { ...kd };
+                        patched[fld] = toBase64Url(bigIntToUnsignedBytes(bi, info.coordBytes));
+                      } catch {
+                        // Let native importKey produce DataError on malformed b64url.
+                      }
+                    }
+                    if (patched) {
+                      args = [...args];
+                      args[1] = patched;
+                      baseArgs = args;
+                    }
+                  }
                 }
               } else if (
                 typeof kd === 'object' &&
@@ -3419,7 +3462,7 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
         if (hasAnyUsageOutside(usages, allowed)) {
           throw new DOMException(`Unsupported key usage for ${algName} key`, 'SyntaxError');
         }
-        const ko = keyObjectFromCryptoKey(key);
+        const ko = keyObjectFromCryptoKey(key, false);
         const kslot = requireKeySlot(ko);
         if (kslot.kind !== 'private')
           throw new DOMException('key must be a private key', 'InvalidAccessError');
