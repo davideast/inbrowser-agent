@@ -102,6 +102,7 @@ import { formatWithOptions } from './util-format';
 import { setLoweredFunctionKind } from './util-inspect';
 import { kCustomPromisifiedSymbol } from './util-promisify';
 import { createWasiClass, isWasmBinary } from './wasi';
+import { createWebCompressionStreams } from './web-compression-stream';
 import { installWhatwgEncoding } from './whatwg-encoding';
 import { serializeThreadError } from './worker-threads';
 import { NativeMessageChannel } from './worker-threads-marks';
@@ -1883,7 +1884,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   installSubtleCryptoKeyCapture(holdHandle);
   // Native Blob and body reads settle off-thread too; see native-read-retention.ts.
   retainNativeReads(holdHandle, `ibl:${processScope}:`);
-  const streamBuiltins = createStreamBuiltins(asyncContext?.capture);
+  let webZlib: ReturnType<typeof createZlibBuiltin> | undefined;
+  const webCompression = createWebCompressionStreams({
+    retain: holdHandle,
+    getZlib: () => {
+      webZlib ??= createZlibBuiltin({
+        retain: holdHandle,
+        setImmediate: (callback) => guestTimers.setImmediate(callback),
+      });
+      return webZlib;
+    },
+  });
+  const streamBuiltins = createStreamBuiltins(asyncContext?.capture, webCompression);
   const getNetBuiltin = memoizeOnce(() =>
     createNetBuiltin({
       sys,
@@ -2247,11 +2259,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       querystring: () => createQuerystringBuiltin(),
       string_decoder: () => createStringDecoderBuiltin(),
       crypto: getCryptoBuiltin,
-      zlib: () =>
-        createZlibBuiltin({
+      zlib: () => {
+        // Node's zlib captures buffer.kMaxLength when zlib is first loaded.
+        const buf = target.buffer;
+        const maxLength =
+          record(buf) && typeof buf.kMaxLength === 'number' ? buf.kMaxLength : undefined;
+        return createZlibBuiltin({
           retain: holdHandle,
           setImmediate: (callback) => guestTimers.setImmediate(callback),
-        }),
+          maxLength,
+          process,
+        });
+      },
       tty: getTtyBuiltin,
       tls: getTlsBuiltin,
       http2: () => createHttp2Builtin(),
@@ -2539,6 +2558,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         // Node dependencies must not attach browser-worker message handlers to our transport.
         WorkerGlobalScope: undefined,
         Buffer: getGuestBuffer(),
+        CompressionStream: webCompression.CompressionStream,
+        DecompressionStream: webCompression.DecompressionStream,
         process,
         console: consoleBuiltin,
         ...guestTimers,
