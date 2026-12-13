@@ -184,9 +184,25 @@ describe('stripTypeScriptTypes correctness regressions', () => {
 
     expect(
       run(
-        'enum E { A = 1 << 2, B, C = A | 8, D = "a" + "b" } return [E.A, E.B, E.C, E.D, E[4], E.ab];',
+        'enum E { A = 1 << 2, B, C = A | 8, D = "a" + "b", F = [10].map(A => A + 1)[0] } return [E.A, E.B, E.C, E.D, E.F, E[4], E.ab];',
       ),
-    ).toEqual([4, 5, 12, 'ab', 'A', undefined]);
+    ).toEqual([4, 5, 12, 'ab', 11, 'A', undefined]);
+
+    expect(
+      run(
+        'namespace N { export let v: number = 1; export function inc() { v++; return v; } } N.v = 10; return [N.inc(), N.v];',
+      ),
+    ).toEqual([11, 11]);
+
+    expect(() =>
+      stripTypeScriptTypes('namespace N { const f = () => { export const x = 1; }; }', {
+        mode: 'transform',
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'ERR_INVALID_TYPESCRIPT_SYNTAX' }));
+
+    expect(() => stripTypeScriptTypes('export default @dec 1;')).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_TYPESCRIPT_SYNTAX' }),
+    );
 
     const nsJs = stripTypeScriptTypes('namespace N { export const x: number = 1; }', {
       mode: 'transform',
@@ -224,5 +240,73 @@ describe('stripTypeScriptTypes correctness regressions', () => {
     const sm = new SourceMap(payload);
     const cLine = smOut.split('\n').findIndex((line) => line.includes('const c'));
     expect(sm.findEntry(cLine, 0).originalLine).toBe(2);
+  });
+
+  it('bounds backtracking and depth, validates escapes/regex/unary-**, and handles merged/ambient/prefix/enum edge cases', () => {
+    // Nested arrow-vs-paren and function-type lookaheads complete quickly.
+    const nestedAssign = `${'(a='.repeat(30)}1${')'.repeat(30)};`;
+    expect(stripTypeScriptTypes(nestedAssign)).toBe(nestedAssign);
+    expect(
+      stripTypeScriptTypes(`type X = ${'((x:'.repeat(30)}number${')=>void)'.repeat(30)};`).trim(),
+    ).toBe('');
+    expect(stripTypeScriptTypes(`${'(a = () => '.repeat(30)}1${')'.repeat(30)};`)).toContain('=>');
+    expect(() =>
+      stripTypeScriptTypes(`${'namespace N {'.repeat(1000)}${'}'.repeat(1000)}`),
+    ).toThrowError(expect.objectContaining({ code: 'ERR_INVALID_TYPESCRIPT_SYNTAX' }));
+
+    for (const bad of [
+      'enum E { A = "\\u{12" }',
+      'enum E { "\\u{FFFFFF}" = 1 }',
+      'const x = "\\xZZ";',
+      'const x = `\\u{FFFFFF}`;',
+      'const x = -2 ** 2;',
+      'const x = typeof y ** 2;',
+      '/a/xyz;',
+      '/a/gg;',
+      'abstract class C { abstract foo() {} }',
+      'export { type "a" as "b" } from "m";',
+    ]) {
+      expect(() => stripTypeScriptTypes(bad, { mode: 'transform' }), bad).toThrowError(
+        expect.objectContaining({ code: 'ERR_INVALID_TYPESCRIPT_SYNTAX' }),
+      );
+    }
+    expect(stripTypeScriptTypes('tag`\\u{FFFFFF}`;')).toBe('tag`\\u{FFFFFF}`;');
+    expect(stripTypeScriptTypes('2 ** -2; (-2) ** 2; ++y ** 2;')).toBe(
+      '2 ** -2; (-2) ** 2; ++y ** 2;',
+    );
+
+    const run = (src: string) => new Function(stripTypeScriptTypes(src, { mode: 'transform' }))();
+    expect(run('enum E { A = "hi", B = `${A}c` } return E.B;')).toBe('hic');
+    expect(run('enum E { A = 7, B = /A/.test("A") ? A : 0 } return E.B;')).toBe(7);
+    expect(run('const fn = (o: any) => o.A; enum E { A = 5, B = fn({ A }) } return E.B;')).toBe(5);
+    expect(
+      run(
+        'const fn = (v: any) => v === true ? 42 : 0; enum E { "true" = 1, B = fn(true) } return E.B;',
+      ),
+    ).toBe(42);
+    expect(run('const fn = (v: any) => v + 10; enum E { E = 1, B = fn(E) } return E.B;')).toBe(11);
+
+    expect(run('const x = 3; function f(){return<number>x;} return f();')).toBe(3);
+    expect(run('const y = 3; return typeof<number>y;')).toBe('number');
+
+    expect(
+      run('class C {}\nconst z = 1\nnamespace C { export const x = 2; }\nreturn C.x + z;'),
+    ).toBe(3);
+    for (const mod of [
+      'export class C {} export namespace C { export const x = 1; }',
+      'export enum E { A } export enum E { B = 1 }',
+      'export namespace A { export const x = 1; } export namespace A { export const y = 2; }',
+    ]) {
+      assertModule(stripTypeScriptTypes(mod, { mode: 'transform' }));
+    }
+
+    expect(() =>
+      stripTypeScriptTypes('declare module Foo { export const x: number; }'),
+    ).toThrowError(expect.objectContaining({ code: 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX' }));
+    expect(
+      run(
+        'class B {} class D extends B { constructor(public x: number) { { const x = 2; super(); } } } return new D(7).x;',
+      ),
+    ).toBe(7);
   });
 });
