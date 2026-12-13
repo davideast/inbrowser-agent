@@ -28,20 +28,54 @@ export function received(value: unknown): string {
   return `type ${typeof value} (${inspect(value)})`;
 }
 
+function codedToString(this: Error & { code?: string }): string {
+  const label = typeof this.code === 'string' ? `${this.name} [${this.code}]` : this.name;
+  return this.message ? `${label}: ${this.message}` : label;
+}
+
+export function withNodeCode<T extends Error>(error: T, code: string): T & { code: string } {
+  Object.defineProperty(error, 'toString', {
+    value: codedToString,
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+  return Object.assign(error, { code });
+}
+
 export function invalidArgType(name: string, expected: string, value: unknown): TypeError {
   const kind = name.includes('.') ? 'property' : 'argument';
-  return Object.assign(
+  return withNodeCode(
     new TypeError(`The "${name}" ${kind} must be ${expected}. Received ${received(value)}`),
-    { code: 'ERR_INVALID_ARG_TYPE' },
+    'ERR_INVALID_ARG_TYPE',
+  );
+}
+
+export function invalidArgValue(name: string, value: unknown, reason = 'is invalid'): TypeError {
+  const kind = name.includes('.') ? 'property' : 'argument';
+  let shown: string;
+  if (typeof value === 'string') {
+    const escaped = value.replaceAll('\u0000', '\\x00');
+    shown = `'${escaped.length > 128 ? escaped.slice(0, 128) + '...' : escaped}'`;
+  } else if (value === null || value === undefined) {
+    shown = String(value);
+  } else if (typeof value === 'object' || typeof value === 'function') {
+    shown = received(value);
+  } else {
+    shown = inspect(value);
+  }
+  return withNodeCode(
+    new TypeError(`The ${kind} '${name}' ${reason}. Received ${shown}`),
+    'ERR_INVALID_ARG_VALUE',
   );
 }
 
 export function outOfRange(name: string, range: string, value: unknown): RangeError {
-  return Object.assign(
+  return withNodeCode(
     new RangeError(
-      `The value of "${name}" is out of range. It must be ${range}. Received ${value}`,
+      `The value of "${name}" is out of range. It must be ${range}. Received ${inspect(value)}`,
     ),
-    { code: 'ERR_OUT_OF_RANGE' },
+    'ERR_OUT_OF_RANGE',
   );
 }
 
@@ -65,24 +99,50 @@ export function validateInteger(value: unknown, name: string, min: number, max: 
   if (value < min || value > max) throw outOfRange(name, `>= ${min} && <= ${max}`, value);
 }
 
+export function validateAbortSignal(signal: unknown, name = 'signal'): AbortSignal | undefined {
+  if (signal === undefined) return undefined;
+  if (
+    signal === null ||
+    typeof signal !== 'object' ||
+    typeof (signal as AbortSignal).aborted !== 'boolean' ||
+    typeof (signal as AbortSignal).addEventListener !== 'function' ||
+    typeof (signal as AbortSignal).removeEventListener !== 'function'
+  ) {
+    throw invalidArgType(name, 'an instance of AbortSignal', signal);
+  }
+  return signal as AbortSignal;
+}
+
+export function makeAbortError(cause?: unknown): Error & { code: string } {
+  const err = new Error('The operation was aborted');
+  if (cause !== undefined) {
+    Object.defineProperty(err, 'cause', {
+      value: cause,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    });
+  }
+  Object.assign(err, { code: 'ABORT_ERR', name: 'AbortError' });
+  return err as Error & { code: string };
+}
+
 /** Node's getValidatedPath: URLs become paths; strings and Buffers pass through. */
 export function validatedPath(value: unknown, name: string): string | Uint8Array {
   const converted = value instanceof URL ? fileURLToPath(value) : value;
   if (typeof converted !== 'string' && !(converted instanceof Uint8Array))
     throw invalidArgType(name, 'of type string or an instance of Buffer or URL', converted);
   if (typeof converted === 'string' && converted.includes('\u0000'))
-    throw Object.assign(
-      new TypeError(
-        `The argument '${name}' must be a string, Uint8Array, or URL without null bytes. Received '${converted.replaceAll('\u0000', '\\x00')}'`,
-      ),
-      { code: 'ERR_INVALID_ARG_VALUE' },
+    throw invalidArgValue(
+      name,
+      converted,
+      'must be a string, Uint8Array, or URL without null bytes',
     );
   if (converted instanceof Uint8Array && converted.includes(0))
-    throw Object.assign(
-      new TypeError(
-        `The argument '${name}' must be a string, Uint8Array, or URL without null bytes. Received an instance of Uint8Array`,
-      ),
-      { code: 'ERR_INVALID_ARG_VALUE' },
+    throw invalidArgValue(
+      name,
+      converted,
+      'must be a string, Uint8Array, or URL without null bytes',
     );
   return converted;
 }

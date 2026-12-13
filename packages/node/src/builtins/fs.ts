@@ -1,7 +1,15 @@
 import type { EventEmitter } from 'events';
-import { createOpen } from '../file-handle';
+import { validateBoolean, validatedPath } from '../arg-errors';
+import {
+  checkAborted,
+  createOpen,
+  getPromiseOptions,
+  isFileHandle,
+  preparePromiseWriteData,
+} from '../file-handle';
 import type { createFs } from '../fs';
 import {
+  Stats,
   UV_DIRENT_BLOCK,
   UV_DIRENT_CHAR,
   UV_DIRENT_DIR,
@@ -12,7 +20,6 @@ import {
   UV_DIRENT_UNKNOWN,
 } from '../fs-stats';
 import { createPromisesWatch, createWatchFile } from '../fs-watch-file';
-import { invalidArgType } from '../process-warning';
 import type { Syscalls } from '../protocol';
 import { createReadStreamClass } from '../read-stream';
 import { createDeprecate } from '../util-promisify';
@@ -39,6 +46,8 @@ export interface FsBuiltinsDeps {
   setImmediate?: (fn: (...args: unknown[]) => void, ...args: unknown[]) => unknown;
 }
 
+const EXCLUDED_FS_CONSTANTS = new Set(['SEEK_SET', 'SEEK_CUR', 'SEEK_END']);
+
 export function createFsBuiltins({
   fs,
   sys,
@@ -52,12 +61,25 @@ export function createFsBuiltins({
   setInterval,
   clearInterval,
 }: FsBuiltinsDeps) {
+  const emitWarning = (message: string, type?: string, code?: string): void => {
+    if (!guestProcess) return;
+    if (type === 'DeprecationWarning' && Reflect.get(guestProcess, 'noDeprecation')) return;
+    const fn = Reflect.get(guestProcess, 'emitWarning');
+    if (typeof fn !== 'function') return;
+    const args: unknown[] = [message];
+    if (type !== undefined) args.push(type);
+    if (code !== undefined) args.push(code);
+    Reflect.apply(fn, guestProcess, args);
+  };
+  const setEmit = Reflect.get(fs, 'setEmitWarning');
+  if (typeof setEmit === 'function') Reflect.apply(setEmit, fs, [emitWarning]);
+
   const ReadStream = createReadStreamClass(fs, retain, release);
   const WriteStream = createWriteStreamClass(fs, retain, release);
-  const fsConstants = sys.call('fs.constants', []);
+  const rawConstants = sys.call('fs.constants', []);
   if (
-    !record(fsConstants) ||
-    !Object.values(fsConstants).every((value) => typeof value === 'number')
+    !record(rawConstants) ||
+    !Object.values(rawConstants).every((value) => typeof value === 'number')
   )
     throw fault('EPROTO', 'Invalid filesystem constants');
 
@@ -73,16 +95,26 @@ export function createFsBuiltins({
     UV_DIRENT_CHAR,
     UV_DIRENT_BLOCK,
   };
-  for (const [key, fallback] of Object.entries(defaultLinuxConstants)) {
-    if (typeof fsConstants[key] !== 'number') {
-      fsConstants[key] = fallback;
-    }
-  }
-  const legacyConstants = { ...fsConstants };
 
   const numericConstants: Record<string, number> = {};
-  for (const [key, value] of Object.entries(fsConstants))
-    if (typeof value === 'number') numericConstants[key] = value;
+  for (const [key, value] of Object.entries(rawConstants)) {
+    if (typeof value === 'number' && !EXCLUDED_FS_CONSTANTS.has(key)) numericConstants[key] = value;
+  }
+  for (const [key, fallback] of Object.entries(defaultLinuxConstants)) {
+    if (typeof numericConstants[key] !== 'number') numericConstants[key] = fallback;
+  }
+
+  const fsConstants = Object.create(null) as Record<string, number>;
+  for (const [key, value] of Object.entries(numericConstants)) {
+    Object.defineProperty(fsConstants, key, {
+      value,
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+  }
+  Object.freeze(fsConstants);
+  const legacyConstants = { ...numericConstants };
 
   const watch = createWatch(sys, port, cwd, retain, release, capture);
   fs.watch = watch;
@@ -95,26 +127,64 @@ export function createFsBuiltins({
     clearInterval,
   );
 
+  const openHandle = createOpen(fs, numericConstants, cwd, worked, (target) =>
+    Boolean(fs.throughFile(target)),
+  );
+
+  const promiseWrite = async (
+    target: unknown,
+    data: unknown,
+    options: unknown,
+    defaultFlag: 'w' | 'a',
+  ): Promise<void> => {
+    const opts = getPromiseOptions(options, {
+      encoding: 'utf8',
+      mode: 0o666,
+      flag: defaultFlag,
+      flush: false,
+    });
+    const flag = opts.flag || defaultFlag;
+    const flush = opts.flush ?? false;
+    validateBoolean(flush, 'options.flush');
+    const prepared = preparePromiseWriteData(data, opts.encoding);
+    const signal = opts.signal as AbortSignal | undefined;
+    if (isFileHandle(target)) {
+      await target.writeFile(prepared, { encoding: opts.encoding, signal });
+      return;
+    }
+    checkAborted(signal);
+    const fh = await openHandle(target, flag, opts.mode);
+    let opErr: unknown;
+    let failed = false;
+    try {
+      await fh.writeFile(prepared, { encoding: opts.encoding, signal });
+      if (flush) await fh.sync();
+    } catch (error) {
+      failed = true;
+      opErr = error;
+    }
+    try {
+      await fh.close();
+    } catch (closeErr) {
+      if (!failed) throw closeErr;
+    }
+    if (failed) throw opErr;
+  };
+
   const fsPromises = {
     constants: fsConstants,
-    open: createOpen(fs, numericConstants, cwd, worked, (target) =>
-      Boolean(fs.throughFile(target)),
-    ),
+    open: openHandle,
     ...Object.fromEntries(
       [
         'access',
         'mkdir',
-        'writeFile',
-        'appendFile',
         'copyFile',
         'unlink',
         'symlink',
         'readlink',
         'realpath',
         'chmod',
-        'readFile',
         'stat',
-        'lstat',
         'rename',
         'readdir',
         'rmdir',
@@ -129,6 +199,18 @@ export function createFsBuiltins({
         },
       ]),
     ),
+    lstat: async (target: unknown, options?: unknown) => {
+      worked();
+      const bigint =
+        options !== null &&
+        typeof options === 'object' &&
+        (options as Record<string, unknown>).bigint === true;
+      return fs.lstatSync(target, { bigint });
+    },
+    writeFile: (target: unknown, data: unknown, options?: unknown) =>
+      promiseWrite(target, data, options, 'w'),
+    appendFile: (target: unknown, data: unknown, options?: unknown) =>
+      promiseWrite(target, data, options, 'a'),
     lchmod: async (_path: unknown, _mode: unknown) => {
       worked();
       throw Object.assign(new Error('The lchmod() method is not implemented'), {
@@ -136,19 +218,22 @@ export function createFsBuiltins({
       });
     },
     watch: createPromisesWatch(watch),
-    // No capacity model, as for statfsSync: the promise rejects with ENOSYS.
-    // The parameter gives Node's arity of 1.
-    statfs: async (_path: unknown) => {
+    statfs: async (target: unknown, options?: unknown) => {
       worked();
-      throw fault('ENOSYS', 'Virtual filesystem capacity statistics are unavailable');
+      return fs.statfsSync(target, options);
     },
     ...fs.promiseForms,
-    readFile: (...args: unknown[]) => {
+    readFile: async (target: unknown, options?: unknown) => {
+      const opts = getPromiseOptions(options, { flag: 'r' });
+      const flag = opts.flag || 'r';
+      if (isFileHandle(target)) return target.readFile(opts);
+      const signal = opts.signal as AbortSignal | undefined;
+      checkAborted(signal);
       const check = Reflect.get(fs, 'isAsyncStdin');
-      if (typeof check === 'function' && Reflect.apply(check, fs, [args[0]]) === true) {
+      if (typeof check === 'function' && Reflect.apply(check, fs, [target]) === true) {
         return new Promise((resolve, reject) => {
           try {
-            fs.readFile(...args, (err: unknown, data: unknown) =>
+            fs.readFile(target, opts, (err: unknown, data: unknown) =>
               err ? reject(err) : resolve(data),
             );
           } catch (err) {
@@ -157,10 +242,17 @@ export function createFsBuiltins({
           }
         });
       }
-      return (async () => {
-        worked();
-        return fs.readFileSync(...args);
-      })();
+      validatedPath(target, 'path');
+      worked();
+      if (signal) {
+        await Promise.resolve();
+        await Promise.resolve();
+        checkAborted(signal);
+      }
+      return fs.readFileSync(
+        target,
+        typeof options === 'string' ? options : { encoding: opts.encoding, flag },
+      );
     },
     // Unlike opendirSync, the asynchronous forms report the path in their errors.
     opendir: (target: unknown, options?: unknown) =>
@@ -171,35 +263,35 @@ export function createFsBuiltins({
       ),
   };
 
+  let statsCtorWarned = false;
+  function StatsCtor(this: unknown, ...args: number[]): Stats {
+    if (!statsCtorWarned && guestProcess && !Reflect.get(guestProcess, 'noDeprecation')) {
+      statsCtorWarned = true;
+      emitWarning('fs.Stats constructor is deprecated.', 'DeprecationWarning', 'DEP0180');
+    }
+    return new Stats(...args);
+  }
+  Object.defineProperty(StatsCtor, 'name', { value: 'Stats', configurable: true });
+  StatsCtor.prototype = Stats.prototype;
+
   const fsModule = {
     ...fs,
+    Stats: StatsCtor,
     promises: fsPromises,
     lchmod: undefined,
     lchmodSync: undefined,
     watchFile,
     unwatchFile,
     StatWatcher,
-    // Importable for optional consumers; the virtual filesystem has no disk
-    // capacity model from which to report total or available block counts.
-    statfsSync: () => {
-      throw fault('ENOSYS', 'Virtual filesystem capacity statistics are unavailable');
-    },
-    // The callback form validates its callback as Node does, then reports the same
-    // ENOSYS later, with no result.
-    statfs: (path: unknown, ...rest: unknown[]) => {
-      const callback = typeof rest[0] === 'function' ? rest[0] : rest[1];
-      if (typeof callback !== 'function') throw invalidArgType('cb', 'of type function', callback);
-      worked();
-      queueMicrotask(() =>
-        callback(fault('ENOSYS', 'Virtual filesystem capacity statistics are unavailable')),
-      );
-    },
     constants: fsConstants,
     ReadStream,
     createReadStream: (path: unknown, options?: unknown) => new ReadStream(path, options),
     WriteStream,
     createWriteStream: (path: unknown, options?: unknown) => new WriteStream(path, options),
   };
+  const setMod = Reflect.get(fs, 'setModuleRef');
+  if (typeof setMod === 'function')
+    Reflect.apply(setMod, fs, [() => fsModule as unknown as Record<string, unknown>]);
 
   const deprecate = createDeprecate(() =>
     guestProcess && typeof Reflect.get(guestProcess, 'emitWarning') === 'function'

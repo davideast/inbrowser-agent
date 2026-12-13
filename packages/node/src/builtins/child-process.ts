@@ -40,11 +40,12 @@ export function createChildProcessBuiltin({
         release() {
           if (released) return;
           released = true;
-          if (!fs.closeSync) throw fault('EPROTO', 'Missing descriptor close');
           // Only aliases the kernel created are owned here; a standard descriptor
-          // it left in place names one of this process's own streams.
+          // it left in place names one of this process's own streams. Aliases are
+          // >= 2^31 and rejected by guest fs.closeSync int32 validation, so close
+          // them through the syscall directly.
           for (const [index, fd] of bindings.entries())
-            if (typeof fd === 'number' && fd !== stdio[index]) fs.closeSync(fd);
+            if (typeof fd === 'number' && fd !== stdio[index]) sys.call('fs.closeSync', [fd]);
         },
       };
     },

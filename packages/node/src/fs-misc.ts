@@ -3,32 +3,60 @@
 // goes through the kernel's syscalls and its owner-bit permission policy.
 import { Buffer } from 'buffer';
 import path from 'path-browserify';
-import { invalidArgType, validateInteger, validateObject, validatedPath } from './arg-errors';
+import {
+  invalidArgType,
+  invalidArgValue,
+  validateAbortSignal,
+  validateInteger,
+  validateObject,
+  validatedPath,
+} from './arg-errors';
 import { ERRNO, nodeError } from './fs-errors';
 import { record } from './protocol';
+import { kCustomPromisifyArgsSymbol } from './util-promisify';
 
 type Fs = Record<string, (...args: unknown[]) => unknown>;
 
 const NAME_CHARACTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function decodeValidated(value: string | Uint8Array, syscall: string): string {
+  if (typeof value === 'string') return value;
+  try {
+    const view =
+      typeof SharedArrayBuffer === 'function' && value.buffer instanceof SharedArrayBuffer
+        ? Uint8Array.from(value)
+        : value;
+    return utf8Fatal.decode(view);
+  } catch {
+    throw nodeError('EILSEQ', syscall);
+  }
+}
 
 /** The `encoding` of Node's getOptions for calls that return a path. */
 function pathEncoding(options: unknown): string {
   if (options == null || typeof options === 'function') return 'utf8';
   let encoding: unknown;
   if (typeof options === 'string') encoding = options;
-  else if (typeof options === 'object')
-    encoding = (options as { encoding?: unknown }).encoding ?? 'utf8';
-  else throw invalidArgType('options', 'one of type string or object', options);
-  if (encoding !== 'buffer' && !(typeof encoding === 'string' && Buffer.isEncoding(encoding)))
-    throw Object.assign(
-      new TypeError(
-        `The argument 'encoding' is invalid encoding. Received ${
-          typeof encoding === 'string' ? `'${encoding}'` : String(encoding)
-        }`,
-      ),
-      { code: 'ERR_INVALID_ARG_VALUE' },
-    );
-  return encoding as string;
+  else if (typeof options === 'object') {
+    const opts = options as { encoding?: unknown; signal?: unknown };
+    encoding = opts.encoding;
+    if (
+      encoding !== 'buffer' &&
+      encoding &&
+      !(typeof encoding === 'string' && Buffer.isEncoding(encoding))
+    )
+      throw invalidArgValue('encoding', encoding, 'is invalid encoding');
+    if (opts.signal !== undefined) validateAbortSignal(opts.signal, 'options.signal');
+    return typeof encoding === 'string' && encoding.length > 0 ? encoding : 'utf8';
+  } else throw invalidArgType('options', 'of type string or an instance of Object', options);
+  if (
+    encoding !== 'buffer' &&
+    encoding &&
+    !(typeof encoding === 'string' && Buffer.isEncoding(encoding))
+  )
+    throw invalidArgValue('encoding', encoding, 'is invalid encoding');
+  return typeof encoding === 'string' && encoding.length > 0 ? encoding : 'utf8';
 }
 
 export function createMisc(
@@ -38,7 +66,9 @@ export function createMisc(
   cwd: () => string,
   /** Told when a callback or promise operation starts: Node counts it as loop work. */
   worked: () => void,
+  emitWarning?: (message: string, type?: string, code?: string) => void,
 ) {
+  let nonPortableTemplateWarned = false;
   const randomName = () => {
     const bytes = globalThis.crypto.getRandomValues(new Uint8Array(6));
     return Array.from(bytes, (byte) => NAME_CHARACTERS[byte % NAME_CHARACTERS.length]).join('');
@@ -78,7 +108,14 @@ export function createMisc(
     encodeTemporaryName(createTemporaryRaw(prefix, reveal), encoding);
   const prepare = (prefix: unknown, options: unknown) => {
     const encoding = pathEncoding(options);
-    return { base: String(Buffer.from(validatedPath(prefix, 'prefix'))), encoding };
+    const base = decodeValidated(validatedPath(prefix, 'prefix'), 'mkdtemp');
+    if (!nonPortableTemplateWarned && base.endsWith('X') && emitWarning) {
+      nonPortableTemplateWarned = true;
+      emitWarning(
+        'mkdtemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html',
+      );
+    }
+    return { base, encoding };
   };
   const prepareDisposable = (prefix: unknown, options: unknown) => {
     const prepared = prepare(prefix, options);
@@ -608,6 +645,14 @@ export function createMisc(
   };
   const readvForms = vectored('read');
   const writevForms = vectored('write');
+  Object.defineProperty(readvForms.callback, kCustomPromisifyArgsSymbol, {
+    value: ['bytesRead', 'buffers'],
+    enumerable: false,
+  });
+  Object.defineProperty(writevForms.callback, kCustomPromisifyArgsSymbol, {
+    value: ['bytesWritten', 'buffers'],
+    enumerable: false,
+  });
 
   // ---- openAsBlob ------------------------------------------------------------------
 

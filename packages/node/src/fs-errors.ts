@@ -21,6 +21,7 @@ export const ERRNO: Record<string, [number, string]> = {
   ENAMETOOLONG: [-36, 'name too long'],
   ENOTEMPTY: [-39, 'directory not empty'],
   ELOOP: [-40, 'too many symbolic links encountered'],
+  EILSEQ: [-84, 'illegal byte sequence'],
 };
 
 /** A system error as `fs` raises it: message, errno, code, syscall, path, dest. */

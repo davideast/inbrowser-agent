@@ -381,19 +381,25 @@ export function createCp(
 
   // ---- Synchronous form -------------------------------------------------------
 
-  const followedOrUndefined = (target: string) => statOf(target, true, true);
+  const followedOrUndefined = (target: string) => {
+    try {
+      return statOf(target, true, true);
+    } catch (error) {
+      const code = record(error) ? error.code : undefined;
+      if (code === 'ENOTDIR' || code === 'ELOOP' || code === 'ENOENT') return undefined;
+      throw error;
+    }
+  };
 
-  // cpSyncCheckPaths. Measured against Node 22.18: the source and destination are
-  // examined with stat when `dereference` is false and lstat when it is true (the
-  // reverse of what the option implies), while error messages name the call that
-  // the option implies. A symlink source counts as a directory under `dereference`.
+  // cpSyncCheckPaths. v24 still examines the source with stat when dereference
+  // is false and lstat when true while naming the opposite in syscall labels;
+  // destination dereferencing follows the option (nodejs/node#58939).
   const checkPathsSync = (src: string, dest: string, options: CpOptions) => {
-    const follow = !options.dereference;
     const label = options.dereference ? 'stat' : 'lstat';
-    const srcStat = statOf(src, follow, false, label) as Stat;
+    const srcStat = statOf(src, !options.dereference, false, label) as Stat;
     let destStat: Stat | undefined;
     try {
-      destStat = statOf(dest, follow, false, label);
+      destStat = statOf(dest, options.dereference, false, label);
     } catch (error) {
       if (!record(error) || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) throw error;
     }
@@ -402,11 +408,10 @@ export function createCp(
       if (sameFile(followedOrUndefined(src), followedOrUndefined(dest)))
         throw cpError('ERR_FS_CP_EINVAL', `src and dest cannot be the same ${dest}`);
       const destIsDir = isDirectory(destStat);
-      // Node's C++ passes the two paths of the first message in this order.
       if (srcIsDir && !destIsDir)
         throw cpError(
           'ERR_FS_CP_DIR_TO_NON_DIR',
-          `Cannot overwrite non-directory ${src} with directory ${dest}`,
+          `Cannot overwrite non-directory ${dest} with directory ${src}`,
         );
       if (!srcIsDir && destIsDir)
         throw cpError(
@@ -492,7 +497,7 @@ export function createCp(
       if (isDirectory(srcStat) && !isDirectory(destStat))
         throw cpError(
           'ERR_FS_CP_DIR_TO_NON_DIR',
-          `Cannot overwrite non-directory ${src} with directory ${dest}`,
+          `Cannot overwrite non-directory ${dest} with directory ${src}`,
         );
       if (!isDirectory(srcStat) && !isSymbolicLink(srcStat) && isDirectory(destStat))
         throw cpError(

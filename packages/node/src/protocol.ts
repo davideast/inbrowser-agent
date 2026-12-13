@@ -363,7 +363,7 @@ export function decode(bytes: Uint8Array): unknown {
         for (let i = 0; i < count; i++) {
           const key = readStringByTag(readU8());
           const item = readValue(depth + 1);
-          if (key === '__proto__') {
+          if (key === '__proto__' || key in Object.prototype) {
             Object.defineProperty(obj, key, {
               value: item,
               enumerable: true,
@@ -457,9 +457,11 @@ export class Syscalls {
 
     const deadline = Date.now() + this.callTimeoutMs;
     Atomics.store(this.control, 0, STATUS_WAITING);
+    let posted = false;
     try {
       if (request.length <= CAPACITY) {
         this.port.postMessage(request);
+        posted = true;
       } else {
         for (let offset = 0; offset < request.length; offset += CAPACITY) {
           const end = Math.min(request.length, offset + CAPACITY);
@@ -470,10 +472,17 @@ export class Syscalls {
             offset,
             data: request.slice(offset, end),
           });
+          posted = true;
         }
       }
     } catch (error) {
-      this.poisoned = true;
+      if (posted) {
+        this.poisoned = true;
+      } else {
+        this.sequence--;
+      }
+      if (error instanceof RangeError && error.message.includes('Maximum call stack size exceeded'))
+        throw new RangeError('Maximum call stack size exceeded');
       throw error;
     }
 

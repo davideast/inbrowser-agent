@@ -79,7 +79,8 @@ function createCountingLoader(
       throw fault('ENOENT', `ENOENT: ${target}`);
     }
     if (op === 'fs.writeFileSync') {
-      files[target] = String(args[1] ?? '');
+      files[target] =
+        args[1] instanceof Uint8Array ? new TextDecoder().decode(args[1]) : String(args[1] ?? '');
       return undefined;
     }
     if (op === 'fs.unlinkSync') {
