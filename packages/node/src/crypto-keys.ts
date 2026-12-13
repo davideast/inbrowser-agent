@@ -86,6 +86,13 @@ import {
   resolveKeyCipher,
 } from './crypto-pem-enc';
 import { generatePrimeCore } from './crypto-prime';
+import {
+  canonicalSubtleAlgName,
+  createSubtleSupports,
+  enforceRangeUlong,
+  hasNonAsciiAlgName,
+  peekAlgName,
+} from './crypto-subtle-compat';
 import { invalidArgValue, nodeError, validateObject } from './node-errors';
 import { fault, record } from './protocol';
 import { kCustomPromisifyArgsSymbol } from './util-promisify';
@@ -2509,12 +2516,110 @@ function installCryptoPrototypeBrandChecks(): void {
   }
 }
 
+const RAW_ALIAS_FORMATS = new Set(['raw-secret', 'raw-public', 'raw-private', 'raw-seed']);
+const KNOWN_KEY_FORMATS = new Set([
+  'raw',
+  'pkcs8',
+  'spki',
+  'jwk',
+  'raw-secret',
+  'raw-public',
+  'raw-private',
+  'raw-seed',
+]);
+const RAW_SECRET_ALGS = new Set([
+  'AES-CTR',
+  'AES-CBC',
+  'AES-GCM',
+  'AES-KW',
+  'HMAC',
+  'HKDF',
+  'PBKDF2',
+]);
+const RAW_PUBLIC_ALGS = new Set(['ECDSA', 'ECDH', 'Ed25519', 'X25519']);
+const IMPORTABLE_ALGS = new Set([
+  'AES-CTR',
+  'AES-CBC',
+  'AES-GCM',
+  'AES-KW',
+  'HMAC',
+  'HKDF',
+  'PBKDF2',
+  'RSASSA-PKCS1-v1_5',
+  'RSA-PSS',
+  'RSA-OAEP',
+  'ECDSA',
+  'ECDH',
+  'Ed25519',
+  'X25519',
+]);
+const GET_PUBLIC_KEY_ALLOWED: Readonly<Record<string, readonly KeyUsage[]>> = Object.assign(
+  Object.create(null),
+  {
+    'RSASSA-PKCS1-v1_5': ['verify'],
+    'RSA-PSS': ['verify'],
+    'RSA-OAEP': ['encrypt', 'wrapKey'],
+    ECDSA: ['verify'],
+    ECDH: [],
+    Ed25519: ['verify'],
+    X25519: [],
+  },
+);
+
+function installIllegalConstructors(supports: (...args: unknown[]) => boolean): void {
+  for (const ctorName of ['Crypto', 'SubtleCrypto', 'CryptoKey'] as const) {
+    const orig: unknown = Reflect.get(globalThis, ctorName);
+    if (typeof orig !== 'function') continue;
+    const origProto: unknown = Reflect.get(orig, 'prototype');
+    if (typeof origProto !== 'object' || origProto === null) continue;
+    const ctor = {
+      [ctorName]: function (this: unknown) {
+        if (!new.target) {
+          throw new TypeError(`Class constructor ${ctorName} cannot be invoked without 'new'`);
+        }
+        throw Object.assign(new TypeError('Illegal constructor'), {
+          code: 'ERR_ILLEGAL_CONSTRUCTOR',
+        });
+      },
+    }[ctorName];
+    Object.defineProperty(ctor, 'prototype', {
+      value: origProto,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    if (ctorName === 'SubtleCrypto') {
+      Object.defineProperty(ctor, 'supports', {
+        value: supports,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    Object.defineProperty(origProto, 'constructor', {
+      value: ctor,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    Object.defineProperty(globalThis, ctorName, {
+      value: ctor,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+}
+
 export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
   if (subtleCaptureInstalled || typeof SubtleCrypto === 'undefined') return;
   subtleCaptureInstalled = true;
 
   installCryptoKeyPrototypeGetters();
   installCryptoPrototypeBrandChecks();
+  installIllegalConstructors(
+    createSubtleSupports({ isCryptoKey, getSlots: getCleanCryptoKeySlots }),
+  );
   installStructuredCloneCapture();
 
   const proto = SubtleCrypto.prototype;
@@ -2693,9 +2798,242 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
         let extIdx = -1;
         let wantsNonExtCapture = false;
         let wantsKdfUnwrapCapture = false;
+        let pbkdf2TooManyIters = false;
+        let ecBadUsageAlg: string | undefined;
+        let hmacBadLen = false;
+        let deriveKeyNoUsage = false;
+        let deriveKeyZeroHmac = false;
         let kdfFallbackBits: number | undefined;
         let baseArgs = args;
         try {
+          if (args.length >= original.length) {
+            const fmtArg =
+              name === 'importKey' ||
+              name === 'exportKey' ||
+              name === 'wrapKey' ||
+              name === 'unwrapKey'
+                ? typeof args[0] === 'string'
+                  ? args[0]
+                  : undefined
+                : 'raw';
+            const fmtKnown = fmtArg !== undefined && KNOWN_KEY_FORMATS.has(fmtArg);
+
+            // Reject non-ASCII algorithm names Blink may Unicode-fold, without tripping getters.
+            if (fmtKnown) {
+              const badAscii =
+                ((name === 'encrypt' ||
+                  name === 'decrypt' ||
+                  name === 'sign' ||
+                  name === 'verify' ||
+                  name === 'digest' ||
+                  name === 'generateKey' ||
+                  name === 'deriveBits' ||
+                  name === 'deriveKey') &&
+                  hasNonAsciiAlgName(args[0])) ||
+                (name === 'deriveKey' && hasNonAsciiAlgName(args[2])) ||
+                (name === 'importKey' && hasNonAsciiAlgName(args[2])) ||
+                ((name === 'wrapKey' || name === 'unwrapKey') && hasNonAsciiAlgName(args[3])) ||
+                (name === 'unwrapKey' && hasNonAsciiAlgName(args[4]));
+              if (badAscii) {
+                throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+              }
+            }
+
+            if (
+              (name === 'importKey' || name === 'unwrapKey') &&
+              fmtArg !== undefined &&
+              RAW_ALIAS_FORMATS.has(fmtArg)
+            ) {
+              const algIdx = name === 'importKey' ? 2 : 4;
+              const algIn = args[algIdx];
+              let rawName = peekAlgName(algIn);
+              let nextArgs: unknown[] | undefined;
+              if (rawName === undefined && record(algIn)) {
+                const got = algIn.name;
+                if (typeof got === 'symbol') throw new TypeError('Algorithm name is a Symbol');
+                if (got !== undefined) {
+                  rawName = String(got);
+                  nextArgs = [...args];
+                  nextArgs[algIdx] = { ...algIn, name: rawName };
+                }
+              }
+              const canon = rawName === undefined ? undefined : canonicalSubtleAlgName(rawName);
+              if (!canon || !IMPORTABLE_ALGS.has(canon)) {
+                throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+              }
+              const allowed =
+                (fmtArg === 'raw-secret' && RAW_SECRET_ALGS.has(canon)) ||
+                (fmtArg === 'raw-public' && RAW_PUBLIC_ALGS.has(canon));
+              if (!allowed) {
+                throw new DOMException(
+                  `Unable to import ${canon} using ${fmtArg} format`,
+                  'NotSupportedError',
+                );
+              }
+              args = nextArgs ?? [...args];
+              args[0] = 'raw';
+              baseArgs = args;
+            } else if (
+              (name === 'exportKey' || name === 'wrapKey') &&
+              fmtArg !== undefined &&
+              RAW_ALIAS_FORMATS.has(fmtArg) &&
+              isCryptoKey(args[1])
+            ) {
+              const slots = getCleanCryptoKeySlots(args[1]);
+              const algName = String(slots.algorithm.name);
+              const allowed =
+                (fmtArg === 'raw-secret' && slots.type === 'secret') ||
+                (fmtArg === 'raw-public' &&
+                  slots.type === 'public' &&
+                  RAW_PUBLIC_ALGS.has(algName));
+              if (!allowed) {
+                throw new DOMException(
+                  `Unable to export ${algName} ${slots.type} key using ${fmtArg} format`,
+                  'NotSupportedError',
+                );
+              }
+              args = [...args];
+              args[0] = 'raw';
+              baseArgs = args;
+            }
+
+            if (
+              name === 'importKey' &&
+              typeof args[0] === 'string' &&
+              KNOWN_KEY_FORMATS.has(args[0])
+            ) {
+              const effFmt = args[0];
+              const kd = args[1];
+              const isBufSrc =
+                kd instanceof ArrayBuffer ||
+                (ArrayBuffer.isView(kd) && kd.buffer instanceof ArrayBuffer);
+              const peeked = peekAlgName(args[2]);
+              const canon = peeked === undefined ? undefined : canonicalSubtleAlgName(peeked);
+              const knownUnsupported =
+                peeked !== undefined && (!canon || !IMPORTABLE_ALGS.has(canon));
+              if (effFmt === 'jwk') {
+                if (isBufSrc) {
+                  if (knownUnsupported) {
+                    throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+                  }
+                  throw new TypeError('keyData must be a JsonWebKey object');
+                }
+                if (
+                  kd === null ||
+                  (typeof SharedArrayBuffer !== 'undefined' && kd instanceof SharedArrayBuffer)
+                ) {
+                  args = [...args];
+                  args[1] = {};
+                  baseArgs = args;
+                }
+              } else if (
+                typeof kd === 'object' &&
+                kd !== null &&
+                !isBufSrc &&
+                !ArrayBuffer.isView(kd)
+              ) {
+                // BufferSource-or-JsonWebKey union resolves to JWK dict; convert before alg/format dispatch.
+                if (record(kd)) void { ...kd };
+                if (knownUnsupported) {
+                  throw new DOMException('Unrecognized algorithm name', 'NotSupportedError');
+                }
+                throw new TypeError('keyData must be a BufferSource');
+              }
+            }
+
+            if (name === 'deriveBits' && isCryptoKey(args[1])) {
+              let effLen: number | null = null;
+              if (args.length >= 3 && args[2] !== undefined && args[2] !== null) {
+                effLen = enforceRangeUlong(args[2], 'deriveBits', '3rd');
+                if (effLen !== args[2]) {
+                  args = [...args];
+                  args[2] = effLen;
+                  baseArgs = args;
+                }
+              }
+              const alg0 = args[0];
+              const peeked = peekAlgName(alg0);
+              if (
+                effLen !== null &&
+                peeked !== undefined &&
+                canonicalSubtleAlgName(peeked) === 'PBKDF2' &&
+                record(alg0)
+              ) {
+                const id = Object.getOwnPropertyDescriptor(alg0, 'iterations');
+                if (
+                  id &&
+                  'value' in id &&
+                  typeof id.value === 'number' &&
+                  Number.isFinite(id.value)
+                ) {
+                  const iters = Math.trunc(id.value);
+                  if (iters >= 1 && iters <= 0xffffffff) {
+                    if (effLen === 0 && iters > 1) {
+                      args = [...args];
+                      args[0] = { ...alg0, iterations: 1 };
+                      baseArgs = args;
+                    } else if (effLen > 0 && iters > 0x7fffffff) {
+                      // Defer iteration-limit failure until native validates hash/salt/key/usage.
+                      args = [...args];
+                      args[0] = { ...alg0, iterations: 1 };
+                      args[2] = 0;
+                      baseArgs = args;
+                      pbkdf2TooManyIters = true;
+                    }
+                  }
+                }
+              }
+            }
+
+            if (fmtKnown && (name === 'generateKey' || name === 'importKey')) {
+              const algObj = name === 'generateKey' ? args[0] : args[2];
+              const peeked = peekAlgName(algObj);
+              const canon = peeked === undefined ? undefined : canonicalSubtleAlgName(peeked);
+              if ((canon === 'ECDSA' || canon === 'ECDH') && record(algObj)) {
+                const cd = Object.getOwnPropertyDescriptor(algObj, 'namedCurve');
+                const usagesArg = name === 'generateKey' ? args[2] : args[4];
+                if (
+                  cd &&
+                  'value' in cd &&
+                  typeof cd.value === 'string' &&
+                  Array.isArray(usagesArg) &&
+                  usagesArg.every(
+                    (u) => typeof u === 'string' && VALID_KEY_USAGES.includes(u as KeyUsage),
+                  )
+                ) {
+                  const okSet: readonly string[] =
+                    canon === 'ECDSA' ? ['sign', 'verify'] : ['deriveKey', 'deriveBits'];
+                  if (usagesArg.some((u) => !okSet.includes(u as string))) {
+                    ecBadUsageAlg = canon;
+                  }
+                }
+              } else if (canon === 'HMAC' && record(algObj)) {
+                const ld = Object.getOwnPropertyDescriptor(algObj, 'length');
+                if (ld && 'value' in ld && typeof ld.value === 'number') {
+                  const lv = ld.value;
+                  if (!Number.isFinite(lv) || Math.trunc(lv) < 0 || Math.trunc(lv) > 0xffffffff) {
+                    hmacBadLen = true;
+                  }
+                }
+              }
+            }
+
+            if (name === 'deriveKey' && isCryptoKey(args[1])) {
+              const p0 = peekAlgName(args[0]);
+              const c0 = p0 === undefined ? undefined : canonicalSubtleAlgName(p0);
+              const slots = getCleanCryptoKeySlots(args[1]);
+              if (c0 === slots.algorithm.name && !slots.usages.includes('deriveKey')) {
+                deriveKeyNoUsage = true;
+              }
+              const ta = args[2];
+              const p2 = peekAlgName(ta);
+              if (p2 !== undefined && canonicalSubtleAlgName(p2) === 'HMAC' && record(ta)) {
+                const ld = Object.getOwnPropertyDescriptor(ta, 'length');
+                if (ld && 'value' in ld && ld.value === 0) deriveKeyZeroHmac = true;
+              }
+            }
+          }
+
           if (name === 'importKey') {
             importFormat = typeof args[0] === 'string' ? args[0] : '';
             const keyData = args[1];
@@ -2868,8 +3206,43 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
               Object.assign(err, { code: 'ERR_INVALID_ARG_TYPE' });
             }
           }
+          if (err instanceof DOMException) {
+            if (hmacBadLen && err.name === 'NotSupportedError') {
+              throw new TypeError(
+                'Failed to normalize algorithm: length is outside the expected range of 0 to 4294967295.',
+              );
+            }
+            if (ecBadUsageAlg !== undefined && err.name === 'NotSupportedError') {
+              throw new DOMException(
+                `Unsupported key usage for ${ecBadUsageAlg} key`,
+                'SyntaxError',
+              );
+            }
+            if (deriveKeyNoUsage && (err.name === 'OperationError' || err.name === 'SyntaxError')) {
+              throw new DOMException(
+                'key usages do not permit this operation',
+                'InvalidAccessError',
+              );
+            }
+            if (deriveKeyZeroHmac && err.name === 'OperationError') {
+              throw new TypeError('HMAC get key length: length cannot be zero');
+            }
+          } else if (
+            deriveKeyNoUsage &&
+            deriveKeyZeroHmac &&
+            err instanceof TypeError &&
+            /length/i.test(err.message)
+          ) {
+            throw new DOMException('key usages do not permit this operation', 'InvalidAccessError');
+          }
           throw err;
         });
+
+        if (pbkdf2TooManyIters) {
+          pending = pending.then(() => {
+            throw new DOMException('iterations exceeds implementation limit', 'OperationError');
+          });
+        }
 
         if (name === 'importKey') {
           return pending
@@ -2929,8 +3302,103 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
     Object.defineProperty(proto, name, { ...descriptor, value: wrapped });
   }
 
+  const getPublicKey = {
+    getPublicKey(this: unknown, ...args: unknown[]): Promise<CryptoKey> {
+      if (this !== browserSubtle) return Promise.reject(invalidThisError('SubtleCrypto'));
+      if (args.length < 2) {
+        return Promise.reject(
+          Object.assign(
+            new TypeError(
+              `Failed to execute 'getPublicKey' on 'SubtleCrypto': 2 arguments required, but only ${args.length} present.`,
+            ),
+            { code: 'ERR_MISSING_ARGS' },
+          ),
+        );
+      }
+      const key = args[0];
+      if (!isCryptoKey(key)) {
+        return Promise.reject(
+          Object.assign(
+            new TypeError(
+              "Failed to execute 'getPublicKey' on 'SubtleCrypto': 1st argument is not of type CryptoKey.",
+            ),
+            { code: 'ERR_INVALID_ARG_TYPE' },
+          ),
+        );
+      }
+      let usages: KeyUsage[];
+      let spki: Uint8Array;
+      let pubData: ParsedPublicKey;
+      let importAlg: Record<string, unknown>;
+      try {
+        usages = convertKeyUsagesSequence(args[1]);
+        const slots = getCleanCryptoKeySlots(key);
+        const algName = String(slots.algorithm.name);
+        const allowed = GET_PUBLIC_KEY_ALLOWED[algName];
+        if (!allowed) throw new DOMException('key must be a private key', 'NotSupportedError');
+        if (slots.type !== 'private')
+          throw new DOMException('key must be a private key', 'InvalidAccessError');
+        if (hasAnyUsageOutside(usages, allowed)) {
+          throw new DOMException(`Unsupported key usage for ${algName} key`, 'SyntaxError');
+        }
+        const ko = keyObjectFromCryptoKey(key);
+        const kslot = requireKeySlot(ko);
+        if (kslot.kind !== 'private')
+          throw new DOMException('key must be a private key', 'InvalidAccessError');
+        if (kslot.data) {
+          pubData = publicFromPrivateData(kslot.data);
+        } else if (kslot.nonExtractableMeta?.pairedPublic?.data) {
+          pubData = kslot.nonExtractableMeta.pairedPublic.data;
+        } else {
+          throw new DOMException('Unable to derive public key', 'NotSupportedError');
+        }
+        spki = encodePublicKeyDer(pubData, 'spki');
+        importAlg = cloneAlgorithmMeta(slots.algorithm as unknown as Record<string, unknown>);
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      const makeSyntheticPub = (): CryptoKey => {
+        const pubKo = new PublicKeyObject(makePublicHandle(pubData));
+        return makeSyntheticCryptoKey(pubKo, {
+          type: 'public',
+          extractable: true,
+          algorithm: cloneAlgorithmMeta(importAlg),
+          usages: [...usages],
+          importFormat: 'spki',
+          importData: toBufferSource(spki),
+          importAlgorithm: cloneAlgorithmMeta(importAlg) as unknown as AlgorithmIdentifier,
+        });
+      };
+      if (!rawImport) return Promise.resolve(makeSyntheticPub());
+      const release = retain();
+      return Promise.resolve()
+        .then(() =>
+          Reflect.apply(rawImport, this, ['spki', toBufferSource(spki), importAlg, true, usages]),
+        )
+        .then(
+          (pubCk) => {
+            if (isCryptoKey(pubCk)) {
+              cacheCryptoKey(pubCk, new PublicKeyObject(makePublicHandle(pubData, pubCk)));
+            }
+            return pubCk;
+          },
+          (err: unknown) => {
+            if (usages.length === 0) return makeSyntheticPub();
+            throw err;
+          },
+        )
+        .finally(release);
+    },
+  }.getPublicKey;
+  Object.defineProperty(getPublicKey, 'length', { value: 2 });
+  Object.defineProperty(proto, 'getPublicKey', {
+    value: getPublicKey,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+
   for (const [stubName, arity] of [
-    ['getPublicKey', 2],
     ['encapsulateBits', 2],
     ['encapsulateKey', 5],
     ['decapsulateBits', 3],
