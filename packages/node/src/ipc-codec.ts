@@ -1,6 +1,14 @@
 import { Buffer } from 'buffer';
 import { fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
+import {
+  isCloneableError,
+  isDetachedArrayBuffer,
+  isUnsupportedExoticObject,
+  unboxPrimitive,
+  uncloneableObjectMessage,
+} from './thread-clone';
+import { isNativeMessagePort, isThreadPort } from './worker-threads-marks';
 const views: Record<string, new (buffer: ArrayBuffer) => ArrayBufferView> = {
   Int8Array,
   Uint8Array,
@@ -34,18 +42,13 @@ const errorConstructors: Record<string, ErrorConstructor> = {
   URIError,
 };
 
-function isSupportedBuiltinError(value: object): boolean {
-  const proto = Object.getPrototypeOf(value);
-  if (proto === AggregateError.prototype) return true;
-  for (const ctor of Object.values(errorConstructors)) {
-    if (proto === ctor.prototype) return true;
-  }
-  return false;
-}
-
 function serializedErrorCtorName(value: Error): string {
   const name: unknown = value.name;
   return typeof name === 'string' && Object.hasOwn(errorConstructors, name) ? name : 'Error';
+}
+
+function throwDetached(): never {
+  throw new Error('An ArrayBuffer is detached and could not be cloned.');
 }
 
 /** Semantic graph transport for fork; this is not V8's binary wire format. */
@@ -78,10 +81,30 @@ export function encodeAdvanced(value: unknown): string {
     nodes.push(node);
     seen.set(value, id);
     const next = (entry: unknown) => atom(entry, depth + 1);
-    if (Buffer.isBuffer(value)) node.push('bytes', 'Buffer', value.toString('base64'));
-    else if (value instanceof ArrayBuffer)
+    const boxed = unboxPrimitive(value);
+    if (boxed) {
+      if (boxed.kind === 'bigint') node.push('boxed', 'bigint', String(boxed.value));
+      else if (boxed.kind === 'number')
+        node.push(
+          'boxed',
+          'number',
+          Number.isFinite(boxed.value) && !Object.is(boxed.value, -0)
+            ? boxed.value
+            : Object.is(boxed.value, -0)
+              ? '-0'
+              : String(boxed.value),
+        );
+      else node.push('boxed', boxed.kind, boxed.value);
+    } else if (Buffer.isBuffer(value)) {
+      if (isDetachedArrayBuffer(value.buffer)) throwDetached();
+      node.push('bytes', 'Buffer', value.toString('base64'));
+    } else if (value instanceof ArrayBuffer) {
+      if (isDetachedArrayBuffer(value)) throwDetached();
       node.push('bytes', 'ArrayBuffer', Buffer.from(new Uint8Array(value)).toString('base64'));
-    else if (ArrayBuffer.isView(value)) {
+    } else if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) {
+      throw new Error('#<SharedArrayBuffer> could not be cloned.');
+    } else if (ArrayBuffer.isView(value)) {
+      if (isDetachedArrayBuffer(value.buffer)) throwDetached();
       const name = Object.keys(views).find((name) => value instanceof views[name]);
       if (!name) throw fault('ENOSYS', 'Unsupported IPC binary view');
       node.push(
@@ -99,10 +122,13 @@ export function encodeAdvanced(value: unknown): string {
     else if (value instanceof Set) node.push('set', Array.from(value, next));
     else if (value instanceof Date) node.push('date', String(value.getTime()));
     else if (value instanceof RegExp) node.push('regexp', value.source, value.flags);
-    else if (value instanceof Error && isSupportedBuiltinError(value)) {
-      // Match V8 structured clone: key Error subclass by `err.name` (unknown names and
-      // AggregateError downgrade to plain Error without an own `name`), and preserve
-      // whether `message` is an own property (e.g. `new Error()` vs `new Error('')`).
+    else if (
+      isCloneableError(value) ||
+      (typeof DOMException === 'function' && value instanceof DOMException)
+    ) {
+      // Match V8 structured clone: key Error subclass by `err.name` (unknown names,
+      // custom subclasses and AggregateError downgrade to plain Error dropping extras),
+      // and preserve whether `message` is an own property (`new Error()` vs `new Error('')`).
       const ctorName = serializedErrorCtorName(value);
       const message = Object.hasOwn(value, 'message') ? String(value.message) : null;
       const hasCause = Object.hasOwn(value, 'cause');
@@ -116,22 +142,36 @@ export function encodeAdvanced(value: unknown): string {
         cause,
       );
     } else if (Array.isArray(value)) {
-      arraySlots += value.length;
+      const len = value.length;
+      arraySlots += len;
       if (arraySlots > MAX_ARRAY) throw fault('E2BIG', 'IPC arrays exceed aggregate length limit');
-      node.push(
-        'array',
-        value.length,
-        Object.keys(value).map((key) => [key, next(Reflect.get(value, key))]),
-      );
-    } else if (
-      Object.getPrototypeOf(value) === Object.prototype ||
-      Object.getPrototypeOf(value) === null
-    )
-      node.push(
-        'object',
-        Object.keys(value).map((key) => [key, next(Reflect.get(value, key))]),
-      );
-    else throw fault('ENOSYS', 'Unsupported advanced IPC object');
+      const entries: Array<[string, unknown]> = [];
+      for (const key of Object.keys(value)) {
+        if (!Object.hasOwn(value, key)) continue;
+        entries.push([key, next(Reflect.get(value, key))]);
+      }
+      node.push('array', len, entries);
+    } else {
+      const proto = Object.getPrototypeOf(value);
+      if (
+        proto !== Object.prototype &&
+        proto !== null &&
+        (isUnsupportedExoticObject(value) ||
+          (typeof Blob === 'function' && value instanceof Blob) ||
+          (typeof CryptoKey === 'function' && value instanceof CryptoKey) ||
+          isNativeMessagePort(value) ||
+          isThreadPort(value))
+      ) {
+        throw new Error(uncloneableObjectMessage(value));
+      }
+      // Also reject thread ports masquerading with non-plain internals (EventEmitter proto handled above).
+      const entries: Array<[string, unknown]> = [];
+      for (const key of Object.keys(value)) {
+        if (!Object.hasOwn(value, key)) continue;
+        entries.push([key, next(Reflect.get(value, key))]);
+      }
+      node.push('object', entries);
+    }
     return ['ref', id];
   };
   const root = atom(value);
@@ -235,6 +275,18 @@ export function decodeAdvanced(text: string): unknown {
       } catch {
         throw invalid();
       }
+    } else if (kind === 'boxed' && node.length === 3 && typeof data === 'string') {
+      if (data === 'boolean' && typeof extra === 'boolean') objects.push(Object(extra));
+      else if (data === 'string' && typeof extra === 'string') objects.push(Object(extra));
+      else if (data === 'bigint' && typeof extra === 'string' && /^-?\d+$/.test(extra))
+        objects.push(Object(BigInt(extra)));
+      else if (
+        data === 'number' &&
+        (typeof extra === 'number' ||
+          (typeof extra === 'string' && ['-0', 'NaN', 'Infinity', '-Infinity'].includes(extra)))
+      )
+        objects.push(Object(typeof extra === 'number' ? extra : Number(extra)));
+      else throw invalid();
     } else if (
       kind === 'error' &&
       node.length === 6 &&

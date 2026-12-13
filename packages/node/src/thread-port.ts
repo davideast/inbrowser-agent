@@ -1,16 +1,30 @@
 import { EventEmitter } from 'events';
 import { captured } from './context-hook';
-import { invalidArgType } from './node-errors';
+import { nodeError } from './node-errors';
 import { VERSION, fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
-import { snapshotThreadValue } from './thread-clone';
 import {
+  CLONE_ERROR_CTORS,
+  isCloneableError,
+  isUnsupportedExoticObject,
+  snapshotThreadValue,
+  unboxPrimitive,
+} from './thread-clone';
+import { offerUncaught } from './uncaught-hook';
+import {
+  NativeBroadcastChannel,
   NativeMessageChannel,
   assertTransferableAllowed,
   isNativeMessagePort,
   isThreadPort,
+  registerStructuredClonePortHandler,
+  registerThreadPortMover,
   registerThreadPortReceiver,
 } from './worker-threads-marks';
+
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
+const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
+const noop = () => {};
 
 interface MovedThreadPort {
   api: object;
@@ -18,27 +32,63 @@ interface MovedThreadPort {
   stop: () => void;
 }
 
-interface StagedLocalMessage {
+interface PendingEntry {
+  size: number;
+  transferSize: number;
+}
+
+interface IncomingEntry {
   id: number;
   value: unknown;
-  movedBuffers: ArrayBuffer[];
-  movedControls: MovedThreadPort[];
+  size: number;
+  transferSize: number;
+  needsAck: boolean;
+  nestedPorts: object[];
   rawNativePorts: MessagePort[];
-  ack: () => void;
+  transferBuffers: ArrayBuffer[];
+}
+
+export interface SerializedIncoming {
+  id: number;
+  value: unknown;
+  needsAck: boolean;
+  transferBuffers: ArrayBuffer[];
+  rawNativePorts: MessagePort[];
+}
+
+export interface SerializedPortState {
+  id: number;
+  lastId: number;
+  peerClosed: boolean;
+  peerTid?: number;
+  pending: Array<{ id: number; size: number; transferSize: number }>;
+  incoming: SerializedIncoming[];
+}
+
+interface DetachContext {
+  nativeTransfer: Transferable[];
+  threadPorts: MessagePort[];
+  portStates: SerializedPortState[];
+  targetTid?: number;
+  targetExact: boolean;
 }
 
 interface ThreadPortControl {
   readonly transferable: boolean;
   isSamePort(other: MessagePort): boolean;
   isDetachedOrClosed(): boolean;
-  detachForTransfer(): MessagePort;
+  detachForTransfer(ctx: DetachContext): MessagePort;
   relocateLocal(retain: () => void, release: () => void): MovedThreadPort;
-  enqueueStaged(entry: StagedLocalMessage): void;
-  adoptStaged(entries: StagedLocalMessage[]): void;
-  takeStaged(): StagedLocalMessage[];
-  flushStagedToNative(entries: StagedLocalMessage[]): void;
+  moveLocal(): MovedThreadPort;
+  enqueueLocal(entry: IncomingEntry): void;
+  pushHydrated(entry: IncomingEntry): void;
+  finishHydrate(announceOwner?: boolean): void;
+  ackSent(msgId: number): void;
   attachForNative(): void;
+  setPeerTid(tid: number | undefined, confirmed: boolean): void;
   notifyPeerClose(): void;
+  markInTransit(value: boolean): void;
+  closeForDrop(): void;
   setPeer(peer: ThreadPortControl): void;
   clearPeer(): void;
 }
@@ -48,48 +98,190 @@ export interface ThreadPortOptions {
   transferable?: boolean;
   initialId?: number;
   initialLastId?: number;
+  initialPeerClosed?: boolean;
+  initialPeerTid?: number;
+  initialPeerTidConfirmed?: boolean;
+  initialPending?: ReadonlyArray<{ id: number; size: number; transferSize: number }>;
+  wrapRetain?: () => void;
+  wrapRelease?: () => void;
 }
 
 export interface PreparedThreadTransfer {
   readonly size: number;
   readonly transferSize: number;
-  commit(): {
+  commit(
+    targetTid?: number,
+    targetExact?: boolean,
+  ): {
     wireValue: unknown;
     nativeTransfer: Transferable[];
     threadPorts: MessagePort[];
     transferBuffers: ArrayBuffer[];
+    portStates: SerializedPortState[];
   };
   commitLocal(
     retain: () => void,
     release: () => void,
   ): {
     value: unknown;
-    movedBuffers: ArrayBuffer[];
-    movedControls: MovedThreadPort[];
+    transferBuffers: ArrayBuffer[];
+    nestedPorts: object[];
     rawNativePorts: MessagePort[];
   };
+  discard(): void;
 }
 
 const threadPortControls = new WeakMap<object, ThreadPortControl>();
+const liveRemotePorts = new Set<() => void>();
 const PORT_TOKEN_KEY = `__inbrowserPortToken_${Math.random().toString(36).slice(2)}`;
 
-function rewriteGraph(root: unknown, resolve: (node: object) => object | undefined): unknown {
+interface PortLiveness {
+  readonly scope: string;
+  readonly tid: number;
+  readonly dead: Set<number>;
+  readonly watchers: Set<(deadTid: number) => void>;
+  channel: BroadcastChannel | undefined;
+  closed: boolean;
+}
+
+let currentLiveness: PortLiveness | undefined;
+
+export function ensureLivenessChannel(): void {
+  const live = currentLiveness;
+  if (!live || live.closed || live.channel || !NativeBroadcastChannel) return;
+  try {
+    const channel = new NativeBroadcastChannel(`ibdead:${live.scope}`);
+    channel.onmessage = (ev: MessageEvent<unknown>) => {
+      const data = ev.data;
+      if (
+        record(data) &&
+        typeof data.dead === 'number' &&
+        Number.isSafeInteger(data.dead) &&
+        data.dead > 0
+      ) {
+        if (live.dead.has(data.dead)) return;
+        live.dead.add(data.dead);
+        for (const fn of Array.from(live.watchers)) fn(data.dead);
+      }
+    };
+    live.channel = channel;
+  } catch {
+    // Best effort.
+  }
+}
+
+/** Tracks ungracefully terminated peer threads in a process tree for close propagation. */
+export function installPortLiveness(scope: string, tid: number): void {
+  if (currentLiveness) {
+    currentLiveness.closed = true;
+    try {
+      currentLiveness.channel?.close();
+    } catch {
+      // Best effort.
+    }
+  }
+  currentLiveness = {
+    scope,
+    tid,
+    dead: new Set<number>(),
+    watchers: new Set<(deadTid: number) => void>(),
+    channel: undefined,
+    closed: false,
+  };
+  if (tid > 0) ensureLivenessChannel();
+}
+
+export function markThreadDead(tid: number, broadcast = true): void {
+  if (!currentLiveness || !Number.isSafeInteger(tid) || tid <= 0) return;
+  const isNew = !currentLiveness.dead.has(tid);
+  if (isNew) currentLiveness.dead.add(tid);
+  if (broadcast) ensureLivenessChannel();
+  if (broadcast && currentLiveness.channel) {
+    try {
+      currentLiveness.channel.postMessage({ dead: tid });
+    } catch {
+      // Channel closed.
+    }
+  }
+  if (isNew) {
+    for (const fn of Array.from(currentLiveness.watchers)) fn(tid);
+  }
+}
+
+/** Best-effort close notification for all live non-local ports during worker exit. */
+export function closeAllThreadPortsOnExit(): void {
+  const fns = Array.from(liveRemotePorts);
+  liveRemotePorts.clear();
+  for (const fn of fns) {
+    try {
+      fn();
+    } catch {
+      // Ignore failures during teardown.
+    }
+  }
+  if (currentLiveness) {
+    currentLiveness.closed = true;
+    if (currentLiveness.channel) {
+      try {
+        currentLiveness.channel.onmessage = null;
+        currentLiveness.channel.close();
+      } catch {
+        // Best effort.
+      }
+      currentLiveness.channel = undefined;
+    }
+  }
+}
+
+function isLeafCloneObject(value: object): boolean {
+  return (
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(value) ||
+    value instanceof Date ||
+    value instanceof RegExp ||
+    (typeof Blob === 'function' && value instanceof Blob) ||
+    (typeof CryptoKey === 'function' && value instanceof CryptoKey) ||
+    (typeof DOMException === 'function' && value instanceof DOMException) ||
+    unboxPrimitive(value) !== undefined ||
+    isNativeMessagePort(value) ||
+    isThreadPort(value)
+  );
+}
+
+function rewriteGraph(
+  root: unknown,
+  resolve: (node: object) => object | undefined,
+  flattenInstances = false,
+): unknown {
   const seen = new Map<object, unknown>();
   const walk = (value: unknown): unknown => {
     if (value === null || typeof value !== 'object') return value;
     const replaced = resolve(value);
     if (replaced !== undefined) return replaced;
     if (seen.has(value)) return seen.get(value);
-    if (
-      value instanceof ArrayBuffer ||
-      value instanceof SharedArrayBuffer ||
-      ArrayBuffer.isView(value) ||
-      value instanceof Date ||
-      value instanceof RegExp ||
-      isNativeMessagePort(value) ||
-      isThreadPort(value)
-    ) {
-      return value;
+    if (isLeafCloneObject(value)) return value;
+    if (isCloneableError(value)) {
+      if (!Object.hasOwn(value, 'cause')) {
+        seen.set(value, value);
+        return value;
+      }
+      const rawName: unknown = value.name;
+      const ctorName =
+        typeof rawName === 'string' && Object.hasOwn(CLONE_ERROR_CTORS, rawName)
+          ? rawName
+          : 'Error';
+      const Ctor = CLONE_ERROR_CTORS[ctorName] ?? Error;
+      const out = Object.hasOwn(value, 'message') ? new Ctor(String(value.message)) : new Ctor();
+      if (typeof value.stack === 'string') out.stack = value.stack;
+      seen.set(value, out);
+      Object.defineProperty(out, 'cause', {
+        value: walk(Reflect.get(value, 'cause')),
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+      return out;
     }
     if (value instanceof Map) {
       const out = new Map<unknown, unknown>();
@@ -121,10 +313,15 @@ function rewriteGraph(root: unknown, resolve: (node: object) => object | undefin
       return out;
     }
     const proto = Object.getPrototypeOf(value);
-    if (proto === Object.prototype || proto === null) {
+    if (
+      proto === Object.prototype ||
+      proto === null ||
+      (flattenInstances && !isUnsupportedExoticObject(value))
+    ) {
       const out: object = proto === null ? Object.create(null) : {};
       seen.set(value, out);
       for (const key of Object.keys(value)) {
+        if (flattenInstances && !Object.hasOwn(value, key)) continue;
         Object.defineProperty(out, key, {
           value: walk(Reflect.get(value, key)),
           enumerable: true,
@@ -139,19 +336,62 @@ function rewriteGraph(root: unknown, resolve: (node: object) => object | undefin
   return walk(root);
 }
 
+function collectIterable(value: Iterable<unknown>): unknown[] {
+  const out: unknown[] = [];
+  for (const item of value) {
+    if (out.length >= 65536) throw fault('E2BIG', 'Transfer list exceeds limit');
+    out.push(item);
+  }
+  return out;
+}
+
+function normalizeTransferList(transfer: unknown, forPostMessage: boolean): unknown[] {
+  if (transfer === undefined || transfer === null) return [];
+  if (forPostMessage) {
+    if (typeof transfer !== 'object') {
+      throw nodeError(
+        TypeError,
+        'ERR_INVALID_ARG_TYPE',
+        'Optional transferList argument must be an iterable',
+      );
+    }
+    if (Array.isArray(transfer) || typeof Reflect.get(transfer, Symbol.iterator) === 'function') {
+      // Invariant: iterable protocol checked above.
+      return collectIterable(transfer as Iterable<unknown>);
+    }
+    const inner: unknown = Reflect.get(transfer, 'transfer');
+    if (inner === undefined || inner === null) return [];
+    if (
+      typeof inner === 'object' &&
+      (Array.isArray(inner) || typeof Reflect.get(inner, Symbol.iterator) === 'function')
+    ) {
+      // Invariant: iterable protocol checked above.
+      return collectIterable(inner as Iterable<unknown>);
+    }
+    throw nodeError(
+      TypeError,
+      'ERR_INVALID_ARG_TYPE',
+      'Optional options.transfer argument must be an iterable',
+    );
+  }
+  if (
+    typeof transfer === 'object' &&
+    (Array.isArray(transfer) || typeof Reflect.get(transfer, Symbol.iterator) === 'function')
+  ) {
+    // Invariant: iterable protocol checked above.
+    return collectIterable(transfer as Iterable<unknown>);
+  }
+  throw new DOMException('Found invalid value in transferList.', 'DataCloneError');
+}
+
 /** Validate and snapshot a message plus its transferList without detaching ports yet. */
 export function prepareThreadTransfer(
   value: unknown,
   transfer: unknown = [],
   sourcePort?: MessagePort,
+  forPostMessage = sourcePort !== undefined,
 ): PreparedThreadTransfer {
-  const list = transfer === undefined ? [] : transfer;
-  if (!Array.isArray(list)) {
-    if (sourcePort !== undefined) {
-      throw invalidArgType('transferList', 'Array', list);
-    }
-    throw new DOMException('Found invalid value in transferList.', 'DataCloneError');
-  }
+  const list = normalizeTransferList(transfer, forPostMessage);
   assertTransferableAllowed(list);
   const transferLimit = resourceLimits().child.threadTransferBytes;
   let transferBytesTotal = 0;
@@ -204,35 +444,44 @@ export function prepareThreadTransfer(
   return {
     size: measured.bytes,
     transferSize: measured.transferBytes,
-    commit() {
+    commit(targetTid, targetExact = false) {
       const portMap = new Map<object, MessagePort>();
-      const nativeTransfer: Transferable[] = [];
-      const threadPorts: MessagePort[] = [];
       const transferBuffers: ArrayBuffer[] = [];
-      for (const item of list) {
+      const ctx: DetachContext = {
+        nativeTransfer: [],
+        threadPorts: [],
+        portStates: [],
+        targetTid,
+        targetExact,
+      };
+      for (const item of seen) {
         if (item instanceof ArrayBuffer) {
-          nativeTransfer.push(item);
+          ctx.nativeTransfer.push(item);
           transferBuffers.push(item);
         } else if (isThreadPort(item)) {
           const control = threadPortControls.get(item)!;
-          const nativePort = control.detachForTransfer();
+          const nativePort = control.detachForTransfer(ctx);
           portMap.set(item, nativePort);
-          nativeTransfer.push(nativePort);
-          threadPorts.push(nativePort);
         } else if (isNativeMessagePort(item)) {
-          nativeTransfer.push(item);
+          ctx.nativeTransfer.push(item);
         }
       }
       const wireValue =
         portMap.size > 0 ? rewriteGraph(snapshot, (node) => portMap.get(node)) : snapshot;
-      return { wireValue, nativeTransfer, threadPorts, transferBuffers };
+      return {
+        wireValue,
+        nativeTransfer: ctx.nativeTransfer,
+        threadPorts: ctx.threadPorts,
+        transferBuffers,
+        portStates: ctx.portStates,
+      };
     },
     commitLocal(retain, release) {
       const arrayBuffers: ArrayBuffer[] = [];
       const portMap = new Map<object, object>();
       const allMoved: MovedThreadPort[] = [];
-      const rawNativePorts: MessagePort[] = [];
-      for (const item of list) {
+      const rawInputs: MessagePort[] = [];
+      for (const item of seen) {
         if (item instanceof ArrayBuffer) {
           arrayBuffers.push(item);
         } else if (isThreadPort(item)) {
@@ -240,7 +489,7 @@ export function prepareThreadTransfer(
           portMap.set(item, moved.api);
           allMoved.push(moved);
         } else if (isNativeMessagePort(item)) {
-          rawNativePorts.push(item);
+          rawInputs.push(item);
         }
       }
       const usedMoved = new Set<object>();
@@ -252,19 +501,20 @@ export function prepareThreadTransfer(
               return replacement;
             })
           : snapshot;
-      const movedControls: MovedThreadPort[] = [];
+      const nestedPorts: object[] = [];
       for (const moved of allMoved) {
-        if (usedMoved.has(moved.api)) movedControls.push(moved);
-        else moved.stop();
+        if (usedMoved.has(moved.api)) nestedPorts.push(moved.api);
+        else moved.control.closeForDrop();
       }
       let movedBuffers: ArrayBuffer[] = [];
-      if (arrayBuffers.length > 0) {
+      let rawNativePorts: MessagePort[] = [];
+      if (arrayBuffers.length > 0 || rawInputs.length > 0) {
         const portSlots: object[] = [];
         const portToIdx = new Map<object, number>();
         const withTokens =
-          movedControls.length > 0 || rawNativePorts.length > 0
+          nestedPorts.length > 0
             ? rewriteGraph(localValue, (node) => {
-                if (!isThreadPort(node) && !isNativeMessagePort(node)) return undefined;
+                if (!isThreadPort(node)) return undefined;
                 let idx = portToIdx.get(node);
                 if (idx === undefined) {
                   idx = portSlots.length;
@@ -274,10 +524,11 @@ export function prepareThreadTransfer(
                 return { [PORT_TOKEN_KEY]: idx };
               })
             : localValue;
-        const cloned = structuredClone([withTokens, arrayBuffers], {
-          transfer: arrayBuffers,
-        }) as [unknown, ArrayBuffer[]];
+        const cloned = structuredClone([withTokens, arrayBuffers, rawInputs], {
+          transfer: [...arrayBuffers, ...rawInputs],
+        }) as [unknown, ArrayBuffer[], MessagePort[]];
         movedBuffers = cloned[1];
+        rawNativePorts = cloned[2];
         localValue =
           portSlots.length > 0
             ? rewriteGraph(cloned[0], (node) => {
@@ -294,9 +545,141 @@ export function prepareThreadTransfer(
               })
             : cloned[0];
       }
-      return { value: localValue, movedBuffers, movedControls, rawNativePorts };
+      return { value: localValue, transferBuffers: movedBuffers, nestedPorts, rawNativePorts };
+    },
+    discard() {
+      const abs: ArrayBuffer[] = [];
+      for (const item of seen) {
+        if (item instanceof ArrayBuffer) abs.push(item);
+        else if (isThreadPort(item)) {
+          const ctrl = threadPortControls.get(item);
+          if (ctrl && !ctrl.isDetachedOrClosed()) {
+            ctrl.relocateLocal(noop, noop).control.closeForDrop();
+          }
+        } else if (isNativeMessagePort(item)) {
+          try {
+            const moved = structuredClone(item, { transfer: [item] });
+            moved.close();
+          } catch {
+            try {
+              item.close();
+            } catch {
+              // Best effort.
+            }
+          }
+        }
+      }
+      if (abs.length > 0) {
+        try {
+          structuredClone(null, { transfer: abs });
+        } catch {
+          // Best-effort detach.
+        }
+      }
     },
   };
+}
+
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function parsePortState(raw: unknown, maxMessages: number): SerializedPortState | undefined {
+  if (!record(raw)) return undefined;
+  if (!isNonNegSafeInt(raw.id) || !isNonNegSafeInt(raw.lastId)) return undefined;
+  if (typeof raw.peerClosed !== 'boolean') return undefined;
+  if (raw.peerTid !== undefined && !isNonNegSafeInt(raw.peerTid)) return undefined;
+  if (!Array.isArray(raw.pending) || raw.pending.length > maxMessages) return undefined;
+  if (!Array.isArray(raw.incoming) || raw.incoming.length > maxMessages) return undefined;
+  const pending: Array<{ id: number; size: number; transferSize: number }> = [];
+  for (const entry of raw.pending) {
+    if (
+      !record(entry) ||
+      !isNonNegSafeInt(entry.id) ||
+      entry.id <= 0 ||
+      entry.id > raw.id ||
+      !isNonNegSafeInt(entry.size) ||
+      !isNonNegSafeInt(entry.transferSize)
+    ) {
+      return undefined;
+    }
+    pending.push({ id: entry.id, size: entry.size, transferSize: entry.transferSize });
+  }
+  const incoming: SerializedIncoming[] = [];
+  let prevIncomingId = 0;
+  for (const entry of raw.incoming) {
+    if (
+      !record(entry) ||
+      !isNonNegSafeInt(entry.id) ||
+      entry.id <= prevIncomingId ||
+      entry.id > raw.lastId ||
+      typeof entry.needsAck !== 'boolean' ||
+      !Array.isArray(entry.transferBuffers) ||
+      entry.transferBuffers.length > 65536 ||
+      !Array.isArray(entry.rawNativePorts) ||
+      entry.rawNativePorts.length > 65536
+    ) {
+      return undefined;
+    }
+    const tb: ArrayBuffer[] = [];
+    const tbSeen = new Set<ArrayBuffer>();
+    for (const buf of entry.transferBuffers) {
+      if (!(buf instanceof ArrayBuffer) || tbSeen.has(buf)) return undefined;
+      tbSeen.add(buf);
+      tb.push(buf);
+    }
+    const rp: MessagePort[] = [];
+    for (const mp of entry.rawNativePorts) {
+      if (!isNativeMessagePort(mp)) return undefined;
+      rp.push(mp);
+    }
+    prevIncomingId = entry.id;
+    incoming.push({
+      id: entry.id,
+      value: entry.value,
+      needsAck: entry.needsAck,
+      transferBuffers: tb,
+      rawNativePorts: rp,
+    });
+  }
+  return {
+    id: raw.id,
+    lastId: raw.lastId,
+    peerClosed: raw.peerClosed,
+    ...(typeof raw.peerTid === 'number' ? { peerTid: raw.peerTid } : {}),
+    pending,
+    incoming,
+  };
+}
+
+function closeRawPortsInState(raw: unknown): void {
+  if (!record(raw) || !Array.isArray(raw.incoming)) return;
+  for (const entry of raw.incoming) {
+    if (record(entry) && Array.isArray(entry.rawNativePorts)) {
+      for (const mp of entry.rawNativePorts) {
+        if (isNativeMessagePort(mp)) {
+          try {
+            mp.close();
+          } catch {
+            // Best effort.
+          }
+        }
+      }
+    }
+  }
+}
+
+function sendCloseAndClose(port: MessagePort): void {
+  try {
+    port.postMessage({ version: VERSION, type: 'close' });
+  } catch {
+    // Peer gone.
+  }
+  try {
+    port.close();
+  } catch {
+    // Already closed.
+  }
 }
 
 /** Wrap transferred worker_threads MessagePorts received inside a deserialized value graph. */
@@ -305,28 +688,131 @@ export function wrapReceivedThreadPorts(
   threadPorts: readonly MessagePort[] | undefined,
   retain: () => void,
   release: () => void,
+  portStates?: unknown,
 ): unknown {
   if (!threadPorts || threadPorts.length === 0) return value;
+  const limits = resourceLimits().child;
+  const queuedLimit = Math.max(limits.threadQueuedBytes, limits.threadMessageBytes);
+  const transferQueuedLimit = Math.max(queuedLimit, limits.threadTransferBytes * 2);
+  const statesArr = Array.isArray(portStates) ? portStates : undefined;
   const allowed = new Set<MessagePort>();
-  for (const port of threadPorts) {
-    if (isNativeMessagePort(port)) allowed.add(port);
+  const stateByPort = new Map<MessagePort, SerializedPortState>();
+  const rawStateByPort = new Map<MessagePort, unknown>();
+  const badPorts = new Set<MessagePort>();
+  for (let i = 0; i < threadPorts.length; i++) {
+    const port = threadPorts[i];
+    if (!isNativeMessagePort(port) || allowed.has(port)) continue;
+    allowed.add(port);
+    if (statesArr && i < statesArr.length && statesArr[i] !== undefined) {
+      rawStateByPort.set(port, statesArr[i]);
+      const parsed = parsePortState(statesArr[i], limits.threadQueuedMessages);
+      if (parsed) stateByPort.set(port, parsed);
+      else badPorts.add(port);
+    }
   }
   if (allowed.size === 0) return value;
-  const wrapped = new Map<MessagePort, object>();
+  const wrapped = new Map<MessagePort, { api: object; control: ThreadPortControl }>();
+  const ensureWrapped = (node: MessagePort): object => {
+    const existing = wrapped.get(node);
+    if (existing) return existing.api;
+    const state = stateByPort.get(node);
+    const created = createThreadPort(node, retain, release, false, {
+      lazy: true,
+      transferable: true,
+      initialId: state?.id ?? 0,
+      initialLastId: state?.lastId ?? 0,
+      initialPeerClosed: state?.peerClosed ?? false,
+      initialPeerTid: state?.peerTid,
+      initialPeerTidConfirmed: state?.peerTid !== undefined,
+      initialPending: state?.pending,
+    });
+    wrapped.set(node, { api: created.api, control: created.control });
+    if (badPorts.has(node)) {
+      closeRawPortsInState(rawStateByPort.get(node));
+      created.control.closeForDrop();
+      return created.api;
+    }
+    if (state && state.incoming.length > 0) {
+      let totalBytes = 0;
+      let totalTransfer = 0;
+      let failed = false;
+      for (let i = 0; i < state.incoming.length; i++) {
+        const inc = state.incoming[i];
+        if (failed) {
+          for (const rp of inc.rawNativePorts) {
+            try {
+              rp.close();
+            } catch {
+              // Best effort.
+            }
+          }
+          continue;
+        }
+        let measured: { bytes: number; transferBytes: number };
+        try {
+          const xferSet =
+            inc.transferBuffers.length > 0 ? new Set<object>(inc.transferBuffers) : undefined;
+          measured = measureThreadValue(inc.value, xferSet, inc.transferBuffers);
+        } catch {
+          failed = true;
+          for (const rp of inc.rawNativePorts) {
+            try {
+              rp.close();
+            } catch {
+              // Best effort.
+            }
+          }
+          continue;
+        }
+        totalBytes += measured.bytes;
+        totalTransfer += measured.transferBytes;
+        if (totalBytes > queuedLimit || totalTransfer > transferQueuedLimit) {
+          failed = true;
+          for (const rp of inc.rawNativePorts) {
+            try {
+              rp.close();
+            } catch {
+              // Best effort.
+            }
+          }
+          continue;
+        }
+        const nestedSet = new Set<object>();
+        const rewritten = rewriteGraph(inc.value, (inner) => {
+          if (!isNativeMessagePort(inner) || !allowed.has(inner)) return undefined;
+          const api = ensureWrapped(inner);
+          nestedSet.add(api);
+          return api;
+        });
+        for (const api of nestedSet) threadPortControls.get(api)?.markInTransit(true);
+        created.control.pushHydrated({
+          id: inc.id,
+          value: rewritten,
+          size: measured.bytes,
+          transferSize: measured.transferBytes,
+          needsAck: inc.needsAck,
+          nestedPorts: Array.from(nestedSet),
+          rawNativePorts: inc.rawNativePorts,
+          transferBuffers: inc.transferBuffers,
+        });
+      }
+      if (failed) {
+        created.control.closeForDrop();
+        return created.api;
+      }
+    }
+    created.control.finishHydrate(true);
+    return created.api;
+  };
   const result = rewriteGraph(value, (node) => {
     if (!isNativeMessagePort(node) || !allowed.has(node)) return undefined;
-    let api = wrapped.get(node);
-    if (!api) {
-      api = createThreadPort(node, retain, release, false, {
-        lazy: true,
-        transferable: true,
-      }).api;
-      wrapped.set(node, api);
-    }
-    return api;
+    return ensureWrapped(node);
   });
   for (const port of allowed) {
-    if (!wrapped.has(port)) port.close();
+    if (!wrapped.has(port)) {
+      closeRawPortsInState(rawStateByPort.get(port));
+      sendCloseAndClose(port);
+    }
   }
   return result;
 }
@@ -366,11 +852,12 @@ function measureThreadValue(
     if (seen.has(value)) return;
     seen.add(value);
     if (seen.size > NODES) throw fault('E2BIG', 'Thread graph exceeds node limit');
+    let boxed: ReturnType<typeof unboxPrimitive>;
     if (isThreadPort(value) || isNativeMessagePort(value)) {
       bytes += 64;
     } else if (
       value instanceof ArrayBuffer ||
-      value instanceof SharedArrayBuffer ||
+      (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) ||
       ArrayBuffer.isView(value)
     ) {
       const buffer = ArrayBuffer.isView(value) ? value.buffer : value;
@@ -378,7 +865,9 @@ function measureThreadValue(
         buffers.add(buffer);
         const isXfer =
           (buffer instanceof ArrayBuffer && transferred?.has(buffer) === true) ||
-          (sabInTransfer && buffer instanceof SharedArrayBuffer);
+          (sabInTransfer &&
+            typeof SharedArrayBuffer === 'function' &&
+            buffer instanceof SharedArrayBuffer);
         if (isXfer) {
           transferBytes += buffer.byteLength;
           if (transferBytes > TRANSFER)
@@ -391,7 +880,24 @@ function measureThreadValue(
         }
       }
     } else if (value instanceof Date || value instanceof RegExp) bytes += String(value).length * 2;
-    else if (value instanceof Map)
+    else if (typeof Blob === 'function' && value instanceof Blob)
+      bytes += value.size + value.type.length * 2 + 64;
+    else if (typeof CryptoKey === 'function' && value instanceof CryptoKey) bytes += 256;
+    else if ((boxed = unboxPrimitive(value)) !== undefined) {
+      if (boxed.kind === 'string' || boxed.kind === 'bigint')
+        bytes += String(boxed.value).length * 2;
+      else bytes += 16;
+    } else if (typeof DOMException === 'function' && value instanceof DOMException) {
+      bytes += 64 + (value.message.length + value.name.length) * 2;
+      if (typeof value.stack === 'string') bytes += value.stack.length * 2;
+    } else if (isCloneableError(value)) {
+      bytes += 64;
+      if (typeof value.name === 'string') bytes += value.name.length * 2;
+      if (Object.hasOwn(value, 'message')) bytes += String(value.message).length * 2;
+      if (typeof value.stack === 'string') bytes += value.stack.length * 2;
+      if (bytes > LIMIT) throw fault('E2BIG', 'Thread message exceeds limit');
+      if (Object.hasOwn(value, 'cause')) visit(Reflect.get(value, 'cause'), depth + 1);
+    } else if (value instanceof Map)
       for (const [key, item] of value) {
         visit(key, depth + 1);
         visit(item, depth + 1);
@@ -424,14 +930,12 @@ type EventListenerInput = ((event: unknown) => void) | { handleEvent(event: unkn
 /**
  * One end of a worker_threads message channel between two guest Workers (or within one).
  *
- * As in Node, a busy peer never ends the port: postMessage queues the message and
- * the peer reads it when its event loop turns. The receiver acknowledges each
- * message when it reads it; acknowledgements only bound memory (unread messages
- * and bytes per direction; a postMessage past either throws E2BIG) and let close()
- * wait until the peer has everything sent. Untransferred local channel pairs stage
- * messages in a unified FIFO queue so receiveMessageOnPort() works synchronously even
- * with ArrayBuffer and MessagePort transfers, flushing atomically onto the underlying
- * native MessagePort if either end is transferred across a Worker boundary.
+ * Per Node semantics, ports start unref'd; attaching a `message` listener (0 -> 1)
+ * starts and refs, removing the last unrefs and stops, and unacknowledged sends do
+ * not pin the loop or block close (native MessagePort FIFO orders close after data).
+ * Untransferred local pairs enqueue synchronously into the peer's incoming FIFO so
+ * receiveMessageOnPort() works immediately; queued state and ids migrate across
+ * detach/transfer in portStates so ordering and id monotonicity are preserved.
  */
 export function createThreadPort(
   port: MessagePort,
@@ -446,26 +950,39 @@ export function createThreadPort(
   const TRANSFER_QUEUED = Math.max(QUEUED, resourceLimits().child.threadTransferBytes * 2);
   const lazy = options.lazy === true;
   const transferable = options.transferable === true;
+  const wrapRetain = options.wrapRetain ?? retain;
+  const wrapRelease = options.wrapRelease ?? release;
   const target = new EventEmitter();
   let ready = initiallyReady;
   let attached = false;
   let closed = false;
-  let closing = false;
   let detached = false;
+  let inTransit = false;
+  let peerClosed = options.initialPeerClosed === true;
+  let peerTid: number | undefined = options.initialPeerTid;
+  let peerTidConfirmed = options.initialPeerTidConfirmed ?? peerTid !== undefined;
+  let refed = false;
   let held = false;
-  let explicitRef: boolean | undefined;
-  let suppressAutoStart = false;
-  let stagedDrainScheduled = false;
+  let draining = false;
+  let asyncDrainTimer: ReturnType<typeof setTimeout> | undefined;
+  let peerCloseTimer: ReturnType<typeof setTimeout> | undefined;
+  let peerCloseHeld = false;
+  let deadTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadHeld = false;
+  let deadWatcher: ((deadTid: number) => void) | undefined;
+  let liveHook: (() => void) | undefined;
   let localPeer: ThreadPortControl | undefined;
   let id = options.initialId ?? 0;
   let lastId = options.initialLastId ?? 0;
-  // Received via MessagePort.onmessage, not yet emitted or drained.
-  const incoming: Array<{ id: number; value: unknown; size: number; transferSize: number }> = [];
-  // Staged FIFO queue for untransferred local MessageChannel peers.
-  const localStaged: StagedLocalMessage[] = [];
-  // Sent but not yet read by the peer: message id to its counted sizes.
-  const pending = new Map<number, { size: number; transferSize: number }>();
-  const totals = (iterable: Iterable<{ size: number; transferSize: number }>) => {
+  let sentTotal = 0;
+  const incoming: IncomingEntry[] = [];
+  const pending = new Map<number, PendingEntry>();
+  if (options.initialPending) {
+    for (const entry of options.initialPending) {
+      pending.set(entry.id, { size: entry.size, transferSize: entry.transferSize });
+    }
+  }
+  const totals = (iterable: Iterable<PendingEntry>) => {
     let tb = 0;
     let tx = 0;
     for (const entry of iterable) {
@@ -476,148 +993,326 @@ export function createThreadPort(
   };
   const domListeners = new WeakMap<
     object,
-    Array<{ type: string; wrapper: (...args: unknown[]) => void }>
+    Array<{ type: string; wrapper: (...args: unknown[]) => void; cleanup?: () => void }>
   >();
 
-  const discardStaged = () => {
-    while (localStaged.length > 0) {
-      const entry = localStaged.shift();
-      if (!entry) break;
-      for (const moved of entry.movedControls) moved.stop();
-      for (const raw of entry.rawNativePorts) raw.close();
-      entry.ack();
+  // Delivery and close events belong to the constructing async context.
+  const inScope = captured((fn: () => void) => fn());
+
+  const unregisterLive = () => {
+    if (liveHook) {
+      liveRemotePorts.delete(liveHook);
+      liveHook = undefined;
     }
   };
 
+  const registerLive = () => {
+    if (liveHook || closed || peerClosed) return;
+    liveHook = () => {
+      liveHook = undefined;
+      if (closed || peerClosed) return;
+      try {
+        port.postMessage({ version: VERSION, type: 'close' });
+      } catch {
+        // Peer gone.
+      }
+    };
+    liveRemotePorts.add(liveHook);
+  };
+
   const sync = () => {
-    const listenerRef = target.listenerCount('message') > 0 && explicitRef !== false;
-    const needed = !closed && (pending.size > 0 || listenerRef);
+    const needed = !closed && refed;
     if (needed === held) return;
     held = needed;
     if (held) retain();
     else release();
   };
 
-  const emitCloseAsync = () => {
-    if (target.listenerCount('close') > 0) {
-      retain();
-      queueMicrotask(() => {
-        try {
-          target.emit('close');
-        } finally {
-          release();
-        }
-      });
-    } else {
-      queueMicrotask(() => {
-        target.emit('close');
-      });
+  const clearPeerCloseTimer = () => {
+    if (peerCloseTimer !== undefined) {
+      hostClearTimeout(peerCloseTimer);
+      peerCloseTimer = undefined;
+    }
+    if (peerCloseHeld) {
+      peerCloseHeld = false;
+      release();
     }
   };
 
+  const clearDeadTimer = () => {
+    if (deadTimer !== undefined) {
+      hostClearTimeout(deadTimer);
+      deadTimer = undefined;
+    }
+    if (deadHeld) {
+      deadHeld = false;
+      release();
+    }
+  };
+
+  const unregisterDeadWatcher = () => {
+    if (deadWatcher) {
+      currentLiveness?.watchers.delete(deadWatcher);
+      deadWatcher = undefined;
+    }
+    clearDeadTimer();
+  };
+
+  const checkDead = () => {
+    if (closed || peerClosed || !transferable || !currentLiveness || peerTid === undefined) {
+      clearDeadTimer();
+      return;
+    }
+    if (!currentLiveness.dead.has(peerTid)) {
+      clearDeadTimer();
+      return;
+    }
+    if (deadTimer !== undefined) {
+      if (!deadHeld && target.listenerCount('close') > 0) {
+        deadHeld = true;
+        retain();
+      }
+      return;
+    }
+    if (target.listenerCount('close') > 0) {
+      deadHeld = true;
+      retain();
+    }
+    deadTimer = hostSetTimeout(
+      () => {
+        deadTimer = undefined;
+        const hadHold = deadHeld;
+        deadHeld = false;
+        try {
+          if (closed || peerClosed || !currentLiveness || peerTid === undefined) return;
+          if (!currentLiveness.dead.has(peerTid)) return;
+          peerClosed = true;
+          pending.clear();
+          unregisterLive();
+          unregisterDeadWatcher();
+          maybeFinishPeerClose();
+        } finally {
+          if (hadHold) release();
+        }
+      },
+      peerTidConfirmed ? 30 : 500,
+    );
+  };
+
+  const setPeerTidInternal = (tid: number | undefined, confirmed: boolean) => {
+    if (closed || peerClosed) return;
+    clearDeadTimer();
+    peerTid = tid;
+    peerTidConfirmed = confirmed;
+    if (tid !== undefined && transferable && currentLiveness && !deadWatcher) {
+      ensureLivenessChannel();
+      deadWatcher = (deadTid) => {
+        if (peerTid === deadTid) checkDead();
+      };
+      currentLiveness.watchers.add(deadWatcher);
+    }
+    checkDead();
+  };
+
+  const emitCloseAsync = () => {
+    const closeHeld = target.listenerCount('close') > 0;
+    if (closeHeld) retain();
+    queueMicrotask(() => {
+      try {
+        inScope(() => {
+          target.emit('close');
+        });
+      } catch (error) {
+        if (!offerUncaught(error)) throw error;
+      } finally {
+        if (closeHeld) release();
+      }
+    });
+  };
+
   const ackSent = (msgId: number) => {
-    if (!pending.delete(msgId)) return;
-    finishClose();
-    sync();
+    pending.delete(msgId);
+  };
+
+  const onNativeClose = () => {
+    if (closed || peerClosed) return;
+    peerClosed = true;
+    pending.clear();
+    unregisterLive();
+    unregisterDeadWatcher();
+    maybeFinishPeerClose();
   };
 
   const stop = () => {
     if (closed) return;
     closed = true;
+    unregisterLive();
+    unregisterDeadWatcher();
+    clearPeerCloseTimer();
+    if (asyncDrainTimer !== undefined) {
+      hostClearTimeout(asyncDrainTimer);
+      asyncDrainTimer = undefined;
+    }
     const peer = localPeer;
     localPeer = undefined;
-    peer?.clearPeer();
-    discardStaged();
-    port.onmessage = null;
-    port.close();
+    if (peer) {
+      peer.clearPeer();
+    } else if (!peerClosed) {
+      try {
+        port.postMessage({ version: VERSION, type: 'close' });
+      } catch {
+        // Peer gone.
+      }
+    }
+    const dropped = incoming.splice(0);
     pending.clear();
-    incoming.length = 0;
-    target.removeListener('newListener', changed);
-    target.removeListener('removeListener', changed);
+    if (attached) {
+      port.onmessage = null;
+      try {
+        port.removeEventListener('close', onNativeClose);
+      } catch {
+        // Best effort.
+      }
+      attached = false;
+    }
+    try {
+      port.close();
+    } catch {
+      // Already closed.
+    }
+    target.removeListener('newListener', onNewListener);
+    target.removeListener('removeListener', onRemoveListener);
+    refed = false;
     sync();
+    if (peer) {
+      for (const entry of dropped) {
+        if (entry.needsAck) peer.ackSent(entry.id);
+      }
+      peer.notifyPeerClose();
+    }
+    for (const entry of dropped) {
+      for (const np of entry.nestedPorts) threadPortControls.get(np)?.closeForDrop();
+      for (const raw of entry.rawNativePorts) {
+        try {
+          raw.close();
+        } catch {
+          // Best effort.
+        }
+      }
+    }
     emitCloseAsync();
   };
 
-  const finishClose = () => {
-    if (!closed && closing && pending.size === 0) {
-      const peer = localPeer;
-      port.postMessage({ version: VERSION, type: 'close' });
-      peer?.notifyPeerClose();
-      stop();
+  const maybeFinishPeerClose = () => {
+    if (closed || inTransit || !peerClosed || incoming.length > 0) return;
+    if (peerCloseTimer !== undefined) {
+      if (!peerCloseHeld && (refed || target.listenerCount('close') > 0)) {
+        peerCloseHeld = true;
+        retain();
+      }
+      return;
+    }
+    if (refed || target.listenerCount('close') > 0) {
+      peerCloseHeld = true;
+      retain();
+    }
+    peerCloseTimer = hostSetTimeout(() => {
+      peerCloseTimer = undefined;
+      const hadHold = peerCloseHeld;
+      peerCloseHeld = false;
+      try {
+        if (!closed && !inTransit && peerClosed && incoming.length === 0) stop();
+      } finally {
+        if (hadHold) release();
+      }
+    }, 0);
+  };
+
+  const deliverNested = (next: IncomingEntry) => {
+    for (const np of next.nestedPorts) threadPortControls.get(np)?.markInTransit(false);
+  };
+
+  const sendAckFor = (next: IncomingEntry) => {
+    if (!next.needsAck) return;
+    if (localPeer) {
+      localPeer.ackSent(next.id);
+    } else if (!peerClosed) {
+      try {
+        port.postMessage({ version: VERSION, type: 'ack', id: next.id });
+      } catch {
+        // Peer gone.
+      }
     }
   };
 
-  // Delivery belongs to the port, which the constructing context created.
-  // A message is acknowledged when it is read here, so the sender's bound counts
-  // what this side has not read yet.
-  const drain = captured(() => {
-    if (!ready || closed) return;
-    while ((incoming.length > 0 || localStaged.length > 0) && !closed) {
-      if (incoming.length > 0) {
-        const next = incoming.shift();
-        if (!next) break;
-        port.postMessage({ version: VERSION, type: 'ack', id: next.id });
-        target.emit('message', next.value);
-      } else {
-        const next = localStaged.shift();
-        if (!next) break;
-        lastId = Math.max(lastId, next.id);
-        next.ack();
-        target.emit('message', next.value);
-      }
-    }
-  });
-
-  const scheduleStagedDrain = () => {
-    if (stagedDrainScheduled || closed || !ready) return;
-    stagedDrainScheduled = true;
-    setTimeout(() => {
-      stagedDrainScheduled = false;
+  const scheduleAsyncDrain = () => {
+    if (asyncDrainTimer !== undefined || closed || !ready || incoming.length === 0) return;
+    asyncDrainTimer = hostSetTimeout(() => {
+      asyncDrainTimer = undefined;
       drain();
     }, 0);
   };
 
-  const flushEntriesToNative = (entries: StagedLocalMessage[]) => {
-    for (const entry of entries) {
-      const nativeMap = new Map<object, MessagePort>();
-      const nativeTransfer: Transferable[] = [...entry.movedBuffers, ...entry.rawNativePorts];
-      const threadPorts: MessagePort[] = [];
-      for (const moved of entry.movedControls) {
-        const np = moved.control.detachForTransfer();
-        nativeMap.set(moved.api, np);
-        nativeTransfer.push(np);
-        threadPorts.push(np);
+  const drain = captured(() => {
+    if (draining || !ready || closed) return;
+    draining = true;
+    try {
+      while (ready && !closed && incoming.length > 0) {
+        const next = incoming.shift();
+        if (!next) break;
+        sendAckFor(next);
+        deliverNested(next);
+        try {
+          target.emit('message', next.value);
+        } catch (error) {
+          if (ready && !closed && incoming.length > 0) scheduleAsyncDrain();
+          if (offerUncaught(error)) return;
+          throw error;
+        }
       }
-      const wireValue =
-        nativeMap.size > 0 ? rewriteGraph(entry.value, (node) => nativeMap.get(node)) : entry.value;
-      port.postMessage(
-        {
-          version: VERSION,
-          type: 'message',
-          id: entry.id,
-          value: wireValue,
-          ...(threadPorts.length ? { threadPorts } : {}),
-          ...(entry.movedBuffers.length ? { transferBuffers: entry.movedBuffers } : {}),
-        },
-        nativeTransfer,
-      );
+    } finally {
+      draining = false;
+      maybeFinishPeerClose();
     }
-  };
+  });
 
   const handleMessage = captured((event: MessageEvent<unknown>) => {
     const message = event.data;
     if (closed || !record(message) || message.version !== VERSION) return;
     if (message.type === 'message') {
-      const rawThreadPorts = Array.isArray(message.threadPorts)
-        ? message.threadPorts.filter(isNativeMessagePort)
-        : undefined;
+      const rawTpField = message.threadPorts;
+      let rawThreadPorts: MessagePort[] | undefined;
+      let badThreadPorts = false;
+      if (rawTpField !== undefined) {
+        if (!Array.isArray(rawTpField) || rawTpField.length > 65536) {
+          badThreadPorts = true;
+          rawThreadPorts = Array.isArray(rawTpField)
+            ? rawTpField.filter(isNativeMessagePort)
+            : undefined;
+        } else {
+          rawThreadPorts = [];
+          const tpSeen = new Set<MessagePort>();
+          for (const item of rawTpField) {
+            if (!isNativeMessagePort(item) || tpSeen.has(item)) {
+              badThreadPorts = true;
+            } else {
+              tpSeen.add(item);
+              rawThreadPorts.push(item);
+            }
+          }
+        }
+      }
+      const rawStates = Array.isArray(message.portStates) ? message.portStates : undefined;
       const closeRawPorts = () => {
+        if (rawStates) for (const st of rawStates) closeRawPortsInState(st);
         if (!rawThreadPorts) return;
-        for (const item of rawThreadPorts) item.close();
+        for (const item of rawThreadPorts) sendCloseAndClose(item);
       };
       if (
-        !Number.isSafeInteger(message.id) ||
+        badThreadPorts ||
+        peerClosed ||
         typeof message.id !== 'number' ||
+        !Number.isSafeInteger(message.id) ||
         message.id <= lastId
       ) {
         closeRawPorts();
@@ -626,6 +1321,7 @@ export function createThreadPort(
       }
       lastId = message.id;
       let measured: { bytes: number; transferBytes: number };
+      let xferList: ArrayBuffer[] = [];
       try {
         const rawXfer = message.transferBuffers;
         let xferSet: Set<object> | undefined;
@@ -637,10 +1333,12 @@ export function createThreadPort(
             if (!(item instanceof ArrayBuffer) || xferSet.has(item))
               throw fault('EPROTO', 'Invalid transferBuffers');
             xferSet.add(item);
+            xferList.push(item);
           }
         }
-        measured = measureThreadValue(message.value, xferSet, xferSet ? [...xferSet] : []);
+        measured = measureThreadValue(message.value, xferSet, xferList);
       } catch {
+        xferList = [];
         closeRawPorts();
         stop();
         return;
@@ -655,20 +1353,73 @@ export function createThreadPort(
         stop();
         return;
       }
-      const value = wrapReceivedThreadPorts(message.value, rawThreadPorts, retain, release);
+      const value = wrapReceivedThreadPorts(
+        message.value,
+        rawThreadPorts,
+        wrapRetain,
+        wrapRelease,
+        rawStates,
+      );
+      const nestedSet = new Set<object>();
+      const rawSet = new Set<MessagePort>();
+      if (value !== null && typeof value === 'object') {
+        const scanSeen = new Set<object>();
+        const stack: unknown[] = [value];
+        while (stack.length > 0) {
+          const cur = stack.pop();
+          if (cur === null || typeof cur !== 'object' || scanSeen.has(cur)) continue;
+          scanSeen.add(cur);
+          if (isThreadPort(cur)) {
+            nestedSet.add(cur);
+            continue;
+          }
+          if (isNativeMessagePort(cur)) {
+            rawSet.add(cur);
+            continue;
+          }
+          if (isLeafCloneObject(cur)) continue;
+          if (isCloneableError(cur)) {
+            if (Object.hasOwn(cur, 'cause')) stack.push(Reflect.get(cur, 'cause'));
+          } else if (cur instanceof Map) {
+            for (const [k, v] of cur) stack.push(k, v);
+          } else if (cur instanceof Set) {
+            for (const v of cur) stack.push(v);
+          } else if (
+            Array.isArray(cur) ||
+            Object.getPrototypeOf(cur) === Object.prototype ||
+            Object.getPrototypeOf(cur) === null
+          ) {
+            for (const key of Object.keys(cur)) stack.push(Reflect.get(cur, key));
+          }
+        }
+      }
+      for (const np of nestedSet) threadPortControls.get(np)?.markInTransit(true);
       incoming.push({
         id: message.id,
         value,
         size: measured.bytes,
         transferSize: measured.transferBytes,
+        needsAck: true,
+        nestedPorts: Array.from(nestedSet),
+        rawNativePorts: Array.from(rawSet),
+        transferBuffers: xferList,
       });
       drain();
     } else if (message.type === 'ack' && typeof message.id === 'number') {
       ackSent(message.id);
+    } else if (
+      message.type === 'owner' &&
+      typeof message.tid === 'number' &&
+      Number.isSafeInteger(message.tid) &&
+      message.tid >= 0
+    ) {
+      setPeerTidInternal(message.tid, message.settled === true);
     } else if (message.type === 'close') {
-      ready = true;
-      drain();
-      stop();
+      peerClosed = true;
+      pending.clear();
+      unregisterLive();
+      unregisterDeadWatcher();
+      maybeFinishPeerClose();
     }
   });
 
@@ -676,33 +1427,58 @@ export function createThreadPort(
     if (attached || closed) return;
     attached = true;
     port.onmessage = handleMessage;
+    try {
+      port.addEventListener('close', onNativeClose);
+    } catch {
+      // Best effort.
+    }
+    registerLive();
   };
 
-  const changed = (name: string | symbol) => {
+  const onNewListener = (name: string | symbol) => {
+    if (closed) return;
     if (name === 'close') {
-      if (!localPeer) attach();
+      if (peerCloseTimer !== undefined && !peerCloseHeld) {
+        peerCloseHeld = true;
+        retain();
+      }
+      if (deadTimer !== undefined && !deadHeld) {
+        deadHeld = true;
+        retain();
+      }
       return;
     }
     if (name !== 'message') return;
-    const autoStart = !suppressAutoStart;
-    queueMicrotask(() => {
-      if (closed) return;
-      if (autoStart && target.listenerCount('message') > 0) {
-        ready = true;
-        attach();
-      }
+    if (target.listenerCount('message') === 0) {
+      refed = true;
+      ready = true;
+      if (!localPeer) attach();
       sync();
-      drain();
-    });
+      scheduleAsyncDrain();
+    }
   };
-  target.on('newListener', changed);
-  target.on('removeListener', changed);
+  const onRemoveListener = (name: string | symbol) => {
+    if (closed || name !== 'message') return;
+    if (target.listenerCount('message') === 0) {
+      ready = false;
+      refed = false;
+      sync();
+    }
+  };
+  target.on('newListener', onNewListener);
+  target.on('removeListener', onRemoveListener);
   if (!lazy) attach();
 
   const api = Object.assign(target, {
     postMessage(value: unknown, transfer: unknown = []) {
-      if (closed || closing) return;
-      const prepared = prepareThreadTransfer(value, transfer, port);
+      if (arguments.length === 0) {
+        throw nodeError(TypeError, 'ERR_MISSING_ARGS', 'The "value" argument must be specified');
+      }
+      const prepared = prepareThreadTransfer(value, transfer, detached ? undefined : port, true);
+      if (closed || peerClosed) {
+        prepared.discard();
+        return;
+      }
       const out = totals(pending.values());
       if (
         prepared.size > LIMIT ||
@@ -713,22 +1489,39 @@ export function createThreadPort(
         throw fault('E2BIG', 'Thread delivery queue exceeds limit');
       const next = id + 1;
       if (localPeer) {
+        const staged = prepared.commitLocal(wrapRetain, wrapRelease);
+        // Re-read localPeer: transferring this channel's own peer into the message
+        // relocates or drops the peer control during commitLocal.
         const peer = localPeer;
-        const staged = prepared.commitLocal(retain, release);
+        if (closed || peerClosed || !peer) {
+          for (const np of staged.nestedPorts) threadPortControls.get(np)?.closeForDrop();
+          for (const raw of staged.rawNativePorts) {
+            try {
+              raw.close();
+            } catch {
+              // Best effort.
+            }
+          }
+          return;
+        }
+        for (const np of staged.nestedPorts) threadPortControls.get(np)?.markInTransit(true);
         id = next;
+        sentTotal++;
         pending.set(next, { size: prepared.size, transferSize: prepared.transferSize });
-        peer.enqueueStaged({
+        peer.enqueueLocal({
           id: next,
           value: staged.value,
-          movedBuffers: staged.movedBuffers,
-          movedControls: staged.movedControls,
+          size: prepared.size,
+          transferSize: prepared.transferSize,
+          needsAck: true,
+          nestedPorts: staged.nestedPorts,
           rawNativePorts: staged.rawNativePorts,
-          ack: () => ackSent(next),
+          transferBuffers: staged.transferBuffers,
         });
-        sync();
         return;
       }
-      const { wireValue, nativeTransfer, threadPorts, transferBuffers } = prepared.commit();
+      const { wireValue, nativeTransfer, threadPorts, transferBuffers, portStates } =
+        prepared.commit(peerTid, !transferable && peerTid !== undefined);
       attach();
       try {
         port.postMessage(
@@ -737,54 +1530,64 @@ export function createThreadPort(
             type: 'message',
             id: next,
             value: wireValue,
-            ...(threadPorts.length ? { threadPorts } : {}),
+            ...(threadPorts.length ? { threadPorts, portStates } : {}),
             ...(transferBuffers.length ? { transferBuffers } : {}),
           },
           nativeTransfer,
         );
       } catch (error) {
+        for (const tp of threadPorts) {
+          try {
+            tp.postMessage({ version: VERSION, type: 'close' });
+          } catch {
+            // Peer gone.
+          }
+        }
         for (const item of nativeTransfer) {
-          if (isNativeMessagePort(item)) item.close();
+          if (isNativeMessagePort(item)) {
+            try {
+              item.close();
+            } catch {
+              // Best effort.
+            }
+          }
         }
         throw error;
       }
       id = next;
+      sentTotal++;
       pending.set(next, { size: prepared.size, transferSize: prepared.transferSize });
-      sync();
     },
     start() {
       if (closed) return;
       ready = true;
-      attach();
-      drain();
+      if (!localPeer) attach();
+      scheduleAsyncDrain();
     },
     close(callback?: unknown) {
+      if (closed) return;
       if (typeof callback === 'function') {
-        if (closed) {
-          queueMicrotask(() => (callback as () => void)());
-        } else {
-          target.once('close', callback as () => void);
-        }
+        target.once('close', callback as () => void);
       }
-      if (closed || closing) return;
-      closing = true;
-      finishClose();
+      stop();
     },
     ref() {
-      explicitRef = true;
+      if (closed) return;
+      refed = true;
       sync();
     },
     unref() {
-      explicitRef = false;
+      if (closed) return;
+      refed = false;
       sync();
     },
     hasRef(): boolean {
-      return explicitRef !== undefined ? explicitRef : target.listenerCount('message') > 0;
+      return !closed && refed;
     },
     addEventListener(
       type: string,
       listener: EventListenerInput | null | undefined,
-      listenerOptions?: boolean | { once?: boolean },
+      listenerOptions?: boolean | { once?: boolean; signal?: AbortSignal },
     ) {
       if (
         listener === null ||
@@ -793,38 +1596,58 @@ export function createThreadPort(
       ) {
         return;
       }
+      const eventType = String(type);
+      let list = domListeners.get(listener);
+      if (list?.some((entry) => entry.type === eventType)) return;
       const once =
         typeof listenerOptions === 'object' &&
         listenerOptions !== null &&
         Boolean(listenerOptions.once);
+      const signal =
+        typeof listenerOptions === 'object' &&
+        listenerOptions !== null &&
+        typeof AbortSignal === 'function' &&
+        listenerOptions.signal instanceof AbortSignal
+          ? listenerOptions.signal
+          : undefined;
+      if (signal?.aborted) return;
       const invoke = (eventObj: unknown) => {
         if (typeof listener === 'function') listener.call(api, eventObj);
         else if (typeof listener.handleEvent === 'function') listener.handleEvent(eventObj);
       };
       const wrapper = (...args: unknown[]) => {
-        if (once) api.removeEventListener(type, listener);
-        if (type === 'message') {
-          invoke({ type: 'message', data: args[0], target: api, currentTarget: api });
+        if (once) api.removeEventListener(eventType, listener);
+        if (eventType === 'message' || eventType === 'messageerror') {
+          let ev: unknown;
+          if (typeof MessageEvent === 'function') {
+            try {
+              const msgEv = new MessageEvent(eventType, { data: args[0] });
+              Object.defineProperties(msgEv, {
+                target: { configurable: true, value: api },
+                currentTarget: { configurable: true, value: api },
+              });
+              ev = msgEv;
+            } catch {
+              ev = undefined;
+            }
+          }
+          invoke(ev ?? { type: eventType, data: args[0], target: api, currentTarget: api });
         } else {
-          invoke({ type, target: api, currentTarget: api });
+          invoke({ type: eventType, target: api, currentTarget: api });
         }
       };
-      let list = domListeners.get(listener);
+      let cleanup: (() => void) | undefined;
+      if (signal) {
+        const onAbort = () => api.removeEventListener(eventType, listener);
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanup = () => signal.removeEventListener('abort', onAbort);
+      }
       if (!list) {
         list = [];
         domListeners.set(listener, list);
       }
-      list.push({ type, wrapper });
-      if (type === 'message') {
-        suppressAutoStart = true;
-        try {
-          target.on(type, wrapper);
-        } finally {
-          suppressAutoStart = false;
-        }
-      } else {
-        target.on(type, wrapper);
-      }
+      list.push({ type: eventType, wrapper, cleanup });
+      target.on(eventType, wrapper);
     },
     removeEventListener(type: string, listener: EventListenerInput | null | undefined) {
       if (
@@ -834,113 +1657,274 @@ export function createThreadPort(
       ) {
         return;
       }
+      const eventType = String(type);
       const list = domListeners.get(listener);
       if (!list) return;
-      const idx = list.findIndex((entry) => entry.type === type);
+      const idx = list.findIndex((entry) => entry.type === eventType);
       if (idx < 0) return;
       const [removed] = list.splice(idx, 1);
-      if (removed) target.removeListener(type, removed.wrapper);
+      if (removed) {
+        removed.cleanup?.();
+        target.removeListener(eventType, removed.wrapper);
+      }
     },
   });
+
+  let onMessageHandler: ((event: unknown) => void) | null = null;
+  let onMessageErrorHandler: ((event: unknown) => void) | null = null;
+  const onMessageBound = (event: unknown) => {
+    if (typeof onMessageHandler === 'function') Reflect.apply(onMessageHandler, api, [event]);
+  };
+  const onMessageErrorBound = (event: unknown) => {
+    if (typeof onMessageErrorHandler === 'function')
+      Reflect.apply(onMessageErrorHandler, api, [event]);
+  };
+  Object.defineProperties(api, {
+    onmessage: {
+      configurable: true,
+      enumerable: true,
+      get: () => onMessageHandler,
+      set(value: unknown) {
+        const next = typeof value === 'function' ? (value as (ev: unknown) => void) : null;
+        if (next === null && onMessageHandler !== null) {
+          onMessageHandler = null;
+          api.removeEventListener('message', onMessageBound);
+        } else if (next !== null && onMessageHandler === null) {
+          onMessageHandler = next;
+          api.addEventListener('message', onMessageBound);
+        } else {
+          onMessageHandler = next;
+        }
+      },
+    },
+    onmessageerror: {
+      configurable: true,
+      enumerable: true,
+      get: () => onMessageErrorHandler,
+      set(value: unknown) {
+        const next = typeof value === 'function' ? (value as (ev: unknown) => void) : null;
+        if (next === null && onMessageErrorHandler !== null) {
+          onMessageErrorHandler = null;
+          api.removeEventListener('messageerror', onMessageErrorBound);
+        } else if (next !== null && onMessageErrorHandler === null) {
+          onMessageErrorHandler = next;
+          api.addEventListener('messageerror', onMessageErrorBound);
+        } else {
+          onMessageErrorHandler = next;
+        }
+      },
+    },
+  });
+
+  const stripForDetach = () => {
+    unregisterLive();
+    unregisterDeadWatcher();
+    clearPeerCloseTimer();
+    if (asyncDrainTimer !== undefined) {
+      hostClearTimeout(asyncDrainTimer);
+      asyncDrainTimer = undefined;
+    }
+    detached = true;
+    closed = true;
+    if (attached) {
+      port.onmessage = null;
+      try {
+        port.removeEventListener('close', onNativeClose);
+      } catch {
+        // Best effort.
+      }
+      attached = false;
+    }
+    target.removeListener('newListener', onNewListener);
+    target.removeListener('removeListener', onRemoveListener);
+    refed = false;
+    sync();
+  };
 
   const control: ThreadPortControl = {
     transferable,
     isSamePort: (other) => other === port,
-    isDetachedOrClosed: () => closed || closing || detached,
-    detachForTransfer() {
-      if (closed || closing || detached) {
+    isDetachedOrClosed: () => closed || detached,
+    detachForTransfer(ctx) {
+      if (closed || detached) {
         throw new DOMException(
           'MessagePort in transfer list is already detached.',
           'DataCloneError',
         );
       }
       const peer = localPeer;
-      const ownStaged = localStaged.splice(0);
       localPeer = undefined;
+      let statePeerTid: number | undefined;
       if (peer) {
-        const peerStaged = peer.takeStaged();
         peer.clearPeer();
-        if (ownStaged.length > 0) {
-          peer.attachForNative();
-          peer.flushStagedToNative(ownStaged);
-        }
-        if (peerStaged.length > 0) {
-          flushEntriesToNative(peerStaged);
+        peer.attachForNative();
+        if (ctx.targetTid !== undefined) peer.setPeerTid(ctx.targetTid, ctx.targetExact);
+        statePeerTid = currentLiveness?.tid;
+      } else {
+        statePeerTid = peerTid;
+        if (ctx.targetTid !== undefined && !peerClosed) {
+          try {
+            port.postMessage({
+              version: VERSION,
+              type: 'owner',
+              tid: ctx.targetTid,
+              settled: ctx.targetExact,
+            });
+          } catch {
+            // Peer gone.
+          }
         }
       }
-      detached = true;
-      closed = true;
-      port.onmessage = null;
-      attached = false;
+      const savedIncoming = incoming.splice(0);
+      const savedPending: Array<{ id: number; size: number; transferSize: number }> = [];
+      for (const [pid, entry] of pending) {
+        savedPending.push({ id: pid, size: entry.size, transferSize: entry.transferSize });
+      }
       pending.clear();
-      incoming.length = 0;
-      target.removeListener('newListener', changed);
-      target.removeListener('removeListener', changed);
-      sync();
+      const state: SerializedPortState = {
+        id,
+        lastId,
+        peerClosed,
+        ...(statePeerTid !== undefined ? { peerTid: statePeerTid } : {}),
+        pending: savedPending,
+        incoming: [],
+      };
+      stripForDetach();
+      ctx.nativeTransfer.push(port);
+      ctx.threadPorts.push(port);
+      ctx.portStates.push(state);
+      for (const entry of savedIncoming) {
+        for (const buf of entry.transferBuffers) ctx.nativeTransfer.push(buf);
+        for (const raw of entry.rawNativePorts) ctx.nativeTransfer.push(raw);
+        const nestedMap = new Map<object, MessagePort>();
+        for (const np of entry.nestedPorts) {
+          const nc = threadPortControls.get(np);
+          if (nc && !nc.isDetachedOrClosed()) {
+            nestedMap.set(np, nc.detachForTransfer(ctx));
+          }
+        }
+        const wireVal =
+          nestedMap.size > 0
+            ? rewriteGraph(entry.value, (node) => nestedMap.get(node))
+            : entry.value;
+        state.incoming.push({
+          id: entry.id,
+          value: wireVal,
+          needsAck: entry.needsAck,
+          transferBuffers: entry.transferBuffers,
+          rawNativePorts: entry.rawNativePorts,
+        });
+      }
       return port;
     },
     relocateLocal(nextRetain, nextRelease) {
-      if (closed || closing || detached) {
+      if (closed || detached) {
         throw new DOMException(
           'MessagePort in transfer list is already detached.',
           'DataCloneError',
         );
       }
       const savedPeer = localPeer;
-      const savedStaged = localStaged.splice(0);
       localPeer = undefined;
-      detached = true;
-      closed = true;
-      port.onmessage = null;
-      attached = false;
+      const savedIncoming = incoming.splice(0);
+      const savedPending: Array<{ id: number; size: number; transferSize: number }> = [];
+      for (const [pid, entry] of pending) {
+        savedPending.push({ id: pid, size: entry.size, transferSize: entry.transferSize });
+      }
       pending.clear();
-      incoming.length = 0;
-      target.removeListener('newListener', changed);
-      target.removeListener('removeListener', changed);
-      sync();
       const savedId = id;
       const savedLastId = lastId;
+      const savedPeerClosed = peerClosed;
+      const savedPeerTid = peerTid;
+      const savedPeerTidConfirmed = peerTidConfirmed;
+      stripForDetach();
       const moved = createThreadPort(port, nextRetain, nextRelease, false, {
         lazy: true,
-        transferable: true,
+        transferable,
         initialId: savedId,
         initialLastId: savedLastId,
+        initialPeerClosed: savedPeerClosed,
+        initialPeerTid: savedPeerTid,
+        initialPeerTidConfirmed: savedPeerTidConfirmed,
+        initialPending: savedPending,
+        wrapRetain: nextRetain,
+        wrapRelease: nextRelease,
       });
       if (savedPeer) {
         moved.control.setPeer(savedPeer);
         savedPeer.setPeer(moved.control);
       }
-      if (savedStaged.length > 0) {
-        moved.control.adoptStaged(savedStaged);
-      }
+      for (const entry of savedIncoming) moved.control.pushHydrated(entry);
+      if (!savedPeer) moved.control.finishHydrate(false);
       return { api: moved.api, control: moved.control, stop: moved.stop };
     },
-    enqueueStaged(entry) {
+    moveLocal() {
+      return control.relocateLocal(retain, release);
+    },
+    enqueueLocal(entry) {
       if (closed) {
-        for (const moved of entry.movedControls) moved.stop();
-        for (const raw of entry.rawNativePorts) raw.close();
-        entry.ack();
+        for (const np of entry.nestedPorts) threadPortControls.get(np)?.closeForDrop();
+        for (const raw of entry.rawNativePorts) {
+          try {
+            raw.close();
+          } catch {
+            // Best effort.
+          }
+        }
+        if (entry.needsAck && localPeer) localPeer.ackSent(entry.id);
         return;
       }
-      localStaged.push(entry);
-      scheduleStagedDrain();
+      lastId = Math.max(lastId, entry.id);
+      incoming.push(entry);
+      scheduleAsyncDrain();
     },
-    adoptStaged(entries) {
+    pushHydrated(entry) {
       if (closed) return;
-      localStaged.push(...entries);
-      scheduleStagedDrain();
+      lastId = Math.max(lastId, entry.id);
+      incoming.push(entry);
     },
-    takeStaged() {
-      return localStaged.splice(0);
+    finishHydrate(announceOwner = false) {
+      if (closed) return;
+      attach();
+      if (peerTid !== undefined && !peerClosed) setPeerTidInternal(peerTid, peerTidConfirmed);
+      if (announceOwner && currentLiveness && !peerClosed) {
+        try {
+          port.postMessage({
+            version: VERSION,
+            type: 'owner',
+            tid: currentLiveness.tid,
+            settled: true,
+          });
+        } catch {
+          // Peer gone.
+        }
+      }
+      maybeFinishPeerClose();
     },
-    flushStagedToNative(entries) {
-      if (!closed) flushEntriesToNative(entries);
-    },
+    ackSent,
     attachForNative() {
       attach();
     },
+    setPeerTid(tid, confirmed) {
+      setPeerTidInternal(tid, confirmed);
+    },
     notifyPeerClose() {
-      if (!closed) attach();
+      if (closed || peerClosed) return;
+      peerClosed = true;
+      pending.clear();
+      for (const entry of incoming) entry.needsAck = false;
+      unregisterLive();
+      unregisterDeadWatcher();
+      maybeFinishPeerClose();
+    },
+    markInTransit(value) {
+      if (closed || inTransit === value) return;
+      inTransit = value;
+      if (value) clearPeerCloseTimer();
+      else maybeFinishPeerClose();
+    },
+    closeForDrop() {
+      stop();
     },
     setPeer(peer) {
       localPeer = peer;
@@ -952,33 +1936,34 @@ export function createThreadPort(
   threadPortControls.set(api, control);
 
   registerThreadPortReceiver(api, () => {
-    if (closed) return undefined;
-    if (incoming.length > 0) {
-      const next = incoming.shift();
-      if (!next) return undefined;
-      port.postMessage({ version: VERSION, type: 'ack', id: next.id });
-      return { message: next.value };
-    }
-    if (localStaged.length > 0) {
-      const next = localStaged.shift();
-      if (!next) return undefined;
-      lastId = Math.max(lastId, next.id);
-      next.ack();
-      return { message: next.value };
-    }
-    return undefined;
+    if (closed || incoming.length === 0) return undefined;
+    const next = incoming.shift();
+    if (!next) return undefined;
+    sendAckFor(next);
+    deliverNested(next);
+    maybeFinishPeerClose();
+    return { message: next.value };
   });
+
+  if (!lazy) {
+    if (peerTid !== undefined && !peerClosed) setPeerTidInternal(peerTid, peerTidConfirmed);
+    if (peerClosed) maybeFinishPeerClose();
+  }
 
   return {
     api,
     control,
     stop,
     ready() {
+      if (closed) return;
       ready = true;
-      attach();
+      if (!localPeer) attach();
       drain();
       sync();
     },
+    sentCount: () => sentTotal,
+    isPeerClosed: () => peerClosed || closed,
+    hasIncoming: () => incoming.length > 0,
   };
 }
 
@@ -997,3 +1982,84 @@ export function createThreadMessageChannel(retain: () => void, release: () => vo
   second.control.setPeer(first.control);
   return { port1: first.api, port2: second.api };
 }
+
+function createInertClosedPort(): object {
+  const channel = new NativeMessageChannel();
+  channel.port2.close();
+  const stub = createThreadPort(channel.port1, noop, noop, false, {
+    lazy: true,
+    transferable: true,
+    initialPeerClosed: true,
+  });
+  stub.stop();
+  return stub.api;
+}
+
+registerThreadPortMover((portApi) => {
+  const control = threadPortControls.get(portApi);
+  if (!control || control.isDetachedOrClosed()) {
+    return createInertClosedPort();
+  }
+  return control.moveLocal().api;
+});
+
+registerStructuredClonePortHandler((value, transfer, delegate) => {
+  const seen = new Set<object>();
+  const threadItems: object[] = [];
+  const otherTransfer: Transferable[] = [];
+  for (const item of transfer) {
+    if (item === null || typeof item !== 'object') {
+      throw new DOMException('Found invalid value in transferList.', 'DataCloneError');
+    }
+    if (seen.has(item)) {
+      throw new DOMException('Transfer list contains duplicate entry.', 'DataCloneError');
+    }
+    seen.add(item);
+    if (isThreadPort(item)) {
+      const ctrl = threadPortControls.get(item);
+      if (!ctrl || !ctrl.transferable) {
+        throw new DOMException('Cannot transfer object of unsupported type.', 'DataCloneError');
+      }
+      if (ctrl.isDetachedOrClosed()) {
+        throw new DOMException(
+          'MessagePort in transfer list is already detached.',
+          'DataCloneError',
+        );
+      }
+      threadItems.push(item);
+    } else {
+      // Invariant: non-thread-port entries are validated by the underlying structuredClone call.
+      otherTransfer.push(item as Transferable);
+    }
+  }
+  const idxMap = new Map<object, number>();
+  for (let i = 0; i < threadItems.length; i++) idxMap.set(threadItems[i], i);
+  const tokenized = rewriteGraph(
+    value,
+    (node) => {
+      const idx = idxMap.get(node);
+      return idx === undefined ? undefined : { [PORT_TOKEN_KEY]: idx };
+    },
+    true,
+  );
+  const cloned = delegate(tokenized, otherTransfer);
+  const movedApis: object[] = [];
+  for (const item of threadItems) {
+    movedApis.push(threadPortControls.get(item)!.moveLocal().api);
+  }
+  const used = new Set<number>();
+  const result = rewriteGraph(cloned, (node) => {
+    if (Object.getPrototypeOf(node) === Object.prototype && Object.hasOwn(node, PORT_TOKEN_KEY)) {
+      const idx = Reflect.get(node, PORT_TOKEN_KEY);
+      if (typeof idx === 'number' && idx >= 0 && idx < movedApis.length) {
+        used.add(idx);
+        return movedApis[idx];
+      }
+    }
+    return undefined;
+  });
+  for (let i = 0; i < movedApis.length; i++) {
+    if (!used.has(i)) threadPortControls.get(movedApis[i])?.closeForDrop();
+  }
+  return result;
+});

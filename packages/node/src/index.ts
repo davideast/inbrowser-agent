@@ -595,6 +595,8 @@ export class BrowserContainer {
       moduleBytes: number;
       parent?: number;
       bridge?: MessagePort;
+      threadScope?: string;
+      threadId?: number;
       interactiveShell: boolean;
       commandInterrupted: boolean;
       interrupt?: { id: number; timer: ReturnType<typeof setTimeout> };
@@ -2150,9 +2152,17 @@ export class BrowserContainer {
       port: MessagePort;
       data: unknown;
       processId: number;
+      threadId?: number;
+      parentTid?: number;
+      tidSab?: SharedArrayBuffer;
+      scope?: string;
       name?: string;
+      dataUrl?: boolean;
       evalSource?: string;
+      environmentData?: unknown;
+      resourceLimits?: Record<string, number>;
       threadPorts?: MessagePort[];
+      portStates?: unknown;
       transfer?: Transferable[];
     },
     execArgv: unknown = [],
@@ -2297,7 +2307,15 @@ export class BrowserContainer {
           channel.port2.close();
           ipcPort?.close();
           thread?.port.close();
-          if (thread?.threadPorts) for (const tp of thread.threadPorts) tp.close();
+          if (thread?.threadPorts)
+            for (const tp of thread.threadPorts) {
+              try {
+                tp.postMessage({ version: VERSION, type: 'close' });
+              } catch {
+                // Best effort.
+              }
+              tp.close();
+            }
           if (thread?.transfer) {
             for (const item of thread.transfer) {
               if (item instanceof MessagePort) item.close();
@@ -2447,6 +2465,8 @@ export class BrowserContainer {
           terminal,
           interactiveShell: command === 'sh' && cleanArgv.length === 1 && cleanArgv[0] === '-i',
           commandInterrupted: false,
+          threadScope: thread?.scope,
+          threadId: thread?.threadId,
         };
         if (parent !== undefined && this.processes.get(parent)?.interactiveShell && terminal)
           terminal.device.foreground.add(pid);
@@ -2621,6 +2641,15 @@ export class BrowserContainer {
                     version: VERSION,
                     message: typeof message.message === 'string' ? message.message : 'Worker error',
                     name: typeof message.name === 'string' ? message.name : 'Error',
+                    ...(typeof message.serialized === 'string' &&
+                    message.serialized.length <= 300_000
+                      ? { serialized: message.serialized }
+                      : {}),
+                    ...(typeof message.threadSent === 'number' &&
+                    Number.isSafeInteger(message.threadSent) &&
+                    message.threadSent >= 0
+                      ? { threadSent: message.threadSent }
+                      : {}),
                   },
             );
             return;
@@ -2766,9 +2795,21 @@ export class BrowserContainer {
               port: thread.port,
               data: thread.data,
               processId: thread.processId,
+              ...(thread.threadId !== undefined ? { threadId: thread.threadId } : {}),
+              ...(thread.parentTid !== undefined ? { parentTid: thread.parentTid } : {}),
+              ...(thread.tidSab !== undefined ? { tidSab: thread.tidSab } : {}),
+              ...(thread.scope !== undefined ? { scope: thread.scope } : {}),
               ...(thread.name !== undefined ? { name: thread.name } : {}),
+              ...(thread.dataUrl !== undefined ? { dataUrl: thread.dataUrl } : {}),
               ...(thread.evalSource !== undefined ? { evalSource: thread.evalSource } : {}),
+              ...(thread.environmentData !== undefined
+                ? { environmentData: thread.environmentData }
+                : {}),
+              ...(thread.resourceLimits !== undefined
+                ? { resourceLimits: thread.resourceLimits }
+                : {}),
               ...(thread.threadPorts !== undefined ? { threadPorts: thread.threadPorts } : {}),
+              ...(thread.portStates !== undefined ? { portStates: thread.portStates } : {}),
             }
           : undefined;
         try {
@@ -2886,13 +2927,20 @@ export class BrowserContainer {
     const closeSpawnThreadPorts = () => {
       if (!record(message.thread)) return;
       if (message.thread.port instanceof MessagePort) message.thread.port.close();
-      if (Array.isArray(message.thread.transfer)) {
-        for (const item of message.thread.transfer) {
-          if (item instanceof MessagePort) item.close();
-        }
-      }
       if (Array.isArray(message.thread.threadPorts)) {
         for (const item of message.thread.threadPorts) {
+          if (item instanceof MessagePort) {
+            try {
+              item.postMessage({ version: VERSION, type: 'close' });
+            } catch {
+              // Best effort.
+            }
+            item.close();
+          }
+        }
+      }
+      if (Array.isArray(message.thread.transfer)) {
+        for (const item of message.thread.transfer) {
           if (item instanceof MessagePort) item.close();
         }
       }
@@ -2923,6 +2971,38 @@ export class BrowserContainer {
           (typeof message.thread.evalSource === 'string' &&
             new TextEncoder().encode(message.thread.evalSource).byteLength <=
               this.policy.modules.sourceBytes)) &&
+        (message.thread.threadId === undefined ||
+          (typeof message.thread.threadId === 'number' &&
+            Number.isSafeInteger(message.thread.threadId) &&
+            message.thread.threadId >= 1)) &&
+        (message.thread.parentTid === undefined ||
+          (typeof message.thread.parentTid === 'number' &&
+            Number.isSafeInteger(message.thread.parentTid) &&
+            message.thread.parentTid >= 0)) &&
+        (message.thread.tidSab === undefined ||
+          (message.thread.tidSab instanceof SharedArrayBuffer &&
+            message.thread.tidSab.byteLength === 4)) &&
+        (message.thread.scope === undefined ||
+          (typeof message.thread.scope === 'string' &&
+            /^[A-Za-z0-9._:-]{1,128}$/.test(message.thread.scope))) &&
+        (message.thread.dataUrl === undefined || typeof message.thread.dataUrl === 'boolean') &&
+        (message.thread.resourceLimits === undefined ||
+          (record(message.thread.resourceLimits) &&
+            !Array.isArray(message.thread.resourceLimits) &&
+            Object.entries(message.thread.resourceLimits).every(
+              ([k, v]) =>
+                (k === 'maxYoungGenerationSizeMb' ||
+                  k === 'maxOldGenerationSizeMb' ||
+                  k === 'codeRangeSizeMb' ||
+                  k === 'stackSizeMb') &&
+                typeof v === 'number' &&
+                Number.isFinite(v) &&
+                v >= 0,
+            ))) &&
+        (message.thread.portStates === undefined ||
+          (Array.isArray(message.thread.portStates) &&
+            Array.isArray(message.thread.threadPorts) &&
+            message.thread.portStates.length === message.thread.threadPorts.length)) &&
         (message.thread.threadPorts === undefined ||
           (Array.isArray(message.thread.threadPorts) &&
             message.thread.threadPorts.length <= 65536 &&
@@ -3005,9 +3085,34 @@ export class BrowserContainer {
             port: message.thread.port,
             data: message.thread.data,
             processId: message.thread.processId,
+            ...(typeof message.thread.threadId === 'number'
+              ? { threadId: message.thread.threadId }
+              : {}),
+            ...(typeof message.thread.parentTid === 'number'
+              ? { parentTid: message.thread.parentTid }
+              : {}),
+            ...(message.thread.tidSab instanceof SharedArrayBuffer
+              ? { tidSab: message.thread.tidSab }
+              : {}),
+            ...(typeof message.thread.scope === 'string' ? { scope: message.thread.scope } : {}),
             ...(typeof message.thread.name === 'string' ? { name: message.thread.name } : {}),
+            ...(typeof message.thread.dataUrl === 'boolean'
+              ? { dataUrl: message.thread.dataUrl }
+              : {}),
             ...(typeof message.thread.evalSource === 'string'
               ? { evalSource: message.thread.evalSource }
+              : {}),
+            ...(message.thread.environmentData !== undefined
+              ? { environmentData: message.thread.environmentData }
+              : {}),
+            ...(record(message.thread.resourceLimits)
+              ? {
+                  resourceLimits: Object.fromEntries(
+                    Object.entries(message.thread.resourceLimits).filter(
+                      (entry): entry is [string, number] => typeof entry[1] === 'number',
+                    ),
+                  ),
+                }
               : {}),
             ...(Array.isArray(message.thread.threadPorts)
               ? {
@@ -3015,6 +3120,9 @@ export class BrowserContainer {
                     (item): item is MessagePort => item instanceof MessagePort,
                   ),
                 }
+              : {}),
+            ...(Array.isArray(message.thread.portStates)
+              ? { portStates: message.thread.portStates }
               : {}),
             ...(Array.isArray(message.thread.transfer)
               ? {
@@ -3122,6 +3230,20 @@ export class BrowserContainer {
     process.worker.onmessage = null;
     process.worker.onerror = null;
     process.worker.terminate();
+    if (
+      ipcSent === undefined &&
+      process.threadScope !== undefined &&
+      process.threadId !== undefined &&
+      typeof BroadcastChannel === 'function'
+    ) {
+      try {
+        const deadBc = new BroadcastChannel(`ibdead:${process.threadScope}`);
+        deadBc.postMessage({ dead: process.threadId });
+        deadBc.close();
+      } catch {
+        // Best-effort ungraceful thread teardown notification.
+      }
+    }
     // A response the guest had not started gets a 503; one already streaming
     // has its body errored, so the browser reader fails instead of waiting.
     this.streams.closeProcess(pid, 'Guest exited');
