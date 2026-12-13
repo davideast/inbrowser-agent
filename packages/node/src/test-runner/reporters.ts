@@ -5,6 +5,7 @@ import {
   type CoverageFileSummary,
   type EventSink,
   type TestsStreamEvent,
+  createInvalidArgValue,
   getProcessExecArgv,
   isProcessStdoutTTY,
   isRecord,
@@ -78,24 +79,31 @@ export function createTestsStream(deps: TestRunnerBuiltinsDeps): TestsStreamHand
   const buffer: Array<TestsStreamEvent | null> = [];
   let head = 0;
   let reading = false;
+  let draining = false;
   let ended = false;
 
   const drain = (target: ReadableInstance): void => {
-    while (head < buffer.length) {
-      const next = buffer[head];
-      buffer[head] = null;
-      head += 1;
-      if (!target.push(next) || next === null) {
-        reading = false;
-        break;
+    if (draining) return;
+    draining = true;
+    try {
+      while (reading && head < buffer.length) {
+        const next = buffer[head];
+        buffer[head] = null;
+        head += 1;
+        if (!target.push(next) || next === null) {
+          reading = false;
+          break;
+        }
       }
-    }
-    if (head === buffer.length) {
-      buffer.length = 0;
-      head = 0;
-    } else if (head > 1024 && head * 2 >= buffer.length) {
-      buffer.splice(0, head);
-      head = 0;
+      if (head === buffer.length) {
+        buffer.length = 0;
+        head = 0;
+      } else if (head > 1024 && head * 2 >= buffer.length) {
+        buffer.splice(0, head);
+        head = 0;
+      }
+    } finally {
+      draining = false;
     }
   };
 
@@ -124,11 +132,14 @@ export function createTestsStream(deps: TestRunnerBuiltinsDeps): TestsStreamHand
 }
 
 function escapeTapText(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/#/g, '\\#').replace(/\r?\n/g, ' ');
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/#/g, '\\#')
+    .replace(/\r\n?|\n/g, ' ');
 }
 
 function yamlSingleQuote(value: string): string {
-  return `'${value.replace(/\r?\n/g, ' ').replace(/'/g, "''")}'`;
+  return `'${value.replace(/\r\n?|\n/g, ' ').replace(/'/g, "''")}'`;
 }
 
 function stripInvalidXmlChars(value: string): string {
@@ -888,17 +899,25 @@ export function createDefaultStdoutSink(deps: TestRunnerBuiltinsDeps): EventSink
   const reporters = getExecArgvValues(execArgv, '--test-reporter');
   const destinations = getExecArgvValues(execArgv, '--test-reporter-destination');
   if (reporters.length > 0 || destinations.length > 0) {
-    const chosenReporters =
-      reporters.length > 0 ? reporters : [isProcessStdoutTTY(deps) ? 'spec' : 'tap'];
+    if (reporters.length === 1 && destinations.length === 0) {
+      destinations.push('stdout');
+    }
+    if (reporters.length !== destinations.length) {
+      throw createInvalidArgValue(
+        '--test-reporter',
+        reporters,
+        "must match the number of specified '--test-reporter-destination'",
+      );
+    }
     const entries: Array<{ reporter: SyncReporter; destination: string }> = [];
-    for (let i = 0; i < chosenReporters.length; i += 1) {
-      const rep = createBuiltinSyncReporter(chosenReporters[i], deps);
+    for (let i = 0; i < reporters.length; i += 1) {
+      const rep = createBuiltinSyncReporter(reporters[i], deps);
       if (!rep) {
-        throw Object.assign(new Error(`Unsupported test reporter '${chosenReporters[i]}'`), {
+        throw Object.assign(new Error(`Unsupported test reporter '${reporters[i]}'`), {
           code: 'ERR_MODULE_NOT_FOUND',
         });
       }
-      entries.push({ reporter: rep, destination: destinations[i] ?? 'stdout' });
+      entries.push({ reporter: rep, destination: destinations[i] });
     }
     const buffers = new Map<string, string>();
     return (event: TestsStreamEvent): void => {

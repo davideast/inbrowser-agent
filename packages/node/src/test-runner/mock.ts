@@ -216,6 +216,8 @@ const DEFAULT_TIMER_APIS: ReadonlyArray<TimerApiName> = [
 ];
 const SUPPORTED_TIMER_APIS = new Set<string>(DEFAULT_TIMER_APIS);
 const currentlyMockedApis = new Set<string>();
+const activeNumericCancels = new Set<(id: number) => boolean>();
+let nextMockTimerId = 1;
 const realDateGetTime = Date.prototype.getTime;
 
 function tryGetDateTime(value: unknown): number | undefined {
@@ -307,17 +309,31 @@ export class MockTimers {
   readonly #deps: TestRunnerBuiltinsDeps;
   #enabled = false;
   #now = 0;
-  #nextId = 1;
   #nextOrder = 1;
   #executing: ScheduledMockTimer | undefined;
   readonly #queue: ScheduledMockTimer[] = [];
   readonly #patches: SavedPropertyPatch[] = [];
   readonly #claimedApis: string[] = [];
+  readonly #cancelNumeric = (id: number): boolean => {
+    if (this.#executing && this.#executing.id === id) {
+      this.#executing.cleared = true;
+      if (this.#executing.queued) this.#dequeue(this.#executing);
+      return true;
+    }
+    const idx = this.#queue.findIndex((entry) => entry.id === id);
+    if (idx >= 0) {
+      const entry = this.#queue[idx];
+      entry.cleared = true;
+      entry.queued = false;
+      this.#queue.splice(idx, 1);
+      return true;
+    }
+    return false;
+  };
   readonly #handleOwner: HandleOwner = {
     refreshEntry: (entry) => {
-      if (!this.#enabled) return;
+      if (!this.#enabled || entry.immediate || entry.cleared) return;
       if (entry.queued) this.#dequeue(entry);
-      entry.cleared = false;
       entry.runAt = this.#now + entry.delay;
       entry.order = this.#nextOrder++;
       this.#insertSorted(entry);
@@ -394,6 +410,7 @@ export class MockTimers {
     this.#enabled = true;
     this.#now = initialNow;
     this.#queue.length = 0;
+    activeNumericCancels.add(this.#cancelNumeric);
 
     try {
       for (const api of claimSet) {
@@ -623,7 +640,6 @@ export class MockTimers {
         this.#executing = prevExecuting;
         if (this.#enabled && next.interval !== undefined && !next.cleared && !next.queued) {
           next.runAt += next.interval;
-          next.order = this.#nextOrder++;
           this.#insertSorted(next);
         }
       }
@@ -671,6 +687,7 @@ export class MockTimers {
     this.#patches.length = 0;
     for (const api of this.#claimedApis) currentlyMockedApis.delete(api);
     this.#claimedApis.length = 0;
+    activeNumericCancels.delete(this.#cancelNumeric);
     for (const entry of this.#queue) {
       entry.queued = false;
       entry.cleared = true;
@@ -700,7 +717,7 @@ export class MockTimers {
     args: unknown[],
   ): MockTimerHandle {
     const entry: ScheduledMockTimer = {
-      id: this.#nextId++,
+      id: nextMockTimerId++,
       runAt: this.#now + delay,
       order: this.#nextOrder++,
       delay,
@@ -739,22 +756,13 @@ export class MockTimers {
 
   #cancelHandle(handle: unknown): boolean {
     if (handle instanceof MockTimerHandle) {
-      this.#handleOwner.closeEntry(handle.entry);
+      handle.close();
       return true;
     }
     if (typeof handle === 'number') {
-      if (this.#executing && this.#executing.id === handle) {
-        this.#executing.cleared = true;
-        if (this.#executing.queued) this.#dequeue(this.#executing);
-        return true;
-      }
-      const idx = this.#queue.findIndex((entry) => entry.id === handle);
-      if (idx >= 0) {
-        const entry = this.#queue[idx];
-        entry.cleared = true;
-        entry.queued = false;
-        this.#queue.splice(idx, 1);
-        return true;
+      if (this.#cancelNumeric(handle)) return true;
+      for (const cancel of activeNumericCancels) {
+        if (cancel !== this.#cancelNumeric && cancel(handle)) return true;
       }
     }
     return false;
@@ -1382,12 +1390,18 @@ class ExperimentalModuleMockTracker extends MockTracker {
   }
 }
 
+export function syncMockTrackerModuleApi(tracker: MockTracker, deps: TestRunnerBuiltinsDeps): void {
+  const want = hasExecArgvFlag(getProcessExecArgv(deps), '--experimental-test-module-mocks')
+    ? ExperimentalModuleMockTracker.prototype
+    : MockTracker.prototype;
+  if (Object.getPrototypeOf(tracker) !== want) Object.setPrototypeOf(tracker, want);
+}
+
 export function createMockTracker(
   deps: TestRunnerBuiltinsDeps,
   builtinsTarget?: Record<string, unknown>,
 ): MockTracker {
-  if (hasExecArgvFlag(getProcessExecArgv(deps), '--experimental-test-module-mocks')) {
-    return new ExperimentalModuleMockTracker(deps, builtinsTarget);
-  }
-  return new MockTracker(deps, builtinsTarget);
+  const tracker = new ExperimentalModuleMockTracker(deps, builtinsTarget);
+  syncMockTrackerModuleApi(tracker, deps);
+  return tracker;
 }

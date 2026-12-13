@@ -2,7 +2,7 @@ import path from 'path-browserify';
 import type { TestRunnerBuiltinsDeps } from '../builtins/test-runner';
 import { getExecArgvValues, hasExecArgvFlag } from '../exec-argv';
 import { AssertRegistry, type ContextBackingNode, SuiteContext, TestContext } from './context';
-import { type MockTracker, createMockTracker } from './mock';
+import { type MockTracker, createMockTracker, syncMockTrackerModuleApi } from './mock';
 import { createDefaultStdoutSink } from './reporters';
 import { createRunFunction, discoverTestFiles, execArgvPatterns, execArgvTimeout } from './run';
 import { SnapshotManager, type SnapshotSession } from './snapshot';
@@ -770,7 +770,16 @@ class TestNode implements ContextBackingNode {
 
   private matchesAnyPattern(patterns: ReadonlyArray<RegExp>): boolean {
     const spaced = this.spaceFullName();
-    return patterns.some((re) => re.test(this.name) || re.test(this.fullName) || re.test(spaced));
+    return patterns.some((re) => {
+      const stateful = re.global || re.sticky;
+      for (const candidate of [this.name, this.fullName, spaced]) {
+        if (stateful) re.lastIndex = 0;
+        const matched = re.test(candidate);
+        if (stateful) re.lastIndex = 0;
+        if (matched) return true;
+      }
+      return false;
+    });
   }
 
   matchesFilterPatterns(): boolean {
@@ -2402,12 +2411,13 @@ export interface TestModuleController {
   withRunLock<R>(enclosing: object | undefined, fn: () => Promise<R>): Promise<R>;
   runWithFileHarness<R>(
     fileContext: FileHarnessContext,
-    fn: () => Promise<R>,
+    fn: (hasActivity: () => boolean) => Promise<R>,
   ): Promise<{
     result: R;
     summary: { success: boolean; counts: TestSummaryCounts; durationMs: number };
   }>;
   checkpointIsolation(): () => void;
+  syncExecArgv(): void;
   runCli(argv: readonly string[]): void;
 }
 
@@ -2639,7 +2649,7 @@ export function createTestModuleController(
     },
     async runWithFileHarness<R>(
       fileContext: FileHarnessContext,
-      fn: () => Promise<R>,
+      fn: (hasActivity: () => boolean) => Promise<R>,
     ): Promise<{
       result: R;
       summary: { success: boolean; counts: TestSummaryCounts; durationMs: number };
@@ -2649,12 +2659,22 @@ export function createTestModuleController(
         { builtinsTarget, assertRegistry, snapshotManager, mock: rootMock, bridge },
         fileContext,
       );
+      const hasActivity = (): boolean => {
+        const root = fileHarness.root;
+        return (
+          root.children.length > 0 ||
+          root.hooks.before.length > 0 ||
+          root.hooks.after.length > 0 ||
+          root.hooks.beforeEach.length > 0 ||
+          root.hooks.afterEach.length > 0
+        );
+      };
       fileHarnessStack.push(fileHarness);
       fileHarness.startCapturing();
       try {
         let result: R;
         try {
-          result = await fn();
+          result = await fn(hasActivity);
         } catch (err) {
           await fileHarness.abortFileHarness();
           throw err;
@@ -2676,6 +2696,9 @@ export function createTestModuleController(
         restoreSnap();
         rootMock.resetSince(mockMark);
       };
+    },
+    syncExecArgv(): void {
+      syncMockTrackerModuleApi(rootMock, deps);
     },
     runCli(argv: readonly string[]): void {
       const execArgv = getProcessExecArgv(deps);
@@ -2797,6 +2820,7 @@ export function createTestModuleController(
     test: { value: test, writable: true, enumerable: true, configurable: true },
     mock: {
       get() {
+        syncMockTrackerModuleApi(rootMock, deps);
         return rootMock;
       },
       enumerable: true,

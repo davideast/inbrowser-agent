@@ -1713,13 +1713,14 @@ export function createLoader(
     cleanupEsm(identities: readonly string[]): void {
       const toUnpublish: string[] = [];
       for (const id of identities) {
+        if (activeLoads !== 0 || unsettled.has(id)) continue;
         const u = modules.get(id);
-        if (u && activeLoads === 0 && !unsettled.has(id)) {
+        pendingMockEsm.delete(id);
+        if (u) {
           modules.delete(id);
           moduleFormats.delete(id);
           evaluations.delete(id);
           mockLoaders.delete(id);
-          pendingMockEsm.delete(id);
           try {
             toUnpublish.push(new URL(u).pathname);
           } catch {

@@ -360,16 +360,22 @@ function isGuestLineUnwrapped(rawFile: string): boolean {
   const prepare = errCtor.prepareStackTrace;
   if (typeof prepare !== 'function') return false;
   try {
-    const out = prepare(new Error(''), [
-      {
-        getFileName: () => rawFile,
-        getScriptNameOrSourceURL: () => rawFile,
-        getLineNumber: () => 0,
-        getColumnNumber: () => 1,
-        toString: () => `${rawFile}:0:1`,
-      },
-    ]);
-    return typeof out === 'string' && out !== `Error\n    at ${rawFile}:0:1`;
+    const probe = (name: string): unknown =>
+      prepare(new Error(''), [
+        {
+          getFileName: () => name,
+          getScriptNameOrSourceURL: () => name,
+          getLineNumber: () => 0,
+          getColumnNumber: () => 1,
+          toString: () => `${name}:0:1`,
+        },
+      ]);
+    const out = probe(rawFile);
+    if (typeof out !== 'string' || out === `Error\n    at ${rawFile}:0:1`) return false;
+    // Distinguish the async-context script-map rewriter from an arbitrary user
+    // prepareStackTrace by checking that an unregistered frame passes through.
+    const unregistered = 'guest:/__unregistered_probe__.cjs';
+    return probe(unregistered) === `Error\n    at ${unregistered}:0:1`;
   } catch {
     return false;
   }

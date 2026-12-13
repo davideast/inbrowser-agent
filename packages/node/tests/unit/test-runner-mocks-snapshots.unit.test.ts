@@ -582,5 +582,245 @@ describe('run() discovery/validation, snapshots, reporters, and caller locations
       'return extract();\n//# sourceURL=guest:/work/%5Bworker%20eval%5D',
     ) as typeof guestFn;
     expect(evalFn(extractCallerLocation).file).toBeUndefined();
+
+    // A user prepareStackTrace that does not rewrite lines must not suppress the -2 unwrap.
+    const prevPrepare = (Error as unknown as Record<string, unknown>).prepareStackTrace;
+    (Error as unknown as Record<string, unknown>).prepareStackTrace = (
+      _err: Error,
+      sites: ReadonlyArray<{ toString(): string }>,
+    ) => `Custom\n${sites.map((s) => `    at ${s}`).join('\n')}`;
+    try {
+      expect(guestFn(extractCallerLocation).line).toBe(1);
+    } finally {
+      if (prevPrepare === undefined) Reflect.deleteProperty(Error, 'prepareStackTrace');
+      else (Error as unknown as Record<string, unknown>).prepareStackTrace = prevPrepare;
+    }
+  });
+});
+
+describe('run/mock/reporter follow-up regressions', () => {
+  type RunApi = (opts?: unknown) => AsyncIterable<{ type: string; data: Record<string, unknown> }>;
+  type TestApi = ((name: string, fn: () => unknown) => Promise<void>) & {
+    run: RunApi;
+    mock: {
+      module?: unknown;
+      timers: {
+        enable: (o?: unknown) => void;
+        tick: (ms?: number) => void;
+        runAll: () => void;
+        reset: () => void;
+      };
+    };
+  };
+
+  it('keeps isolation:process intra-file serial, swaps argv by default, exposes lazy mock.module, disables timeout:0 and resets /g patterns', async () => {
+    const env = makeEnv({ execArgv: ['--test-timeout=5'] });
+    env.proc.argv = ['node', '/runner.js', 'leak'];
+    const testMod = env.target.test as TestApi;
+    expect('module' in testMod.mock).toBe(false);
+
+    const order: string[] = [];
+    let seenArgv: unknown;
+    let seenModule = false;
+    const origLoad = env.deps.loadModule;
+    env.deps.loadModule = (id: string) => {
+      if (id === '/work/a.cjs') {
+        seenArgv = [...env.proc.argv];
+        seenModule = typeof testMod.mock.module === 'function';
+        void testMod('foo-1', async () => {
+          order.push('1s');
+          await new Promise<void>((r) => setTimeout(r, 25));
+          order.push('1e');
+        });
+        void testMod('foo-2', async () => {
+          order.push('2s');
+          await new Promise<void>((r) => setTimeout(r, 1));
+          order.push('2e');
+        });
+        return {};
+      }
+      return origLoad(id);
+    };
+
+    const runOnce = async (opts: Record<string, unknown>) => {
+      let ok = false;
+      let pass = 0;
+      for await (const ev of testMod.run(opts)) {
+        if (ev.type === 'test:summary' && ev.data.file === undefined) {
+          ok = ev.data.success === true;
+          pass = (ev.data.counts as { pass: number }).pass;
+        }
+      }
+      return { ok, pass };
+    };
+
+    const first = await runOnce({
+      files: ['/work/a.cjs'],
+      concurrency: 4,
+      execArgv: ['--experimental-test-module-mocks', '--test-timeout=0'],
+      testNamePatterns: /foo/g,
+    });
+    expect(first).toEqual({ ok: true, pass: 2 });
+    expect(order).toEqual(['1s', '1e', '2s', '2e']);
+    expect(seenArgv).toEqual(['node', '/work/a.cjs']);
+    expect(seenModule).toBe(true);
+    expect('module' in testMod.mock).toBe(false);
+    expect(env.proc.argv).toEqual(['node', '/runner.js', 'leak']);
+    expect(env.proc.execArgv).toEqual(['--test-timeout=5']);
+
+    // isolation: none forwards concurrency; explicit timeout:0 also disables parent 5ms timeout.
+    order.length = 0;
+    const second = await runOnce({
+      files: ['/work/a.cjs'],
+      isolation: 'none',
+      concurrency: 4,
+      timeout: 0,
+    });
+    expect(second).toEqual({ ok: true, pass: 2 });
+    expect(order).toEqual(['1s', '2s', '2e', '1e']);
+  });
+
+  it('does not rerun importFile when a cjs file or already-executed ambiguous file hits require-of-ESM', async () => {
+    const env = makeEnv();
+    env.files.set('/work/ambig.js', 'require("./dep.mjs");');
+    const testMod = env.target.test as TestApi;
+    let loadCalls = 0;
+    let importCalls = 0;
+    const origLoad = env.deps.loadModule;
+    env.deps.loadModule = (id: string) => {
+      if (id === '/work/definite.cjs' || id === '/work/ambig.js' || id === '/work/early.js') {
+        loadCalls += 1;
+        if (id === '/work/ambig.js') {
+          void testMod('registered-before-throw', () => {});
+        }
+        const err = Object.assign(
+          new Error('Native addons and synchronous require of ESM are not supported'),
+          { code: 'ENOSYS' },
+        );
+        if (id === '/work/early.js') {
+          err.stack = 'Error\n    at guest:/work/early.js:3:1';
+        }
+        throw err;
+      }
+      return origLoad(id);
+    };
+    env.deps.importModule = async () => {
+      importCalls += 1;
+      return {};
+    };
+    let fails = 0;
+    for await (const ev of testMod.run({
+      files: ['/work/definite.cjs', '/work/ambig.js', '/work/early.js'],
+    })) {
+      if (ev.type === 'test:fail') fails += 1;
+    }
+    expect(loadCalls).toBe(3);
+    expect(importCalls).toBe(0);
+    expect(fails).toBe(3);
+  });
+
+  it('preserves interval registration order and closes cross-instance disjoint timer handles cleanly', () => {
+    const env1 = makeEnv();
+    const env2 = makeEnv();
+    const t1 = (env1.target.test as TestApi).mock.timers;
+    const t2 = (env2.target.test as TestApi).mock.timers;
+
+    t1.enable({ apis: ['setTimeout', 'setInterval', 'setImmediate'] });
+    try {
+      const out: string[] = [];
+      const iv = setInterval(() => out.push('iv'), 5);
+      setTimeout(() => out.push('to'), 20);
+      t1.runAll();
+      expect(out.splice(0)).toEqual(['iv', 'iv', 'iv', 'iv', 'to']);
+      clearInterval(iv);
+
+      const a = setInterval(() => out.push('a'), 2);
+      const b = setInterval(() => out.push('b'), 3);
+      t1.tick(6);
+      expect(out.splice(0)).toEqual(['a', 'b', 'a', 'a', 'b']);
+      clearInterval(a);
+      clearInterval(b);
+
+      // Immediate refresh inside callback is ignored and does not chase iteration cap.
+      let imRuns = 0;
+      const im = setImmediate(() => {
+        imRuns += 1;
+        (im as unknown as { refresh: () => void }).refresh();
+      });
+      t1.tick(0);
+      expect(imRuns).toBe(1);
+    } finally {
+      t1.reset();
+    }
+
+    t1.enable({ apis: ['setTimeout'] });
+    t2.enable({ apis: ['setInterval'] });
+    try {
+      let toRuns = 0;
+      let ivRuns = 0;
+      setTimeout(() => {
+        toRuns += 1;
+      }, 5);
+      const ivHandle = setInterval(() => {
+        ivRuns += 1;
+      }, 5) as unknown as { refresh: () => void; [Symbol.toPrimitive]: () => number };
+      clearTimeout(ivHandle as unknown as ReturnType<typeof setTimeout>);
+      ivHandle.refresh();
+      t1.tick(10);
+      t2.tick(10);
+      expect(toRuns).toBe(1);
+      expect(ivRuns).toBe(0);
+
+      // Numeric cross-instance clear also resolves to inner owner without colliding with outer.
+      let toRuns2 = 0;
+      let ivRuns2 = 0;
+      setTimeout(() => {
+        toRuns2 += 1;
+      }, 5);
+      const iv2 = setInterval(() => {
+        ivRuns2 += 1;
+      }, 5) as unknown as { [Symbol.toPrimitive]: () => number };
+      clearTimeout(+iv2 as unknown as ReturnType<typeof setTimeout>);
+      t1.tick(10);
+      t2.tick(10);
+      expect(toRuns2).toBe(1);
+      expect(ivRuns2).toBe(0);
+    } finally {
+      t2.reset();
+      t1.reset();
+    }
+  });
+
+  it('rejects reporter/destination count mismatches and escapes bare CR in tap', async () => {
+    const bad1 = makeEnv({ execArgv: ['--test-reporter=tap', '--test-reporter=spec'] });
+    expect(() => bad1.target.test).toThrow(/--test-reporter-destination/);
+    const bad2 = makeEnv({ execArgv: ['--test-reporter-destination=stdout'] });
+    expect(() => bad2.target.test).toThrow(/--test-reporter-destination/);
+
+    const env = makeEnv();
+    const reporters = env.target['test/reporters'] as {
+      tap: (src: AsyncIterable<unknown>) => AsyncIterable<string>;
+    };
+    let out = '';
+    for await (const c of reporters.tap(
+      nodeStream.Readable.from([
+        {
+          type: 'test:pass',
+          data: {
+            nesting: 0,
+            name: 'a\rb',
+            testNumber: 1,
+            file: '/work/c\rd.js',
+            line: 1,
+            column: 1,
+            details: { duration_ms: 0, type: 'test' },
+          },
+        },
+      ]),
+    )) {
+      out += c;
+    }
+    expect(out).not.toContain('\r');
+    expect(out).toContain('ok 1 - a b');
   });
 });

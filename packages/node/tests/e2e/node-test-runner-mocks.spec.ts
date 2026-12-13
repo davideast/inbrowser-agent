@@ -107,9 +107,27 @@ test('node:test module mocks, flags, --test entry, snapshots and locations run e
             assert.equal(fired, true);
           });
         `,
+        '/app/unflagged-child.mjs': `
+          import { mock, test } from 'node:test';
+          import assert from 'node:assert/strict';
+          assert.deepEqual(process.argv.slice(1), ['/app/unflagged-child.mjs']);
+          mock.module('node:os', { namedExports: { tmpdir: () => '/fake' } });
+          const os = await import('node:os');
+          test('mocked in child', () => { assert.equal(os.tmpdir(), '/fake'); });
+        `,
         '/app/unflagged.mjs': `
-          import { mock } from 'node:test';
+          import { mock, run } from 'node:test';
           console.log('has:' + ('module' in mock));
+          let ok = false;
+          for await (const ev of run({
+            files: ['/app/unflagged-child.mjs'],
+            execArgv: ['--experimental-test-module-mocks'],
+          })) {
+            if (ev.type === 'test:summary' && ev.data.file === undefined) ok = ev.data.success;
+          }
+          const os = await import('node:os');
+          if (os.tmpdir() === '/fake') throw new Error('leaked module mock');
+          console.log('child:' + ok + ' after:' + ('module' in mock));
         `,
         '/app/snap.cjs': `
           const test = require('node:test');
@@ -128,6 +146,9 @@ test('node:test module mocks, flags, --test entry, snapshots and locations run e
         `,
         '/suite/two.test.cjs': `
           const test = require('node:test');
+          const assert = require('node:assert/strict');
+          assert.equal(process.argv[1], '/suite/two.test.cjs');
+          assert.equal(process.execArgv.includes('--test'), false);
           test('gamma', () => {});
         `,
         '/app/hang.mjs': `
@@ -191,7 +212,9 @@ test('node:test module mocks, flags, --test entry, snapshots and locations run e
   expect(result.mocks.exit).toBe(0);
   expect(result.mocks.stdout).toContain('# pass 2');
 
+  expect(result.unflagged.stderr).toBe('');
   expect(result.unflagged.stdout).toContain('has:false');
+  expect(result.unflagged.stdout).toContain('child:true after:false');
 
   expect(result.snapWrite.exit).toBe(0);
   expect(result.snapRead.exit).toBe(0);

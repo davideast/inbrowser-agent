@@ -1,7 +1,7 @@
 import { parse as parseEsm } from 'es-module-lexer/js';
 import path from 'path-browserify';
 import type { TestRunnerBuiltinsDeps } from '../builtins/test-runner';
-import { getExecArgvValues, hasExecArgvFlag } from '../exec-argv';
+import { getExecArgvValues, hasExecArgvFlag, stripTestRunnerFlag } from '../exec-argv';
 import { pathToFileURL } from '../file-url';
 import { GLOBSTAR, Matcher, type Segment } from '../glob-match';
 import { stripTypeScriptTypes } from '../strip-types';
@@ -24,12 +24,13 @@ export interface RunHarnessBridge {
   withRunLock<R>(enclosing: object | undefined, fn: () => Promise<R>): Promise<R>;
   runWithFileHarness<R>(
     fileContext: FileHarnessContext,
-    fn: () => Promise<R>,
+    fn: (hasActivity: () => boolean) => Promise<R>,
   ): Promise<{
     result: R;
     summary: { success: boolean; counts: TestSummaryCounts; durationMs: number };
   }>;
   checkpointIsolation(): () => void;
+  syncExecArgv(): void;
 }
 
 export interface RunOptions {
@@ -132,6 +133,37 @@ export function discoverTestFiles(
   const lstatSync = typeof fsObj.lstatSync === 'function' ? fsObj.lstatSync : statSync;
   if (typeof readdirSync !== 'function') return [];
 
+  const statKind = (target: string): 'file' | 'dir' | 'none' => {
+    if (typeof statSync !== 'function') return 'none';
+    try {
+      const st = statSync.call(fsObj, target);
+      if (isRecord(st)) {
+        if (typeof st.isFile === 'function' && st.isFile()) return 'file';
+        if (typeof st.isDirectory === 'function' && st.isDirectory()) return 'dir';
+      }
+    } catch {
+      // Missing path or dangling symlink.
+    }
+    return 'none';
+  };
+
+  const toDirEntry = (absDir: string, name: string, st: Record<string, unknown>): DirEntry => {
+    const isDir = typeof st.isDirectory === 'function' && Boolean(st.isDirectory());
+    let isFile = typeof st.isFile === 'function' && Boolean(st.isFile());
+    // Follow symlinks to files in wildcard discovery (matching literal segments)
+    // but do not recurse through symlinked directories to avoid cycles.
+    if (
+      !isDir &&
+      !isFile &&
+      typeof st.isSymbolicLink === 'function' &&
+      Boolean(st.isSymbolicLink()) &&
+      statKind(path.join(absDir, name)) === 'file'
+    ) {
+      isFile = true;
+    }
+    return { name, isDir, isFile };
+  };
+
   const dirCache = new Map<string, DirEntry[]>();
   const listDir = (absDir: string): DirEntry[] => {
     const cached = dirCache.get(absDir);
@@ -150,39 +182,15 @@ export function discoverTestFiles(
         if (typeof lstatSync !== 'function') continue;
         try {
           const st = lstatSync.call(fsObj, path.join(absDir, rawEntry));
-          if (isRecord(st)) {
-            out.push({
-              name: rawEntry,
-              isDir: typeof st.isDirectory === 'function' && Boolean(st.isDirectory()),
-              isFile: typeof st.isFile === 'function' && Boolean(st.isFile()),
-            });
-          }
+          if (isRecord(st)) out.push(toDirEntry(absDir, rawEntry, st));
         } catch {
           // Ignore unreadable entries.
         }
       } else if (isRecord(rawEntry) && typeof rawEntry.name === 'string') {
-        out.push({
-          name: rawEntry.name,
-          isDir: typeof rawEntry.isDirectory === 'function' && Boolean(rawEntry.isDirectory()),
-          isFile: typeof rawEntry.isFile === 'function' && Boolean(rawEntry.isFile()),
-        });
+        out.push(toDirEntry(absDir, rawEntry.name, rawEntry));
       }
     }
     return out;
-  };
-
-  const statKind = (target: string): 'file' | 'dir' | 'none' => {
-    if (typeof statSync !== 'function') return 'none';
-    try {
-      const st = statSync.call(fsObj, target);
-      if (isRecord(st)) {
-        if (typeof st.isFile === 'function' && st.isFile()) return 'file';
-        if (typeof st.isDirectory === 'function' && st.isDirectory()) return 'dir';
-      }
-    } catch {
-      // Missing path.
-    }
-    return 'none';
   };
 
   const found = new Set<string>();
@@ -270,14 +278,24 @@ function hasEsmSyntax(source: string, isTs: boolean): boolean {
   }
 }
 
-function detectEsmTestFile(fsObj: Record<string, unknown>, filePath: string): boolean {
-  if (filePath.endsWith('.mjs') || filePath.endsWith('.mts')) return true;
-  if (filePath.endsWith('.cjs') || filePath.endsWith('.cts')) return false;
+function detectTestFileKind(
+  fsObj: Record<string, unknown>,
+  filePath: string,
+): 'esm' | 'cjs' | 'ambiguous' {
+  if (filePath.endsWith('.mjs') || filePath.endsWith('.mts')) return 'esm';
+  if (
+    filePath.endsWith('.cjs') ||
+    filePath.endsWith('.cts') ||
+    filePath.endsWith('.json') ||
+    filePath.endsWith('.node')
+  ) {
+    return 'cjs';
+  }
   const isTs = filePath.endsWith('.ts');
-  if (!isTs && !filePath.endsWith('.js')) return false;
+  if (!isTs && !filePath.endsWith('.js')) return 'ambiguous';
 
   const readFileSync = fsObj.readFileSync;
-  if (typeof readFileSync !== 'function') return false;
+  if (typeof readFileSync !== 'function') return 'ambiguous';
   let explicitCjs = false;
   let dir = path.dirname(filePath);
   for (;;) {
@@ -302,7 +320,7 @@ function detectEsmTestFile(fsObj: Record<string, unknown>, filePath: string): bo
         const text = String(raw).replace(/^\uFEFF/, '');
         const parsed: unknown = JSON.parse(text);
         if (isRecord(parsed)) {
-          if (parsed.type === 'module') return true;
+          if (parsed.type === 'module') return 'esm';
           if (parsed.type === 'commonjs') explicitCjs = true;
         }
       } catch {
@@ -316,14 +334,14 @@ function detectEsmTestFile(fsObj: Record<string, unknown>, filePath: string): bo
     dir = parent;
   }
 
-  if (explicitCjs && !isTs) return false;
+  if (explicitCjs && !isTs) return 'cjs';
   try {
     const source = readFileSync.call(fsObj, filePath, 'utf8');
-    if (typeof source === 'string') return hasEsmSyntax(source, isTs);
+    if (typeof source === 'string' && hasEsmSyntax(source, isTs)) return 'esm';
   } catch {
     // Missing or unreadable file: let the loader report it.
   }
-  return false;
+  return 'ambiguous';
 }
 
 function isRequireEsmFailure(err: unknown): boolean {
@@ -533,11 +551,16 @@ export function createRunFunction(
         ? optsRecord.only
         : hasExecArgvFlag(procExecArgv, '--test-only') ||
           Boolean(extraExecArgv && hasExecArgvFlag(extraExecArgv, '--test-only'));
+    const hasExtraTimeout =
+      extraExecArgv !== undefined && getExecArgvValues(extraExecArgv, '--test-timeout').length > 0;
     const timeoutOption =
       typeof optsRecord.timeout === 'number'
-        ? optsRecord.timeout
-        : ((extraExecArgv ? execArgvTimeout(extraExecArgv) : undefined) ??
-          execArgvTimeout(procExecArgv));
+        ? optsRecord.timeout === 0
+          ? undefined
+          : optsRecord.timeout
+        : hasExtraTimeout
+          ? execArgvTimeout(extraExecArgv)
+          : execArgvTimeout(procExecArgv);
     const signalOption = optsRecord.signal instanceof AbortSignal ? optsRecord.signal : undefined;
     const updateSnapshotsOption =
       typeof optsRecord.updateSnapshots === 'boolean'
@@ -664,19 +687,25 @@ export function createRunFunction(
               const beforeKeys =
                 isolateFiles && cjsCache ? new Set(Object.keys(cjsCache)) : undefined;
               const procRecord = isRecord(deps.process) ? deps.process : undefined;
-              const swapArgv = isolateFiles && argvOption !== undefined && procRecord !== undefined;
+              const swapArgv = isolateFiles && procRecord !== undefined;
               const prevArgv = swapArgv ? procRecord.argv : undefined;
               if (swapArgv) {
                 const exec0 =
                   Array.isArray(prevArgv) && typeof prevArgv[0] === 'string'
                     ? prevArgv[0]
                     : '/bin/node';
-                procRecord.argv = [exec0, filePath, ...argvOption];
+                procRecord.argv = [exec0, filePath, ...(argvOption ?? [])];
               }
+              const liveExec = procRecord ? getProcessExecArgv(deps) : [];
               const swapExec =
-                isolateFiles && execArgvOption !== undefined && procRecord !== undefined;
+                isolateFiles &&
+                procRecord !== undefined &&
+                (execArgvOption !== undefined || hasExecArgvFlag(liveExec, '--test'));
               const prevExec = swapExec ? procRecord.execArgv : undefined;
-              if (swapExec) procRecord.execArgv = [...execArgvOption];
+              if (swapExec) {
+                procRecord.execArgv = [...stripTestRunnerFlag(liveExec), ...(execArgvOption ?? [])];
+                bridge.syncExecArgv();
+              }
 
               try {
                 const importFile = async (): Promise<void> => {
@@ -693,7 +722,9 @@ export function createRunFunction(
                     onlyMode: onlyOption,
                     timeout: timeoutOption,
                     signal: signalOption,
-                    concurrency: concurrencyOption,
+                    // Under process isolation concurrency governs file workers, not
+                    // intra-file top-level tests (which still execute serially).
+                    concurrency: isolateFiles ? undefined : concurrencyOption,
                     testNamePatterns: namePatterns,
                     testSkipPatterns: skipPatterns,
                     updateSnapshots: updateSnapshotsOption,
@@ -701,14 +732,28 @@ export function createRunFunction(
                     topLevelOffset: aggregateCounts.topLevel,
                     sink: (ev) => stream.emitEvent(ev),
                   },
-                  async () => {
-                    if (detectEsmTestFile(deps.fs, filePath)) {
+                  async (hasActivity) => {
+                    const kind = detectTestFileKind(deps.fs, filePath);
+                    if (kind === 'esm') {
                       await importFile();
                     } else {
                       try {
                         deps.loadModule(filePath);
                       } catch (err) {
-                        if (!isRequireEsmFailure(err)) throw err;
+                        // Do not re-execute as ESM when the entry is definitely CJS or
+                        // partially ran and hit a nested require-of-ESM failure.
+                        const ranGuest =
+                          isRecord(err) &&
+                          typeof err.stack === 'string' &&
+                          err.stack.includes('guest:');
+                        if (
+                          kind === 'cjs' ||
+                          !isRequireEsmFailure(err) ||
+                          ranGuest ||
+                          hasActivity()
+                        ) {
+                          throw err;
+                        }
                         await importFile();
                       }
                     }
@@ -741,7 +786,10 @@ export function createRunFunction(
                   filePath,
                 );
               } finally {
-                if (swapExec && procRecord) procRecord.execArgv = prevExec;
+                if (swapExec && procRecord) {
+                  procRecord.execArgv = prevExec;
+                  bridge.syncExecArgv();
+                }
                 if (swapArgv && procRecord) procRecord.argv = prevArgv;
                 if (cjsCache && beforeKeys) {
                   for (const key of Object.keys(cjsCache)) {
