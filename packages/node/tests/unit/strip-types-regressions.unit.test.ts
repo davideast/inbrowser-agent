@@ -265,6 +265,8 @@ describe('stripTypeScriptTypes correctness regressions', () => {
       '/a/gg;',
       'abstract class C { abstract foo() {} }',
       'export { type "a" as "b" } from "m";',
+      'declare function f(): void {}',
+      'declare class C { m() {} }',
     ]) {
       expect(() => stripTypeScriptTypes(bad, { mode: 'transform' }), bad).toThrowError(
         expect.objectContaining({ code: 'ERR_INVALID_TYPESCRIPT_SYNTAX' }),
@@ -274,6 +276,13 @@ describe('stripTypeScriptTypes correctness regressions', () => {
     expect(stripTypeScriptTypes('2 ** -2; (-2) ** 2; ++y ** 2;')).toBe(
       '2 ** -2; (-2) ** 2; ++y ** 2;',
     );
+    expect(stripTypeScriptTypes('const f = async => async + 1;')).toBe(
+      'const f = async => async + 1;',
+    );
+
+    const asSemi = stripTypeScriptTypes('const x = 1 as any\n(function(){})();\nreturn x;');
+    expect(asSemi).toContain(';');
+    expect(new Function(asSemi)()).toBe(1);
 
     const run = (src: string) => new Function(stripTypeScriptTypes(src, { mode: 'transform' }))();
     expect(run('enum E { A = "hi", B = `${A}c` } return E.B;')).toBe('hic');
@@ -285,9 +294,16 @@ describe('stripTypeScriptTypes correctness regressions', () => {
       ),
     ).toBe(42);
     expect(run('const fn = (v: any) => v + 10; enum E { E = 1, B = fn(E) } return E.B;')).toBe(11);
+    expect(run('enum E { A = 1 } enum E { B = A + 5 } return [E.A, E.B];')).toEqual([1, 6]);
+    expect(run('enum E { public = 2 } enum E { B = public + 3 } return E.B;')).toBe(5);
 
     expect(run('const x = 3; function f(){return<number>x;} return f();')).toBe(3);
     expect(run('const y = 3; return typeof<number>y;')).toBe('number');
+    expect(
+      run(
+        'const k = "m", y = 1; class C { x = y as any\n[k]() { return 7; } } return new C().m();',
+      ),
+    ).toBe(7);
 
     expect(
       run('class C {}\nconst z = 1\nnamespace C { export const x = 2; }\nreturn C.x + z;'),
@@ -308,5 +324,11 @@ describe('stripTypeScriptTypes correctness regressions', () => {
         'class B {} class D extends B { constructor(public x: number) { { const x = 2; super(); } } } return new D(7).x;',
       ),
     ).toBe(7);
+    expect(
+      run(
+        'class B {} class D extends B { constructor(public x: number) {super();} } return new D(9).x;',
+      ),
+    ).toBe(9);
+    expect(run('class C { "constructor"(public x: number) {} } return new C(8).x;')).toBe(8);
   });
 });

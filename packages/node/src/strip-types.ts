@@ -46,6 +46,16 @@ interface NsContext {
   inst: boolean;
 }
 
+interface EnumCtx {
+  alias: string;
+  self: string;
+  bad: Set<string>;
+  cur: Set<string>;
+  prior: Set<string> | null;
+  used: Set<string>;
+  parent: EnumCtx | null;
+}
+
 type SavePoint = [
   number,
   Token,
@@ -57,8 +67,6 @@ type SavePoint = [
   number,
   number,
   number,
-  Set<string> | null,
-  string,
   number,
   number,
 ];
@@ -182,7 +190,7 @@ const normalizeEdits = anon(
   (edits: readonly Replacement[], baseStart: number, baseEnd: number): Replacement[] => {
     const within = edits
       .map((r, idx) => ({ r, idx }))
-      .filter(({ r }) => r.s >= baseStart && r.e <= baseEnd);
+      .filter(({ r }) => r.s >= baseStart && r.e <= baseEnd && (r.e > r.s || r.t !== ''));
     within.sort((wa, wb) => {
       const a = wa.r;
       const b = wb.r;
@@ -330,10 +338,10 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
   let condRetryDepth = 0;
   const superStack: Array<string | null> = [];
   const nsStack: Array<NsContext | null> = [];
-  const scopeStack: Array<Set<string>> = [new Set()];
-  let nsBase = -1;
-  let enumBadBinds: Set<string> | null = null;
-  let enumAlias = '';
+  const scopeStack: Array<Map<string, Set<string> | null>> = [new Map()];
+  let nsBase = 0;
+  let nsUsed: Set<number> | null = null;
+  let enumCtx: EnumCtx | null = null;
   let ops = 0;
   let specDepth = 0;
   const maxOps = Math.max(len * 64, 50000);
@@ -376,8 +384,6 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
       ambient,
       superStack.length,
       nsStack.length,
-      enumBadBinds,
-      enumAlias,
       scopeStack.length,
       nsBase,
     ],
@@ -394,10 +400,8 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
     ambient = sp[7];
     superStack.length = sp[8];
     nsStack.length = sp[9];
-    enumBadBinds = sp[10];
-    enumAlias = sp[11];
-    scopeStack.length = sp[12];
-    nsBase = sp[13];
+    scopeStack.length = sp[10];
+    nsBase = sp[11];
   });
 
   const spec = anon((fn: () => boolean): boolean => {
@@ -429,7 +433,10 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
   });
 
   const addDecl = anon((nm: string): void => {
-    if (isTransform && !ambient) scopeStack[scopeStack.length - 1].add(nm);
+    if (isTransform && !ambient) {
+      const sc = scopeStack[scopeStack.length - 1];
+      if (!sc.has(nm)) sc.set(nm, null);
+    }
   });
   const hasDecl = anon((nm: string): boolean => scopeStack[scopeStack.length - 1].has(nm));
 
@@ -442,13 +449,11 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
   });
 
   const pruneEdits = anon((start: number, end: number): void => {
-    let w = 0;
-    for (let i = 0; i < edits.length; i++) {
-      const r = edits[i];
-      if (r.e > r.s ? r.s >= start && r.e <= end : r.s > start && r.s < end) continue;
-      edits[w++] = r;
+    while (edits.length > 0) {
+      const r = edits[edits.length - 1];
+      if (r.e > r.s ? r.s >= start && r.e <= end : r.s > start && r.s < end) edits.pop();
+      else break;
     }
-    edits.length = w;
   });
 
   const replaceSubtree = anon((start: number, end: number, text: string): void => {
@@ -1345,7 +1350,8 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
   const tryArrowHead = anon((): number => {
     let isAsync = 0;
     const ok = spec(() => {
-      if (eatKw('async')) {
+      if (isKw('async') && !tokIsPunct(peek(), '=>')) {
+        next();
         if (tok.lb) return false;
         isAsync = 1;
       }
@@ -1423,7 +1429,7 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
       if (isPotentialArrow()) {
         const fKey = tok.s * 16 + flags + (ambient ? 8 : 0);
         if (!arrowFail.has(fKey)) {
-          const canCache = !superStack[superStack.length - 1] && !enumBadBinds;
+          const canCache = !superStack[superStack.length - 1] && !enumCtx;
           const oKey = fKey * 2 + (allowIn ? 1 : 0);
           const hit = canCache ? arrowOk.get(oKey) : undefined;
           if (hit) {
@@ -1554,7 +1560,14 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
         const s = tok.s;
         next();
         if (!(isAs && eatKw('const'))) parseType(false);
-        blank(s, prevEnd);
+        if (
+          !ambient &&
+          tok.lb &&
+          (isPunct('(') || isPunct('[') || tok.k === K_TPL_NOSUB || tok.k === K_TPL_HEAD)
+        ) {
+          replace(s, s + 1, ';');
+          blank(s + 1, prevEnd);
+        } else blank(s, prevEnd);
         un = false;
         continue;
       }
@@ -1717,6 +1730,21 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
     }),
   );
 
+  const resolveEnumRef = anon((v: string): string | null => {
+    for (let ec = enumCtx; ec; ec = ec.parent) {
+      const inPrior = ec.prior && v !== ec.self && ec.prior.has(v);
+      if (ec.bad.has(v) || (inPrior && FORBIDDEN_BIND.has(v))) {
+        return `${ec.alias}[${JSON.stringify(v)}]`;
+      }
+      if (ec.cur.has(v) || v === ec.self) break;
+      if (inPrior) {
+        ec.used.add(v);
+        break;
+      }
+    }
+    return null;
+  });
+
   const parsePrimary = anon((): void => {
     if (isPunct('/') || isPunct('/=')) {
       rescanRegex();
@@ -1753,7 +1781,8 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
       parseFnSig();
       parseFnBody(isAsync, isGen, null);
     } else if (k === K_IDENT && (tok.esc || !RESERVED_EXPR.has(tok.v))) {
-      if (enumBadBinds?.has(tok.v)) replace(tok.s, tok.e, `${enumAlias}[${JSON.stringify(tok.v)}]`);
+      const rw = enumCtx ? resolveEnumRef(tok.v) : null;
+      if (rw) replace(tok.s, tok.e, rw);
       next();
     } else {
       unexpected();
@@ -1791,8 +1820,9 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
         parseAssignment(true);
       } else if (bareTok) {
         if (eatPunct('=')) parseAssignment(true);
-        else if (enumBadBinds?.has(bareTok.v)) {
-          replace(bareTok.e, bareTok.e, `: ${enumAlias}[${JSON.stringify(bareTok.v)}]`);
+        else if (enumCtx) {
+          const rw = resolveEnumRef(bareTok.v);
+          if (rw) replace(bareTok.e, bareTok.e, `: ${rw}`);
         }
       } else {
         unexpected();
@@ -1846,6 +1876,9 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
     }
     const openEnd = tok.e;
     expectPunct('{');
+    const fieldEdit: Replacement | null =
+      isTransform && !ambient ? { s: openEnd, e: openEnd, t: '' } : null;
+    if (fieldEdit) edits.push(fieldEdit);
     const declProps: string[] = [];
     let prevTerm = true;
     superStack.push(null);
@@ -1855,8 +1888,8 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
     }
     superStack.pop();
     expectPunct('}');
-    if (declProps.length > 0 && isTransform) {
-      replace(openEnd, openEnd, ` ${[...new Set(declProps)].map((p) => `${p};`).join(' ')}`);
+    if (fieldEdit && declProps.length > 0) {
+      fieldEdit.t = ` ${[...new Set(declProps)].map((p) => `${p};`).join(' ')}`;
     }
     return name;
   });
@@ -1942,7 +1975,8 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
 
       const isGen = eatPunct('*');
       const idVal = tok.k === K_IDENT ? tok.v : '';
-      const isCtor = !isStatic && !isAsync && !isGen && !isAcc && idVal === 'constructor';
+      const rawName = idVal || (tok.k === K_STRING ? (decodeEnumKey(tok.v) ?? '') : '');
+      const isCtor = !isStatic && !isAsync && !isGen && !isAcc && rawName === 'constructor';
       const kwField = KEYWORD_FIELDS.has(idVal);
       parsePropKey(true);
 
@@ -1959,13 +1993,12 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
         const pi = parseParamList(isCtor);
         stripTypeAnn(true);
         if (isPunct('{')) {
-          if (isAbstract || isDeclare) unexpected();
+          if (isAbstract || isDeclare || ambient) unexpected();
           const bodyOpenEnd = tok.e;
           const needProps = pi.props.length > 0 && isTransform;
-          if (needProps) declProps.push(...pi.props);
           const sAlias = needProps && hasExtends ? allocAlias() : null;
-          parseFnBody(isAsync, isGen, sAlias);
           if (needProps) {
+            declProps.push(...pi.props);
             if (sAlias) {
               const tp = `_${sAlias}`;
               replace(
@@ -1981,6 +2014,7 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
               );
             }
           }
+          parseFnBody(isAsync, isGen, sAlias);
           emitModSemi();
           return true;
         }
@@ -2019,7 +2053,7 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
 
   const parseBlock = anon((): void => {
     expectPunct('{');
-    scopeStack.push(new Set());
+    scopeStack.push(new Map());
     while (!atEnd('}')) parseStatement(true);
     scopeStack.pop();
     expectPunct('}');
@@ -2366,13 +2400,14 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
   );
 
   const allocAlias = anon((): string => {
-    if (nsBase < 0) {
-      nsBase = 0;
-      for (const m of code.matchAll(/__ns_(\d+)_/g)) {
-        const n = Number(m[1]) + 1;
-        if (Number.isSafeInteger(n) && n > nsBase) nsBase = n;
+    if (!nsUsed) {
+      nsUsed = new Set();
+      for (const m of code.matchAll(/__ns_(\d+)(?=_)/g)) {
+        const n = Number(m[1]);
+        if (Number.isSafeInteger(n)) nsUsed.add(n);
       }
     }
+    while (nsUsed.has(nsBase)) nsBase++;
     return `__ns_${nsBase++}_`;
   });
 
@@ -2406,7 +2441,10 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
     const pVar = `${base}p`;
     const sVar = `${base}s`;
     const badBinds = new Set<string>();
+    const curBinds = new Set<string>();
     const stmts: string[] = [];
+    const priorBinds = ambient ? null : (scopeStack[scopeStack.length - 1].get(name) ?? null);
+    const priorUsed = new Set<string>();
 
     while (!atEnd('}')) {
       let keyExpr: string;
@@ -2426,29 +2464,40 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
       let initStr: string | null = null;
       if (eatPunct('=')) {
         const iStart = tok.s;
-        const pBad = enumBadBinds;
-        const pAlias = enumAlias;
-        if (!ambient && badBinds.size > 0) {
-          enumBadBinds = badBinds;
-          enumAlias = eVar;
+        const eBase = edits.length;
+        const pCtx = enumCtx;
+        if (!ambient && (badBinds.size > 0 || (priorBinds && priorBinds.size > 0) || pCtx)) {
+          enumCtx = {
+            alias: eVar,
+            self: name,
+            bad: badBinds,
+            cur: curBinds,
+            prior: priorBinds,
+            used: priorUsed,
+            parent: pCtx,
+          };
         }
         superStack.push(null);
-        parseAssignment(true);
+        try {
+          parseAssignment(true);
+        } finally {
+          enumCtx = pCtx;
+        }
         superStack.pop();
-        enumBadBinds = pBad;
-        enumAlias = pAlias;
         if (!ambient) {
           initStr = renderNorm(
             code,
-            normalizeEdits(edits, iStart, prevEnd),
+            normalizeEdits(edits.slice(eBase), iStart, prevEnd),
             iStart,
             prevEnd,
           ).trim();
+          edits.length = eBase;
         }
       }
       if (!ambient) {
         let lhs = '';
         if (bind && !RESERVED_EXPR.has(bind) && !LITERAL_KWS.has(bind)) {
+          curBinds.add(bind);
           if (FORBIDDEN_BIND.has(bind)) badBinds.add(bind);
           else lhs = `var ${bind} = `;
         }
@@ -2464,7 +2513,10 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
     if (ambient) return;
 
     const ns = topNs();
-    const body = ` var ${name} = ${eVar}, ${pVar} = -1, ${sVar} = (k, v, a) => (${pVar} = a ? (typeof ${pVar} === "number" ? ${pVar} + 1 : void 0) : v, typeof ${pVar} === "number" ? (${eVar}[${eVar}[k] = ${pVar}] = k, ${pVar}) : (${eVar}[k] = ${pVar})); ${stmts.join(' ')}`;
+    const preamble = [...priorUsed]
+      .map((pb) => `var ${pb} = ${eVar}[${JSON.stringify(pb)}]; `)
+      .join('');
+    const body = ` var ${name} = ${eVar}, ${pVar} = -1, ${sVar} = (k, v, a) => (${pVar} = a ? (typeof ${pVar} === "number" ? ${pVar} + 1 : void 0) : v, typeof ${pVar} === "number" ? (${eVar}[${eVar}[k] = ${pVar}] = k, ${pVar}) : (${eVar}[k] = ${pVar})); ${preamble}${stmts.join(' ')}`;
     replaceSubtree(
       stmtStart,
       prevEnd,
@@ -2477,7 +2529,10 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
         hasDecl(name),
       ),
     );
-    addDecl(name);
+    const sc = scopeStack[scopeStack.length - 1];
+    const prevBinds = sc.get(name);
+    if (prevBinds) for (const b of curBinds) prevBinds.add(b);
+    else sc.set(name, curBinds);
   });
 
   const isNamespaceStart = anon((): boolean => {
@@ -2505,9 +2560,10 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
       const ctx: NsContext = { name: aliases[aliases.length - 1], inst: false };
       const pf = flags;
       flags = 0;
+      const eBase = edits.length;
       nsStack.push(ctx);
       superStack.push(null);
-      scopeStack.push(new Set());
+      scopeStack.push(new Map());
       while (!atEnd('}')) {
         if (isKw('export')) parseExportDecl(-1);
         else if (isInterfaceStart()) parseInterface(tok.s);
@@ -2536,10 +2592,11 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
 
       let body = renderNorm(
         code,
-        normalizeEdits(edits, bodyOpenEnd, bodyCloseStart),
+        normalizeEdits(edits.slice(eBase), bodyOpenEnd, bodyCloseStart),
         bodyOpenEnd,
         bodyCloseStart,
       );
+      edits.length = eBase;
       for (let i = parts.length - 1; i >= 0; i--) {
         const parent = i > 0 ? aliases[i - 1] : outer && isExport ? outer.name : null;
         const prefix = i === 0 && !outer && isExport ? 'export ' : '';
@@ -2573,6 +2630,7 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
       } else if (!isDefault) unexpected();
       parseFnSig();
       if (isPunct('{')) {
+        if (ambient) unexpected();
         parseFnBody(isAsync, isGen, null);
         return { name, overload: false };
       }
@@ -2775,7 +2833,7 @@ const runParse = anon((code: string, mode: Mode): Replacement[] => {
           const pf = flags;
           flags &= ~F_TOP;
           let sawClause = false;
-          scopeStack.push(new Set());
+          scopeStack.push(new Map());
           while (!atEnd('}')) {
             if (eatKw('case')) {
               sawClause = true;
