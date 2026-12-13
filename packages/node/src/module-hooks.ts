@@ -10,7 +10,7 @@ export interface ModuleResolveContext {
 
 export interface ModuleResolveResult {
   url: string;
-  format?: string | undefined;
+  format?: string | null | undefined;
   importAttributes?: ImportAttributes | undefined;
   shortCircuit?: boolean | undefined;
 }
@@ -27,7 +27,7 @@ export type ResolveHook = (
 ) => ModuleResolveResult;
 
 export interface ModuleLoadContext {
-  format: string | undefined;
+  format: string | null | undefined;
   importAttributes: ImportAttributes | undefined;
   conditions: string[];
 }
@@ -292,7 +292,7 @@ export function createModuleHookRegistry(decoder: TextDecoder) {
 
   function loadWithHooks(
     url: string,
-    originalFormat: string | undefined,
+    originalFormat: string | null | undefined,
     importAttributes: ImportAttributes | undefined,
     conditions: string[],
     defaultLoad: (url: string, context: ModuleLoadContext) => ModuleLoadResult,
@@ -300,7 +300,11 @@ export function createModuleHookRegistry(decoder: TextDecoder) {
   ): ModuleLoadResult {
     const context: ModuleLoadContext = { format: originalFormat, importAttributes, conditions };
     if (loadHooks.length === 0) {
-      return defaultLoad(url, context);
+      const bare = defaultLoad(url, context);
+      if (isBinarySource(bare.source) && TEXT_FORMATS.has(bare.format)) {
+        return { ...bare, source: decodeBinarySource(bare.source, decoder) };
+      }
+      return bare;
     }
     const fns = loadHooks.map(
       (entry) =>

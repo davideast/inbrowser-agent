@@ -1,6 +1,5 @@
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
-import { parse as parseEsm } from 'es-module-lexer/js';
 import path from 'path-browserify';
 import browserProcess from 'process/browser';
 import { createAsyncContext } from './async-context';
@@ -71,7 +70,7 @@ import { ERRNO, nodeError } from './fs-errors';
 import { validateHttpHeaderPolicy } from './http-header-policy';
 import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
-import { createLoader, isMutatingFsSyscall } from './loader';
+import { createLoader, detectModuleSyntax, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
 import { validateNumber, validateObject } from './node-errors';
 import { installNullProtoCtorTracking } from './node-internal/internal-binding';
@@ -273,6 +272,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     ) + SYSCALL_FRAMING_SLACK;
   const sys = new Syscalls(boot.port, boot.shared, limits.syscall.callTimeoutMs, maxSyscallBytes);
   let fsVersion = 0;
+  let loaderFsDepth = 0;
   const rawSysCall = sys.call.bind(sys);
   sys.call = (op: string, args: unknown[] = []) => {
     if (Atomics.load(flow, 1) !== 0) terminate(137);
@@ -280,9 +280,60 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     try {
       return rawSysCall(op, args);
     } finally {
-      if (isMutatingFsSyscall(op, args)) fsVersion++;
+      if (isMutatingFsSyscall(op, args) || (loaderFsDepth === 0 && op.startsWith('fs.')))
+        fsVersion++;
     }
   };
+  // Cross-thread sync/polling can unblock a sibling VFS write inside one task.
+  const rawAtomicsWait = Atomics.wait.bind(Atomics);
+  const wrappedWait = {
+    wait(...args: Parameters<typeof Atomics.wait>) {
+      try {
+        return rawAtomicsWait(...args);
+      } finally {
+        if (loaderFsDepth === 0) fsVersion++;
+      }
+    },
+  }.wait;
+  Object.defineProperty(wrappedWait, 'length', {
+    value: Atomics.wait.length,
+    configurable: true,
+  });
+  Object.defineProperty(Atomics, 'wait', {
+    configurable: true,
+    writable: true,
+    value: wrappedWait,
+  });
+  const waitAsyncFn = Reflect.get(Atomics, 'waitAsync');
+  if (typeof waitAsyncFn === 'function') {
+    const wrappedWaitAsync = {
+      waitAsync(...args: unknown[]): unknown {
+        const result: unknown = Reflect.apply(waitAsyncFn, Atomics, args);
+        if (record(result) && result.async === true && result.value instanceof Promise) {
+          void result.value.then(
+            () => {
+              if (loaderFsDepth === 0) fsVersion++;
+            },
+            () => {
+              if (loaderFsDepth === 0) fsVersion++;
+            },
+          );
+        } else if (loaderFsDepth === 0) {
+          fsVersion++;
+        }
+        return result;
+      },
+    }.waitAsync;
+    Object.defineProperty(wrappedWaitAsync, 'length', {
+      value: waitAsyncFn.length,
+      configurable: true,
+    });
+    Object.defineProperty(Atomics, 'waitAsync', {
+      configurable: true,
+      writable: true,
+      value: wrappedWaitAsync,
+    });
+  }
   let cwd =
     typeof boot.options.cwd === 'string' &&
     boot.options.cwd.startsWith('/') &&
@@ -472,7 +523,17 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     } else {
       fatalOutput = true;
       try {
-        output('stderr', error instanceof Error ? error.stack : printable(error));
+        let text: string;
+        if (error instanceof Error) {
+          text = typeof error.stack === 'string' && error.stack ? error.stack : printable(error);
+          const code = Reflect.get(error, 'code');
+          if (typeof code === 'string' && !text.includes(code)) {
+            text += ` {\n  code: '${code.replace(/'/g, "\\'")}'\n}`;
+          }
+        } else {
+          text = printable(error);
+        }
+        output('stderr', text);
       } catch (writeError) {
         // Node failure termination must complete even when stderr has closed,
         // is unwritable (e.g. read-only inherited fd), or hits quota on redirect.
@@ -2377,27 +2438,14 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       : record(boot.thread) && typeof boot.thread.evalSource === 'string'
         ? boot.thread.evalSource
         : undefined;
-    const isEvalEsm = (source: string): boolean => {
-      try {
-        const [imports, exports, , hasModuleSyntax] = parseEsm(source);
-        return Boolean(
-          hasModuleSyntax ||
-            exports.length > 0 ||
-            imports.some((item) => item.d === -1 || item.d === -2),
-        );
-      } catch {
-        return false;
-      }
-    };
+    const evalIsEsm =
+      evalSource !== undefined &&
+      !testRunnerMode &&
+      (bootThreadRec?.dataUrl === true || detectModuleSyntax(evalSource, '[eval1]'));
     const resolvedEntry = testRunnerMode
       ? path.resolve(cwd, '[test-runner].cjs')
       : evalSource !== undefined
-        ? path.resolve(
-            cwd,
-            bootThreadRec?.dataUrl === true || isEvalEsm(evalSource)
-              ? '[eval1].mjs'
-              : '[worker eval]',
-          )
+        ? path.resolve(cwd, evalIsEsm ? '[eval1]' : '[worker eval]')
         : path.resolve(cwd, entry);
     const wasmEntry = evalSource === undefined && isWasmBinary(fs, resolvedEntry);
     const syncHelperReady = !wasmEntry
@@ -2551,6 +2599,14 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
             }) as typeof fs.readFileSync,
           }
         : fs;
+    const originalBuiltinDescs = new Map<string, PropertyDescriptor>();
+    const readOriginalBuiltin = (bare: string): unknown => {
+      const desc = originalBuiltinDescs.get(bare);
+      if (!desc) return Object.hasOwn(loaderBuiltins, bare) ? loaderBuiltins[bare] : undefined;
+      return typeof desc.get === 'function'
+        ? Reflect.apply(desc.get, loaderBuiltins, [])
+        : desc.value;
+    };
     const loader = createLoader(
       loaderFs,
       loaderBuiltins,
@@ -2570,8 +2626,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         base: boot.moduleBase,
         cwd: () => cwd,
         getFsVersion: () => fsVersion,
+        onFsQuery: (active) => {
+          loaderFsDepth += active ? 1 : -1;
+        },
+        getOriginalBuiltin: readOriginalBuiltin,
         scheduleCacheReset: (reset) => {
-          hostSetTimeout(reset, 0);
+          // Microtask invalidation runs before any port.onmessage or timer callback.
+          hostQueueMicrotask(reset);
         },
         retain: holdHandle,
         // Publication has no deadline: the host answers every request, published or
@@ -2616,8 +2677,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         if (typeof id !== 'string') throw invalidArgType('id', 'of type string', id);
         if (!isBuiltin(id)) return undefined;
         const bare = id.startsWith('node:') ? id.slice(5) : id;
-        if (Object.hasOwn(loaderBuiltins, bare)) return loaderBuiltins[bare];
-        throw fault('ENOSYS', `Unsupported builtin node:${bare}`);
+        if (!originalBuiltinDescs.has(bare) && !Object.hasOwn(loaderBuiltins, bare)) {
+          throw fault('ENOSYS', `Unsupported builtin node:${bare}`);
+        }
+        return readOriginalBuiltin(bare);
       },
     });
     registerExtraLibBuiltins(loaderBuiltins, {
@@ -2679,6 +2742,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       entryFile: evalSource === undefined ? resolvedEntry : undefined,
       exit: (code: number) => process.exit(code),
     });
+    for (const key of Object.getOwnPropertyNames(loaderBuiltins)) {
+      const desc = Object.getOwnPropertyDescriptor(loaderBuiltins, key);
+      if (desc) originalBuiltinDescs.set(key, desc);
+    }
     vmIsContext = (obj) => {
       const vm = loaderBuiltins.vm;
       if (!record(vm) || typeof vm.isContext !== 'function') return false;
@@ -2694,10 +2761,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     try {
       // A CommonJS entry's throw is raised in the turn it happens; returning
       // from `uncaught` means a listener took it and the process goes on.
-      await loader.run(resolvedEntry, cwd, (error) => {
-        cjsFailed = true;
-        uncaught(error, 'uncaughtException');
-      });
+      await loader.run(
+        resolvedEntry,
+        cwd,
+        (error) => {
+          cjsFailed = true;
+          uncaught(error, 'uncaughtException');
+        },
+        evalSource !== undefined ? { isEval: true, forceEsm: evalIsEsm } : undefined,
+      );
       if (testRunnerMode && !cjsFailed) {
         const modBuiltin = loaderBuiltins.module;
         if (typeof modBuiltin === 'function' || record(modBuiltin)) {

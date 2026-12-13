@@ -1,6 +1,7 @@
 import path from 'path-browserify';
 import { fileURLToPath, pathToFileURL } from '../file-url';
 import { invalidArgType, nodeError } from '../node-errors';
+import { isRelativeOrAbsoluteSpecifier, isValidExportsField, stripBOM } from '../package-resolve';
 import { SourceMap } from '../source-map';
 import { stripTypeScriptTypes as runStripTypeScriptTypes } from '../strip-types';
 
@@ -112,18 +113,24 @@ function readTextFile(fsObj: Record<string, unknown>, target: string): string | 
   }
 }
 
+function traversalStartDir(checkFilePath: string): string {
+  const resolved = path.resolve(checkFilePath);
+  return checkFilePath.endsWith('/') ? resolved : path.dirname(resolved);
+}
+
 function findNearestParentPackageJSONPath(
   fsObj: Record<string, unknown>,
   checkFilePath: string,
 ): string | undefined {
-  let dir = path.dirname(path.resolve(checkFilePath));
+  let dir = traversalStartDir(checkFilePath);
   for (;;) {
-    if (path.basename(dir) !== 'node_modules') {
-      const candidate = path.join(dir, 'package.json');
-      const st = statPath(fsObj, candidate);
-      if (st?.isFile()) {
-        return candidate;
-      }
+    if (path.basename(dir) === 'node_modules') {
+      return undefined;
+    }
+    const candidate = path.join(dir, 'package.json');
+    const st = statPath(fsObj, candidate);
+    if (st?.isFile()) {
+      return candidate;
     }
     const parent = path.dirname(dir);
     if (parent === dir) {
@@ -184,13 +191,23 @@ export function createModuleExtras(deps: ModuleExtrasDeps): Record<string, unkno
     deps.syncBuiltinESMExports();
   }
 
-  function enableCompileCache(cacheDir?: unknown): {
+  function enableCompileCache(options?: unknown): {
     status: number;
     message?: string;
     directory?: string;
   } {
-    if (cacheDir !== undefined && typeof cacheDir !== 'string') {
-      throw invalidArgType('cacheDir', 'string', cacheDir);
+    if (options !== undefined && typeof options !== 'string') {
+      if (options === null || typeof options !== 'object') {
+        throw invalidArgType('cacheDir', 'string', options);
+      }
+      const directory = Reflect.get(options, 'directory');
+      if (directory !== undefined && typeof directory !== 'string') {
+        throw invalidArgType('cacheDir', 'string', directory);
+      }
+      const portable = Reflect.get(options, 'portable');
+      if (portable !== undefined && typeof portable !== 'boolean') {
+        throw invalidArgType('options.portable', 'boolean', portable);
+      }
     }
     return {
       status: compileCacheStatus.DISABLED,
@@ -274,11 +291,26 @@ export function createModuleExtras(deps: ModuleExtrasDeps): Record<string, unkno
     const baseLabel =
       parentURL.protocol === 'file:' ? fileURLToPath(parentURL.href) : parentURL.href;
 
-    // Bare package specifier
-    if (specifier && specifier[0] !== '.' && specifier[0] !== '/' && !canParseUrl(specifier)) {
-      const { packageName } = parseBarePackageName(specifier, baseLabel);
+    if (specifier === '') {
+      throw nodeError(
+        Error,
+        'ERR_MODULE_NOT_FOUND',
+        `Cannot find package '' imported from ${baseLabel}`,
+      );
+    }
 
-      if (parentURL.protocol !== 'file:') {
+    // Bare package specifier
+    if (!isRelativeOrAbsoluteSpecifier(specifier) && !canParseUrl(specifier)) {
+      const { packageName, isScoped } = parseBarePackageName(specifier, baseLabel);
+      const malformedScope =
+        isScoped &&
+        (() => {
+          const slash = packageName.indexOf('/');
+          const sub = packageName.slice(slash + 1);
+          return slash <= 1 || sub === '' || sub === '.' || sub === '..';
+        })();
+
+      if (malformedScope || parentURL.protocol !== 'file:') {
         throw nodeError(
           Error,
           'ERR_MODULE_NOT_FOUND',
@@ -294,8 +326,12 @@ export function createModuleExtras(deps: ModuleExtrasDeps): Record<string, unkno
         const rawJson = readTextFile(deps.fs, selfPkgPath);
         if (rawJson !== undefined) {
           try {
-            const parsed: unknown = JSON.parse(rawJson);
-            if (isRecord(parsed) && parsed.exports != null && parsed.name === packageName) {
+            const parsed: unknown = JSON.parse(stripBOM(rawJson));
+            if (
+              isRecord(parsed) &&
+              isValidExportsField(parsed.exports) &&
+              parsed.name === packageName
+            ) {
               return selfPkgPath;
             }
           } catch {
@@ -304,7 +340,7 @@ export function createModuleExtras(deps: ModuleExtrasDeps): Record<string, unkno
         }
       }
 
-      let dir = path.dirname(path.resolve(baseFilePath));
+      let dir = traversalStartDir(baseFilePath);
       for (;;) {
         if (path.basename(dir) !== 'node_modules') {
           const pkgDir = path.join(dir, 'node_modules', packageName);

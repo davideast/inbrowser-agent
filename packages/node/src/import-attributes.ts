@@ -136,15 +136,15 @@ export function parseStaticImportAttributes(clause: string): ImportAttributes {
 /** Validates and extracts `options.with` from dynamic `import(specifier, options)`. */
 export function parseDynamicImportOptions(options: unknown): ImportAttributes {
   if (options === undefined) return {};
-  if (options === null || typeof options !== 'object') {
+  if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
     throw new TypeError('The second argument to import() must be an object');
   }
   const withOption: unknown = Reflect.get(options, 'with');
   if (withOption === undefined) return {};
-  if (withOption === null || typeof withOption !== 'object') {
+  if (withOption === null || (typeof withOption !== 'object' && typeof withOption !== 'function')) {
     throw new TypeError("The 'with' option must be an object");
   }
-  const attrs: ImportAttributes = {};
+  const attrs: ImportAttributes = Object.create(null) as ImportAttributes;
   for (const key of Object.keys(withOption)) {
     const value: unknown = Reflect.get(withOption, key);
     if (typeof value !== 'string') {
@@ -152,7 +152,7 @@ export function parseDynamicImportOptions(options: unknown): ImportAttributes {
     }
     attrs[key] = value;
   }
-  return attrs;
+  return { ...attrs };
 }
 
 /** Validates resolved module format against ESM import attributes (Node v24.23.0 codes). */

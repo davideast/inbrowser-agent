@@ -7,8 +7,19 @@ import { inspect } from 'util/';
 
 type NodeErrorClass = typeof TypeError | typeof RangeError | typeof Error;
 
+function nodeErrorToString(this: Error & { code?: unknown }): string {
+  const code = typeof this.code === 'string' ? ` [${this.code}]` : '';
+  return `${this.name}${code}: ${this.message}`;
+}
+
 export function nodeError(Class: NodeErrorClass, code: string, message: string) {
-  return Object.assign(new Class(message), { code });
+  const err = Object.assign(new Class(message), { code });
+  Object.defineProperty(err, 'toString', {
+    configurable: true,
+    writable: true,
+    value: nodeErrorToString,
+  });
+  return err;
 }
 
 const classRegExp = /^[A-Z][a-zA-Z0-9]*$/;
