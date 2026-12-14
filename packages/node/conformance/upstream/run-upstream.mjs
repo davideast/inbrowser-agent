@@ -195,8 +195,8 @@ async function main() {
     await recycle();
     try {
       while (idx < tests.length) {
-        if (crashed || uses >= opts.recycleEvery) await recycle();
         const [name, src] = tests[idx++];
+        if (crashed || uses >= opts.recycleEvery) await recycle();
         let timer;
         let outcome;
         try {

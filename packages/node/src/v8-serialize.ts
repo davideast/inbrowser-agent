@@ -1,4 +1,6 @@
 import { Buffer } from 'buffer';
+import { canHaveBrand, isPlainUnbranded } from './brand-tracking';
+import { isArrayBuffer as isAB, isSharedArrayBuffer as isSAB } from './buffer-checks';
 import { nodeError } from './node-errors';
 
 const WIRE_VERSION = 15;
@@ -130,6 +132,20 @@ const frUnreg =
   typeof FinalizationRegistry === 'function'
     ? FinalizationRegistry.prototype.unregister
     : undefined;
+const dateProto = Date.prototype;
+const regExpProto = RegExp.prototype;
+const mapProto = Map.prototype;
+const setProto = Set.prototype;
+const boolProto = Boolean.prototype;
+const numProto = Number.prototype;
+const strProto = String.prototype;
+const bigProto = BigInt.prototype;
+const symProto = Symbol.prototype;
+const wmProto = WeakMap.prototype;
+const wsProto = WeakSet.prototype;
+const wrProto = typeof WeakRef === 'function' ? WeakRef.prototype : undefined;
+const frProto =
+  typeof FinalizationRegistry === 'function' ? FinalizationRegistry.prototype : undefined;
 const probeObj = Object.freeze({});
 const NO_BRAND = Symbol('noBrand');
 
@@ -142,12 +158,14 @@ function probe(fn: AnyGetter | undefined, target: object, args: readonly unknown
   }
 }
 
-function isSAB(v: unknown): v is SharedArrayBuffer {
-  return typeof v === 'object' && v !== null && typeof probe(getSabByteLength, v) === 'number';
-}
-
-function isAB(v: unknown): v is ArrayBuffer {
-  return typeof v === 'object' && v !== null && typeof probe(getAbByteLength, v) === 'number';
+function probeIf(
+  fn: AnyGetter | undefined,
+  target: object,
+  expectedProto: object | undefined,
+  args: readonly unknown[] = [],
+): unknown {
+  if (!fn || !expectedProto || !canHaveBrand(target, expectedProto)) return NO_BRAND;
+  return probe(fn, target, args);
 }
 
 function isDetached(ab: ArrayBuffer): boolean {
@@ -718,26 +736,22 @@ export class Serializer {
     if (prevId !== undefined) {
       // A shared view's AB may be detached after first write (in bare object form or if reused);
       // validate top-level direct detached re-refs per v24/structured-clone expectations.
-      if (isAB(obj) && isDetached(obj) && !this.#transferredBuffers.has(obj)) {
+      if (ArrayBuffer.isView(obj)) {
+        if (!this.#treatViewsAsHost) {
+          const isDv = typeof Reflect.apply(getTaTag, obj, []) !== 'string';
+          const vb = Reflect.apply(isDv ? getDvBuffer : getTaBuffer, obj, []) as ArrayBufferLike;
+          if (!isSAB(vb) && isDetached(vb as ArrayBuffer)) {
+            this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
+          }
+          if (isViewOob(obj, isDv)) {
+            this.#throwCloneError('An ArrayBufferView is out of bounds and could not be cloned.');
+          }
+        }
+      } else if (isAB(obj) && isDetached(obj) && !this.#transferredBuffers.has(obj)) {
         this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
-      }
-      if (ArrayBuffer.isView(obj) && !this.#treatViewsAsHost) {
-        const isDv = probe(getDvBuffer, obj) !== NO_BRAND;
-        const vb = Reflect.apply(isDv ? getDvBuffer : getTaBuffer, obj, []) as ArrayBufferLike;
-        if (!isSAB(vb) && isDetached(vb as ArrayBuffer)) {
-          this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
-        }
-        if (isViewOob(obj, isDv)) {
-          this.#throwCloneError('An ArrayBufferView is out of bounds and could not be cloned.');
-        }
       }
       this.#writeByte(TAG_OBJECT_REF);
       this.writeUint32(prevId);
-      return;
-    }
-
-    if (isAB(obj) || isSAB(obj)) {
-      this.#writeArrayBufferOrRef(obj);
       return;
     }
 
@@ -751,18 +765,16 @@ export class Serializer {
         this._writeHostObject(obj);
         return;
       }
-      const dvBuf = probe(getDvBuffer, obj);
-      const isDv = dvBuf !== NO_BRAND;
+      const tag: unknown = Reflect.apply(getTaTag, obj, []);
+      const isDv = typeof tag !== 'string';
       let subtag = -1;
       if (isDv) {
         subtag = ABV_DATAVIEW;
-      } else {
-        const tag = probe(getTaTag, obj);
-        if (typeof tag === 'string' && Object.hasOwn(TA_TAG_TO_ABV, tag))
-          subtag = TA_TAG_TO_ABV[tag]!;
+      } else if (Object.hasOwn(TA_TAG_TO_ABV, tag)) {
+        subtag = TA_TAG_TO_ABV[tag]!;
       }
       if (subtag === -1) this.#throwCloneError('Unserializable ArrayBufferView');
-      const vb = (isDv ? dvBuf : Reflect.apply(getTaBuffer, obj, [])) as ArrayBufferLike;
+      const vb = Reflect.apply(isDv ? getDvBuffer : getTaBuffer, obj, []) as ArrayBufferLike;
       const sab = isSAB(vb);
       if (!sab && isDetached(vb as ArrayBuffer)) {
         this.#throwCloneError('An ArrayBuffer is detached and could not be cloned.');
@@ -819,7 +831,27 @@ export class Serializer {
       return;
     }
 
-    const dt = probe(dateGetTime, obj);
+    if (Array.isArray(obj)) {
+      this.#writeArray(obj);
+      return;
+    }
+
+    if (typeof nativeIsError === 'function' && nativeIsError(obj)) {
+      this.#writeError(obj);
+      return;
+    }
+
+    if (isPlainUnbranded(obj)) {
+      this.#writePlainObject(obj);
+      return;
+    }
+
+    if (isAB(obj) || isSAB(obj)) {
+      this.#writeArrayBufferOrRef(obj);
+      return;
+    }
+
+    const dt = probeIf(dateGetTime, obj, dateProto);
     if (typeof dt === 'number') {
       this.#registerObject(obj);
       this.#writeByte(TAG_DATE);
@@ -827,8 +859,8 @@ export class Serializer {
       return;
     }
 
-    if (obj !== RegExp.prototype) {
-      const src = probe(reSource, obj);
+    if (obj !== regExpProto) {
+      const src = probeIf(reSource, obj, regExpProto);
       if (typeof src === 'string') {
         let mask = 0;
         for (const [getter, bit] of reFlagGetters) {
@@ -842,38 +874,7 @@ export class Serializer {
       }
     }
 
-    const bv = probe(boolValueOf, obj);
-    if (typeof bv === 'boolean') {
-      this.#registerObject(obj);
-      this.#writeByte(bv ? TAG_TRUE_OBJECT : TAG_FALSE_OBJECT);
-      return;
-    }
-    const nv = probe(numValueOf, obj);
-    if (typeof nv === 'number') {
-      this.#registerObject(obj);
-      this.#writeByte(TAG_NUMBER_OBJECT);
-      this.writeDouble(nv);
-      return;
-    }
-    const sv = probe(strValueOf, obj);
-    if (typeof sv === 'string') {
-      this.#registerObject(obj);
-      this.#writeByte(TAG_STRING_OBJECT);
-      this.#writeString(sv);
-      return;
-    }
-    const biv = probe(bigValueOf, obj);
-    if (typeof biv === 'bigint') {
-      this.#registerObject(obj);
-      this.#writeByte(TAG_BIGINT_OBJECT);
-      this.#writeBigIntPayload(biv);
-      return;
-    }
-    if (probe(symValueOf, obj) !== NO_BRAND) {
-      this.#throwCloneError('[object Symbol] could not be cloned.');
-    }
-
-    if (typeof probe(mapSize, obj) === 'number') {
+    if (typeof probeIf(mapSize, obj, mapProto) === 'number') {
       this.#registerObject(obj);
       this.#writeByte(TAG_BEGIN_MAP);
       // Snapshot entries up front to match ordered-table capture and insulate from reentrant mutation.
@@ -889,7 +890,7 @@ export class Serializer {
       return;
     }
 
-    if (typeof probe(setSize, obj) === 'number') {
+    if (typeof probeIf(setSize, obj, setProto) === 'number') {
       this.#registerObject(obj);
       this.#writeByte(TAG_BEGIN_SET);
       const items: unknown[] = [];
@@ -904,13 +905,44 @@ export class Serializer {
       return;
     }
 
-    if (probe(wmHas, obj, [probeObj]) !== NO_BRAND)
+    const bv = probeIf(boolValueOf, obj, boolProto);
+    if (typeof bv === 'boolean') {
+      this.#registerObject(obj);
+      this.#writeByte(bv ? TAG_TRUE_OBJECT : TAG_FALSE_OBJECT);
+      return;
+    }
+    const nv = probeIf(numValueOf, obj, numProto);
+    if (typeof nv === 'number') {
+      this.#registerObject(obj);
+      this.#writeByte(TAG_NUMBER_OBJECT);
+      this.writeDouble(nv);
+      return;
+    }
+    const sv = probeIf(strValueOf, obj, strProto);
+    if (typeof sv === 'string') {
+      this.#registerObject(obj);
+      this.#writeByte(TAG_STRING_OBJECT);
+      this.#writeString(sv);
+      return;
+    }
+    const biv = probeIf(bigValueOf, obj, bigProto);
+    if (typeof biv === 'bigint') {
+      this.#registerObject(obj);
+      this.#writeByte(TAG_BIGINT_OBJECT);
+      this.#writeBigIntPayload(biv);
+      return;
+    }
+    if (probeIf(symValueOf, obj, symProto) !== NO_BRAND) {
+      this.#throwCloneError('[object Symbol] could not be cloned.');
+    }
+
+    if (probeIf(wmHas, obj, wmProto, [probeObj]) !== NO_BRAND)
       this.#throwCloneError('#<WeakMap> could not be cloned.');
-    if (probe(wsHas, obj, [probeObj]) !== NO_BRAND)
+    if (probeIf(wsHas, obj, wsProto, [probeObj]) !== NO_BRAND)
       this.#throwCloneError('#<WeakSet> could not be cloned.');
-    if (wrDeref && probe(wrDeref, obj) !== NO_BRAND)
+    if (probeIf(wrDeref, obj, wrProto) !== NO_BRAND)
       this.#throwCloneError('#<WeakRef> could not be cloned.');
-    if (frUnreg && probe(frUnreg, obj, [probeObj]) !== NO_BRAND)
+    if (probeIf(frUnreg, obj, frProto, [probeObj]) !== NO_BRAND)
       this.#throwCloneError('#<FinalizationRegistry> could not be cloned.');
     if (
       obj instanceof NativePromise ||
@@ -919,89 +951,94 @@ export class Serializer {
       this.#throwCloneError('#<Promise> could not be cloned.');
     }
 
-    const isErr =
-      typeof nativeIsError === 'function'
-        ? nativeIsError(obj)
-        : obj instanceof Error ||
-          (typeof DOMException === 'function' && obj instanceof DOMException);
-    if (isErr) {
-      this.#registerObject(obj);
-      this.#writeByte(TAG_ERROR);
-      const name: unknown = Reflect.get(obj, 'name');
-      if (typeof name === 'string' && Object.hasOwn(ERR_NAME_TO_SUB, name)) {
-        this.#writeByte(ERR_NAME_TO_SUB[name]!);
-      }
-      const msgDesc = Object.getOwnPropertyDescriptor(obj, 'message');
-      if (msgDesc && 'value' in msgDesc) {
-        this.#writeByte(ERR_MESSAGE);
-        // `${...}` mirrors ToString and throws TypeError on Symbol (unlike String(sym)).
-        this.#writeString(`${msgDesc.value as string}`);
-      }
-      const stack: unknown = Reflect.get(obj, 'stack');
-      if (typeof stack === 'string') {
-        this.#writeByte(ERR_STACK);
-        this.#writeString(stack);
-      }
-      const causeDesc = Object.getOwnPropertyDescriptor(obj, 'cause');
-      if (causeDesc && 'value' in causeDesc) {
-        this.#writeByte(ERR_CAUSE);
-        this.#writeAny(causeDesc.value);
-      }
-      this.#writeByte(ERR_END);
+    if (
+      typeof nativeIsError !== 'function' &&
+      (obj instanceof Error || (typeof DOMException === 'function' && obj instanceof DOMException))
+    ) {
+      this.#writeError(obj);
       return;
     }
 
-    if (Array.isArray(obj)) {
-      this.#registerObject(obj);
-      const len = obj.length >>> 0;
-      const keys = Object.keys(obj);
-      let dense = keys.length >= len;
-      if (dense) {
-        for (let i = 0; i < len; i++) {
-          if (!Object.prototype.propertyIsEnumerable.call(obj, i)) {
-            dense = false;
-            break;
-          }
-        }
-      }
-      if (dense) {
-        this.#writeByte(TAG_BEGIN_DENSE_ARRAY);
-        this.writeUint32(len);
-        for (let i = 0; i < len; i++) {
-          if (Object.hasOwn(obj, i)) this.#writeAny((obj as unknown[])[i]);
-          else this.#writeByte(TAG_THE_HOLE);
-        }
-        let extra = 0;
-        for (const k of keys) {
-          const idx = isArrayIndexKey(k);
-          if (idx >= 0 && idx < len) continue;
-          if (!Object.hasOwn(obj, k)) continue;
-          this.#writePropertyKey(k);
-          this.#writeAny(Reflect.get(obj, k));
-          extra++;
-        }
-        this.#writeByte(TAG_END_DENSE_ARRAY);
-        this.writeUint32(extra);
-        this.writeUint32(len);
-      } else {
-        this.#writeByte(TAG_BEGIN_SPARSE_ARRAY);
-        this.writeUint32(len);
-        let written = 0;
-        for (const k of keys) {
-          if (!Object.hasOwn(obj, k)) continue;
-          const idx = isArrayIndexKey(k);
-          if (idx >= len) continue;
-          this.#writePropertyKey(k);
-          this.#writeAny(Reflect.get(obj, k));
-          written++;
-        }
-        this.#writeByte(TAG_END_SPARSE_ARRAY);
-        this.writeUint32(written);
-        this.writeUint32(len);
-      }
-      return;
-    }
+    this.#writePlainObject(obj);
+  }
 
+  #writeError(obj: object): void {
+    this.#registerObject(obj);
+    this.#writeByte(TAG_ERROR);
+    const name: unknown = Reflect.get(obj, 'name');
+    if (typeof name === 'string' && Object.hasOwn(ERR_NAME_TO_SUB, name)) {
+      this.#writeByte(ERR_NAME_TO_SUB[name]!);
+    }
+    const msgDesc = Object.getOwnPropertyDescriptor(obj, 'message');
+    if (msgDesc && 'value' in msgDesc) {
+      this.#writeByte(ERR_MESSAGE);
+      // `${...}` mirrors ToString and throws TypeError on Symbol (unlike String(sym)).
+      this.#writeString(`${msgDesc.value as string}`);
+    }
+    const stack: unknown = Reflect.get(obj, 'stack');
+    if (typeof stack === 'string') {
+      this.#writeByte(ERR_STACK);
+      this.#writeString(stack);
+    }
+    const causeDesc = Object.getOwnPropertyDescriptor(obj, 'cause');
+    if (causeDesc && 'value' in causeDesc) {
+      this.#writeByte(ERR_CAUSE);
+      this.#writeAny(causeDesc.value);
+    }
+    this.#writeByte(ERR_END);
+  }
+
+  #writeArray(obj: unknown[]): void {
+    this.#registerObject(obj);
+    const len = obj.length >>> 0;
+    const keys = Object.keys(obj);
+    let dense = keys.length >= len;
+    if (dense) {
+      for (let i = 0; i < len; i++) {
+        if (!Object.prototype.propertyIsEnumerable.call(obj, i)) {
+          dense = false;
+          break;
+        }
+      }
+    }
+    if (dense) {
+      this.#writeByte(TAG_BEGIN_DENSE_ARRAY);
+      this.writeUint32(len);
+      for (let i = 0; i < len; i++) {
+        if (Object.hasOwn(obj, i)) this.#writeAny(obj[i]);
+        else this.#writeByte(TAG_THE_HOLE);
+      }
+      let extra = 0;
+      for (const k of keys) {
+        const idx = isArrayIndexKey(k);
+        if (idx >= 0 && idx < len) continue;
+        if (!Object.hasOwn(obj, k)) continue;
+        this.#writePropertyKey(k);
+        this.#writeAny(Reflect.get(obj, k));
+        extra++;
+      }
+      this.#writeByte(TAG_END_DENSE_ARRAY);
+      this.writeUint32(extra);
+      this.writeUint32(len);
+    } else {
+      this.#writeByte(TAG_BEGIN_SPARSE_ARRAY);
+      this.writeUint32(len);
+      let written = 0;
+      for (const k of keys) {
+        if (!Object.hasOwn(obj, k)) continue;
+        const idx = isArrayIndexKey(k);
+        if (idx >= len) continue;
+        this.#writePropertyKey(k);
+        this.#writeAny(Reflect.get(obj, k));
+        written++;
+      }
+      this.#writeByte(TAG_END_SPARSE_ARRAY);
+      this.writeUint32(written);
+      this.writeUint32(len);
+    }
+  }
+
+  #writePlainObject(obj: object): void {
     this.#registerObject(obj);
     this.#writeByte(TAG_BEGIN_JS_OBJECT);
     const keys = Object.keys(obj);
@@ -1274,12 +1311,12 @@ export class Deserializer {
       const byteOffset = this.readUint32();
       const byteLength = this.readUint32();
       let tracking = false;
+      const sab = isSAB(ab);
       if ((this.#version ?? 0) >= 14) {
         const flags = this.readUint32();
         if ((flags & ~3) !== 0) throw new Error('Unable to deserialize cloned data.');
         tracking = (flags & 1) !== 0;
         const isRabFlag = (flags & 2) !== 0;
-        const sab = isSAB(ab);
         const resizable = !sab && probe(getAbResizable, ab) === true;
         const growable = sab && probe(getSabGrowable, ab) === true;
         if (isRabFlag !== resizable) throw new Error('Unable to deserialize cloned data.');
@@ -1287,7 +1324,7 @@ export class Deserializer {
           throw new Error('Unable to deserialize cloned data.');
         }
       }
-      if (!isSAB(ab) && isDetached(ab as ArrayBuffer)) {
+      if (!sab && isDetached(ab as ArrayBuffer)) {
         throw new Error('Unable to deserialize cloned data.');
       }
       const view = constructBareView(subtag, ab, byteOffset, byteLength, tracking);
@@ -1413,7 +1450,14 @@ export class Deserializer {
         if (id >= this.#objects.length) throw new Error('Unable to deserialize cloned data.');
         const target = this.#objects[id];
         if (target === UNRESOLVED_HOST) throw new Error('Unable to deserialize cloned data.');
-        if (isAB(target) || isSAB(target)) return this.#maybeWrapView(target);
+        if (
+          this.#pos < this.#bytes.byteLength &&
+          (this.#bytes[this.#pos] === TAG_ARRAY_BUFFER_VIEW ||
+            this.#bytes[this.#pos] === TAG_PADDING) &&
+          (isAB(target) || isSAB(target))
+        ) {
+          return this.#maybeWrapView(target);
+        }
         return target;
       }
       case TAG_ARRAY_BUFFER: {

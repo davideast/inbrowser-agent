@@ -323,6 +323,10 @@ function requireGetter(proto: object, prop: string): AnyGetter {
 }
 
 const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const taTag: AnyGetter | undefined = Object.getOwnPropertyDescriptor(
+  typedArrayProto,
+  Symbol.toStringTag,
+)?.get;
 const taByteLength = requireGetter(typedArrayProto, 'byteLength');
 const taByteOffset = requireGetter(typedArrayProto, 'byteOffset');
 const taBuffer = requireGetter(typedArrayProto, 'buffer');
@@ -362,7 +366,7 @@ function viewAsUint8(view: ArrayBufferView): Uint8Array {
   let buf: ArrayBufferLike;
   let off: number;
   let len: number;
-  const preferDv = view instanceof DataView;
+  const preferDv = taTag ? typeof taTag.call(view) !== 'string' : view instanceof DataView;
   try {
     buf = (preferDv ? dvBuffer : taBuffer).call(view) as ArrayBufferLike;
     off = (preferDv ? dvByteOffset : taByteOffset).call(view) as number;
@@ -522,11 +526,16 @@ export function crc32(data: unknown, value: unknown = 0): number {
     // In Node 22 / C zlib, a detached ArrayBuffer backing store supplies Z_NULL
     // to crc32(crc, Z_NULL, 0), which returns 0 (and DataView.prototype.byteLength
     // throws TypeError if read on a detached buffer).
+    const isTa = taTag ? typeof taTag.call(data) === 'string' : !(data instanceof DataView);
     let buf: unknown;
-    try {
-      buf = taBuffer.call(data);
-    } catch {
-      buf = dvBuffer.call(data);
+    if (taTag) {
+      buf = (isTa ? taBuffer : dvBuffer).call(data);
+    } else {
+      try {
+        buf = taBuffer.call(data);
+      } catch {
+        buf = dvBuffer.call(data);
+      }
     }
     if (buf && typeof buf === 'object' && Reflect.get(buf, 'detached') === true) {
       return 0;

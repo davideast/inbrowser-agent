@@ -25,6 +25,7 @@ const PATCHED = Symbol.for('inbrowser.buffer.v24patched');
 const customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
+const nativeTextDecode = TextDecoder.prototype.decode;
 const utf8Encoder = new TextEncoder();
 const nativeBtoa = typeof globalThis.btoa === 'function' ? globalThis.btoa.bind(globalThis) : null;
 
@@ -283,7 +284,7 @@ function utf8SliceBytes(slice: Uint8Array): string {
   let out: string;
   try {
     if (len <= STREAM_CHUNK_BYTES) {
-      out = utf8Decoder.decode(unsharedBytes(slice));
+      out = nativeTextDecode.call(utf8Decoder, unsharedBytes(slice));
     } else {
       const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
       const parts: string[] = [];
@@ -1016,7 +1017,7 @@ function chunkIsAscii(bytes: Uint8Array, start: number, end: number): boolean {
 
 function stringLengthUtf8(bytes: Uint8Array): number {
   if (bytes.byteLength <= STREAM_CHUNK_BYTES) {
-    return utf8Decoder.decode(unsharedBytes(bytes)).length;
+    return nativeTextDecode.call(utf8Decoder, unsharedBytes(bytes)).length;
   }
   const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
   let total = 0;

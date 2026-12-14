@@ -672,6 +672,7 @@ export function installGuestWhatwg(): void {
   const baseCreate: unknown = Reflect.get(LocalURL, 'createObjectURL');
   const baseRevoke: unknown = Reflect.get(LocalURL, 'revokeObjectURL');
   const baseCanParse: unknown = Reflect.get(LocalURL, 'canParse');
+  const baseParse: unknown = Reflect.get(LocalURL, 'parse');
 
   const URLCtor = function URL(this: unknown, input: unknown, base?: unknown): URL {
     if (new.target === undefined) {
@@ -681,9 +682,11 @@ export function installGuestWhatwg(): void {
     const inp = typeof input === 'string' ? input : `${input as string}`;
     const hasBase = base !== undefined;
     const baseStr = hasBase ? (typeof base === 'string' ? base : `${base as string}`) : undefined;
-    const nt = new.target === URLCtor ? LocalURL : new.target;
     try {
-      return Reflect.construct(LocalURL, hasBase ? [inp, baseStr] : [inp], nt) as URL;
+      if (new.target === URLCtor) {
+        return hasBase ? new LocalURL(inp, baseStr) : new LocalURL(inp);
+      }
+      return Reflect.construct(LocalURL, hasBase ? [inp, baseStr] : [inp], new.target) as URL;
     } catch {
       throw new codes.ERR_INVALID_URL(inp, hasBase ? baseStr : null);
     }
@@ -725,6 +728,10 @@ export function installGuestWhatwg(): void {
         ? args[1]
         : `${args[1] as string}`
       : undefined;
+    if (typeof baseParse === 'function') {
+      const fn = baseParse as (url: string, base?: string) => URL | null;
+      return hasBase ? fn.call(LocalURL, inp, baseStr) : fn.call(LocalURL, inp);
+    }
     try {
       return hasBase ? new LocalURL(inp, baseStr) : new LocalURL(inp);
     } catch {

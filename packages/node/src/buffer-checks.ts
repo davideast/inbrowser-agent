@@ -1,3 +1,4 @@
+import { canHaveBrand, safeGetProto } from './brand-tracking';
 import { codes } from './node-internal/errors';
 
 const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
@@ -35,7 +36,6 @@ const sharedArrayBufferByteLengthGetter =
 
 const nativeIsView = ArrayBuffer.isView;
 const nativeIsArray = Array.isArray;
-const nativeGetPrototypeOf = Object.getPrototypeOf;
 const arrayBufferProto = ArrayBuffer.prototype;
 const sharedArrayBufferProto =
   typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : undefined;
@@ -44,14 +44,6 @@ function applyGetter(getter: (() => unknown) | undefined, value: unknown): unkno
   if (!getter || value === null || typeof value !== 'object') return undefined;
   try {
     return Reflect.apply(getter, value, []);
-  } catch {
-    return undefined;
-  }
-}
-
-function safeProto(value: object): object | null | undefined {
-  try {
-    return nativeGetPrototypeOf(value);
   } catch {
     return undefined;
   }
@@ -78,47 +70,54 @@ export function isUint8Array(value: unknown): value is Uint8Array {
 
 export function isArrayBuffer(value: unknown): value is ArrayBuffer {
   if (cannotBeArrayBuffer(value)) return false;
+  const obj = value as object;
+  if (!canHaveBrand(obj, arrayBufferProto)) return false;
   if (
     sharedArrayBufferProto !== undefined &&
-    safeProto(value as object) === sharedArrayBufferProto &&
-    typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number'
+    safeGetProto(obj) === sharedArrayBufferProto &&
+    typeof applyGetter(sharedArrayBufferByteLengthGetter, obj) === 'number'
   ) {
     return false;
   }
-  return typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number';
+  return typeof applyGetter(arrayBufferByteLengthGetter, obj) === 'number';
 }
 
 export function isSharedArrayBuffer(value: unknown): value is SharedArrayBuffer {
-  if (!sharedArrayBufferByteLengthGetter || cannotBeArrayBuffer(value)) return false;
+  if (!sharedArrayBufferByteLengthGetter || !sharedArrayBufferProto || cannotBeArrayBuffer(value)) {
+    return false;
+  }
+  const obj = value as object;
+  if (!canHaveBrand(obj, sharedArrayBufferProto)) return false;
   if (
-    safeProto(value as object) === arrayBufferProto &&
-    typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number'
+    safeGetProto(obj) === arrayBufferProto &&
+    typeof applyGetter(arrayBufferByteLengthGetter, obj) === 'number'
   ) {
     return false;
   }
-  return typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number';
+  return typeof applyGetter(sharedArrayBufferByteLengthGetter, obj) === 'number';
 }
 
 export function isAnyArrayBuffer(value: unknown): value is ArrayBufferLike {
   if (cannotBeArrayBuffer(value)) return false;
-  if (
-    sharedArrayBufferProto !== undefined &&
-    safeProto(value as object) === sharedArrayBufferProto
-  ) {
+  const obj = value as object;
+  const mayAb = canHaveBrand(obj, arrayBufferProto);
+  const maySab = sharedArrayBufferProto !== undefined && canHaveBrand(obj, sharedArrayBufferProto);
+  if (!mayAb && !maySab) return false;
+  if (maySab && safeGetProto(obj) === sharedArrayBufferProto) {
     return (
-      typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number' ||
-      typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number'
+      typeof applyGetter(sharedArrayBufferByteLengthGetter, obj) === 'number' ||
+      (mayAb && typeof applyGetter(arrayBufferByteLengthGetter, obj) === 'number')
     );
   }
   return (
-    typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number' ||
-    typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number'
+    (mayAb && typeof applyGetter(arrayBufferByteLengthGetter, obj) === 'number') ||
+    (maySab && typeof applyGetter(sharedArrayBufferByteLengthGetter, obj) === 'number')
   );
 }
 
 export function getAnyArrayBufferByteLength(value: ArrayBufferLike): number {
   const preferSab =
-    sharedArrayBufferProto !== undefined && safeProto(value) === sharedArrayBufferProto;
+    sharedArrayBufferProto !== undefined && safeGetProto(value) === sharedArrayBufferProto;
   const first = preferSab ? sharedArrayBufferByteLengthGetter : arrayBufferByteLengthGetter;
   const second = preferSab ? arrayBufferByteLengthGetter : sharedArrayBufferByteLengthGetter;
   const a = applyGetter(first, value);
@@ -190,6 +189,7 @@ function bytesOf(input: unknown): Uint8Array {
 }
 
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const nativeTextDecode = TextDecoder.prototype.decode;
 const UTF8_CHUNK_BYTES = 8 * 1024 * 1024;
 
 export function isUtf8(input: unknown): boolean {
@@ -197,7 +197,7 @@ export function isUtf8(input: unknown): boolean {
   if (bytes.byteLength === 0) return true;
   if (bytes.byteLength <= UTF8_CHUNK_BYTES) {
     try {
-      strictUtf8.decode(unsharedBytes(bytes));
+      nativeTextDecode.call(strictUtf8, unsharedBytes(bytes));
       return true;
     } catch {
       return false;

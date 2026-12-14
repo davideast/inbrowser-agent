@@ -214,7 +214,12 @@ export function snapshotThreadValue(value: unknown, transfer: readonly unknown[]
       throw fault('E2BIG', 'Thread graph exceeds limits');
     if (isEffectiveUncloneable(value))
       throw new DOMException('Cannot clone object of unsupported type.', 'DataCloneError');
-    if (value === null || typeof value !== 'object') return structuredClone(value);
+    if (value === null) return null;
+    if (typeof value !== 'object') {
+      return typeof value === 'function' || typeof value === 'symbol'
+        ? structuredClone(value)
+        : value;
+    }
     if (seen.has(value)) return seen.get(value);
     if (isThreadPort(value) || isNativeMessagePort(value)) {
       if (!transferred.has(value)) {
