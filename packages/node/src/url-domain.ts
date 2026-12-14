@@ -1,4 +1,4 @@
-// url.domainToASCII and url.domainToUnicode after Node.js v22.18.0 (lib/url.js and
+// url.domainToASCII and url.domainToUnicode after Node.js v24.23.0 (lib/url.js and
 // src/node_url.cc, Copyright Joyent, Inc. and other Node contributors, MIT license).
 //
 // Node parses the input as the hostname of a `ws://x` URL (ada's set_hostname)
@@ -6,8 +6,8 @@
 // setter applies the same WHATWG host parser (UTS-46 mapping, punycode,
 // IPv4/IPv6), but it fails silently, so failure is detected with two throwaway
 // URLs that start from different hosts: a rejected input leaves them different.
-// domainToUnicode then decodes each `xn--` label with the punycode decoder from
-// Node's lib/punycode.js (Copyright Mathias Bynens, MIT license).
+// domainToUnicode then decodes each valid `xn--` label with RFC 3492 punycode
+// (adapted from Node's lib/punycode.js, Copyright Mathias Bynens, MIT license).
 import { nodeError } from './node-errors';
 
 function setHostname(domain: string): string {
@@ -31,6 +31,7 @@ function isVirama(character: string): boolean {
 const cursive =
   /^[\p{Script=Arabic}\p{Script=Syriac}\p{Script=Mandaic}\p{Script=Nko}\p{Script=Mongolian}\p{Script=Phags_Pa}\p{Script=Adlam}\p{Script=Hanifi_Rohingya}\p{Script=Manichaean}\p{Script=Psalter_Pahlavi}\p{Script=Sogdian}]$/u;
 const mark = /^\p{Mn}$/u;
+const nonAscii = /[^\0-\x7f]/;
 
 /** A ZWNJ at `at` between cursive letters, skipping non-spacing marks. */
 function joined(points: string[], at: number): boolean {
@@ -46,37 +47,56 @@ function joined(points: string[], at: number): boolean {
   );
 }
 
+function joinersValid(decoded: string): boolean {
+  if (!decoded.includes('\u200d') && !decoded.includes('\u200c')) return true;
+  const points = Array.from(decoded);
+  for (let i = 0; i < points.length; i++) {
+    if (points[i] === '\u200d' && (i === 0 || !isVirama(points[i - 1]))) return false;
+    if (points[i] === '\u200c' && !(i > 0 && isVirama(points[i - 1])) && !joined(points, i))
+      return false;
+  }
+  return true;
+}
+
 /**
  * The ASCII host ada's set_hostname would produce, or '' when it fails. Chromium's
  * host parser is more lenient than ada in three observable ways, which are
- * rejected here: it percent-encodes forbidden code points (so a `%` in the
- * result means one was present), it accepts any `xn--` label, and it accepts a
- * ZWJ without a preceding virama (UTS 46 CheckJoiners). A ZWNJ is accepted after
- * a virama or between two letters of a cursive script; the exact rule needs
- * joining types that JavaScript does not expose, so non-joining letters such as
- * Arabic alef are not told apart.
+ * rejected here when non-ASCII input triggers IDNA processing (ada's ASCII fast
+ * path skips xn-- validation entirely): percent-encoded forbidden code points
+ * (`%` in result), any invalid `xn--` label, and bare ZWJ/ZWNJ violating UTS 46
+ * CheckJoiners (approximated via cursive-script context since exact joining
+ * types are not exposed to JS).
  */
 function hostnameOf(domain: string): string {
   if (domain === '') return '';
   const hostname = setHostname(domain);
   if (hostname === '' || hostname.includes('%')) return '';
+  if (!nonAscii.test(domain) && !domain.includes('%')) return hostname;
   const labels = hostname.split('.');
   for (const [index, label] of labels.entries()) {
     if (!label.startsWith('xn--')) continue;
     const decoded = decode(label.slice(4));
-    // A valid label is its own UTS 46 mapping and encodes back to itself. It is
-    // checked in place: the bidi rules depend on the other labels.
-    if (decoded === undefined) return '';
+    // A valid non-ASCII label's own UTS 46 mapping encodes back to itself. It
+    // is checked in place: the bidi rules depend on the other labels.
+    if (decoded === undefined || !nonAscii.test(decoded)) return '';
     const unicode = labels.map((other, at) => (at === index ? decoded : other)).join('.');
     if (setHostname(unicode) !== hostname) return '';
-    const points = Array.from(decoded);
-    for (let i = 0; i < points.length; i++) {
-      if (points[i] === '\u200d' && (i === 0 || !isVirama(points[i - 1]))) return '';
-      if (points[i] === '\u200c' && !(i > 0 && isVirama(points[i - 1])) && !joined(points, i))
-        return '';
-    }
+    if (!joinersValid(decoded)) return '';
   }
   return hostname;
+}
+
+/**
+ * Best-effort `ada::idna::to_ascii` (internal encoding_binding.toASCII) used by
+ * legacy url.parse: no WHATWG IPv4 canonicalization or forbidden-host checks,
+ * `''` on IDNA failure. Suffixing `.x` forces a domain parse on trailing numeric
+ * labels. Inputs containing ASCII `%` / `@` / etc are filtered by url.parse
+ * before or after this call.
+ */
+export function idnaToASCII(input: string): string {
+  if (!nonAscii.test(input)) return input.toLowerCase();
+  const out = hostnameOf(`${input}.x`);
+  return out.endsWith('.x') ? out.slice(0, -2) : '';
 }
 
 const base = 36;
@@ -162,7 +182,9 @@ export const domainToUnicode = named(function domainToUnicode(domain: unknown): 
     .split('.')
     .map((label) => {
       if (!label.startsWith('xn--')) return label;
-      return decode(label.slice(4)) ?? label;
+      const decoded = decode(label.slice(4));
+      if (decoded === undefined || !nonAscii.test(decoded) || !joinersValid(decoded)) return label;
+      return setHostname(`${decoded}.x`) === `${label}.x` ? decoded : label;
     })
     .join('.');
 }, 'domainToUnicode');

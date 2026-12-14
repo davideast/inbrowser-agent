@@ -3,6 +3,8 @@
 // Retained/adapted under the Node.js MIT license (vendor/node-v24.23.0/LICENSE).
 
 import { offerUncaught } from '../uncaught-hook';
+import { idnaToASCII } from '../url-domain';
+import { formatWhatwgUrl } from '../url-format';
 import { stringDecoderBinding } from './string_decoder-binding';
 import { OS_SIGNALS, cloneSystemErrorMap } from './uv-errmap';
 
@@ -418,6 +420,30 @@ const utilBinding = {
     }
   },
   getExternalValue: (): bigint => 0n,
+  isInsideNodeModules: (_depth?: number): boolean =>
+    Boolean(new Error().stack?.includes('/node_modules/')),
+};
+
+const urlPatternBinding = {
+  get URLPattern(): unknown {
+    return Reflect.get(globalThis, 'URLPattern');
+  },
+};
+
+const encodingBinding = {
+  toASCII: idnaToASCII,
+};
+
+const urlBinding = {
+  format(
+    href: string,
+    fragment: boolean,
+    unicode: boolean,
+    search: boolean,
+    auth: boolean,
+  ): string {
+    return formatWhatwgUrl(new URL(href), { fragment, unicode, search, auth });
+  },
 };
 
 const bufferBinding = {
@@ -477,6 +503,12 @@ export function internalBinding(name: string): unknown {
       return errorsBinding;
     case 'string_decoder':
       return stringDecoderBinding;
+    case 'url':
+      return urlBinding;
+    case 'url_pattern':
+      return urlPatternBinding;
+    case 'encoding_binding':
+      return encodingBinding;
     default:
       throw new Error(`Unsupported internalBinding('${name}') in browser runtime`);
   }
