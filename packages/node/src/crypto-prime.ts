@@ -118,6 +118,9 @@ function isSafePrimeCandidate(p: bigint): boolean {
     }
   }
   const q = (p - 1n) >> 1n;
+  if (q > 1n << 64n) {
+    if (modPow(2n, q - 1n, q) !== 1n || modPow(2n, p - 1n, p) !== 1n) return false;
+  }
   return isProbablePrime(q, 0) && isProbablePrime(p, 0);
 }
 

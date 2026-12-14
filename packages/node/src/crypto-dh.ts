@@ -150,21 +150,38 @@ const SMALL_ODD_PRIMES: readonly bigint[] = [
   139n,
 ];
 
-// Cached table for fast safe-prime step sieving.
+// Cached table for fast safe-prime window sieving.
 let sievePrimes: Int32Array | undefined;
 function getSievePrimes(): Int32Array {
   if (sievePrimes) return sievePrimes;
-  const lim = 32768;
+  const lim = 131072;
   const sv = new Uint8Array(lim + 1);
   const out: number[] = [];
-  for (let i = 2; i <= lim; i++) {
+  for (let i = 3; i <= lim; i += 2) {
     if (sv[i] === 0) {
-      if (i > 2) out.push(i);
-      for (let j = i * i; j <= lim; j += i) sv[j] = 1;
+      out.push(i);
+      for (let j = i * i; j <= lim; j += i + i) sv[j] = 1;
     }
   }
   sievePrimes = Int32Array.from(out);
   return sievePrimes;
+}
+
+function invModSmall(a: number, m: number): number {
+  let t = 0;
+  let nt = 1;
+  let r = m;
+  let nr = a % m;
+  while (nr !== 0) {
+    const q = (r / nr) | 0;
+    const tmpT = nt;
+    nt = t - q * nt;
+    t = tmpT;
+    const tmpR = nr;
+    nr = r - q * nr;
+    r = tmpR;
+  }
+  return t < 0 ? t + m : t;
 }
 
 function modTooSmall(): Error {
@@ -207,41 +224,54 @@ function generateDhSafePrime(bits: number, g: bigint): bigint {
   const buf = new Uint8Array(byteLen);
   const spn = bits >= 64 ? getSievePrimes() : null;
   const modNum = Number(modulus);
-  const rems = spn ? new Int32Array(spn.length) : null;
-  const steps = spn ? new Int32Array(spn.length) : null;
-  if (spn && steps) {
-    for (let i = 0; i < spn.length; i++) steps[i] = modNum % spn[i]!;
+  // Limit sieve work on small bit sizes where candidates clear quickly.
+  const spLen = spn ? (bits < 256 ? Math.min(spn.length, 512) : spn.length) : 0;
+  const invs = spn ? new Int32Array(spLen) : null;
+  if (spn && invs) {
+    for (let i = 0; i < spLen; i++) {
+      const sp = spn[i]!;
+      invs[i] = modNum % sp === 0 ? -1 : invModSmall(modNum, sp);
+    }
   }
+  const winSize = bits < 256 ? 8192 : 131072;
+  const bad = spn ? new Uint8Array(winSize) : null;
 
   for (let outer = 0; outer < 10000; outer++) {
     browserGetRandomValues(buf);
     buf[0]! &= topMask;
-    let p = bytesToBigInt(buf) | minVal;
-    const rem = p % modulus;
-    p += targetRem >= rem ? targetRem - rem : modulus - (rem - targetRem);
-    if (spn && rems && steps) {
-      for (let i = 0; i < spn.length; i++) rems[i] = Number(p % BigInt(spn[i]!));
-      for (let inner = 0; inner < 100_000 && p < upper; inner++) {
-        let ok = true;
-        for (let i = 0; i < spn.length; i++) {
-          const rv = rems[i]!;
-          if (rv === 0 || rv === 1) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok && isProbablePrime((p - 1n) >> 1n, 0) && isProbablePrime(p, 0)) {
+    let p0 = bytesToBigInt(buf) | minVal;
+    const rem = p0 % modulus;
+    p0 += targetRem >= rem ? targetRem - rem : modulus - (rem - targetRem);
+    if (p0 >= upper) continue;
+    if (spn && invs && bad) {
+      bad.fill(0);
+      for (let i = 0; i < spLen; i++) {
+        const inv = invs[i]!;
+        if (inv < 0) continue; // targetRem already guarantees 2 mod 3 for g=2 or 3 mod 5 for g=5.
+        const sp = spn[i]!;
+        const r = Number(p0 % BigInt(sp));
+        const k0 = r === 0 ? 0 : ((sp - r) * inv) % sp;
+        for (let k = k0; k < winSize; k += sp) bad[k] = 1;
+        let d = 1 - r;
+        if (d < 0) d += sp;
+        const k1 = (d * inv) % sp;
+        for (let k = k1; k < winSize; k += sp) bad[k] = 1;
+      }
+      for (let k = 0; k < winSize; k++) {
+        if (bad[k] !== 0) continue;
+        const p = p0 + BigInt(k) * modulus;
+        if (p >= upper) break;
+        const q = p >> 1n;
+        // Cheap base-2 Fermat prefilter on both avoids running 28 full MR rounds on prime q with composite p.
+        if (modPow(2n, q - 1n, q) !== 1n) continue;
+        if (modPow(2n, p - 1n, p) !== 1n) continue;
+        if (isProbablePrime(q, 0) && isProbablePrime(p, 0)) {
           rememberSafePrime(p);
           return p;
         }
-        p += modulus;
-        for (let i = 0; i < spn.length; i++) {
-          let nv = rems[i]! + steps[i]!;
-          if (nv >= spn[i]!) nv -= spn[i]!;
-          rems[i] = nv;
-        }
       }
     } else {
+      let p = p0;
       while (p < upper) {
         if (isProbablePrime((p - 1n) >> 1n, 0) && isProbablePrime(p, 0)) {
           rememberSafePrime(p);

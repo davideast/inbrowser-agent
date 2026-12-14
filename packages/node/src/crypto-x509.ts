@@ -223,7 +223,7 @@ interface ParsedName {
 function canonicalizeDnString(val: string): string {
   // Collapse ASCII whitespace per caseIgnoreMatch; fold ASCII letters only
   // (OpenSSL ossl_tolower does not fold non-ASCII).
-  const collapsed = val.replace(/[\t\n\v\f\r ]+/g, ' ').trim();
+  const collapsed = val.replace(/[\t\n\v\f\r ]+/g, ' ').replace(/^ | $/g, '');
   return collapsed.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
 }
 

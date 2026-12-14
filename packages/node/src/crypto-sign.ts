@@ -533,10 +533,14 @@ async function executeWebCryptoVerify(
       }
     }
     if (verifyCk && verifyCk.usages.includes('verify')) {
-      if (sigBytes.byteLength !== 64) return false;
-      return Boolean(
-        await callRawSubtle('verify', [{ name: 'Ed25519' }, verifyCk, sigBytes, dataBytes]),
-      );
+      if (!isEd25519VerifySafe(undefined, sigBytes)) return false;
+      try {
+        return Boolean(
+          await callRawSubtle('verify', [{ name: 'Ed25519' }, verifyCk, sigBytes, dataBytes]),
+        );
+      } catch {
+        return false;
+      }
     }
     throw fault(
       'ENOSYS',
@@ -684,6 +688,7 @@ async function executeWebCryptoVerify(
       );
     }
     if (sigBytes.byteLength === 0 || sigBytes.byteLength > k) return false;
+    if (!plan.usePss && sigBytes.byteLength !== k) return false;
     let sigUse = sigBytes;
     if (sigBytes.byteLength < k) {
       sigUse = new Uint8Array(k);

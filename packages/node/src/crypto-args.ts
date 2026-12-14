@@ -337,9 +337,24 @@ export function onlyViewBytes(value: unknown): Uint8Array | undefined {
 }
 
 let domainProcess: object | undefined;
+const dep0203Warned = new WeakSet<object>();
 
 export function setCryptoProcess(proc: object | undefined): void {
   domainProcess = proc;
+}
+
+export function warnCryptoKeyDeprecated(): void {
+  const proc = domainProcess;
+  if (!proc || dep0203Warned.has(proc)) return;
+  dep0203Warned.add(proc);
+  const emitWarning = Reflect.get(proc, 'emitWarning');
+  if (typeof emitWarning === 'function') {
+    Reflect.apply(emitWarning, proc, [
+      'Passing a CryptoKey to node:crypto functions is deprecated.',
+      'DeprecationWarning',
+      'DEP0203',
+    ]);
+  }
 }
 
 /** Captures both async-context and process.domain for crypto async callbacks. */
