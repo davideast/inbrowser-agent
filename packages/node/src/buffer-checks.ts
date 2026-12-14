@@ -33,6 +33,13 @@ const sharedArrayBufferByteLengthGetter =
     ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
     : undefined;
 
+const nativeIsView = ArrayBuffer.isView;
+const nativeIsArray = Array.isArray;
+const nativeGetPrototypeOf = Object.getPrototypeOf;
+const arrayBufferProto = ArrayBuffer.prototype;
+const sharedArrayBufferProto =
+  typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : undefined;
+
 function applyGetter(getter: (() => unknown) | undefined, value: unknown): unknown {
   if (!getter || value === null || typeof value !== 'object') return undefined;
   try {
@@ -42,31 +49,82 @@ function applyGetter(getter: (() => unknown) | undefined, value: unknown): unkno
   }
 }
 
+function safeProto(value: object): object | null | undefined {
+  try {
+    return nativeGetPrototypeOf(value);
+  } catch {
+    return undefined;
+  }
+}
+
+// Reject primitives, views, arrays, and revoked proxies without triggering
+// throwing intrinsic byteLength getters on hot Buffer.from / write paths.
+function cannotBeArrayBuffer(value: unknown): boolean {
+  if (value === null || typeof value !== 'object' || nativeIsView(value)) return true;
+  try {
+    return nativeIsArray(value);
+  } catch {
+    return true;
+  }
+}
+
 export function isTypedArray(value: unknown): value is ArrayBufferView {
-  return typeof applyGetter(typedArrayTagGetter, value) === 'string';
+  return nativeIsView(value) && typeof applyGetter(typedArrayTagGetter, value) === 'string';
 }
 
 export function isUint8Array(value: unknown): value is Uint8Array {
-  return applyGetter(typedArrayTagGetter, value) === 'Uint8Array';
+  return nativeIsView(value) && applyGetter(typedArrayTagGetter, value) === 'Uint8Array';
 }
 
 export function isArrayBuffer(value: unknown): value is ArrayBuffer {
+  if (cannotBeArrayBuffer(value)) return false;
+  if (
+    sharedArrayBufferProto !== undefined &&
+    safeProto(value as object) === sharedArrayBufferProto &&
+    typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number'
+  ) {
+    return false;
+  }
   return typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number';
 }
 
 export function isSharedArrayBuffer(value: unknown): value is SharedArrayBuffer {
+  if (!sharedArrayBufferByteLengthGetter || cannotBeArrayBuffer(value)) return false;
+  if (
+    safeProto(value as object) === arrayBufferProto &&
+    typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number'
+  ) {
+    return false;
+  }
   return typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number';
 }
 
 export function isAnyArrayBuffer(value: unknown): value is ArrayBufferLike {
-  return isArrayBuffer(value) || isSharedArrayBuffer(value);
+  if (cannotBeArrayBuffer(value)) return false;
+  if (
+    sharedArrayBufferProto !== undefined &&
+    safeProto(value as object) === sharedArrayBufferProto
+  ) {
+    return (
+      typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number' ||
+      typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number'
+    );
+  }
+  return (
+    typeof applyGetter(arrayBufferByteLengthGetter, value) === 'number' ||
+    typeof applyGetter(sharedArrayBufferByteLengthGetter, value) === 'number'
+  );
 }
 
 export function getAnyArrayBufferByteLength(value: ArrayBufferLike): number {
-  const ab = applyGetter(arrayBufferByteLengthGetter, value);
-  if (typeof ab === 'number') return ab;
-  const sab = applyGetter(sharedArrayBufferByteLengthGetter, value);
-  if (typeof sab === 'number') return sab;
+  const preferSab =
+    sharedArrayBufferProto !== undefined && safeProto(value) === sharedArrayBufferProto;
+  const first = preferSab ? sharedArrayBufferByteLengthGetter : arrayBufferByteLengthGetter;
+  const second = preferSab ? arrayBufferByteLengthGetter : sharedArrayBufferByteLengthGetter;
+  const a = applyGetter(first, value);
+  if (typeof a === 'number') return a;
+  const b = applyGetter(second, value);
+  if (typeof b === 'number') return b;
   throw new TypeError('Incompatible receiver for ArrayBuffer byteLength');
 }
 
@@ -94,9 +152,9 @@ const EMPTY_BYTES = new Uint8Array(0);
 
 /** Byte view of any TypedArray or DataView; detached/empty views yield an empty Uint8Array. */
 export function viewAsUint8(value: ArrayBufferView): Uint8Array {
-  const taLen = applyGetter(typedArrayByteLengthGetter, value);
-  if (typeof taLen === 'number') {
-    if (taLen === 0) return EMPTY_BYTES;
+  if (isTypedArray(value)) {
+    const taLen = applyGetter(typedArrayByteLengthGetter, value);
+    if (typeof taLen !== 'number' || taLen === 0) return EMPTY_BYTES;
     return new Uint8Array(getTypedArrayBuffer(value), getTypedArrayByteOffset(value), taLen);
   }
   const dvBuf = applyGetter(dataViewBufferGetter, value);

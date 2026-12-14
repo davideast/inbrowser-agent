@@ -6,6 +6,7 @@ import {
   validateFunction,
   validateInteger,
   validatedPath,
+  withNodeCode,
 } from './arg-errors';
 import { kIsFileHandle } from './file-handle';
 import type { createFs } from './fs';
@@ -235,6 +236,20 @@ export function createWriteStreamClass(
     const customFs = record(opts.fs) ? (opts.fs as FsLike) : undefined;
 
     let abortOnHandleClose: (() => void) | undefined;
+    if (opts.fd != null && opts.windowsHandle != null) {
+      throw withNodeCode(
+        new TypeError('Option "windowsHandle" cannot be used in combination with option "fd"'),
+        'ERR_INCOMPATIBLE_OPTION_PAIR',
+      );
+    }
+    if (opts.windowsHandle != null) {
+      throw withNodeCode(
+        new TypeError(
+          'The feature windowsHandle is unavailable in the current Node.js build and platform',
+        ),
+        'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM',
+      );
+    }
     if (opts.fd == null) {
       stream.fd = null;
       stream[kFs] = customFs ?? resolveDefaultFs();
