@@ -100,12 +100,16 @@ function json(value: string | Uint8Array): Record<string, unknown> {
   return parsed;
 }
 
-function noLifecycle(manifest: Record<string, unknown>) {
+const INSTALL_LIFECYCLE_SCRIPTS = ['preinstall', 'install', 'postinstall'] as const;
+const ROOT_LIFECYCLE_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepare'] as const;
+
+// npm only runs `prepare` on the root package (and git deps, which are rejected
+// here), never on published registry tarballs; many registry packages retain
+// author-side `prepare` scripts (e.g. husky or build) in their packed manifest.
+function noLifecycle(manifest: Record<string, unknown>, isRoot: boolean) {
   const scripts = own(manifest, 'scripts');
-  if (
-    isObj(scripts) &&
-    ['preinstall', 'install', 'postinstall', 'prepare'].some((name) => Object.hasOwn(scripts, name))
-  )
+  const blocked = isRoot ? ROOT_LIFECYCLE_SCRIPTS : INSTALL_LIFECYCLE_SCRIPTS;
+  if (isObj(scripts) && blocked.some((name) => Object.hasOwn(scripts, name)))
     throw fault('ENOSYS', 'Installation lifecycle scripts are not supported');
 }
 
@@ -497,7 +501,7 @@ export async function installLocked(
   const lockRoot = isObj(lockPackages) ? own(lockPackages, '') : undefined;
   if (own(lock, 'lockfileVersion') !== 3 || !isObj(lockPackages) || !isObj(lockRoot))
     throw fault('ENOSYS', 'Installation requires a version 3 package lock');
-  noLifecycle(manifest);
+  noLifecycle(manifest, true);
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
     const requested = own(manifest, field) ?? {};
     const locked = own(lockRoot, field) ?? {};
@@ -841,7 +845,7 @@ export async function installLocked(
         const pkg = parsePackedManifest(files);
         if (typeof own(pkg, 'version') !== 'string')
           throw fault('EINVAL', 'Archive version disagrees with lockfile');
-        noLifecycle(pkg);
+        noLifecycle(pkg, false);
         let totalBytes = 0;
         let fileCount = 0;
         for (const bytes of Object.values(files)) {
@@ -915,7 +919,7 @@ export async function installLocked(
     const { files, pkg } = extracted[entryTaskIndex[i]!]!;
     if (own(pkg, 'version') !== item.version)
       throw fault('EINVAL', 'Archive version disagrees with lockfile');
-    noLifecycle(pkg);
+    noLifecycle(pkg, false);
     const pkgBin = own(pkg, 'bin');
     const pkgName = own(pkg, 'name');
     const bins =

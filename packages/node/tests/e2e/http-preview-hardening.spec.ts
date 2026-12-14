@@ -33,7 +33,7 @@ test('honors omit credentials and no-referrer same-origin form post and WS upgra
                   'const ws = new WebSocket("/ws");' +
                   'const isInst = ws instanceof WebSocket;' +
                   'ws.onopen = () => ws.send(42);' +
-                  'ws.onmessage = e => top.postMessage({ tag: "res", post: ' + JSON.stringify(req.headers.cookie || '') + ', omit, inc, ws: e.data, isInst }, "*");' +
+                  'ws.onmessage = e => top.postMessage({ tag: "res", post: ' + JSON.stringify(req.headers.cookie || '') + ', host: ' + JSON.stringify(req.headers.host || '') + ', omit, inc, ws: e.data, isInst }, "*");' +
                   '})();</script></body>');
               } else if (req.url === '/who') {
                 res.setHeader('set-cookie', 'leaked=1; Path=/');
@@ -72,7 +72,10 @@ test('honors omit credentials and no-referrer same-origin form post and WS upgra
         document.body.append(iframe);
         const res = await got;
         iframe.remove();
-        return res;
+        return { ...res, expectedHost: new URL(url).host, pageHost: location.host } as Record<
+          string,
+          unknown
+        >;
       } finally {
         await container.teardown();
       }
@@ -80,6 +83,8 @@ test('honors omit credentials and no-referrer same-origin form post and WS upgra
     { originTemplate },
   );
   expect(result.post).toBe('sid=s1');
+  expect(result.host).toBe(result.expectedHost);
+  expect(result.host).not.toBe(result.pageHost);
   expect(result.omit).toBe('none');
   // omit response's leaked set-cookie must not have been jarred.
   expect(result.inc).toBe('sid=s1');
@@ -99,18 +104,76 @@ test('handles constructor/headersDistinct, unconsumed outbound exit, and uncontr
       await c.mount({
         '/s.cjs': `
           require('node:http').createServer((req, res) => {
-            res.end(JSON.stringify(req.headersDistinct.constructor));
+            res.end(JSON.stringify({
+              ctor: req.headersDistinct.constructor ?? null,
+              host: req.headers.host ?? null,
+            }));
           }).listen(3000);
         `,
       });
       await c.spawn('node', ['/s.cjs']);
       const url = await c.preview(3000);
-      return await fetch(url, { headers: { constructor: 'probe-ok' } }).then((r) => r.text());
+      const viaFetch = await fetch(url, {
+        headers: { constructor: 'probe-ok', host: 'evil.example' },
+      }).then((r) => r.json());
+      // Bypass fetch()'s forbidden-header filter to confirm forwardHttp replaces
+      // a caller-supplied Host header with the authoritative origin host.
+      const viaSw = await new Promise<string>((resolve, reject) => {
+        const ch = new MessageChannel();
+        const chunks: Uint8Array[] = [];
+        const timer = setTimeout(() => {
+          ch.port1.close();
+          reject(new Error('spoofed http timeout'));
+        }, 5000);
+        ch.port1.onmessage = (ev) => {
+          const frame = ev.data as { type?: string; bytes?: Uint8Array };
+          if (frame.type === 'data' && frame.bytes) chunks.push(frame.bytes);
+          else if (frame.type === 'end') {
+            clearTimeout(timer);
+            ch.port1.close();
+            const total = chunks.reduce((n, b) => n + b.byteLength, 0);
+            const out = new Uint8Array(total);
+            let off = 0;
+            for (const b of chunks) {
+              out.set(b, off);
+              off += b.byteLength;
+            }
+            resolve(new TextDecoder().decode(out));
+          } else if (frame.type === 'abort') {
+            clearTimeout(timer);
+            ch.port1.close();
+            reject(new Error('spoofed http aborted'));
+          }
+        };
+        navigator.serviceWorker.dispatchEvent(
+          new MessageEvent('message', {
+            source: navigator.serviceWorker.controller,
+            ports: [ch.port2],
+            data: {
+              __inbrowser: 'runtime',
+              version: 5,
+              type: 'http',
+              containerId: c.id,
+              port: 3000,
+              method: 'GET',
+              url: '/',
+              headers: { host: 'evil.example' },
+              bodyLength: 0,
+            },
+          }),
+        );
+      });
+      return {
+        pageHost: location.host,
+        viaFetch,
+        viaSw: JSON.parse(viaSw) as { ctor: string[] | null; host: string | null },
+      };
     } finally {
       await c.teardown();
     }
   });
-  expect(first).toBe('["probe-ok"]');
+  expect(first.viaFetch).toEqual({ ctor: ['probe-ok'], host: first.pageHost });
+  expect(first.viaSw).toEqual({ ctor: null, host: first.pageHost });
 
   // Simulate hard-refresh: reload with SW bypassed leaves controller null while active persists.
   const cdp = await page.context().newCDPSession(page);
