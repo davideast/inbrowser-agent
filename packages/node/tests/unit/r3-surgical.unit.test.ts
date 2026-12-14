@@ -606,6 +606,7 @@ describe('Slice 2: require.resolve.paths and require.resolve(request, { paths })
       '/workspace/app/node_modules',
       '/workspace/node_modules',
       '/node_modules',
+      '/lib/node',
     ];
     expect(req.resolve.paths('fs')).toBeNull();
     expect(req.resolve.paths('node:fs')).toBeNull();

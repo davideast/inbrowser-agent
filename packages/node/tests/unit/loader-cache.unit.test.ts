@@ -169,6 +169,7 @@ describe('isMutatingFsSyscall', () => {
       'fs.statSync',
       'fs.lstatSync',
       'fs.fstatSync',
+      'fs.statfsSync',
       'fs.existsSync',
       'fs.accessSync',
       'fs.realpathSync',
@@ -318,8 +319,12 @@ describe('loader statSync, package.json, and realpathSync caching', () => {
     );
 
     const parent = { filename: '/app/entry.cjs' };
-    expect(() => h.moduleBuiltin._resolveFilename('bad', parent)).toThrow(SyntaxError);
-    expect(() => h.moduleBuiltin._resolveFilename('bad', parent)).toThrow(SyntaxError);
+    expect(() => h.moduleBuiltin._resolveFilename('bad', parent)).toThrow(
+      expect.objectContaining({ code: 'ERR_INVALID_PACKAGE_CONFIG' }),
+    );
+    expect(() => h.moduleBuiltin._resolveFilename('bad', parent)).toThrow(
+      expect.objectContaining({ code: 'ERR_INVALID_PACKAGE_CONFIG' }),
+    );
     expect(h.counts.readFile).toBe(2);
 
     expect(() => h.moduleBuiltin._resolveFilename('./secret.js', parent)).toThrow();
