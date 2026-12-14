@@ -355,7 +355,10 @@ async function executeWebCryptoSign(
 
   if (keyKind === 'ec') {
     const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
-    if (digest.webHash === undefined) {
+    if (
+      digest.webHash === undefined ||
+      (priv && priv.kind === 'ec' && priv.namedCurve === 'secp256k1')
+    ) {
       if (priv && priv.kind === 'ec') {
         const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
         return ecdsaSignSync(priv.namedCurve, priv.d, mHash, dsaEncoding);
@@ -545,7 +548,10 @@ async function executeWebCryptoVerify(
 
   if (keyKind === 'ec') {
     const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
-    if (digest.webHash === undefined) {
+    if (
+      digest.webHash === undefined ||
+      (pub && pub.kind === 'ec' && pub.namedCurve === 'secp256k1')
+    ) {
       if (pub && pub.kind === 'ec') {
         const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
         return ecdsaVerifySync(pub.namedCurve, pub.x, pub.y, mHash, sigBytes, dsaEncoding);

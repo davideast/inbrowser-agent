@@ -3,7 +3,7 @@
 // `lib/internal/util/comparisons.js`.
 // Retained/adapted under the Node.js MIT license (vendor/node-v24.23.0/LICENSE).
 
-import { KeyObject, isKeyObject } from '../../crypto-keys';
+import { KeyObject, getCleanCryptoKeySlots, isKeyObject } from '../../crypto-keys';
 
 interface ComparableKeyHandle {
   readonly keyObject?: KeyObject;
@@ -40,20 +40,20 @@ export function getKeyObjectHandle(key: KeyObject): ComparableKeyHandle {
 }
 
 export function getCryptoKeyType(key: CryptoKey): KeyType {
-  return key.type;
+  return getCleanCryptoKeySlots(key).type;
 }
 
 export function getCryptoKeyExtractable(key: CryptoKey): boolean {
-  return key.extractable;
+  return getCleanCryptoKeySlots(key).extractable;
 }
 
 export function getCryptoKeyAlgorithm(key: CryptoKey): KeyAlgorithm {
-  return key.algorithm;
+  return getCleanCryptoKeySlots(key).algorithm;
 }
 
 export function getCryptoKeyUsagesMask(key: CryptoKey): number {
   let mask = 0;
-  for (const usage of key.usages) {
+  for (const usage of getCleanCryptoKeySlots(key).usages) {
     const bit = USAGE_BITS[usage];
     if (bit !== undefined) {
       mask |= bit;

@@ -45,6 +45,7 @@ import {
   MAX_RSA_MODULUS_BITS,
   type ParsedPrivateKey,
   type ParsedPublicKey,
+  type UnwrappedPem,
   bigIntToUnsignedBytes,
   bitLengthBigInt,
   bytesEqual,
@@ -73,6 +74,17 @@ import {
   wrapPem,
 } from './crypto-asn1';
 import { timingSafeEqual } from './crypto-compare';
+import {
+  type ResolvedKeyCipher,
+  decryptLegacyPem,
+  decryptPkcs8Der,
+  encryptLegacyPem,
+  encryptPkcs8Der,
+  interruptedPassphraseError,
+  isEncryptedPkcs8Der,
+  missingPassphraseError,
+  resolveKeyCipher,
+} from './crypto-pem-enc';
 import { generatePrimeCore } from './crypto-prime';
 import { invalidArgValue, nodeError, validateObject } from './node-errors';
 import { fault, record } from './protocol';
@@ -199,7 +211,41 @@ const cryptoKeyCache = new WeakMap<CryptoKey, KeyObject>();
 const cryptoKeyIdentity = new WeakMap<CryptoKey, object>();
 const syntheticCryptoKeys = new WeakMap<object, SyntheticCryptoKeySlot>();
 let nativeCryptoKeyTypeGetter: ((this: unknown) => KeyType) | undefined;
+let nativeCryptoKeyExtractableGetter: ((this: unknown) => boolean) | undefined;
+let nativeCryptoKeyAlgorithmGetter: ((this: unknown) => KeyAlgorithm) | undefined;
+let nativeCryptoKeyUsagesGetter: ((this: unknown) => KeyUsage[]) | undefined;
+const cachedNativeUsages = new WeakMap<object, KeyUsage[]>();
 let anyTrackedCryptoKeyCreated = false;
+
+export function getCleanCryptoKeySlots(ck: CryptoKey): {
+  type: KeyType;
+  extractable: boolean;
+  algorithm: KeyAlgorithm;
+  usages: readonly KeyUsage[];
+} {
+  const syn = syntheticCryptoKeys.get(ck);
+  if (syn) {
+    return {
+      type: syn.type,
+      extractable: syn.extractable,
+      algorithm: cloneAlgorithmMeta(syn.cleanAlgorithm ?? syn.algorithm) as unknown as KeyAlgorithm,
+      usages: syn.cleanUsages ? [...syn.cleanUsages] : [...syn.usages],
+    };
+  }
+  const type = nativeCryptoKeyTypeGetter
+    ? Reflect.apply(nativeCryptoKeyTypeGetter, ck, [])
+    : ck.type;
+  const extractable = nativeCryptoKeyExtractableGetter
+    ? Reflect.apply(nativeCryptoKeyExtractableGetter, ck, [])
+    : ck.extractable;
+  const algorithm = nativeCryptoKeyAlgorithmGetter
+    ? Reflect.apply(nativeCryptoKeyAlgorithmGetter, ck, [])
+    : ck.algorithm;
+  const usages = nativeCryptoKeyUsagesGetter
+    ? [...Reflect.apply(nativeCryptoKeyUsagesGetter, ck, [])]
+    : [...ck.usages];
+  return { type, extractable, algorithm, usages };
+}
 
 function getCryptoKeyIdentity(ck: CryptoKey): object {
   let id = cryptoKeyIdentity.get(ck);
@@ -785,11 +831,13 @@ function makeSyntheticCryptoKey(owner: KeyObject, spec: SyntheticCryptoKeySlot):
 // --- Key encoding option validation (matches keys.js lines 350-471) ---
 
 function optionPath(name: string, objName?: string): string {
-  return objName === undefined ? `options.${name}` : `options.${objName}.${name}`;
+  return `${objName ?? 'options'}.${name}`;
 }
 
-function isStringOrBuffer(val: unknown): boolean {
-  return typeof val === 'string' || viewBytes(val) !== undefined;
+function passphraseToBytes(val: unknown): Uint8Array | undefined {
+  if (typeof val === 'string') return stringBytes(val, undefined);
+  const vb = viewBytes(val);
+  return vb === undefined ? undefined : Uint8Array.from(vb);
 }
 
 function parseKeyFormat(
@@ -830,6 +878,8 @@ function parseKeyTypeOption(
 interface ParsedEncodingOptions {
   format: 'pem' | 'der' | 'jwk';
   type: 'pkcs1' | 'pkcs8' | 'spki' | 'sec1' | undefined;
+  cipher?: ResolvedKeyCipher;
+  passphrase?: Uint8Array;
 }
 
 function parseKeyEncodingOptions(
@@ -838,7 +888,7 @@ function parseKeyEncodingOptions(
   isPublic: boolean | undefined,
   objName?: string,
 ): ParsedEncodingOptions {
-  validateObject(enc, 'options');
+  validateObject(enc, objName ?? 'options');
   const isInput = keyType === undefined;
   const format = parseKeyFormat(
     enc.format,
@@ -854,6 +904,8 @@ function parseKeyEncodingOptions(
     optionPath('type', objName),
   );
 
+  let resolvedCipher: ResolvedKeyCipher | undefined;
+  let passphraseBytes: Uint8Array | undefined;
   if (isPublic !== true) {
     const { cipher, passphrase } = enc;
     if (!isInput) {
@@ -865,23 +917,24 @@ function parseKeyEncodingOptions(
           throw incompatibleKeyOptions(type, 'does not support encryption');
         }
       } else if (passphrase !== undefined) {
-        throw invalidArgValue(optionPath('cipher', objName), cipher);
+        throw invalidArgValue(
+          optionPath('cipher', objName),
+          cipher,
+          'is required when a passphrase is specified',
+        );
       }
     }
-    if (
-      (isInput && passphrase !== undefined && !isStringOrBuffer(passphrase)) ||
-      (!isInput && cipher != null && !isStringOrBuffer(passphrase))
-    ) {
-      throw invalidArgValue(optionPath('passphrase', objName), passphrase);
+    if ((isInput && passphrase !== undefined) || (!isInput && cipher != null)) {
+      passphraseBytes = passphraseToBytes(passphrase);
+      if (passphraseBytes === undefined) {
+        throw invalidArgValue(optionPath('passphrase', objName), passphrase);
+      }
     }
-    if (!isInput && (cipher != null || passphrase !== undefined)) {
-      throw fault(
-        'ENOSYS',
-        'Encrypted private keys and passphrases are not supported in WebCrypto',
-      );
+    if (!isInput && typeof cipher === 'string' && format !== 'jwk') {
+      resolvedCipher = resolveKeyCipher(cipher);
     }
   }
-  return { format, type };
+  return { format, type, cipher: resolvedCipher, passphrase: passphraseBytes };
 }
 
 // --- Public KeyObject classes ---
@@ -1326,28 +1379,55 @@ export class PrivateKeyObject extends AsymmetricKeyObject {
       }
       return exportPrivateJwk(slot.data);
     }
-    const { format, type } = parseKeyEncodingOptions(options, keyType, false);
+    const parsed = parseKeyEncodingOptions(options, keyType, false);
     if (!slot.data) {
       throw fault(
         'ENOSYS',
         'Exporting a non-extractable WebCrypto private key synchronously is unsupported',
       );
     }
-    if (format === 'jwk') return exportPrivateJwk(slot.data);
-    const encType: 'pkcs8' | 'pkcs1' | 'sec1' =
-      type === 'pkcs1' || type === 'sec1' ? type : 'pkcs8';
-    const der = encodePrivateKeyDer(slot.data, encType);
-    if (format === 'der') return der;
-    const label =
-      encType === 'pkcs1'
-        ? 'RSA PRIVATE KEY'
-        : encType === 'sec1'
-          ? 'EC PRIVATE KEY'
-          : 'PRIVATE KEY';
-    return wrapPem(label, der);
+    return exportPrivateWithParsed(slot.data, parsed);
   }
 }
 Object.defineProperty(PrivateKeyObject, 'name', { value: 'PrivateKeyObject', configurable: true });
+
+function exportPublicWithParsed(
+  data: ParsedPublicKey,
+  parsed: ParsedEncodingOptions,
+): string | Buffer | Record<string, string> {
+  if (parsed.format === 'jwk') return exportPublicJwk(data);
+  const encType: 'spki' | 'pkcs1' = parsed.type === 'pkcs1' ? 'pkcs1' : 'spki';
+  const der = encodePublicKeyDer(data, encType);
+  if (parsed.format === 'der') return der;
+  return wrapPem(encType === 'pkcs1' ? 'RSA PUBLIC KEY' : 'PUBLIC KEY', der);
+}
+
+function exportPrivateWithParsed(
+  data: ParsedPrivateKey,
+  parsed: ParsedEncodingOptions,
+): string | Buffer | Record<string, string> {
+  if (parsed.format === 'jwk') {
+    if (parsed.passphrase !== undefined) {
+      throw incompatibleKeyOptions('jwk', 'does not support encryption');
+    }
+    return exportPrivateJwk(data);
+  }
+  const encType: 'pkcs8' | 'pkcs1' | 'sec1' =
+    parsed.type === 'pkcs1' || parsed.type === 'sec1' ? parsed.type : 'pkcs8';
+  const der = encodePrivateKeyDer(data, encType);
+  if (parsed.cipher && parsed.passphrase !== undefined) {
+    if (encType === 'pkcs8') {
+      const encDer = encryptPkcs8Der(der, parsed.cipher, parsed.passphrase);
+      return parsed.format === 'der' ? encDer : wrapPem('ENCRYPTED PRIVATE KEY', encDer);
+    }
+    const legacyLabel = encType === 'pkcs1' ? 'RSA PRIVATE KEY' : 'EC PRIVATE KEY';
+    return encryptLegacyPem(legacyLabel, der, parsed.cipher, parsed.passphrase);
+  }
+  if (parsed.format === 'der') return der;
+  const label =
+    encType === 'pkcs1' ? 'RSA PRIVATE KEY' : encType === 'sec1' ? 'EC PRIVATE KEY' : 'PRIVATE KEY';
+  return wrapPem(label, der);
+}
 
 // --- Internal accessors for crypto-hmac, crypto-hkdf, and crypto-sign ---
 
@@ -1367,7 +1447,8 @@ export function extractSecretKeyBytes(key: unknown, encoding: unknown): Uint8Arr
     return slot.bytes;
   }
   if (isCryptoKey(key)) {
-    if (key.type !== 'secret') throw invalidKeyObjectType(key.type, 'secret');
+    const cleanType = getCleanCryptoKeySlots(key).type;
+    if (cleanType !== 'secret') throw invalidKeyObjectType(cleanType, 'secret');
     const ko = keyObjectFromCryptoKey(key);
     const slot = requireKeySlot(ko);
     if (slot.kind !== 'secret' || !slot.bytes) {
@@ -1475,9 +1556,7 @@ function parseJwkInput(jwk: unknown, isPublic: boolean): ParsedPublicKey | Parse
     const yStr = validateString(jwk.y, 'key.y');
     const dStr = isPublic ? undefined : validateString(jwk.d, 'key.d');
     const normalized = normalizeEcCurveName(crvStr);
-    if (!normalized || normalized === 'secp256k1') {
-      throw fault('ENOSYS', 'EC curve secp256k1 is not supported in WebCrypto');
-    }
+    if (!normalized) throw invalidJwkError('EC');
     const info = EC_CURVE_INFO[normalized];
     const x = decodeJwkB64(xStr, 'EC', 128);
     const y = decodeJwkB64(yStr, 'EC', 128);
@@ -1559,24 +1638,49 @@ const PRIVATE_PEM_LABELS: ReadonlySet<string> = new Set([
   'ENCRYPTED PRIVATE KEY',
 ]);
 
-function parsePemAsPublic(pemText: string): ParsedPublicKey {
+function decryptPemBlock(block: UnwrappedPem, passphrase: Uint8Array | undefined): Uint8Array {
+  if (block.label === 'ENCRYPTED PRIVATE KEY') {
+    if (passphrase === undefined) throw interruptedPassphraseError();
+    return decryptPkcs8Der(block.der, passphrase);
+  }
+  if (block.legacyCipher !== undefined && block.legacyIv !== undefined) {
+    if (passphrase === undefined) throw interruptedPassphraseError();
+    return decryptLegacyPem(block.der, block.legacyCipher, block.legacyIv, passphrase);
+  }
+  return block.der;
+}
+
+function decodePkcs8MaybeEncrypted(
+  der: Uint8Array,
+  passphrase: Uint8Array | undefined,
+): ParsedPrivateKey {
+  if (isEncryptedPkcs8Der(der)) {
+    if (passphrase === undefined) throw missingPassphraseError();
+    return decodePkcs8Der(decryptPkcs8Der(der, passphrase));
+  }
+  return decodePkcs8Der(der);
+}
+
+function parsePemAsPublic(pemText: string, passphrase?: Uint8Array): ParsedPublicKey {
   // Prefer explicit public, then certificate, then private fallback, matching OpenSSL load order.
-  let found: { label: string; der: Uint8Array } | undefined;
+  let found: UnwrappedPem | undefined;
   for (const subset of [SPKI_PEM_LABELS, CERT_KEY_PEM_LABELS]) {
     try {
-      found = unwrapPem(pemText, subset, true);
+      found = unwrapPem(pemText, subset);
       break;
     } catch {
       // try next category
     }
   }
-  const { label, der } = found ?? unwrapPem(pemText, PUBLIC_PEM_LABELS, true);
-  switch (label) {
+  const block = found ?? unwrapPem(pemText, PUBLIC_PEM_LABELS);
+  const der = decryptPemBlock(block, passphrase);
+  switch (block.label) {
     case 'PUBLIC KEY':
       return decodeSpkiDer(der);
     case 'RSA PUBLIC KEY':
       return decodePublicKeyDer(der, 'pkcs1');
     case 'PRIVATE KEY':
+    case 'ENCRYPTED PRIVATE KEY':
       return publicFromPrivateData(decodePkcs8Der(der));
     case 'RSA PRIVATE KEY':
       return publicFromPrivateData(decodePrivateKeyDer(der, 'pkcs1'));
@@ -1594,10 +1698,12 @@ function parsePemAsPublic(pemText: string): ParsedPublicKey {
   }
 }
 
-function parsePemAsPrivate(pemText: string): ParsedPrivateKey {
-  const { label, der } = unwrapPem(pemText, PRIVATE_PEM_LABELS);
-  switch (label) {
+function parsePemAsPrivate(pemText: string, passphrase?: Uint8Array): ParsedPrivateKey {
+  const block = unwrapPem(pemText, PRIVATE_PEM_LABELS);
+  const der = decryptPemBlock(block, passphrase);
+  switch (block.label) {
     case 'PRIVATE KEY':
+    case 'ENCRYPTED PRIVATE KEY':
       return decodePkcs8Der(der);
     case 'RSA PRIVATE KEY':
       return decodePrivateKeyDer(der, 'pkcs1');
@@ -1698,9 +1804,11 @@ export function createPublicKey(key: unknown): PublicKeyObject {
       }
       rawBytes = view;
     }
-    const { format, type } = parseKeyEncodingOptions(key, undefined, undefined);
+    const { format, type, passphrase } = parseKeyEncodingOptions(key, undefined, undefined, 'key');
     if (format === 'pem') {
-      return new PublicKeyObject(makePublicHandle(parsePemAsPublic(bytesToUtf8(rawBytes))));
+      return new PublicKeyObject(
+        makePublicHandle(parsePemAsPublic(bytesToUtf8(rawBytes), passphrase)),
+      );
     }
     if (type === 'spki' || type === 'pkcs1') {
       try {
@@ -1714,8 +1822,10 @@ export function createPublicKey(key: unknown): PublicKeyObject {
         throw err;
       }
     }
-    const privType: 'pkcs8' | 'sec1' = type === 'sec1' ? 'sec1' : 'pkcs8';
-    const privParsed = decodePrivateKeyDer(rawBytes, privType);
+    const privParsed =
+      type === 'sec1'
+        ? decodePrivateKeyDer(rawBytes, 'sec1')
+        : decodePkcs8MaybeEncrypted(rawBytes, passphrase);
     return new PublicKeyObject(makePublicHandle(publicFromPrivateData(privParsed)));
   }
   throw invalidArgType('key', createPublicAllowedTypes, key);
@@ -1751,13 +1861,17 @@ export function createPrivateKey(key: unknown): PrivateKeyObject {
       }
       rawBytes = view;
     }
-    const { format, type } = parseKeyEncodingOptions(key, undefined, false);
+    const { format, type, passphrase } = parseKeyEncodingOptions(key, undefined, false, 'key');
     if (format === 'pem') {
-      return new PrivateKeyObject(makePrivateHandle(parsePemAsPrivate(bytesToUtf8(rawBytes))));
+      return new PrivateKeyObject(
+        makePrivateHandle(parsePemAsPrivate(bytesToUtf8(rawBytes), passphrase)),
+      );
     }
-    const privType: 'pkcs8' | 'pkcs1' | 'sec1' =
-      type === 'pkcs1' || type === 'sec1' ? type : 'pkcs8';
-    return new PrivateKeyObject(makePrivateHandle(decodePrivateKeyDer(rawBytes, privType)));
+    const privParsed =
+      type === 'pkcs1' || type === 'sec1'
+        ? decodePrivateKeyDer(rawBytes, type)
+        : decodePkcs8MaybeEncrypted(rawBytes, passphrase);
+    return new PrivateKeyObject(makePrivateHandle(privParsed));
   }
   throw invalidArgType('key', createPrivateAllowedTypes, key);
 }
@@ -2307,24 +2421,91 @@ function installCryptoKeyPrototypeGetters(): void {
         const syn =
           typeof this === 'object' && this !== null ? syntheticCryptoKeys.get(this) : undefined;
         if (syn) return syn.type;
-        return Reflect.apply(origGet, this, []);
+        try {
+          return Reflect.apply(origGet, this, []);
+        } catch {
+          throw invalidThisError('CryptoKey');
+        }
       },
     });
   }
+  const extDesc = Object.getOwnPropertyDescriptor(ckProto, 'extractable');
+  if (typeof extDesc?.get === 'function')
+    nativeCryptoKeyExtractableGetter = extDesc.get as (this: unknown) => boolean;
+  const algDesc = Object.getOwnPropertyDescriptor(ckProto, 'algorithm');
+  if (typeof algDesc?.get === 'function')
+    nativeCryptoKeyAlgorithmGetter = algDesc.get as (this: unknown) => KeyAlgorithm;
+  const useDesc = Object.getOwnPropertyDescriptor(ckProto, 'usages');
+  if (typeof useDesc?.get === 'function')
+    nativeCryptoKeyUsagesGetter = useDesc.get as (this: unknown) => KeyUsage[];
+
   for (const prop of ['extractable', 'algorithm', 'usages'] as const) {
-    const desc = Object.getOwnPropertyDescriptor(ckProto, prop);
+    const desc = prop === 'extractable' ? extDesc : prop === 'algorithm' ? algDesc : useDesc;
     if (typeof desc?.get !== 'function') continue;
     // Safe: desc.get was verified to be a function above.
     const origGet = desc.get as (this: unknown) => unknown;
     Object.defineProperty(ckProto, prop, {
       ...desc,
       get(this: unknown): unknown {
-        const syn =
-          typeof this === 'object' && this !== null ? syntheticCryptoKeys.get(this) : undefined;
+        if (typeof this !== 'object' || this === null) throw invalidThisError('CryptoKey');
+        const syn = syntheticCryptoKeys.get(this);
         if (syn) return syn[prop];
-        return Reflect.apply(origGet, this, []);
+        if (prop === 'usages') {
+          const cached = cachedNativeUsages.get(this);
+          if (cached !== undefined) return cached;
+          let got: unknown;
+          try {
+            got = Reflect.apply(origGet, this, []);
+          } catch {
+            throw invalidThisError('CryptoKey');
+          }
+          if (Array.isArray(got)) {
+            const arr = new Array<KeyUsage>(got.length);
+            for (let i = 0; i < got.length; i++) arr[i] = got[i] as KeyUsage;
+            cachedNativeUsages.set(this, arr);
+            return arr;
+          }
+          return got;
+        }
+        try {
+          return Reflect.apply(origGet, this, []);
+        } catch {
+          throw invalidThisError('CryptoKey');
+        }
       },
     });
+  }
+}
+
+function installCryptoPrototypeBrandChecks(): void {
+  if (typeof Crypto === 'undefined') return;
+  const proto = Crypto.prototype;
+  const subtleDesc = Object.getOwnPropertyDescriptor(proto, 'subtle');
+  if (typeof subtleDesc?.get === 'function') {
+    const origGet = subtleDesc.get as (this: unknown) => SubtleCrypto;
+    Object.defineProperty(proto, 'subtle', {
+      ...subtleDesc,
+      get(this: unknown): SubtleCrypto {
+        try {
+          return Reflect.apply(origGet, this, []);
+        } catch {
+          throw invalidThisError('Crypto');
+        }
+      },
+    });
+  }
+  for (const method of ['getRandomValues', 'randomUUID'] as const) {
+    const desc = Object.getOwnPropertyDescriptor(proto, method);
+    const orig: unknown = desc?.value;
+    if (!desc || typeof orig !== 'function') continue;
+    const fn = {
+      [method](this: unknown, ...args: unknown[]): unknown {
+        if (this !== browserCrypto) throw invalidThisError('Crypto');
+        return Reflect.apply(orig, this, args);
+      },
+    }[method];
+    Object.defineProperty(fn, 'length', { value: orig.length });
+    Object.defineProperty(proto, method, { ...desc, value: fn });
   }
 }
 
@@ -2333,6 +2514,7 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
   subtleCaptureInstalled = true;
 
   installCryptoKeyPrototypeGetters();
+  installCryptoPrototypeBrandChecks();
   installStructuredCloneCapture();
 
   const proto = SubtleCrypto.prototype;
@@ -2500,6 +2682,9 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
 
     const wrapped = {
       [name](this: unknown, ...args: unknown[]): Promise<unknown> {
+        if (this !== browserSubtle) {
+          return Promise.reject(invalidThisError('SubtleCrypto'));
+        }
         let importFormat = '';
         let importSnapshot: Uint8Array | Record<string, unknown> | undefined;
         let synArg1: object | undefined;
@@ -2674,6 +2859,18 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
           pending = rawResult;
         }
 
+        pending = pending.catch((err: unknown) => {
+          if (err instanceof TypeError && !('code' in err)) {
+            const msg = err.message;
+            if (/arguments? required/i.test(msg)) {
+              Object.assign(err, { code: 'ERR_MISSING_ARGS' });
+            } else if (/not of type '?CryptoKey'?/i.test(msg)) {
+              Object.assign(err, { code: 'ERR_INVALID_ARG_TYPE' });
+            }
+          }
+          throw err;
+        });
+
         if (name === 'importKey') {
           return pending
             .then((ck) => {
@@ -2730,6 +2927,31 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
 
     Object.defineProperty(wrapped, 'length', { value: original.length });
     Object.defineProperty(proto, name, { ...descriptor, value: wrapped });
+  }
+
+  for (const [stubName, arity] of [
+    ['getPublicKey', 2],
+    ['encapsulateBits', 2],
+    ['encapsulateKey', 5],
+    ['decapsulateBits', 3],
+    ['decapsulateKey', 6],
+  ] as const) {
+    if (typeof Reflect.get(proto, stubName) === 'function') continue;
+    const stub = {
+      [stubName](this: unknown, ..._args: unknown[]): Promise<never> {
+        if (this !== browserSubtle) return Promise.reject(invalidThisError('SubtleCrypto'));
+        return Promise.reject(
+          new DOMException(`SubtleCrypto.${stubName} is not supported`, 'NotSupportedError'),
+        );
+      },
+    }[stubName];
+    Object.defineProperty(stub, 'length', { value: arity });
+    Object.defineProperty(proto, stubName, {
+      value: stub,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
 }
 
@@ -2928,10 +3150,8 @@ export function createKeyGen(
 
   interface ValidatedKeyPair {
     plan: KeyPairPlan;
-    publicKeyEncodingOpt: unknown;
-    privateKeyEncodingOpt: unknown;
-    hasPubEnc: boolean;
-    hasPrivEnc: boolean;
+    pubEnc?: ParsedEncodingOptions;
+    privEnc?: ParsedEncodingOptions;
   }
 
   function validateKeyPairRequest(type: unknown, actualOptions: unknown): ValidatedKeyPair {
@@ -2940,21 +3160,29 @@ export function createKeyGen(
     const publicKeyEncodingOpt = optsObj?.publicKeyEncoding;
     const privateKeyEncodingOpt = optsObj?.privateKeyEncoding;
 
-    let hasPubEnc = false;
+    let pubEnc: ParsedEncodingOptions | undefined;
     if (publicKeyEncodingOpt != null) {
       if (typeof publicKeyEncodingOpt !== 'object') {
         throw invalidArgValue('options.publicKeyEncoding', publicKeyEncodingOpt);
       }
-      parseKeyEncodingOptions(publicKeyEncodingOpt, keyType, true, 'publicKeyEncoding');
-      hasPubEnc = true;
+      pubEnc = parseKeyEncodingOptions(
+        publicKeyEncodingOpt,
+        keyType,
+        true,
+        'options.publicKeyEncoding',
+      );
     }
-    let hasPrivEnc = false;
+    let privEnc: ParsedEncodingOptions | undefined;
     if (privateKeyEncodingOpt != null) {
       if (typeof privateKeyEncodingOpt !== 'object') {
         throw invalidArgValue('options.privateKeyEncoding', privateKeyEncodingOpt);
       }
-      parseKeyEncodingOptions(privateKeyEncodingOpt, keyType, false, 'privateKeyEncoding');
-      hasPrivEnc = true;
+      privEnc = parseKeyEncodingOptions(
+        privateKeyEncodingOpt,
+        keyType,
+        false,
+        'options.privateKeyEncoding',
+      );
     }
     if (actualOptions !== undefined) {
       validateObject(actualOptions, 'options');
@@ -2974,34 +3202,42 @@ export function createKeyGen(
           actualOptions.saltLength === undefined
             ? undefined
             : validateInteger(actualOptions.saltLength, 'options.saltLength', 0, INT32_MAX);
-        let rawHash = actualOptions.hashAlgorithm;
-        if (rawHash === undefined && actualOptions.hash !== undefined) {
+        let hashAlgorithm =
+          actualOptions.hashAlgorithm === undefined
+            ? undefined
+            : validateString(actualOptions.hashAlgorithm, 'options.hashAlgorithm');
+        if (actualOptions.hash !== undefined) {
           warnOnce?.(
             '"options.hash" is deprecated, use "options.hashAlgorithm" instead.',
             'DEP0154',
           );
-          rawHash = actualOptions.hash;
+          const depHash = validateString(actualOptions.hash, 'options.hash');
+          if (hashAlgorithm !== undefined && hashAlgorithm !== depHash) {
+            throw invalidArgValue('options.hash', depHash);
+          }
+          hashAlgorithm = depHash;
         }
-        let rawMgf1 = actualOptions.mgf1HashAlgorithm;
-        if (rawMgf1 === undefined && actualOptions.mgf1Hash !== undefined) {
+        let mgf1HashAlgorithm =
+          actualOptions.mgf1HashAlgorithm === undefined
+            ? undefined
+            : validateString(actualOptions.mgf1HashAlgorithm, 'options.mgf1HashAlgorithm');
+        if (actualOptions.mgf1Hash !== undefined) {
           warnOnce?.(
             '"options.mgf1Hash" is deprecated, use "options.mgf1HashAlgorithm" instead.',
             'DEP0154',
           );
-          rawMgf1 = actualOptions.mgf1Hash;
+          const depMgf1 = validateString(actualOptions.mgf1Hash, 'options.mgf1Hash');
+          if (mgf1HashAlgorithm !== undefined && mgf1HashAlgorithm !== depMgf1) {
+            throw invalidArgValue('options.mgf1Hash', depMgf1);
+          }
+          mgf1HashAlgorithm = depMgf1;
         }
-        const hashAlgorithm =
-          rawHash === undefined ? undefined : validateString(rawHash, 'options.hashAlgorithm');
-        const mgf1HashAlgorithm =
-          rawMgf1 === undefined ? undefined : validateString(rawMgf1, 'options.mgf1HashAlgorithm');
         pss = resolveRsaPssKeygenParams({ hashAlgorithm, mgf1HashAlgorithm, saltLength });
       }
       return {
         plan: { kind: keyType, modulusLength, publicExponent, pss },
-        publicKeyEncodingOpt,
-        privateKeyEncodingOpt,
-        hasPubEnc,
-        hasPrivEnc,
+        pubEnc,
+        privEnc,
       };
     }
 
@@ -3021,40 +3257,28 @@ export function createKeyGen(
           code: 'ERR_CRYPTO_INVALID_CURVE',
         });
       }
-      if (normalized === 'secp256k1') {
-        throw fault('ENOSYS', 'EC curve secp256k1 is not supported in WebCrypto');
-      }
-      return {
-        plan: { kind: 'ec', curve: normalized },
-        publicKeyEncodingOpt,
-        privateKeyEncodingOpt,
-        hasPubEnc,
-        hasPrivEnc,
-      };
+      return { plan: { kind: 'ec', curve: normalized }, pubEnc, privEnc };
     }
 
     if (keyType === 'ed25519' || keyType === 'x25519') {
-      return {
-        plan: { kind: keyType },
-        publicKeyEncodingOpt,
-        privateKeyEncodingOpt,
-        hasPubEnc,
-        hasPrivEnc,
-      };
+      return { plan: { kind: keyType }, pubEnc, privEnc };
     }
 
     if (keyType === 'dh' && dhHooks) {
       validateObject(actualOptions, 'options');
-      return {
-        plan: { kind: 'dh', dhPlan: dhHooks.validate(actualOptions) },
-        publicKeyEncodingOpt,
-        privateKeyEncodingOpt,
-        hasPubEnc,
-        hasPrivEnc,
-      };
+      return { plan: { kind: 'dh', dhPlan: dhHooks.validate(actualOptions) }, pubEnc, privEnc };
     }
 
-    if (keyType === 'ed448' || keyType === 'x448' || keyType === 'dsa' || keyType === 'dh') {
+    if (keyType === 'dsa') {
+      validateObject(actualOptions, 'options');
+      validateUint32(actualOptions.modulusLength, 'options.modulusLength');
+      if (actualOptions.divisorLength != null) {
+        validateInteger(actualOptions.divisorLength, 'options.divisorLength', 0, INT32_MAX);
+      }
+      throw fault('ENOSYS', 'Key generation for dsa is not supported in WebCrypto');
+    }
+
+    if (keyType === 'ed448' || keyType === 'x448' || keyType === 'dh') {
       throw fault('ENOSYS', `Key generation for ${keyType} is not supported in WebCrypto`);
     }
 
@@ -3082,11 +3306,14 @@ export function createKeyGen(
     req: ValidatedKeyPair,
     privData: ParsedPrivateKey,
   ): { publicKey: unknown; privateKey: unknown } {
-    const pubObj = new PublicKeyObject(makePublicHandle(publicFromPrivateData(privData)));
-    const privObj = new PrivateKeyObject(makePrivateHandle(privData));
+    const pubData = publicFromPrivateData(privData);
     return {
-      publicKey: req.hasPubEnc ? pubObj.export(req.publicKeyEncodingOpt) : pubObj,
-      privateKey: req.hasPrivEnc ? privObj.export(req.privateKeyEncodingOpt) : privObj,
+      publicKey: req.pubEnc
+        ? exportPublicWithParsed(pubData, req.pubEnc)
+        : new PublicKeyObject(makePublicHandle(pubData)),
+      privateKey: req.privEnc
+        ? exportPrivateWithParsed(privData, req.privEnc)
+        : new PrivateKeyObject(makePrivateHandle(privData)),
     };
   }
 
