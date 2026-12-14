@@ -42,7 +42,9 @@
     "conformance:census": "node conformance/scripts/capture-census.mjs",
     "conformance:diff": "node conformance/scripts/run-diff.mjs",
     "conformance:upstream": "node conformance/upstream/run-upstream.mjs",
+    "conformance:compat": "node conformance/compat/run-compat.mjs",
     "bench:install": "node benchmarks/bench-install.mjs",
+    "bench:runtime": "node benchmarks/bench-runtime.mjs",
     "bench:size": "node benchmarks/bench-size.mjs"
   },
   "peerDependencies": {

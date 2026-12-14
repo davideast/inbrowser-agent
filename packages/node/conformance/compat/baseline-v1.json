@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "total": 22,
+  "ok": 14,
+  "coreTotal": 21,
+  "coreOk": 14,
+  "passing": [
+    "zod",
+    "ajv",
+    "dotenv",
+    "commander",
+    "marked",
+    "date-fns",
+    "chalk",
+    "resolve",
+    "types-node",
+    "jose",
+    "ws",
+    "typescript",
+    "prettier",
+    "drizzle-orm"
+  ],
+  "omitOptional": []
+}
