@@ -96,8 +96,10 @@ import { formatWithOptions } from './util-format';
 import { setLoweredFunctionKind } from './util-inspect';
 import { kCustomPromisifiedSymbol } from './util-promisify';
 import { createWasiClass, isWasmBinary } from './wasi';
+import { installWhatwgEncoding } from './whatwg-encoding';
 
 installBufferOutputEncodings();
+installWhatwgEncoding();
 
 // Preserve host timers before the loader installs guest globals in this realm.
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
