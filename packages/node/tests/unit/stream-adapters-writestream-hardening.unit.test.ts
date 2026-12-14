@@ -251,5 +251,12 @@ describe('WriteStream open/retain lifecycle correctness', () => {
     expect(finishSeen).toBe(false);
     expect(ecbCalled).toBe(true);
     expect(closed).toBe(2);
+
+    expect(() => new WriteStream(null, { windowsHandle: 1n, fd: 2 })).toThrow(
+      expect.objectContaining({ code: 'ERR_INCOMPATIBLE_OPTION_PAIR' }),
+    );
+    expect(() => new WriteStream(null, { windowsHandle: 1n })).toThrow(
+      expect.objectContaining({ code: 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' }),
+    );
   });
 });

@@ -200,22 +200,54 @@ function tryNum(
   }
 }
 
+const abProto = ArrayBuffer.prototype;
+const sabProto = typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : undefined;
+
+function safeGetProto(value: object): object | null | undefined {
+  try {
+    return Object.getPrototypeOf(value);
+  } catch {
+    return undefined;
+  }
+}
+
 export function isAnyArrayBuffer(value: unknown): value is ArrayBuffer | SharedArrayBuffer {
-  if (typeof value !== 'object' || value === null) return false;
+  if (typeof value !== 'object' || value === null || ArrayBuffer.isView(value)) return false;
+  if (sabProto !== undefined && safeGetProto(value) === sabProto) {
+    return (
+      tryNum(getSabByteLength, value) !== undefined || tryNum(getAbByteLength, value) !== undefined
+    );
+  }
   return (
     tryNum(getAbByteLength, value) !== undefined || tryNum(getSabByteLength, value) !== undefined
   );
 }
 
 export function isSharedBuffer(value: unknown): value is SharedArrayBuffer {
-  return (
-    typeof value === 'object' && value !== null && tryNum(getSabByteLength, value) !== undefined
-  );
+  if (
+    !getSabByteLength ||
+    typeof value !== 'object' ||
+    value === null ||
+    ArrayBuffer.isView(value)
+  ) {
+    return false;
+  }
+  if (safeGetProto(value) === abProto && tryNum(getAbByteLength, value) !== undefined) {
+    return false;
+  }
+  return tryNum(getSabByteLength, value) !== undefined;
 }
 
 export function isDetachedBuffer(value: unknown): boolean {
-  if (typeof value !== 'object' || value === null || tryNum(getAbByteLength, value) === undefined)
+  if (typeof value !== 'object' || value === null || ArrayBuffer.isView(value)) return false;
+  if (
+    sabProto !== undefined &&
+    safeGetProto(value) === sabProto &&
+    tryNum(getSabByteLength, value) !== undefined
+  ) {
     return false;
+  }
+  if (tryNum(getAbByteLength, value) === undefined) return false;
   if (getAbDetached) {
     try {
       return Reflect.apply(getAbDetached, value, []) === true;
@@ -257,6 +289,33 @@ function tryBuf(
 export function getViewInfo(value: unknown): ViewInfo | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   if (ArrayBuffer.isView(value)) {
+    // %TypedArray%.prototype[@@toStringTag] never throws and distinguishes TypedArrays from DataViews.
+    const tag: unknown = getTaTag ? Reflect.apply(getTaTag, value, []) : undefined;
+    if (typeof tag === 'string' || !getTaTag) {
+      const taBuf = tryBuf(getTaBuffer, value);
+      if (taBuf !== undefined) {
+        const taLen = tryNum(getTaByteLength, value) ?? 0;
+        const len = tryNum(getTaLength, value) ?? 0;
+        let bpe = 1;
+        if (len > 0) {
+          bpe = taLen / len;
+        } else if (typeof tag === 'string') {
+          const ctor: unknown = Reflect.get(globalThis, tag);
+          if (typeof ctor === 'function') {
+            const raw: unknown = Reflect.get(ctor, 'BYTES_PER_ELEMENT');
+            if (typeof raw === 'number') bpe = raw;
+          }
+        }
+        return {
+          buffer: taBuf,
+          byteOffset: taLen === 0 ? 0 : (tryNum(getTaByteOffset, value) ?? 0),
+          byteLength: taLen,
+          length: len,
+          bytesPerElement: bpe,
+          kind: 'typedarray',
+        };
+      }
+    }
     const dvBuf = tryBuf(getDvBuffer, value);
     if (dvBuf !== undefined) {
       // DataView byteLength/byteOffset getters throw on detached or out-of-bounds backing; treat as empty view (matching v24 native unwrapping).
@@ -271,32 +330,7 @@ export function getViewInfo(value: unknown): ViewInfo | undefined {
         kind: 'dataview',
       };
     }
-    const taBuf = tryBuf(getTaBuffer, value);
-    if (taBuf !== undefined) {
-      const taLen = tryNum(getTaByteLength, value) ?? 0;
-      const len = tryNum(getTaLength, value) ?? 0;
-      let bpe = 1;
-      if (len > 0) {
-        bpe = taLen / len;
-      } else if (getTaTag) {
-        const tag = Reflect.apply(getTaTag, value, []);
-        if (typeof tag === 'string') {
-          const ctor: unknown = Reflect.get(globalThis, tag);
-          if (typeof ctor === 'function') {
-            const raw: unknown = Reflect.get(ctor, 'BYTES_PER_ELEMENT');
-            if (typeof raw === 'number') bpe = raw;
-          }
-        }
-      }
-      return {
-        buffer: taBuf,
-        byteOffset: taLen === 0 ? 0 : (tryNum(getTaByteOffset, value) ?? 0),
-        byteLength: taLen,
-        length: len,
-        bytesPerElement: bpe,
-        kind: 'typedarray',
-      };
-    }
+    return undefined;
   }
   const abLen = tryNum(getAbByteLength, value) ?? tryNum(getSabByteLength, value);
   if (abLen !== undefined) {

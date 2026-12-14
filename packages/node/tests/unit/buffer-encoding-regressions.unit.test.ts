@@ -2,7 +2,15 @@ import type { Buffer as NodeBuffer } from 'buffer';
 import { createRequire } from 'node:module';
 import { inspect as nodeInspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { isAscii, isUtf8 } from '../../src/buffer-checks';
+import {
+  getAnyArrayBufferByteLength,
+  isAnyArrayBuffer,
+  isArrayBuffer,
+  isAscii,
+  isSharedArrayBuffer,
+  isUtf8,
+  viewAsUint8,
+} from '../../src/buffer-checks';
 import { patchBufferConstructor, stringLength } from '../../src/buffer-encoding';
 import { resolveObjectURL, setInspectMaxBytes, transcode } from '../../src/buffer-extras';
 import { createBufferBuiltin } from '../../src/builtins/buffer';
@@ -159,5 +167,69 @@ describe('buffer encoding and v24 parity regressions', () => {
     };
     expect(binding.compare(new Uint32Array(10), new Uint32Array(10))).toBe(0);
     expect(binding.compare(new Uint16Array([1, 2]), new Uint16Array([1, 3]))).toBe(-1);
+  });
+
+  it('keeps ArrayBuffer/SharedArrayBuffer brand checks exact across spoofed and swapped prototypes', () => {
+    const ab = new ArrayBuffer(4);
+    const sab = new SharedArrayBuffer(8);
+    expect(isArrayBuffer(ab)).toBe(true);
+    expect(isSharedArrayBuffer(ab)).toBe(false);
+    expect(isAnyArrayBuffer(ab)).toBe(true);
+    expect(getAnyArrayBufferByteLength(ab)).toBe(4);
+
+    expect(isArrayBuffer(sab)).toBe(false);
+    expect(isSharedArrayBuffer(sab)).toBe(true);
+    expect(isAnyArrayBuffer(sab)).toBe(true);
+    expect(getAnyArrayBufferByteLength(sab)).toBe(8);
+
+    // Views, arrays, spoofed prototypes, and revoked/throwing proxies are rejected.
+    const revoked = Proxy.revocable({}, {});
+    revoked.revoke();
+    const throwingProto = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('boom');
+        },
+      },
+    );
+    for (const bad of [
+      new Uint8Array(4),
+      new DataView(ab),
+      [1, 2, 3],
+      Object.create(ArrayBuffer.prototype),
+      Object.create(SharedArrayBuffer.prototype),
+      revoked.proxy,
+      throwingProto,
+      null,
+      'x',
+    ]) {
+      expect(isArrayBuffer(bad)).toBe(false);
+      expect(isSharedArrayBuffer(bad)).toBe(false);
+      expect(isAnyArrayBuffer(bad)).toBe(false);
+    }
+
+    // Re-prototyped real buffers still match their intrinsic slot.
+    const nullProtoAb = Object.setPrototypeOf(new ArrayBuffer(3), null) as ArrayBuffer;
+    const swappedAb = Object.setPrototypeOf(
+      new ArrayBuffer(5),
+      SharedArrayBuffer.prototype,
+    ) as ArrayBuffer;
+    const swappedSab = Object.setPrototypeOf(
+      new SharedArrayBuffer(6),
+      ArrayBuffer.prototype,
+    ) as SharedArrayBuffer;
+    expect(isArrayBuffer(nullProtoAb)).toBe(true);
+    expect(isArrayBuffer(swappedAb)).toBe(true);
+    expect(isSharedArrayBuffer(swappedAb)).toBe(false);
+    expect(isAnyArrayBuffer(swappedAb)).toBe(true);
+    expect(getAnyArrayBufferByteLength(swappedAb)).toBe(5);
+    expect(isSharedArrayBuffer(swappedSab)).toBe(true);
+    expect(isArrayBuffer(swappedSab)).toBe(false);
+    expect(isAnyArrayBuffer(swappedSab)).toBe(true);
+    expect(getAnyArrayBufferByteLength(swappedSab)).toBe(6);
+
+    const dv = new DataView(new Uint8Array([9, 8, 7, 6]).buffer, 1, 2);
+    expect(Array.from(viewAsUint8(dv))).toEqual([8, 7]);
   });
 });
