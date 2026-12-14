@@ -89,14 +89,28 @@ for spec in "${PACKAGES[@]}"; do
   fi
 done
 
+STAGE_DIR=""
+if [[ "${#UNPUBLISHED[@]}" -gt 0 ]]; then
+  # Stage unpublished tarballs under /tmp so npm does not record the caller's
+  # local home/workspace path in the published packument's _resolved field.
+  STAGE_ROOT="${RELEASE_STAGE_ROOT:-/tmp}"
+  STAGE_DIR="$(mktemp -d "${STAGE_ROOT%/}/inbrowser-release-v${VERSION}.XXXXXX")"
+  for tarball in "${UNPUBLISHED[@]}"; do
+    cp "$tarball" "${STAGE_DIR}/$(basename "$tarball")"
+  done
+  echo
+  echo "Staged publish copies in ${STAGE_DIR}"
+fi
+
 echo
 echo "Manual publish commands (${#UNPUBLISHED[@]} unpublished of ${#TARBALLS[@]} total):"
 if [[ "${#UNPUBLISHED[@]}" -eq 0 ]]; then
   echo "  (none — all packages at ${VERSION} are already published)"
 else
   for tarball in "${UNPUBLISHED[@]}"; do
-    echo "npm publish ${tarball} --access public"
+    echo "(cd ${STAGE_DIR} && npm publish ./$(basename "$tarball") --access public)"
   done
+  echo "rm -rf ${STAGE_DIR}"
 fi
 
 if [[ "$PARTIAL" -eq 0 ]]; then
