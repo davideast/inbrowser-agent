@@ -13,7 +13,7 @@ jobs:
       node: ${{ steps.detect.outputs.node }}
       driver: ${{ steps.detect.outputs.driver }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Detect @inbrowser/node and @inbrowser/driver E2E changes
@@ -48,8 +48,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - uses: oven-sh/setup-bun@v2
@@ -65,7 +65,7 @@ jobs:
         run: bun run --cwd packages/node bench:size > /dev/null
       - name: Unit coverage for @inbrowser/node
         run: bun run --cwd packages/node test:coverage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: node-unit-coverage
@@ -79,8 +79,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24.23.0'
       - uses: oven-sh/setup-bun@v2
@@ -90,7 +90,14 @@ jobs:
       - run: bun run build:node
       - name: Install Playwright Chromium
         working-directory: packages/node
-        run: npx --no-install playwright install --with-deps chromium
+        run: |
+          # Remove unused Microsoft apt sources; they intermittently return 403 on apt-get update.
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -qF 'packages.microsoft.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          npx --no-install playwright install --with-deps chromium
       - run: bun run test:e2e:node
       - name: Check oracle census drift
         run: bun run --cwd packages/node conformance:census -- --check
@@ -100,7 +107,7 @@ jobs:
         run: |
           export NODE_ORACLE_BIN="$(command -v node)"
           bun run --cwd packages/node conformance:diff -- --strict --json-out conformance-report.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: node-conformance-report
@@ -113,8 +120,8 @@ jobs:
     if: needs.changes.outputs.driver == 'true'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
       - uses: oven-sh/setup-bun@v2
@@ -125,6 +132,13 @@ jobs:
       - run: bun run build:driver
       - name: Install Playwright Chromium
         working-directory: packages/driver
-        run: npx --no-install playwright install --with-deps chromium
+        run: |
+          # Remove unused Microsoft apt sources; they intermittently return 403 on apt-get update.
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -qF 'packages.microsoft.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          npx --no-install playwright install --with-deps chromium
       - run: bun run test:e2e:driver
 
