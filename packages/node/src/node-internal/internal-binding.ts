@@ -2,6 +2,12 @@
 // needed by ported Node.js v24.23.0 `lib/` modules.
 // Retained/adapted under the Node.js MIT license (vendor/node-v24.23.0/LICENSE).
 
+import {
+  canHaveBrand,
+  enableReparentTracking,
+  markReparented,
+  safeGetProto,
+} from '../brand-tracking';
 import { offerUncaught } from '../uncaught-hook';
 import { idnaToASCII } from '../url-domain';
 import { formatWhatwgUrl } from '../url-format';
@@ -51,17 +57,78 @@ function inferCtorName(value: object): string {
   return '';
 }
 
+const objectProto = Object.prototype;
+const functionProto = Function.prototype;
+const mapProto = Map.prototype;
+const setProto = Set.prototype;
+const nativeIsView = ArrayBuffer.isView;
+const BRANDED_CTORS = new Set<object>([
+  Map,
+  Set,
+  WeakMap,
+  WeakSet,
+  ArrayBuffer,
+  Date,
+  RegExp,
+  Boolean,
+  Number,
+  String,
+]);
+if (typeof WeakRef === 'function') BRANDED_CTORS.add(WeakRef);
+if (typeof FinalizationRegistry === 'function') BRANDED_CTORS.add(FinalizationRegistry);
+if (typeof SharedArrayBuffer === 'function') BRANDED_CTORS.add(SharedArrayBuffer);
+
+function hasBrandedCtorInChain(proto: object): boolean {
+  let cur: object | null | undefined = proto;
+  for (let i = 0; i < 16; i++) {
+    if (cur === undefined) return true;
+    if (cur === functionProto || cur === objectProto || cur === null) return false;
+    if (BRANDED_CTORS.has(cur)) return true;
+    cur = safeGetProto(cur);
+  }
+  return true;
+}
+
+function shouldMarkReparented(target: unknown): target is object {
+  if (typeof target !== 'object' || target === null || nativeIsView(target)) return false;
+  const prev = safeGetProto(target);
+  return prev !== objectProto && prev !== null;
+}
+
+function markReparentedCtorProto(target: unknown, proto: unknown): void {
+  if (typeof target !== 'function' || typeof proto !== 'function' || proto === functionProto) {
+    return;
+  }
+  if (!hasBrandedCtorInChain(proto)) return;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(target, 'prototype');
+    if (
+      desc &&
+      typeof desc.value === 'object' &&
+      desc.value !== null &&
+      desc.value !== objectProto
+    ) {
+      markReparented(desc.value);
+    }
+  } catch {
+    // Ignore throwing Proxy getOwnPropertyDescriptor traps.
+  }
+}
+
 let protoTrackingInstalled = false;
 /**
  * V8's internal getConstructorName sees the constructing function's identity
  * even after `setPrototypeOf(obj, null)` strips `constructor`. Best-effort JS
- * emulation for guest workers: record the pre-mutation name in a WeakMap.
+ * emulation for guest workers: record the pre-mutation name in a WeakMap, and
+ * also record reparented objects/constructors for non-throwing brand checks.
  */
 export function installNullProtoCtorTracking(): void {
   if (protoTrackingInstalled) return;
   protoTrackingInstalled = true;
+  enableReparentTracking();
   const origSet = Object.setPrototypeOf;
   const origReflectSet = Reflect.setPrototypeOf;
+  const origReflectConstruct = Reflect.construct;
   const preRecord = (target: unknown, proto: unknown): string => {
     if (proto !== null) return '';
     if ((typeof target !== 'object' && typeof target !== 'function') || target === null) return '';
@@ -75,8 +142,11 @@ export function installNullProtoCtorTracking(): void {
     value: {
       setPrototypeOf(target: object, proto: object | null): object {
         const name = preRecord(target, proto);
+        const mark = shouldMarkReparented(target);
         const res = origSet(target, proto);
         if (name) nullProtoCtorNames.set(target, name);
+        if (mark) markReparented(target);
+        else markReparentedCtorProto(target, proto);
         return res;
       },
     }.setPrototypeOf,
@@ -87,22 +157,63 @@ export function installNullProtoCtorTracking(): void {
     value: {
       setPrototypeOf(target: object, proto: object | null): boolean {
         const name = preRecord(target, proto);
+        const mark = shouldMarkReparented(target);
         const ok = origReflectSet(target, proto);
-        if (ok && name) nullProtoCtorNames.set(target, name);
+        if (ok) {
+          if (name) nullProtoCtorNames.set(target, name);
+          if (mark) markReparented(target);
+          else markReparentedCtorProto(target, proto);
+        }
         return ok;
       },
     }.setPrototypeOf,
+  });
+  Object.defineProperty(Reflect, 'construct', {
+    configurable: true,
+    writable: true,
+    value: {
+      construct(
+        target: new (...args: unknown[]) => unknown,
+        argumentsList: ArrayLike<unknown>,
+        ...rest: unknown[]
+      ): unknown {
+        const hasNewTarget = rest.length > 0;
+        const res: unknown = hasNewTarget
+          ? origReflectConstruct(
+              target,
+              argumentsList,
+              rest[0] as new (
+                ...args: unknown[]
+              ) => unknown,
+            )
+          : origReflectConstruct(target, argumentsList);
+        if (
+          hasNewTarget &&
+          rest[0] !== target &&
+          typeof res === 'object' &&
+          res !== null &&
+          !nativeIsView(res)
+        ) {
+          markReparented(res);
+        }
+        return res;
+      },
+    }.construct,
   });
   const protoDesc = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__');
   const origProtoSet = protoDesc?.set;
   if (protoDesc?.configurable && typeof origProtoSet === 'function') {
     const wrappedSet = {
       set(this: unknown, proto: unknown): void {
+        const applies = proto === null || typeof proto === 'object' || typeof proto === 'function';
         const name = preRecord(this, proto);
+        const mark = applies && shouldMarkReparented(this);
         Reflect.apply(origProtoSet, this, [proto]);
         if (name && (typeof this === 'object' || typeof this === 'function') && this !== null) {
           nullProtoCtorNames.set(this, name);
         }
+        if (mark) markReparented(this);
+        else if (applies) markReparentedCtorProto(this, proto);
       },
     }.set;
     Object.defineProperty(wrappedSet, 'name', { value: 'set __proto__', configurable: true });
@@ -137,7 +248,9 @@ interface CollState {
 const collIterStates = new WeakMap<object, CollState>();
 
 function isBrandedMap(v: unknown): v is Map<unknown, unknown> {
-  if (typeof v !== 'object' || v === null || !origMapSize) return false;
+  if (typeof v !== 'object' || v === null || !origMapSize || !canHaveBrand(v, mapProto)) {
+    return false;
+  }
   try {
     Reflect.apply(origMapSize, v, []);
     return true;
@@ -147,7 +260,9 @@ function isBrandedMap(v: unknown): v is Map<unknown, unknown> {
 }
 
 function isBrandedSet(v: unknown): v is Set<unknown> {
-  if (typeof v !== 'object' || v === null || !origSetSize) return false;
+  if (typeof v !== 'object' || v === null || !origSetSize || !canHaveBrand(v, setProto)) {
+    return false;
+  }
   try {
     Reflect.apply(origSetSize, v, []);
     return true;
@@ -301,26 +416,6 @@ export function previewEntries(
   value: unknown,
   slowPath?: boolean,
 ): unknown[] | [unknown[], boolean] {
-  if (isBrandedMap(value)) {
-    const flat: unknown[] = [];
-    const it = Reflect.apply(origMapEntries, value, []);
-    while (true) {
-      const step = Reflect.apply(origMapNext, it, []) as IteratorResult<[unknown, unknown]>;
-      if (step.done) break;
-      flat.push(step.value[0], step.value[1]);
-    }
-    return slowPath ? [flat, true] : flat;
-  }
-  if (isBrandedSet(value)) {
-    const items: unknown[] = [];
-    const it = Reflect.apply(origSetValues, value, []);
-    while (true) {
-      const step = Reflect.apply(origSetNext, it, []) as IteratorResult<unknown>;
-      if (step.done) break;
-      items.push(step.value);
-    }
-    return slowPath ? [items, false] : items;
-  }
   if (typeof value === 'object' && value !== null) {
     const st = collIterStates.get(value);
     if (st) {
@@ -351,6 +446,26 @@ export function previewEntries(
       }
       return slowPath ? [out, isKV] : out;
     }
+  }
+  if (isBrandedMap(value)) {
+    const flat: unknown[] = [];
+    const it = Reflect.apply(origMapEntries, value, []);
+    while (true) {
+      const step = Reflect.apply(origMapNext, it, []) as IteratorResult<[unknown, unknown]>;
+      if (step.done) break;
+      flat.push(step.value[0], step.value[1]);
+    }
+    return slowPath ? [flat, true] : flat;
+  }
+  if (isBrandedSet(value)) {
+    const items: unknown[] = [];
+    const it = Reflect.apply(origSetValues, value, []);
+    while (true) {
+      const step = Reflect.apply(origSetNext, it, []) as IteratorResult<unknown>;
+      if (step.done) break;
+      items.push(step.value);
+    }
+    return slowPath ? [items, false] : items;
   }
   return slowPath ? [[], false] : [];
 }

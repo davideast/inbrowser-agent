@@ -179,6 +179,8 @@ export function importNotDefined(
 }
 
 function canParseAbsolute(value: string): boolean {
+  if (!value.includes(':')) return false;
+  if (typeof URL.canParse === 'function') return URL.canParse(value);
   try {
     new URL(value);
     return true;

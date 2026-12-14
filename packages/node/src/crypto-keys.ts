@@ -29,6 +29,7 @@
 //   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 //   IN THE SOFTWARE.
 import { Buffer } from 'buffer';
+import { canHaveBrand } from './brand-tracking';
 import {
   invalidArgType,
   stringBytes,
@@ -349,9 +350,22 @@ export function isKeyObject(value: unknown): value is KeyObject {
   return typeof value === 'object' && value !== null && keySlots.has(value);
 }
 
+const nativeCryptoKeyProto = typeof CryptoKey === 'function' ? CryptoKey.prototype : undefined;
+const nativeErrorIsError = (Error as { isError?: (value: unknown) => boolean }).isError;
+
 export function isCryptoKey(value: unknown): value is CryptoKey {
   if (typeof value !== 'object' || value === null) return false;
-  if (syntheticCryptoKeys.has(value)) return true;
+  if (syntheticCryptoKeys.has(value) || cryptoKeyCache.has(value as CryptoKey)) return true;
+  if (ArrayBuffer.isView(value)) return false;
+  try {
+    if (Array.isArray(value)) return false;
+  } catch {
+    return false;
+  }
+  if (typeof nativeErrorIsError === 'function' && nativeErrorIsError(value)) return false;
+  if (nativeCryptoKeyProto !== undefined && !canHaveBrand(value, nativeCryptoKeyProto)) {
+    return false;
+  }
   if (nativeCryptoKeyTypeGetter !== undefined) {
     try {
       Reflect.apply(nativeCryptoKeyTypeGetter, value, []);
@@ -1446,6 +1460,12 @@ const hmacKeyTypes = typeList(
 );
 
 export function extractSecretKeyBytes(key: unknown, encoding: unknown): Uint8Array {
+  if (typeof key === 'string') return stringBytes(key, encoding);
+  if (ArrayBuffer.isView(key)) {
+    const bytes = viewBytes(key);
+    if (bytes === undefined) throw invalidArgType('key', hmacKeyTypes, key);
+    return bytes;
+  }
   if (isKeyObject(key)) {
     const slot = requireKeySlot(key);
     if (slot.kind !== 'secret') throw invalidKeyObjectType(slot.kind, 'secret');
@@ -1465,7 +1485,6 @@ export function extractSecretKeyBytes(key: unknown, encoding: unknown): Uint8Arr
     }
     return slot.bytes;
   }
-  if (typeof key === 'string') return stringBytes(key, encoding);
   const bytes = viewBytes(key);
   if (bytes === undefined) throw invalidArgType('key', hmacKeyTypes, key);
   return bytes;
@@ -2143,7 +2162,7 @@ const nativeObjToString = Object.prototype.toString;
 function isWalkableGenericObject(obj: object): boolean {
   const proto: unknown = Object.getPrototypeOf(obj);
   if (proto === Object.prototype || proto === null) return true;
-  if (ArrayBuffer.isView(obj) || isCryptoKey(obj)) return false;
+  if (ArrayBuffer.isView(obj)) return false;
   // Userland class instances clone into plain objects; reject exotic/platform/branded objects.
   let cur: object | null = obj;
   let hops = 0;
@@ -2152,7 +2171,7 @@ function isWalkableGenericObject(obj: object): boolean {
     cur = Object.getPrototypeOf(cur);
   }
   const tag = Reflect.apply(nativeObjToString, obj, []);
-  return tag === '[object Object]' || tag === '[object Arguments]';
+  return (tag === '[object Object]' || tag === '[object Arguments]') && !isCryptoKey(obj);
 }
 
 function defineDataProp(target: object, key: string, value: unknown): void {
@@ -2653,7 +2672,7 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
 
   const snapshotValue = (val: unknown, depth: number): unknown => {
     if (typeof val !== 'object' || val === null || depth > 4) return val;
-    if (syntheticCryptoKeys.has(val) || isCryptoKey(val)) return val;
+    if (syntheticCryptoKeys.has(val)) return val;
     if (ArrayBuffer.isView(val)) {
       try {
         const buf = val.buffer;
@@ -2670,6 +2689,7 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
       return val.slice(0);
     }
     if (Array.isArray(val)) return val.map((item) => snapshotValue(item, depth + 1));
+    if (isCryptoKey(val)) return val;
     // Iterable usages like Set or custom object: copy plain/inherited enumerable plus standard WebCrypto fields.
     const protoObj: unknown = Object.getPrototypeOf(val);
     if (protoObj !== Object.prototype && protoObj !== null) {

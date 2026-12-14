@@ -7,6 +7,9 @@ const NativeDecompressionStream = globalThis.DecompressionStream;
 
 type AnyGetter = (this: unknown) => unknown;
 const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const taTag = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)?.get as
+  | AnyGetter
+  | undefined;
 const taByteLength = Object.getOwnPropertyDescriptor(typedArrayProto, 'byteLength')?.get as
   | AnyGetter
   | undefined;
@@ -28,27 +31,11 @@ const dvBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer')?.
 const abByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength')?.get as
   | AnyGetter
   | undefined;
-const sabByteLength =
-  typeof SharedArrayBuffer === 'function'
-    ? (Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get as
-        | AnyGetter
-        | undefined)
-    : undefined;
 
 function isPlainArrayBuffer(value: unknown): value is ArrayBuffer {
   if (value === null || typeof value !== 'object' || !abByteLength) return false;
   try {
     abByteLength.call(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isSharedBuffer(value: unknown): boolean {
-  if (value === null || typeof value !== 'object' || !sabByteLength) return false;
-  try {
-    sabByteLength.call(value);
     return true;
   } catch {
     return false;
@@ -70,36 +57,25 @@ function copyChunk(chunk: unknown): Buffer {
     let buf: unknown;
     let off: number;
     let len: number;
-    let isTa = false;
-    if (taBuffer && taByteOffset && taByteLength) {
-      try {
-        buf = taBuffer.call(chunk);
-        off = taByteOffset.call(chunk) as number;
-        len = taByteLength.call(chunk) as number;
-        isTa = true;
-      } catch {
-        off = 0;
-        len = 0;
-      }
+    if (taTag && typeof taTag.call(chunk) === 'string') {
+      if (!taBuffer || !taByteOffset || !taByteLength) throw invalidChunk(chunk);
+      buf = taBuffer.call(chunk);
+      if (!isPlainArrayBuffer(buf)) throw invalidChunk(chunk);
+      off = taByteOffset.call(chunk) as number;
+      len = taByteLength.call(chunk) as number;
     } else {
-      off = 0;
-      len = 0;
-    }
-    if (!isTa) {
       if (!dvBuffer || !dvByteOffset || !dvByteLength) throw invalidChunk(chunk);
       buf = dvBuffer.call(chunk);
-      if (isSharedBuffer(buf)) throw invalidChunk(chunk);
+      if (!isPlainArrayBuffer(buf)) throw invalidChunk(chunk);
       try {
         off = dvByteOffset.call(chunk) as number;
         len = dvByteLength.call(chunk) as number;
       } catch {
         return Buffer.alloc(0);
       }
-    } else if (isSharedBuffer(buf)) {
-      throw invalidChunk(chunk);
     }
     if (len === 0) return Buffer.alloc(0);
-    bytes = new Uint8Array(buf as ArrayBuffer, off, len);
+    bytes = new Uint8Array(buf, off, len);
   } else if (isPlainArrayBuffer(chunk)) {
     bytes = new Uint8Array(chunk);
     if (bytes.byteLength === 0) return Buffer.alloc(0);

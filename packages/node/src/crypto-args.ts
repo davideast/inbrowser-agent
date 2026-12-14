@@ -332,7 +332,15 @@ export function getViewInfo(value: unknown): ViewInfo | undefined {
     }
     return undefined;
   }
-  const abLen = tryNum(getAbByteLength, value) ?? tryNum(getSabByteLength, value);
+  try {
+    if (Array.isArray(value)) return undefined;
+  } catch {
+    return undefined;
+  }
+  const preferSab = sabProto !== undefined && safeGetProto(value) === sabProto;
+  const abLen = preferSab
+    ? (tryNum(getSabByteLength, value) ?? tryNum(getAbByteLength, value))
+    : (tryNum(getAbByteLength, value) ?? tryNum(getSabByteLength, value));
   if (abLen !== undefined) {
     return {
       buffer: value as ArrayBuffer | SharedArrayBuffer,

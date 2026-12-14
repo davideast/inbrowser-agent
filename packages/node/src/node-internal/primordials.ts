@@ -1,6 +1,7 @@
 // Browser-safe port of Node.js v22.18.0 lib/internal/per_context/primordials.js.
 // Retained/adapted under the Node.js MIT license (vendor/node-v22.18.0/LICENSE).
 
+import { markReparented } from '../brand-tracking';
 import { onGuestProcessChange } from './process-ref';
 
 type AnyFunction = (...args: unknown[]) => unknown;
@@ -441,6 +442,7 @@ const makeSafe = <U extends AnyConstructor, S extends AnyConstructor>(unsafe: U,
       copyProps(unsafeProto, safeProto);
     }
     ObjectSetPrototypeOf(safeProto, null);
+    markReparented(safeProto);
     ObjectFreeze(safeProto);
   }
   copyProps(unsafe, safe);

@@ -69,6 +69,8 @@ function parseUrl(input: string, base?: string | URL): URL {
 }
 
 function canParseUrl(input: string): boolean {
+  if (!input.includes(':')) return false;
+  if (typeof URL.canParse === 'function') return URL.canParse(input);
   try {
     new URL(input);
     return true;

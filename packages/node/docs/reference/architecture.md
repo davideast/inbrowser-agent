@@ -193,7 +193,7 @@ IDB v3 schema (`inbrowser-node:package-cache:v1` version 3): stores `packages` (
 
 ## Conformance and testing
 
-- Unit (`vitest run`, 91 specs `tests/unit/*.unit.test.ts` including hardening suites for sandbox, http-preview, kernel-vfs-wasi, install-archive, lifecycle-io, zlib-wasm compat; v8 coverage gate).
+- Unit (`vitest run`, 92 specs `tests/unit/*.unit.test.ts` including hardening suites for sandbox, http-preview, kernel-vfs-wasi, install-archive, lifecycle-io, zlib-wasm compat; v8 coverage gate).
 - E2E (`playwright test`, Chromium real SAB/COOP/COEP via `scripts/serve-e2e.mjs` multi-port with sandbox/preview loopback and Worker CSP): `tests/e2e/*.spec.ts` covers async-context and wasm pairing, boundary hardening (bridge hijack/fallback attempts, unpreviewed, cross-tab, dispose), lifecycle/basics/sh/snapshot, controllerchange, http streaming upload+SSE+ws, http-preview hardening, install-cache IDB+OPFS+abort+tamper+sandbox, lifecycle-io backpressure and ipc ordering and large thread transfer, node:test, preview-origin cookies+client channel, sandbox 3-origin isolation plus widening/EAGAIN/EBUSY/unauthorized, sqlite, and v8/crypto/stream/threads smoke.
 - Differential conformance (`conformance/`, 75 tracked conforming + 7 enosys-intentional rows, `run-diff --strict` and `capture-census --check` pinned to native `v24.23.0` vs browser runs in CI).
 - `bun run smoke` installs packed tarball in /tmp and verifies exports/subpaths, zero third-party deps, strict DOM+WebWorker tsc of emitted `.d.ts`, and browser bundling; `bench:size` reports packed/unpacked/cold-boot metrics.

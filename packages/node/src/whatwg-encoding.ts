@@ -32,38 +32,51 @@ export function installWhatwgEncoding(): void {
     }
   };
 
+  const MAX_CACHED_LABELS = 256;
+  const validLabels = new Set<string>(['utf-8', 'utf8', 'utf-16le', 'latin1', 'ascii']);
+  const notSupported = (label: string, err: unknown): never => {
+    if (err instanceof RangeError) {
+      throw nodeError(
+        RangeError,
+        'ERR_ENCODING_NOT_SUPPORTED',
+        `The "${label}" encoding is not supported`,
+      );
+    }
+    throw err;
+  };
+
   function WrappedTextDecoder(this: unknown, encoding?: unknown, options?: unknown): TextDecoder {
     if (!new.target) {
       throw new TypeError("Class constructor TextDecoder cannot be invoked without 'new'");
     }
     const label = encoding === undefined ? 'utf-8' : `${encoding as string}`;
     const dict = validateDict(options);
-    const notSupported = (err: unknown): never => {
-      if (err instanceof RangeError) {
-        throw nodeError(
-          RangeError,
-          'ERR_ENCODING_NOT_SUPPORTED',
-          `The "${label}" encoding is not supported`,
-        );
-      }
-      throw err;
-    };
-    const newTarget = new.target === WrappedTextDecoder ? Orig : new.target;
+    const isDirect = new.target === WrappedTextDecoder;
     if (!dict) {
       try {
-        return Reflect.construct(Orig, [label], newTarget) as TextDecoder;
+        const inst = isDirect
+          ? new Orig(label)
+          : (Reflect.construct(Orig, [label], new.target) as TextDecoder);
+        if (validLabels.size < MAX_CACHED_LABELS) validLabels.add(label);
+        return inst;
       } catch (err) {
-        return notSupported(err);
+        return notSupported(label, err);
       }
     }
-    try {
-      new Orig(label);
-    } catch (err) {
-      notSupported(err);
+    // Validate unknown labels before reading dict.fatal/ignoreBOM getters.
+    if (!validLabels.has(label)) {
+      try {
+        new Orig(label);
+      } catch (err) {
+        notSupported(label, err);
+      }
+      if (validLabels.size < MAX_CACHED_LABELS) validLabels.add(label);
     }
     const fatal = Boolean(dict.fatal);
     const ignoreBOM = Boolean(dict.ignoreBOM);
-    return Reflect.construct(Orig, [label, { fatal, ignoreBOM }], newTarget) as TextDecoder;
+    return isDirect
+      ? new Orig(label, { fatal, ignoreBOM })
+      : (Reflect.construct(Orig, [label, { fatal, ignoreBOM }], new.target) as TextDecoder);
   }
   Object.defineProperty(WrappedTextDecoder, 'name', { configurable: true, value: 'TextDecoder' });
   Object.defineProperty(WrappedTextDecoder, 'length', { configurable: true, value: 0 });
@@ -81,21 +94,25 @@ export function installWhatwgEncoding(): void {
   });
 
   const hasSAB = typeof SharedArrayBuffer === 'function';
+  const nativeIsView = ArrayBuffer.isView;
+  const STREAM_TRUE: TextDecodeOptions = Object.freeze({ stream: true });
   const decode = {
     decode(this: unknown, input?: unknown, options?: unknown): string {
-      const enc = brandEncoding(this);
+      const hasOptions = options !== undefined;
+      const checkedEnc = hasOptions ? brandEncoding(this) : undefined;
       let source: BufferSource | undefined;
       if (input !== undefined) {
-        if (input instanceof ArrayBuffer) {
-          source = input;
-        } else if (hasSAB && input instanceof SharedArrayBuffer) {
-          source = new Uint8Array(input).slice();
-        } else if (ArrayBuffer.isView(input)) {
+        if (nativeIsView(input)) {
           source =
             hasSAB && input.buffer instanceof SharedArrayBuffer
               ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice()
               : (input as ArrayBufferView<ArrayBuffer>);
+        } else if (input instanceof ArrayBuffer) {
+          source = input;
+        } else if (hasSAB && input instanceof SharedArrayBuffer) {
+          source = new Uint8Array(input).slice();
         } else {
+          if (checkedEnc === undefined) brandEncoding(this);
           throw nodeError(
             TypeError,
             'ERR_INVALID_ARG_TYPE',
@@ -103,18 +120,36 @@ export function installWhatwgEncoding(): void {
           );
         }
       }
+      if (!hasOptions) {
+        try {
+          return source === undefined
+            ? origDecode.call(this as TextDecoder)
+            : origDecode.call(this as TextDecoder, source);
+        } catch (err) {
+          const enc = brandEncoding(this);
+          if (err instanceof TypeError) {
+            throw nodeError(
+              TypeError,
+              'ERR_ENCODING_INVALID_ENCODED_DATA',
+              `The encoded data was not valid for encoding ${enc}`,
+            );
+          }
+          throw err;
+        }
+      }
       const dict = validateDict(options);
       const stream = dict ? Boolean(dict.stream) : false;
       try {
+        if (stream) return origDecode.call(this as TextDecoder, source, STREAM_TRUE);
         return source === undefined
-          ? Reflect.apply(origDecode, this, [undefined, { stream }])
-          : Reflect.apply(origDecode, this, [source, { stream }]);
+          ? origDecode.call(this as TextDecoder)
+          : origDecode.call(this as TextDecoder, source);
       } catch (err) {
         if (err instanceof TypeError) {
           throw nodeError(
             TypeError,
             'ERR_ENCODING_INVALID_ENCODED_DATA',
-            `The encoded data was not valid for encoding ${enc}`,
+            `The encoded data was not valid for encoding ${checkedEnc}`,
           );
         }
         throw err;
