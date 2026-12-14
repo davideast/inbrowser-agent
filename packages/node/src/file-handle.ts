@@ -146,6 +146,11 @@ export function isFileHandle(value: unknown): value is FileHandleLike {
   );
 }
 
+export interface OpenExtras {
+  createReadStream?: (options: Record<string, unknown>) => unknown;
+  createWriteStream?: (options: Record<string, unknown>) => unknown;
+}
+
 /** Promise FileHandle around the process's unified kernel descriptor table. */
 export function createOpen(
   fs: Filesystem,
@@ -153,6 +158,7 @@ export function createOpen(
   _cwd: () => string = () => '/',
   worked: () => void = () => {},
   throughFile: (target: unknown) => boolean = () => false,
+  extras?: OpenExtras,
 ) {
   class FileHandle extends EventEmitter {
     [kIsFileHandle] = true as const;
@@ -417,6 +423,16 @@ export function createOpen(
       } finally {
         this.emit('close');
       }
+    }
+
+    createReadStream(options: unknown = undefined) {
+      if (!extras?.createReadStream)
+        throw Object.assign(new Error('The createReadStream() method is not implemented'), {
+          code: 'ERR_METHOD_NOT_IMPLEMENTED',
+        });
+      const base =
+        options !== null && typeof options === 'object' ? (options as Record<string, unknown>) : {};
+      return extras.createReadStream({ ...base, fd: this });
     }
 
     async [Symbol.asyncDispose](): Promise<void> {

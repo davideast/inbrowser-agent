@@ -1,12 +1,108 @@
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import path from 'path-browserify';
-import { invalidArgType } from './arg-errors';
-import { fileURLToPath } from './file-url';
-import { ERRNO, decodeValidatedPath } from './fs-errors';
+import {
+  getFsOptions,
+  invalidArgType,
+  invalidArgValue,
+  validateBoolean,
+  validatedPath,
+} from './arg-errors';
+import { ERRNO, decodeValidatedPath, nodeError } from './fs-errors';
+import { GLOBSTAR, Matcher } from './glob-match';
 import { type Syscalls, VERSION, fault, record } from './protocol';
 
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
+
+const regExpSourceGet = Object.getOwnPropertyDescriptor(RegExp.prototype, 'source')?.get;
+
+function isRegExp(value: unknown): value is RegExp {
+  if (value instanceof RegExp) return true;
+  if (value === null || typeof value !== 'object' || !regExpSourceGet) return false;
+  try {
+    regExpSourceGet.call(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateIgnoreEntry(value: unknown, name: string): void {
+  if (typeof value === 'string') {
+    if (value.length === 0) throw invalidArgValue(name, value, 'must be a non-empty string');
+    return;
+  }
+  if (typeof value === 'function' || isRegExp(value)) return;
+  throw invalidArgType(name, 'one of type string or function or an instance of RegExp', value);
+}
+
+export function validateIgnoreOption(ignore: unknown, name = 'options.ignore'): void {
+  if (ignore == null) return;
+  if (Array.isArray(ignore)) {
+    for (let i = 0; i < ignore.length; i++) validateIgnoreEntry(ignore[i], `${name}[${i}]`);
+    return;
+  }
+  validateIgnoreEntry(ignore, name);
+}
+
+export function createIgnoreMatcher(ignore: unknown): ((filename: string) => boolean) | null {
+  if (ignore == null) return null;
+  const list = Array.isArray(ignore) ? ignore : [ignore];
+  if (list.length === 0) return null;
+  const compiled: Array<(filename: string) => boolean> = [];
+  for (const matcher of list) {
+    if (typeof matcher === 'string') {
+      const mm = new Matcher(matcher);
+      // matchBase: slash-free brace expansions match the trailing path segment.
+      const baseSegs = mm.set.filter((s) => s.length === 1).map((s) => s[0]!);
+      compiled.push((filename) => {
+        if (filename === '') return false;
+        if (mm.match(filename)) return true;
+        if (baseSegs.length === 0 || !filename.includes('/')) return false;
+        const base = path.basename(filename);
+        if (base === '') return false;
+        for (const seg of baseSegs) {
+          if (seg === GLOBSTAR) {
+            if (!base.startsWith('.')) return true;
+          } else if (typeof seg === 'string') {
+            if (base === seg) return true;
+          } else if (seg.test(base)) {
+            return true;
+          }
+        }
+        return false;
+      });
+    } else if (isRegExp(matcher)) {
+      compiled.push((filename) => {
+        if (matcher.global || matcher.sticky) matcher.lastIndex = 0;
+        return RegExp.prototype.exec.call(matcher, filename) !== null;
+      });
+    } else if (typeof matcher === 'function') {
+      const fn = matcher as (filename: string) => unknown;
+      compiled.push((filename) => Boolean(fn(filename)));
+    }
+  }
+  return (filename: string): boolean => {
+    for (const check of compiled) if (check(filename)) return true;
+    return false;
+  };
+}
+
+function shouldIgnore(
+  matcher: (filename: string) => boolean,
+  filename: string,
+  recursive: boolean,
+): boolean {
+  if (recursive) {
+    // Mirror shallow-to-deep recursive pruning: an ignored ancestor excludes descendants.
+    let idx = filename.indexOf('/');
+    while (idx !== -1) {
+      if (idx > 0 && matcher(filename.slice(0, idx))) return true;
+      idx = filename.indexOf('/', idx + 1);
+    }
+  }
+  return matcher(filename);
+}
 
 export function createWatch(
   sys: Syscalls,
@@ -61,72 +157,40 @@ export function createWatch(
     }
   };
   port.start();
-  return (filename: unknown, options: unknown = {}, listener?: unknown) => {
-    if (typeof options === 'function') {
-      listener = options;
-      options = {};
-    }
-    if (typeof options === 'string') options = { encoding: options };
-    if (filename instanceof URL) filename = fileURLToPath(filename);
-    else if (filename instanceof Uint8Array) {
-      if (filename.includes(0))
-        throw Object.assign(new TypeError("The argument 'filename' must not contain null bytes"), {
-          code: 'ERR_INVALID_ARG_VALUE',
-        });
-      filename = decodeValidatedPath(filename, 'watch');
-    }
-    if (
-      typeof filename !== 'string' ||
-      !record(options) ||
-      (listener !== undefined && typeof listener !== 'function')
-    )
-      throw fault('EINVAL', 'Invalid watcher arguments');
-    if (filename.includes('\0'))
-      throw Object.assign(new TypeError("The argument 'filename' must not contain null bytes"), {
-        code: 'ERR_INVALID_ARG_VALUE',
-      });
-    if (filename.length === 0)
-      throw Object.assign(fault('ENOENT', "ENOENT: no such file or directory, watch ''"), {
-        errno: -2,
-        syscall: 'watch',
-        path: '',
-      });
-    if (
-      Object.keys(options).some(
-        (key) => !['persistent', 'recursive', 'encoding', 'signal'].includes(key),
-      )
-    )
-      throw fault('ENOSYS', 'Unsupported watcher option');
-    const rawSignal = options.signal;
-    let signal: AbortSignal | undefined;
-    if (rawSignal !== undefined) {
-      if (
-        !record(rawSignal) ||
-        typeof rawSignal.aborted !== 'boolean' ||
-        typeof rawSignal.addEventListener !== 'function' ||
-        typeof rawSignal.removeEventListener !== 'function'
-      ) {
-        throw invalidArgType('options.signal', 'an instance of AbortSignal', rawSignal);
-      }
-      signal = rawSignal as unknown as AbortSignal;
-    }
-    if (
-      (options.persistent !== undefined && typeof options.persistent !== 'boolean') ||
-      (options.recursive !== undefined && typeof options.recursive !== 'boolean')
-    )
-      throw fault('EINVAL', 'Watcher flags must be boolean');
-    const encoding = options.encoding ?? 'utf8';
-    if (encoding !== 'utf8' && encoding !== 'buffer')
-      throw fault('ENOSYS', 'Unsupported watcher filename encoding');
+  return (filename: unknown, options?: unknown, listener?: unknown) => {
+    const cb = typeof options === 'function' ? options : listener;
+    const opts = getFsOptions(
+      options && typeof options === 'object'
+        ? { ...(options as Record<string, unknown>) }
+        : options,
+    );
+    const rawEncoding = opts.encoding;
+    const signal = opts.signal as AbortSignal | undefined;
+    const persistent = opts.persistent === undefined ? true : opts.persistent;
+    const recursive = opts.recursive === undefined ? false : opts.recursive;
+    const throwIfNoEntry = opts.throwIfNoEntry === undefined ? true : opts.throwIfNoEntry;
+    validateBoolean(persistent, 'options.persistent');
+    validateBoolean(recursive, 'options.recursive');
+    validateBoolean(throwIfNoEntry, 'options.throwIfNoEntry');
+    const target = decodeValidatedPath(validatedPath(filename, 'filename'), 'watch');
+    validateIgnoreOption(opts.ignore, 'options.ignore');
+    if (cb && typeof cb !== 'function') throw invalidArgType('listener', 'of type function', cb);
+
+    const encoding: string =
+      typeof rawEncoding === 'string' && rawEncoding.length > 0 ? rawEncoding : 'utf8';
+    const ignoreMatcher = createIgnoreMatcher(opts.ignore);
+
     const id = ++nextId;
+    let started = false;
     let closed = false;
-    let referenced = options.persistent !== false;
+    let referenced = persistent as boolean;
     let onAbort: (() => void) | undefined;
     const watcher = Object.assign(new EventEmitter(), {
+      start() {},
       close() {
-        if (closed) return;
+        if (closed || !started) return;
         closed = true;
-        if (signal && onAbort) {
+        if (signal && onAbort && typeof signal.removeEventListener === 'function') {
           signal.removeEventListener('abort', onAbort);
           onAbort = undefined;
         }
@@ -147,31 +211,40 @@ export function createWatch(
         }
       },
       ref() {
-        if (!closed && !referenced) {
+        if (started && !closed && !referenced) {
           referenced = true;
           retain();
         }
         return watcher;
       },
       unref() {
-        if (!closed && referenced) {
+        if (started && !closed && referenced) {
           referenced = false;
           release();
         }
         return watcher;
       },
     });
-    if (typeof listener === 'function')
-      watcher.on('change', (event, name) => listener.call(watcher, event, name));
+    if (typeof cb === 'function')
+      watcher.on('change', cb as (event: string, name: string | Buffer | null) => void);
+
+    if (target.length === 0) {
+      if (!throwIfNoEntry) return watcher;
+      const err = nodeError('ENOENT', 'watch', '');
+      Object.assign(err, { filename: '' });
+      throw err;
+    }
     const base = cwd();
-    const abs = path.isAbsolute(filename)
-      ? filename
+    const abs = path.isAbsolute(target)
+      ? target
       : base === '/'
-        ? '/' + filename
-        : base + '/' + filename;
+        ? '/' + target
+        : base + '/' + target;
+    // Always request utf8 so ignore runs on decoded names and any encoding is served.
     try {
-      sys.call('watch', [id, abs, options.recursive ?? false, encoding]);
+      sys.call('watch', [id, abs, recursive, 'utf8']);
     } catch (error) {
+      if (record(error) && error.code === 'ENOENT' && !throwIfNoEntry) return watcher;
       if (
         record(error) &&
         typeof error.code === 'string' &&
@@ -180,13 +253,17 @@ export function createWatch(
       ) {
         const [errno, desc] = ERRNO[error.code]!;
         error.errno = errno;
-        error.path = filename;
-        error.message = `${error.code}: ${desc}, watch '${filename}'`;
+        error.path = target;
+        error.filename = target;
+        error.message = `${error.code}: ${desc}, watch '${target}'`;
       }
       throw error;
     }
+    started = true;
+    const isRecursive = recursive as boolean;
+    const isUtf8 = encoding === 'utf8' || encoding === 'utf-8';
     const deliver = (message: unknown) => {
-      if (!record(message)) return;
+      if (closed || !record(message)) return;
       if (message.event === 'error' && record(message.error)) {
         watcher.close();
         watcher.emit('error', fault(String(message.error.code), String(message.error.message)));
@@ -196,11 +273,26 @@ export function createWatch(
           message.filename === null ||
           message.filename instanceof Uint8Array)
       ) {
-        watcher.emit(
-          'change',
-          message.event,
-          message.filename instanceof Uint8Array ? Buffer.from(message.filename) : message.filename,
-        );
+        const raw = message.filename;
+        const asStr =
+          raw === null
+            ? null
+            : typeof raw === 'string'
+              ? raw
+              : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8');
+        if (asStr !== null && ignoreMatcher && shouldIgnore(ignoreMatcher, asStr, isRecursive))
+          return;
+        let out: string | Buffer | null;
+        if (asStr === null) {
+          out = null;
+        } else if (encoding === 'buffer') {
+          out = Buffer.from(asStr, 'utf8');
+        } else if (isUtf8) {
+          out = asStr;
+        } else {
+          out = Buffer.from(asStr, 'utf8').toString(encoding as BufferEncoding);
+        }
+        watcher.emit('change', message.event, out);
       }
     };
     deliveries.set(id, capture ? capture(deliver) : deliver);
@@ -208,7 +300,7 @@ export function createWatch(
     if (signal) {
       if (signal.aborted) {
         queueMicrotask(() => watcher.close());
-      } else {
+      } else if (typeof signal.addEventListener === 'function') {
         onAbort = () => watcher.close();
         signal.addEventListener('abort', onAbort, { once: true });
       }
