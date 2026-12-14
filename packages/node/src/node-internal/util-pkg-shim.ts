@@ -22,8 +22,17 @@ const defaultStyles: Record<string, string> = {
 };
 
 export const inspect = Object.assign(
-  function inspect(value: unknown, options?: unknown): string {
-    return loadInspect().inspect(value, options);
+  function inspect(value: unknown, options?: unknown, depth?: unknown, colors?: unknown): string {
+    if (arguments.length <= 2) return loadInspect().inspect(value, options);
+    const merged: Record<string, unknown> =
+      typeof options === 'boolean'
+        ? { showHidden: options }
+        : options !== null && typeof options === 'object'
+          ? { ...(options as Record<string, unknown>) }
+          : {};
+    if (arguments.length >= 3) merged.depth = depth;
+    if (arguments.length >= 4) merged.colors = colors;
+    return loadInspect().inspect(value, merged);
   },
   {
     colors: { ...styleCodes },
@@ -31,6 +40,7 @@ export const inspect = Object.assign(
     custom: Symbol.for('nodejs.util.inspect.custom'),
   },
 );
+Object.defineProperty(inspect, 'length', { value: 2, configurable: true });
 
 export function format(...args: unknown[]): string {
   return loadInspect().format(...args);

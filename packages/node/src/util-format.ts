@@ -10,7 +10,30 @@ export function stripVTControlCharacters(value: unknown): string {
 
 const numberText = (value: number) => (Object.is(value, -0) ? '-0' : String(value));
 
+let nodeFormatWithOptions:
+  | ((opts: Record<string, unknown>, ...a: unknown[]) => string)
+  | null
+  | undefined;
+let loadingNodeFormat = false;
+
 export function formatWithOptions(options: unknown, ...args: unknown[]): string {
+  if (nodeFormatWithOptions === undefined && !loadingNodeFormat) {
+    loadingNodeFormat = true;
+    try {
+      const mod = require('internal/nodelib/util/inspect') as {
+        formatWithOptions?: typeof nodeFormatWithOptions;
+      };
+      nodeFormatWithOptions =
+        typeof mod.formatWithOptions === 'function' ? mod.formatWithOptions : null;
+    } catch {
+      nodeFormatWithOptions = null;
+    } finally {
+      loadingNodeFormat = false;
+    }
+  }
+  if (nodeFormatWithOptions) {
+    return nodeFormatWithOptions(options as Record<string, unknown>, ...args);
+  }
   if (!record(options))
     throw Object.assign(new TypeError('inspectOptions must be an object'), {
       code: 'ERR_INVALID_ARG_TYPE',

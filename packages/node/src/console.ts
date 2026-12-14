@@ -6,6 +6,8 @@ import {
   validateInteger,
   validateObject,
 } from './node-errors';
+import { previewEntries } from './node-internal/internal-binding';
+import { isMapIterator, isSetIterator } from './node-internal/util/types';
 import { record } from './protocol';
 import { formatWithOptions } from './util-format';
 import { inspect } from './util-inspect';
@@ -68,7 +70,7 @@ const kIsConsole = Symbol('kIsConsole');
 const kGroupIndentationWidth = Symbol('kGroupIndentWidth');
 const kProcess = Symbol('kProcess');
 
-const optionsMap = new WeakMap<object, Record<string, unknown>>();
+const optionsMap = new WeakMap<object, Map<unknown, Record<string, unknown>>>();
 const indentationMap = new WeakMap<object, string>();
 
 let defaultProcess: ConsoleProcessLike | undefined;
@@ -205,10 +207,11 @@ function shouldColorize(instance: unknown, stream: unknown): boolean {
 function getInspectOptions(instance: object, stream: unknown): Record<string, unknown> {
   const rawMode: unknown = Reflect.get(instance, kColorMode);
   const color = rawMode === 'auto' ? shouldColorize(instance, stream) : Boolean(rawMode);
-  const saved = optionsMap.get(instance);
+  const savedMap = optionsMap.get(instance);
+  const saved = savedMap?.get(stream);
   if (saved) {
     if (saved.colors === undefined) {
-      return { ...saved, colors: color };
+      saved.colors = color;
     }
     return saved;
   }
@@ -600,12 +603,28 @@ const consoleMethods = {
     };
     const getIndexArray = (length: number) => Array.from({ length }, (_, idx) => formatCell(idx));
 
-    if (tabularData instanceof Map) {
+    const mapIter = isMapIterator(tabularData);
+    let iterFlat: unknown[] = [];
+    let isKeyValue = false;
+    if (mapIter) {
+      const res = previewEntries(tabularData, true) as [unknown[], boolean];
+      iterFlat = res[0];
+      isKeyValue = res[1];
+    }
+
+    if (isKeyValue || tabularData instanceof Map) {
       const keys: string[] = [];
       const values: string[] = [];
-      for (const [k, v] of tabularData) {
-        keys.push(formatCell(k));
-        values.push(formatCell(v));
+      if (mapIter) {
+        for (let i = 0; i < iterFlat.length; i += 2) {
+          keys.push(formatCell(iterFlat[i]));
+          values.push(formatCell(iterFlat[i + 1]));
+        }
+      } else if (tabularData instanceof Map) {
+        for (const [k, v] of tabularData) {
+          keys.push(formatCell(k));
+          values.push(formatCell(v));
+        }
       }
       this.log(
         renderCliTable(
@@ -616,9 +635,13 @@ const consoleMethods = {
       return;
     }
 
-    if (tabularData instanceof Set) {
+    const setIter = !mapIter && isSetIterator(tabularData);
+    if (setIter) iterFlat = previewEntries(tabularData) as unknown[];
+
+    if (setIter || mapIter || tabularData instanceof Set) {
       const values: string[] = [];
-      for (const v of tabularData) {
+      const src: Iterable<unknown> = setIter || mapIter ? iterFlat : (tabularData as Set<unknown>);
+      for (const v of src) {
         values.push(formatCell(v));
       }
       this.log(
@@ -732,14 +755,22 @@ function ConsoleImpl(
 
   if (inspectOptions !== undefined) {
     validateObject(inspectOptions, 'options.inspectOptions');
-    if (inspectOptions.colors !== undefined && rawOptions.colorMode !== undefined) {
-      throw nodeError(
-        TypeError,
-        'ERR_INCOMPATIBLE_OPTION_PAIR',
-        'Option "options.inspectOptions.color" cannot be used in combination with option "colorMode"',
-      );
+    const perStream: Map<unknown, Record<string, unknown>> = inspectOptions instanceof Map
+      ? (inspectOptions as Map<unknown, Record<string, unknown>>)
+      : new Map<unknown, Record<string, unknown>>([
+          [stdout, inspectOptions],
+          [stderr, inspectOptions],
+        ]);
+    for (const opts of perStream.values()) {
+      if (opts?.colors !== undefined && rawOptions.colorMode !== undefined) {
+        throw nodeError(
+          TypeError,
+          'ERR_INCOMPATIBLE_OPTION_PAIR',
+          'Option "options.inspectOptions.color" cannot be used in combination with option "colorMode"',
+        );
+      }
     }
-    optionsMap.set(self, { ...inspectOptions });
+    optionsMap.set(self, perStream);
   }
 
   for (const key of Object.keys(ConsoleImpl.prototype)) {

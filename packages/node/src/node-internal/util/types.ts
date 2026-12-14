@@ -5,6 +5,7 @@
 
 import { isCryptoKey, isKeyObject } from '../../crypto-keys';
 import { functionKind } from '../../util-inspect';
+import { getProxyDetails } from '../internal-binding';
 
 const objectToString = Object.prototype.toString;
 const NativePromise = globalThis.Promise;
@@ -73,7 +74,12 @@ function typedArrayTag(value: unknown): string | undefined {
 }
 
 function inheritsFrom(proto: object, value: unknown): boolean {
-  return isObject(value) && Object.prototype.isPrototypeOf.call(proto, value);
+  if (!isObject(value)) return false;
+  try {
+    return Object.prototype.isPrototypeOf.call(proto, value);
+  } catch {
+    return false;
+  }
 }
 
 export const isArrayBuffer = (value: unknown): boolean => hasSlot(arrayBufferByteLength, value);
@@ -83,8 +89,13 @@ export const isAnyArrayBuffer = (value: unknown): boolean =>
   isArrayBuffer(value) || isSharedArrayBuffer(value);
 export const isArrayBufferView = (value: unknown): boolean => ArrayBuffer.isView(value);
 export const isArgumentsObject = (value: unknown): boolean => {
-  if (!isObject(value) || Symbol.toStringTag in value) return false;
-  return Reflect.apply(objectToString, value, []) === '[object Arguments]';
+  if (!isObject(value)) return false;
+  try {
+    if (Symbol.toStringTag in value) return false;
+    return Reflect.apply(objectToString, value, []) === '[object Arguments]';
+  } catch {
+    return false;
+  }
 };
 export const isBigInt64Array = (value: unknown): boolean =>
   typedArrayTag(value) === 'BigInt64Array';
@@ -114,29 +125,39 @@ export const isMap = (value: unknown): boolean => hasSlot(mapSize, value);
 export const isMapIterator = (value: unknown): boolean => inheritsFrom(mapIteratorProto, value);
 export const isModuleNamespaceObject = (value: unknown): boolean => {
   if (!isObject(value)) return false;
-  if (Object.getPrototypeOf(value) !== null || Object.isExtensible(value)) return false;
-  const tagDesc = Object.getOwnPropertyDescriptor(value, Symbol.toStringTag);
-  return (
-    tagDesc !== undefined &&
-    tagDesc.value === 'Module' &&
-    tagDesc.writable === false &&
-    tagDesc.enumerable === false &&
-    tagDesc.configurable === false
-  );
+  try {
+    if (Object.getPrototypeOf(value) !== null || Object.isExtensible(value)) return false;
+    const tagDesc = Object.getOwnPropertyDescriptor(value, Symbol.toStringTag);
+    return (
+      tagDesc !== undefined &&
+      tagDesc.value === 'Module' &&
+      tagDesc.writable === false &&
+      tagDesc.enumerable === false &&
+      tagDesc.configurable === false
+    );
+  } catch {
+    return false;
+  }
 };
 export const isNativeError = (value: unknown): boolean => {
   if (typeof nativeErrorIsError === 'function') return nativeErrorIsError(value);
-  return (
-    isObject(value) &&
-    (value instanceof Error || Reflect.apply(objectToString, value, []) === '[object Error]')
-  );
+  if (!isObject(value)) return false;
+  try {
+    return value instanceof Error || Reflect.apply(objectToString, value, []) === '[object Error]';
+  } catch {
+    return false;
+  }
 };
 export const isPromise = (value: unknown): boolean => {
   if (!isObject(value)) return false;
-  if (value instanceof NativePromise) return true;
-  return typeof globalThis.Promise === 'function' && value instanceof globalThis.Promise;
+  try {
+    if (value instanceof NativePromise) return true;
+    return typeof globalThis.Promise === 'function' && value instanceof globalThis.Promise;
+  } catch {
+    return false;
+  }
 };
-export const isProxy = (_value: unknown): boolean => false;
+export const isProxy = (value: unknown): boolean => getProxyDetails(value, false) !== undefined;
 export const isRegExp = (value: unknown): boolean =>
   value !== RegExp.prototype && hasSlot(regExpSource, value);
 export const isSet = (value: unknown): boolean => hasSlot(setSize, value);
