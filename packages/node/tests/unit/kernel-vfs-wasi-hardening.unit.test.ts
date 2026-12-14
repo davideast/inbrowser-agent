@@ -445,7 +445,7 @@ describe('kernel VFS root/symlink/type and quota invariants', () => {
     expect(hitEmfile).toBe(true);
     // Alias cannot be fstat'd or re-prepared.
     expect(codeOf(() => proc.sys.call('fs.fstatSync', [aliases[0]]))).toBe('EBADF');
-    for (const a of aliases) proc.fs.closeSync(a);
+    for (const a of aliases) proc.sys.call('fs.closeSync', [a]);
     proc.fs.closeSync(lfd);
 
     // Hard links bounded by maxInodes.
@@ -873,7 +873,7 @@ describe('v0.7.1 fs/watch/wasi regression fixes', () => {
     expect(buf.toString()).toBe('cde');
     expect(proc.fs.readSync(fd, buf, 0, 1, -1n)).toBe(1);
     expect(buf[0]).toBe(0x61);
-    expect(codeOf(() => proc.fs.readSync(fd, buf, 0, 1, -2n))).toBe('EINVAL');
+    expect(codeOf(() => proc.fs.readSync(fd, buf, 0, 1, -2n))).toBe('ERR_OUT_OF_RANGE');
     proc.fs.writeFileSync(fd, '');
     proc.fs.writeFileSync(999, '');
     proc.fs.closeSync(fd);

@@ -677,6 +677,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       // The canonical virtual filesystem applies creation modes without a mask.
       return 0;
     },
+    // Single-owner unprivileged model: non-zero IDs match stat() and unprivileged
+    // permission/chown semantics. Identity-changing syscalls are omitted.
+    getuid: () => 1000,
+    geteuid: () => 1000,
+    getgid: () => 1000,
+    getegid: () => 1000,
+    getgroups: () => [1000],
     cwd: () => cwd,
     chdir: (value: unknown) => {
       if (typeof value !== 'string') throw invalidArgType('directory', 'of type string', value);

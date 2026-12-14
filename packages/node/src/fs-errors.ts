@@ -21,6 +21,7 @@ export const ERRNO: Record<string, [number, string]> = {
   ENAMETOOLONG: [-36, 'name too long'],
   ENOTEMPTY: [-39, 'directory not empty'],
   ELOOP: [-40, 'too many symbolic links encountered'],
+  EILSEQ: [-84, 'illegal byte sequence'],
 };
 
 /** A system error as `fs` raises it: message, errno, code, syscall, path, dest. */
@@ -35,4 +36,20 @@ export function nodeError(code: string, syscall: string, target?: string, dest?:
   if (target !== undefined) Object.assign(error, { path: target });
   if (dest !== undefined) Object.assign(error, { dest });
   return error;
+}
+
+const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** Decodes a `validatedPath` result; non-UTF-8 byte paths fail with EILSEQ. */
+export function decodeValidatedPath(value: string | Uint8Array, syscall: string): string {
+  if (typeof value === 'string') return value;
+  try {
+    const view =
+      typeof SharedArrayBuffer === 'function' && value.buffer instanceof SharedArrayBuffer
+        ? Uint8Array.from(value)
+        : value;
+    return utf8Fatal.decode(view);
+  } catch {
+    throw nodeError('EILSEQ', syscall);
+  }
 }

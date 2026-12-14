@@ -78,11 +78,10 @@ const statsDateCache = new WeakMap<object, DateCache>();
 function getOrCreateDate(self: object, key: keyof DateCache, msValue: number | bigint): Date {
   let cache = statsDateCache.get(self);
   if (!cache) {
-    cache = {};
+    cache = Object.create(null) as DateCache;
     statsDateCache.set(self, cache);
   }
-  const existing = cache[key];
-  if (existing !== undefined) return existing;
+  if (Object.prototype.hasOwnProperty.call(cache, key)) return cache[key] as Date;
   const date = new Date(Number(msValue));
   cache[key] = date;
   return date;
@@ -91,7 +90,7 @@ function getOrCreateDate(self: object, key: keyof DateCache, msValue: number | b
 function setCachedDate(self: object, key: keyof DateCache, value: Date): void {
   let cache = statsDateCache.get(self);
   if (!cache) {
-    cache = {};
+    cache = Object.create(null) as DateCache;
     statsDateCache.set(self, cache);
   }
   cache[key] = value;
@@ -289,4 +288,55 @@ export class Dirent {
   isSocket(): boolean {
     return this.#kind === UV_DIRENT_SOCKET;
   }
+}
+
+export class StatFs {
+  type: number | bigint;
+  bsize: number | bigint;
+  frsize: number | bigint;
+  blocks: number | bigint;
+  bfree: number | bigint;
+  bavail: number | bigint;
+  files: number | bigint;
+  ffree: number | bigint;
+
+  constructor(
+    type: number | bigint,
+    bsize: number | bigint,
+    frsize: number | bigint,
+    blocks: number | bigint,
+    bfree: number | bigint,
+    bavail: number | bigint,
+    files: number | bigint,
+    ffree: number | bigint,
+  ) {
+    this.type = type;
+    this.bsize = bsize;
+    this.frsize = frsize;
+    this.blocks = blocks;
+    this.bfree = bfree;
+    this.bavail = bavail;
+    this.files = files;
+    this.ffree = ffree;
+  }
+}
+
+Object.defineProperty(Stats, 'name', { value: 'Stats', configurable: true });
+Object.defineProperty(BigIntStats, 'name', { value: 'BigIntStats', configurable: true });
+Object.defineProperty(Dirent, 'name', { value: 'Dirent', configurable: true });
+Object.defineProperty(StatFs, 'name', { value: 'StatFs', configurable: true });
+
+export function toStatFsInstance(raw: Record<string, unknown>): StatFs {
+  const n = (v: unknown): number | bigint =>
+    typeof v === 'bigint' || typeof v === 'number' ? v : 0;
+  return new StatFs(
+    n(raw.type),
+    n(raw.bsize),
+    n(raw.frsize),
+    n(raw.blocks),
+    n(raw.bfree),
+    n(raw.bavail),
+    n(raw.files),
+    n(raw.ffree),
+  );
 }

@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import path from 'path-browserify';
 import { invalidArgType } from './arg-errors';
 import { fileURLToPath } from './file-url';
-import { ERRNO } from './fs-errors';
+import { ERRNO, decodeValidatedPath } from './fs-errors';
 import { type Syscalls, VERSION, fault, record } from './protocol';
 
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
@@ -68,10 +68,13 @@ export function createWatch(
     }
     if (typeof options === 'string') options = { encoding: options };
     if (filename instanceof URL) filename = fileURLToPath(filename);
-    else if (filename instanceof Uint8Array)
-      filename = Buffer.from(filename.buffer, filename.byteOffset, filename.byteLength).toString(
-        'utf8',
-      );
+    else if (filename instanceof Uint8Array) {
+      if (filename.includes(0))
+        throw Object.assign(new TypeError("The argument 'filename' must not contain null bytes"), {
+          code: 'ERR_INVALID_ARG_VALUE',
+        });
+      filename = decodeValidatedPath(filename, 'watch');
+    }
     if (
       typeof filename !== 'string' ||
       !record(options) ||

@@ -88,6 +88,7 @@ describe('Node 24 fs defect fixes and FileHandle methods', () => {
       '/work/existing': undefined,
     };
     const sys = mockSyscalls((op, args) => {
+      if (op === 'fs.statSync') return { mode: 0o040755 };
       if (op === 'fs.mkdirSync') return returns[String(args[0])];
       return undefined;
     });
@@ -160,18 +161,21 @@ describe('Node 24 fs defect fixes and FileHandle methods', () => {
     await fh.close();
     expect(closed).toBe(true);
 
+    // Node's FileHandle writeFile/appendFile encode and chunk through fd writes.
     expect(log.map(([op]) => op)).toEqual([
       'writeSync',
       'writeSync',
       'writeSync',
-      'writeFileSync',
-      'appendFileSync',
+      'writeSync',
+      'writeSync',
       'fchmodSync',
       'fchownSync',
       'futimesSync',
       'fsyncSync',
       'fdatasyncSync',
     ]);
+    expect(Buffer.from(log[3]![1][1] as Uint8Array).toString('utf8')).toBe('data');
+    expect(Buffer.from(log[4]![1][1] as Uint8Array).toString('utf8')).toBe('more');
 
     await expect(fh.write(buf)).rejects.toMatchObject({ code: 'EBADF', syscall: 'write' });
     await expect(fh.writeFile('x')).rejects.toMatchObject({ code: 'EBADF', syscall: 'writeFile' });

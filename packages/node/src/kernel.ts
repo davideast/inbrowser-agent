@@ -1349,6 +1349,7 @@ const allowed = new Set([
   'chmodSync',
   'fchmodSync',
   'statSync',
+  'statfsSync',
   'lstatSync',
   'mkdirSync',
   'readdirSync',
@@ -1454,8 +1455,8 @@ function buildStat(node: KNode, bigint: boolean): Record<string, unknown> {
       ino: BigInt(node.ino),
       mode: BigInt(node.mode),
       nlink: BigInt(nlink),
-      uid: 0n,
-      gid: 0n,
+      uid: 1000n,
+      gid: 1000n,
       rdev: 0n,
       blksize: 4096n,
       blocks: BigInt(blocks),
@@ -1479,8 +1480,8 @@ function buildStat(node: KNode, bigint: boolean): Record<string, unknown> {
     ino: node.ino,
     mode: node.mode,
     nlink,
-    uid: 0,
-    gid: 0,
+    uid: 1000,
+    gid: 1000,
     rdev: 0,
     blksize: 4096,
     blocks,
@@ -1517,8 +1518,8 @@ function fstatNonFile(desc: Exclude<KernelDescriptor, { kind: 'file' }>, bigint:
       ino: 0n,
       mode: BigInt(mode),
       nlink: 1n,
-      uid: 0n,
-      gid: 0n,
+      uid: 1000n,
+      gid: 1000n,
       rdev: 0n,
       blksize: 4096n,
       blocks: 0n,
@@ -1542,8 +1543,8 @@ function fstatNonFile(desc: Exclude<KernelDescriptor, { kind: 'file' }>, bigint:
     ino: 0,
     mode,
     nlink: 1,
-    uid: 0,
-    gid: 0,
+    uid: 1000,
+    gid: 1000,
     rdev: 0,
     blksize: 4096,
     blocks: 0,
@@ -2227,6 +2228,34 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
         return undefined;
       throw error;
     }
+  }
+  if (op === 'statfsSync') {
+    const bigint = record(args[1]) && args[1].bigint === true;
+    const abs = normalizePathArg(args[0], 'statfs');
+    lookupPath(abs, true, true, true, false, false, 'statfs', abs);
+    const usage = getVolumeUsage(volume);
+    const fsLimits = resourceLimits().filesystem;
+    const bsize = 4096;
+    const blocks = Math.floor(fsLimits.maxTotalBytes / bsize);
+    const usedBlocks = Math.min(blocks, Math.ceil(Math.max(0, usage.bytes) / bsize));
+    const bfree = Math.max(0, blocks - usedBlocks);
+    const files = fsLimits.maxInodes;
+    const ffree = Math.max(0, files - Math.max(0, usage.inodes));
+    // TMPFS_MAGIC; capacity and availability reflect live volume quotas.
+    const type = 0x01021994;
+    if (bigint) {
+      return {
+        type: BigInt(type),
+        bsize: BigInt(bsize),
+        frsize: BigInt(bsize),
+        blocks: BigInt(blocks),
+        bfree: BigInt(bfree),
+        bavail: BigInt(bfree),
+        files: BigInt(files),
+        ffree: BigInt(ffree),
+      };
+    }
+    return { type, bsize, frsize: bsize, blocks, bfree, bavail: bfree, files, ffree };
   }
   if (op === 'fstatSync') {
     const { desc } = resolveFd(owner, args[0], 'fstat');

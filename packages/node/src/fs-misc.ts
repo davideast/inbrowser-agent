@@ -3,9 +3,16 @@
 // goes through the kernel's syscalls and its owner-bit permission policy.
 import { Buffer } from 'buffer';
 import path from 'path-browserify';
-import { invalidArgType, validateInteger, validateObject, validatedPath } from './arg-errors';
-import { ERRNO, nodeError } from './fs-errors';
+import {
+  getFsOptions,
+  invalidArgType,
+  validateInteger,
+  validateObject,
+  validatedPath,
+} from './arg-errors';
+import { ERRNO, decodeValidatedPath, nodeError } from './fs-errors';
 import { record } from './protocol';
+import { kCustomPromisifyArgsSymbol } from './util-promisify';
 
 type Fs = Record<string, (...args: unknown[]) => unknown>;
 
@@ -13,22 +20,8 @@ const NAME_CHARACTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /** The `encoding` of Node's getOptions for calls that return a path. */
 function pathEncoding(options: unknown): string {
-  if (options == null || typeof options === 'function') return 'utf8';
-  let encoding: unknown;
-  if (typeof options === 'string') encoding = options;
-  else if (typeof options === 'object')
-    encoding = (options as { encoding?: unknown }).encoding ?? 'utf8';
-  else throw invalidArgType('options', 'one of type string or object', options);
-  if (encoding !== 'buffer' && !(typeof encoding === 'string' && Buffer.isEncoding(encoding)))
-    throw Object.assign(
-      new TypeError(
-        `The argument 'encoding' is invalid encoding. Received ${
-          typeof encoding === 'string' ? `'${encoding}'` : String(encoding)
-        }`,
-      ),
-      { code: 'ERR_INVALID_ARG_VALUE' },
-    );
-  return encoding as string;
+  const encoding = getFsOptions(options).encoding;
+  return typeof encoding === 'string' && encoding.length > 0 ? encoding : 'utf8';
 }
 
 export function createMisc(
@@ -38,7 +31,9 @@ export function createMisc(
   cwd: () => string,
   /** Told when a callback or promise operation starts: Node counts it as loop work. */
   worked: () => void,
+  emitWarning?: (message: string, type?: string, code?: string) => void,
 ) {
+  let nonPortableTemplateWarned = false;
   const randomName = () => {
     const bytes = globalThis.crypto.getRandomValues(new Uint8Array(6));
     return Array.from(bytes, (byte) => NAME_CHARACTERS[byte % NAME_CHARACTERS.length]).join('');
@@ -78,7 +73,14 @@ export function createMisc(
     encodeTemporaryName(createTemporaryRaw(prefix, reveal), encoding);
   const prepare = (prefix: unknown, options: unknown) => {
     const encoding = pathEncoding(options);
-    return { base: String(Buffer.from(validatedPath(prefix, 'prefix'))), encoding };
+    const base = decodeValidatedPath(validatedPath(prefix, 'prefix'), 'mkdtemp');
+    if (!nonPortableTemplateWarned && base.endsWith('X') && emitWarning) {
+      nonPortableTemplateWarned = true;
+      emitWarning(
+        'mkdtemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html',
+      );
+    }
+    return { base, encoding };
   };
   const prepareDisposable = (prefix: unknown, options: unknown) => {
     const prepared = prepare(prefix, options);
@@ -223,7 +225,7 @@ export function createMisc(
   // Opens `target` for reading and writing, truncates it, and closes it, reporting an
   // open failure as Node does (syscall open, the path as given).
   const truncatePath = (target: string | Uint8Array, len: unknown) => {
-    const given = String(Buffer.from(target));
+    const given = decodeValidatedPath(target, 'open');
     let fd: unknown;
     try {
       fd = fs.openSync(given, 'r+');
@@ -366,7 +368,7 @@ export function createMisc(
   const pathOwnerForms = (syscall: 'chown' | 'lchown') => {
     const follow = syscall === 'chown';
     const change = (location: string | Uint8Array, owner: readonly [number, number]) => {
-      const given = String(Buffer.from(location));
+      const given = decodeValidatedPath(location, syscall);
       refuse(syscall, given, owner, ownerOfPath(syscall, follow, given));
     };
     const sync = (target: unknown, uid: unknown, gid: unknown): void => {
@@ -426,8 +428,8 @@ export function createMisc(
   // The kernel's hard-link syscall, captured before this module replaces the name.
   const rawLink = fs.linkSync;
   const makeLink = (existing: string | Uint8Array, created: string | Uint8Array) => {
-    const from = String(Buffer.from(existing));
-    const to = String(Buffer.from(created));
+    const from = decodeValidatedPath(existing, 'link');
+    const to = decodeValidatedPath(created, 'link');
     try {
       // The empty path names nothing; resolving it would name the working directory.
       if (from === '' || to === '')
@@ -608,6 +610,14 @@ export function createMisc(
   };
   const readvForms = vectored('read');
   const writevForms = vectored('write');
+  Object.defineProperty(readvForms.callback, kCustomPromisifyArgsSymbol, {
+    value: ['bytesRead', 'buffers'],
+    enumerable: false,
+  });
+  Object.defineProperty(writevForms.callback, kCustomPromisifyArgsSymbol, {
+    value: ['bytesWritten', 'buffers'],
+    enumerable: false,
+  });
 
   // ---- openAsBlob ------------------------------------------------------------------
 
@@ -660,7 +670,7 @@ export function createMisc(
     validateObject(options, 'options');
     const type = (options as { type?: unknown }).type || '';
     if (typeof type !== 'string') throw invalidArgType('options.type', 'of type string', type);
-    const given = String(Buffer.from(validatedPath(target, 'path')));
+    const given = decodeValidatedPath(validatedPath(target, 'path'), 'stat');
     const stat = ownerOfPath('stat', true, given);
     if (
       record(stat) &&

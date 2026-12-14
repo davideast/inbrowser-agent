@@ -1,7 +1,8 @@
-import { Buffer } from 'buffer';
+import type { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import path from 'path-browserify';
 import { invalidArgType, validateObject, validatedPath } from './arg-errors';
+import { decodeValidatedPath } from './fs-errors';
 import { BigIntStats, Stats } from './fs-stats';
 import { record } from './protocol';
 
@@ -73,7 +74,7 @@ export function createWatchFile(
   }
 
   function watchFile(filename: unknown, options?: unknown, listener?: unknown): StatWatcher {
-    const rawPath = String(Buffer.from(validatedPath(filename, 'filename')));
+    const rawPath = decodeValidatedPath(validatedPath(filename, 'filename'), 'stat');
     const resolved = path.resolve(cwd(), rawPath);
 
     let opts: Record<string, unknown> = {};
@@ -148,7 +149,7 @@ export function createWatchFile(
   }
 
   function unwatchFile(filename: unknown, listener?: unknown): void {
-    const rawPath = String(Buffer.from(validatedPath(filename, 'filename')));
+    const rawPath = decodeValidatedPath(validatedPath(filename, 'filename'), 'stat');
     const resolved = path.resolve(cwd(), rawPath);
     const watcher = watchers.get(resolved);
     if (!watcher) return;
