@@ -1065,8 +1065,23 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   });
   let rejectionMode = startup.unhandledRejections ?? 'throw';
   uncaught = lifecycle.uncaught;
-  rejected = lifecycle.rejected;
-  rejectionHandled = lifecycle.handled;
+  rejected = (reason, promise) => {
+    lifecycle.rejected(reason, promise);
+    // An `unhandledRejection` handler (or `throw`-mode fatal avoided by capture)
+    // can queue nextTicks/microtasks producing further unhandled rejections with
+    // no handle ref; restart the two-turn window so drain doesn't outrun them.
+    if (idleTimer !== undefined && !exitPosted && !lifecycle.finishing()) {
+      cancelIdleTimer();
+      idle();
+    }
+  };
+  rejectionHandled = (promise) => {
+    lifecycle.handled(promise);
+    if (idleTimer !== undefined && !exitPosted && !lifecycle.finishing()) {
+      cancelIdleTimer();
+      idle();
+    }
+  };
   installUncaughtOffer(lifecycle.offer);
   // Browser stream dependencies schedule through process/browser, whose cached
   // host timers bypass guest Timeout bookkeeping. Own each queued callback until
