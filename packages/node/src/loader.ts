@@ -120,6 +120,25 @@ export function createLoader(
   const hooks = createModuleHookRegistry(decoder);
   const preloadedCjs = new Map<string, string>();
   const moduleFormats = new Map<string, string>();
+  interface ModuleMockEntry {
+    cache: boolean;
+    loadCjs: (format: string) => unknown;
+    getEsm: (format: string) => {
+      identity: string;
+      keys: string[];
+      cjsLike: boolean;
+      load: () => unknown;
+    };
+  }
+  interface PendingMockEsm {
+    format: string;
+    keys: string[];
+    cjsLike: boolean;
+    load: () => unknown;
+  }
+  const activeMocks = new Map<string, ModuleMockEntry>();
+  const pendingMockEsm = new Map<string, PendingMockEsm>();
+  const mockLoaders = new Map<string, () => unknown>();
   const hasUrlScheme = (value: string) => /^[a-zA-Z][\w+.-]*:/.test(value);
   const isTypeScriptFile = (filename: string) =>
     filename.endsWith('.ts') || filename.endsWith('.mts') || filename.endsWith('.cts');
@@ -583,6 +602,37 @@ export function createLoader(
   function load(id: string, parent = '/entry.cjs', owner?: Module): unknown {
     const { filename, url: resolvedUrl, format: resolvedFormat } = resolveCjs(id, parent);
     const parentModule = owner ?? cache[parent];
+    const mock = activeMocks.size > 0 ? activeMocks.get(resolvedUrl) : undefined;
+    if (mock) {
+      if (mock.cache && !filename.startsWith('node:') && cache[filename]) {
+        const cached = cache[filename];
+        if (parentModule && !parentModule.children.includes(cached))
+          parentModule.children.push(cached);
+        return cached.exports;
+      }
+      const fmt =
+        resolvedFormat ??
+        (filename.startsWith('node:')
+          ? 'builtin'
+          : resolvedUrl.startsWith('file:')
+            ? inferFileFormat(filename)
+            : 'commonjs');
+      if (fmt === 'module' || fmt === 'module-typescript') {
+        throw fault('ENOSYS', 'Native addons and synchronous require of ESM are not supported');
+      }
+      const value = mock.loadCjs(fmt);
+      if (mock.cache && !filename.startsWith('node:')) {
+        const mod = new Module(filename, parentModule);
+        mod.filename = filename;
+        mod.paths = resolvedUrl.startsWith('file:')
+          ? Module._nodeModulePaths(path.dirname(filename))
+          : [];
+        mod.exports = value;
+        mod.loaded = true;
+        cache[filename] = mod;
+      }
+      return value;
+    }
     if (filename.startsWith('node:')) {
       if (cache[filename]) {
         const cached = cache[filename];
@@ -1077,6 +1127,8 @@ export function createLoader(
         moduleIds.delete(id);
         metadata.delete(id);
         evaluations.delete(id);
+        mockLoaders.delete(id);
+        pendingMockEsm.delete(id);
       }
       paths.push(new URL(u.url).pathname);
     }
@@ -1126,6 +1178,8 @@ export function createLoader(
         moduleIds.delete(id);
         metadata.delete(id);
         unsettled.delete(id);
+        mockLoaders.delete(id);
+        pendingMockEsm.delete(id);
       }
       added.length = 0;
       pending.clear();
@@ -1142,6 +1196,36 @@ export function createLoader(
           validateImportAttributes(identity, cachedFormat, importAttributes, true);
         }
         return existing;
+      }
+      const mocked = pendingMockEsm.get(identity);
+      if (mocked) {
+        validateImportAttributes(identity, mocked.format, importAttributes);
+        const url = new URL(
+          (nonce ? `g${nonce}/` : '') + encodeURIComponent(identity),
+          transport.base,
+        ).href;
+        modules.set(identity, url);
+        added.push(identity);
+        unsettled.set(identity, { url, deps: [] });
+        moduleFormats.set(identity, mocked.format);
+        mockLoaders.set(identity, mocked.load);
+        let facade = `const v = ${bridge}.loadMock(${JSON.stringify(identity)});\n`;
+        if (mocked.cjsLike) {
+          facade += 'export default v;\nexport { v as "module.exports" };\n';
+          let idx = 0;
+          for (const key of mocked.keys) {
+            if (key === 'default' || key === 'module.exports') continue;
+            facade += `const e${idx} = v[${JSON.stringify(key)}]; export { e${idx} as ${JSON.stringify(key)} };\n`;
+            idx++;
+          }
+        } else {
+          for (let idx = 0; idx < mocked.keys.length; idx++) {
+            const key = mocked.keys[idx];
+            facade += `const e${idx} = v[${JSON.stringify(key)}]; export { e${idx} as ${JSON.stringify(key)} };\n`;
+          }
+        }
+        pending.set(url, facade);
+        return url;
       }
       const isBuiltinId = identity.startsWith('node:');
       const isFileUrl = identity.startsWith('file:');
@@ -1331,7 +1415,7 @@ export function createLoader(
             }
             depAttrs = parseStaticImportAttributes(source.slice(item.a, item.se));
           }
-          const dependency = resolveImportEntry(item.n, identity, true, depAttrs);
+          const dependency = applyEsmMock(resolveImportEntry(item.n, identity, true, depAttrs));
           unsettledEntry.deps.push(dependency.url);
           const target = await visit(
             dependency.url,
@@ -1376,11 +1460,44 @@ export function createLoader(
       throw error;
     }
   }
+  function applyEsmMock(resolved: {
+    url: string;
+    format?: string;
+    importAttributes: ImportAttributes;
+  }): { url: string; format?: string; importAttributes: ImportAttributes } {
+    if (activeMocks.size === 0) return resolved;
+    const mock = activeMocks.get(resolved.url);
+    if (!mock) return resolved;
+    const fmt =
+      resolved.format ??
+      (resolved.url.startsWith('node:')
+        ? 'builtin'
+        : resolved.url.startsWith('file:')
+          ? inferFileFormat(fileURLToPath(resolved.url))
+          : 'module');
+    const esm = mock.getEsm(fmt);
+    if (!modules.has(esm.identity)) {
+      pendingMockEsm.set(esm.identity, {
+        format: fmt,
+        keys: esm.keys,
+        cjsLike: esm.cjsLike,
+        load: esm.load,
+      });
+    }
+    return { url: esm.identity, format: fmt, importAttributes: resolved.importAttributes };
+  }
   const bridgeApi = {
     import: importModule,
     load,
     loadBuiltin: (id: string) => builtins[id.slice(5)],
     loadHooked: loadHookedCjs,
+    loadMock: (identity: string) => {
+      const loaderFn = mockLoaders.get(identity);
+      mockLoaders.delete(identity);
+      pendingMockEsm.delete(identity);
+      if (!loaderFn) throw fault('EPROTO', `Missing module mock for ${identity}`);
+      return loaderFn();
+    },
     begin,
     meta,
     registerBuiltinSync,
@@ -1395,7 +1512,7 @@ export function createLoader(
         enumerable: false,
       });
     }
-    const resolved = resolveImportEntry(String(id), parent, true, importAttributes);
+    const resolved = applyEsmMock(resolveImportEntry(String(id), parent, true, importAttributes));
     const identity = resolved.url;
     const cachedFormat = moduleFormats.get(identity);
     if (cachedFormat !== undefined) {
@@ -1542,5 +1659,77 @@ export function createLoader(
     entryURL = resolveImport(pathToFileURL(entry).href, '/entry.mjs');
     await importModule('/entry.mjs', entryURL);
   }
-  return { load, import: importModule, run, invalidateFsCache };
+  const moduleMocks = {
+    resolve(
+      specifier: string,
+      callerFile: string,
+    ): {
+      url: string;
+      format: string;
+      cjsUrl?: string;
+    } {
+      const res = resolveImportEntry(specifier, callerFile, true, {});
+      const format =
+        res.format ??
+        (res.url.startsWith('node:')
+          ? 'builtin'
+          : res.url.startsWith('file:')
+            ? inferFileFormat(fileURLToPath(res.url))
+            : 'module');
+      let cjsUrl: string | undefined;
+      if (!res.url.startsWith('node:') && !hasUrlScheme(specifier)) {
+        try {
+          const cjs = resolveCjs(specifier, callerFile);
+          if (cjs.url !== res.url) cjsUrl = cjs.url;
+        } catch {
+          // ESM-only exports or specifiers are fine.
+        }
+      }
+      return { url: res.url, format, cjsUrl };
+    },
+    has: (url: string) => activeMocks.has(url),
+    install(urls: readonly string[], entry: ModuleMockEntry): () => void {
+      const saved: Array<{ fp: string; had: boolean; mod: Module | undefined }> = [];
+      for (const u of urls) {
+        activeMocks.set(u, entry);
+        if (u.startsWith('file:')) {
+          const fp = fileURLToPath(u);
+          if (!saved.some((s) => s.fp === fp)) {
+            saved.push({ fp, had: Object.hasOwn(cache, fp), mod: cache[fp] });
+            delete cache[fp];
+          }
+        }
+      }
+      return () => {
+        for (const u of urls) {
+          if (activeMocks.get(u) === entry) activeMocks.delete(u);
+        }
+        for (const s of saved) {
+          if (s.had && s.mod) cache[s.fp] = s.mod;
+          else delete cache[s.fp];
+        }
+      };
+    },
+    cleanupEsm(identities: readonly string[]): void {
+      const toUnpublish: string[] = [];
+      for (const id of identities) {
+        if (activeLoads !== 0 || unsettled.has(id)) continue;
+        const u = modules.get(id);
+        pendingMockEsm.delete(id);
+        if (u) {
+          modules.delete(id);
+          moduleFormats.delete(id);
+          evaluations.delete(id);
+          mockLoaders.delete(id);
+          try {
+            toUnpublish.push(new URL(u).pathname);
+          } catch {
+            // Ignore malformed URL.
+          }
+        }
+      }
+      if (toUnpublish.length > 0) transport.unpublish?.(toUnpublish);
+    },
+  };
+  return { load, import: importModule, run, invalidateFsCache, moduleMocks };
 }

@@ -1,9 +1,11 @@
+import path from 'path-browserify';
 import type { TestRunnerBuiltinsDeps } from '../builtins/test-runner';
+import { getExecArgvValues, hasExecArgvFlag } from '../exec-argv';
 import { AssertRegistry, type ContextBackingNode, SuiteContext, TestContext } from './context';
-import { type MockTracker, createMockTracker } from './mock';
+import { type MockTracker, createMockTracker, syncMockTrackerModuleApi } from './mock';
 import { createDefaultStdoutSink } from './reporters';
-import { createRunFunction } from './run';
-import { SnapshotManager } from './snapshot';
+import { createRunFunction, discoverTestFiles, execArgvPatterns, execArgvTimeout } from './run';
+import { SnapshotManager, type SnapshotSession } from './snapshot';
 import {
   type EventSink,
   type HookOptions,
@@ -309,9 +311,11 @@ export interface FileHarnessContext {
   onlyMode?: boolean;
   timeout?: number;
   signal?: AbortSignal;
+  concurrency?: number | boolean;
   testNamePatterns?: ReadonlyArray<RegExp>;
   testSkipPatterns?: ReadonlyArray<RegExp>;
   updateSnapshots?: boolean;
+  snapshotSession?: SnapshotSession;
   topLevelOffset?: number;
   sink: EventSink;
 }
@@ -480,6 +484,10 @@ class TestNode implements ContextBackingNode {
 
   get snapshotManager(): SnapshotManager {
     return this.harness.snapshotManager;
+  }
+
+  get snapshotSession(): SnapshotSession {
+    return this.harness.snapshotSession ?? this.harness.snapshotManager.defaultSession;
   }
 
   get filePath(): string | undefined {
@@ -762,7 +770,16 @@ class TestNode implements ContextBackingNode {
 
   private matchesAnyPattern(patterns: ReadonlyArray<RegExp>): boolean {
     const spaced = this.spaceFullName();
-    return patterns.some((re) => re.test(this.name) || re.test(this.fullName) || re.test(spaced));
+    return patterns.some((re) => {
+      const stateful = re.global || re.sticky;
+      for (const candidate of [this.name, this.fullName, spaced]) {
+        if (stateful) re.lastIndex = 0;
+        const matched = re.test(candidate);
+        if (stateful) re.lastIndex = 0;
+        if (matched) return true;
+      }
+      return false;
+    });
   }
 
   matchesFilterPatterns(): boolean {
@@ -1588,6 +1605,7 @@ export class HarnessInstance {
   readonly builtinsTarget: Record<string, unknown> | undefined;
   readonly assertRegistry: AssertRegistry;
   readonly snapshotManager: SnapshotManager;
+  readonly snapshotSession: SnapshotSession | undefined;
   readonly mock: MockTracker;
   readonly root: TestNode;
   readonly defaultFilePath: string | undefined;
@@ -1651,14 +1669,21 @@ export class HarnessInstance {
     this.builtinsTarget = shared.builtinsTarget;
     this.assertRegistry = shared.assertRegistry;
     this.snapshotManager = shared.snapshotManager;
+    this.snapshotSession = fileContext?.snapshotSession;
     this.mock = shared.mock;
     this.#bridge = shared.bridge;
-    this.defaultFilePath = fileContext?.filePath;
+    this.defaultFilePath = fileContext ? fileContext.filePath : deps.entryFile;
     const execArgv = getProcessExecArgv(deps);
-    this.defaultOnlyMode = Boolean(fileContext?.onlyMode ?? execArgv.includes('--test-only'));
-    this.defaultTimeout = fileContext?.timeout;
-    this.testNamePatterns = fileContext?.testNamePatterns;
-    this.testSkipPatterns = fileContext?.testSkipPatterns;
+    this.defaultOnlyMode = Boolean(
+      fileContext?.onlyMode ?? hasExecArgvFlag(execArgv, '--test-only'),
+    );
+    this.defaultTimeout = fileContext ? fileContext.timeout : execArgvTimeout(execArgv);
+    this.testNamePatterns = fileContext
+      ? fileContext.testNamePatterns
+      : execArgvPatterns(execArgv, '--test-name-pattern');
+    this.testSkipPatterns = fileContext
+      ? fileContext.testSkipPatterns
+      : execArgvPatterns(execArgv, '--test-skip-pattern');
     this.topLevelOffset = fileContext?.topLevelOffset ?? 0;
     this.#sink = fileContext?.sink ?? createDefaultStdoutSink(deps);
     this.#isFileSubHarness = Boolean(fileContext);
@@ -1668,8 +1693,8 @@ export class HarnessInstance {
       parent: undefined,
       kind: 'root',
       name: '<root>',
-      location: fileContext ? { file: fileContext.filePath } : {},
-      options: { signal: fileContext?.signal },
+      location: this.defaultFilePath ? { file: this.defaultFilePath } : {},
+      options: { signal: fileContext?.signal, concurrency: fileContext?.concurrency },
       fn: undefined,
     });
   }
@@ -2208,12 +2233,56 @@ export class HarnessInstance {
       this.#runningRoot = false;
       if (!this.#drainedFile && this.hasPendingChildOrDiscoveryWork()) {
         this.scheduleRootExecution();
+      } else if (!this.#isFileSubHarness && !this.hasPendingRootWork()) {
+        try {
+          this.snapshotManager.flushSession(this.snapshotManager.defaultSession);
+        } catch (err) {
+          this.markFailed();
+          this.root.bufferedDiagnostics.push(err instanceof Error ? err.message : String(err));
+        }
+        if (hasExecArgvFlag(getProcessExecArgv(this.deps), '--test-force-exit')) {
+          this.#maybeForceExit();
+        }
       }
     }
   }
 
+  #forceExitScheduled = false;
+
+  #maybeForceExit(): void {
+    if (this.#forceExitScheduled || this.#finalized || this.#isFileSubHarness) return;
+    this.#forceExitScheduled = true;
+    const tick = (): void => {
+      if (this.#finalized || this.#runningRoot || this.#scheduled || this.hasPendingRootWork()) {
+        this.#forceExitScheduled = false;
+        return;
+      }
+      if (this.deps.isEvaluating?.()) {
+        this.deps.setTimeout(tick, 5);
+        return;
+      }
+      this.#forceExitScheduled = false;
+      this.finalizeRootAuto();
+      const proc = this.deps.process;
+      const code =
+        isRecord(proc) && typeof proc.exitCode === 'number' ? proc.exitCode : this.#failed ? 1 : 0;
+      if (typeof this.deps.exit === 'function') {
+        this.deps.exit(code);
+      } else if (isRecord(proc) && typeof proc.exit === 'function') {
+        Reflect.apply(proc.exit, proc, [code]);
+      }
+    };
+    this.deps.setImmediate(tick);
+  }
+
   private finalizeRootAuto(): void {
     if (this.#finalized || this.#isFileSubHarness) return;
+    try {
+      this.snapshotManager.flushSession(this.snapshotManager.defaultSession);
+    } catch (err) {
+      this.markFailed();
+      this.root.bufferedDiagnostics.push(err instanceof Error ? err.message : String(err));
+    }
     this.checkUnreportedRootBeforeFailures();
     this.#finalized = true;
     const startNs = this.#rootStartNs ?? this.deps.hrtimeNs();
@@ -2267,6 +2336,7 @@ export class HarnessInstance {
     this.counts.todo = 0;
     this.counts.topLevel = 0;
     this.root.resetOutputOrdering();
+    if (!this.#isFileSubHarness) this.snapshotManager.resetDefaultSession();
   }
 
   async drainFileHarness(): Promise<{
@@ -2341,11 +2411,14 @@ export interface TestModuleController {
   withRunLock<R>(enclosing: object | undefined, fn: () => Promise<R>): Promise<R>;
   runWithFileHarness<R>(
     fileContext: FileHarnessContext,
-    fn: () => Promise<R>,
+    fn: (hasActivity: () => boolean) => Promise<R>,
   ): Promise<{
     result: R;
     summary: { success: boolean; counts: TestSummaryCounts; durationMs: number };
   }>;
+  checkpointIsolation(): () => void;
+  syncExecArgv(): void;
+  runCli(argv: readonly string[]): void;
 }
 
 export function createTestModuleController(
@@ -2576,7 +2649,7 @@ export function createTestModuleController(
     },
     async runWithFileHarness<R>(
       fileContext: FileHarnessContext,
-      fn: () => Promise<R>,
+      fn: (hasActivity: () => boolean) => Promise<R>,
     ): Promise<{
       result: R;
       summary: { success: boolean; counts: TestSummaryCounts; durationMs: number };
@@ -2586,12 +2659,22 @@ export function createTestModuleController(
         { builtinsTarget, assertRegistry, snapshotManager, mock: rootMock, bridge },
         fileContext,
       );
+      const hasActivity = (): boolean => {
+        const root = fileHarness.root;
+        return (
+          root.children.length > 0 ||
+          root.hooks.before.length > 0 ||
+          root.hooks.after.length > 0 ||
+          root.hooks.beforeEach.length > 0 ||
+          root.hooks.afterEach.length > 0
+        );
+      };
       fileHarnessStack.push(fileHarness);
       fileHarness.startCapturing();
       try {
         let result: R;
         try {
-          result = await fn();
+          result = await fn(hasActivity);
         } catch (err) {
           await fileHarness.abortFileHarness();
           throw err;
@@ -2604,9 +2687,120 @@ export function createTestModuleController(
         if (idx !== -1) fileHarnessStack.splice(idx, 1);
       }
     },
+    checkpointIsolation(): () => void {
+      const mockMark = rootMock.checkpoint();
+      const restoreSnap = snapshotManager.checkpoint();
+      const restoreAssert = assertRegistry.checkpoint();
+      return () => {
+        restoreAssert();
+        restoreSnap();
+        rootMock.resetSince(mockMark);
+      };
+    },
+    syncExecArgv(): void {
+      syncMockTrackerModuleApi(rootMock, deps);
+    },
+    runCli(argv: readonly string[]): void {
+      const execArgv = getProcessExecArgv(deps);
+      const opts: Record<string, unknown> = {};
+      const isoVals = [
+        ...getExecArgvValues(execArgv, '--experimental-test-isolation'),
+        ...getExecArgvValues(execArgv, '--test-isolation'),
+      ];
+      if (isoVals.length > 0) opts.isolation = isoVals[isoVals.length - 1];
+      const shardVals = getExecArgvValues(execArgv, '--test-shard');
+      if (shardVals.length > 0) {
+        const raw = shardVals[shardVals.length - 1];
+        const m = /^(\d+)\/(\d+)$/.exec(raw);
+        if (!m) {
+          throw createInvalidArgValue(
+            '--test-shard',
+            raw,
+            'must be in the form of <index>/<total>',
+          );
+        }
+        opts.shard = { index: Number(m[1]), total: Number(m[2]) };
+      }
+      const concVals = getExecArgvValues(execArgv, '--test-concurrency');
+      if (concVals.length > 0) {
+        const raw = concVals[concVals.length - 1];
+        const parsed = raw.trim() === '' ? Number.NaN : Number(raw);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 4_294_967_295) {
+          throw createInvalidArgValue('--test-concurrency', raw, 'must be a non-negative integer');
+        }
+      }
+      if (argv.length > 0) {
+        const base = deps.cwd();
+        const statSync = deps.fs.statSync;
+        const files: string[] = [];
+        const seen = new Set<string>();
+        const add = (fp: string): void => {
+          if (!seen.has(fp)) {
+            seen.add(fp);
+            files.push(fp);
+          }
+        };
+        for (const arg of argv) {
+          const abs = path.resolve(base, arg);
+          let isFile = false;
+          if (typeof statSync === 'function') {
+            try {
+              const st = statSync.call(deps.fs, abs);
+              isFile = isRecord(st) && typeof st.isFile === 'function' && Boolean(st.isFile());
+            } catch {
+              isFile = false;
+            }
+          }
+          if (isFile) {
+            add(abs);
+            continue;
+          }
+          const matched = discoverTestFiles(deps.fs, base, [arg]);
+          if (matched.length > 0) {
+            for (const fp of matched) add(fp);
+          } else {
+            add(abs);
+          }
+        }
+        opts.files = files;
+      }
+      const sink = createDefaultStdoutSink(deps);
+      const stream = runFn(opts);
+      const forceExit = hasExecArgvFlag(execArgv, '--test-force-exit');
+      deps.retain();
+      void (async () => {
+        try {
+          for await (const raw of stream) {
+            if (isRecord(raw) && typeof raw.type === 'string') {
+              const ev = raw as unknown as TestsStreamEvent;
+              sink(ev);
+              if (ev.type === 'test:summary' && ev.data.file === undefined && !ev.data.success) {
+                setProcessExitCode(deps, 1);
+              }
+            }
+          }
+        } catch (err) {
+          setProcessExitCode(deps, 1);
+          deps.setTimeout(() => {
+            throw err;
+          }, 0);
+        } finally {
+          deps.release();
+          if (forceExit) {
+            deps.setImmediate(() => {
+              const proc = deps.process;
+              const code = isRecord(proc) && typeof proc.exitCode === 'number' ? proc.exitCode : 0;
+              if (typeof deps.exit === 'function') deps.exit(code);
+              else if (isRecord(proc) && typeof proc.exit === 'function')
+                Reflect.apply(proc.exit, proc, [code]);
+            });
+          }
+        }
+      })();
+    },
   };
 
-  const runFn = createRunFunction(deps, controller, snapshotManager);
+  const runFn = createRunFunction(deps, controller, snapshotManager, builtinsTarget);
   const assertNamespace = assertRegistry.createNamespace();
   const snapshotNamespace = snapshotManager.createNamespace();
 
@@ -2626,6 +2820,7 @@ export function createTestModuleController(
     test: { value: test, writable: true, enumerable: true, configurable: true },
     mock: {
       get() {
+        syncMockTrackerModuleApi(rootMock, deps);
         return rootMock;
       },
       enumerable: true,

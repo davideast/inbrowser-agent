@@ -1,9 +1,12 @@
 import path from 'path-browserify';
 import type { TestRunnerBuiltinsDeps } from '../builtins/test-runner';
+import { getExecArgvValues } from '../exec-argv';
 import {
   type CoverageFileSummary,
   type EventSink,
   type TestsStreamEvent,
+  createInvalidArgValue,
+  getProcessExecArgv,
   isProcessStdoutTTY,
   isRecord,
   writeProcessStdout,
@@ -74,60 +77,107 @@ export interface TestsStreamHandle extends ReadableInstance {
 export function createTestsStream(deps: TestRunnerBuiltinsDeps): TestsStreamHandle {
   const { Readable } = getStreamConstructors(deps);
   const buffer: Array<TestsStreamEvent | null> = [];
+  let head = 0;
   let reading = false;
+  let draining = false;
+  let ended = false;
+
+  const drain = (target: ReadableInstance): void => {
+    if (draining) return;
+    draining = true;
+    try {
+      while (reading && head < buffer.length) {
+        const next = buffer[head];
+        buffer[head] = null;
+        head += 1;
+        if (!target.push(next) || next === null) {
+          reading = false;
+          break;
+        }
+      }
+      if (head === buffer.length) {
+        buffer.length = 0;
+        head = 0;
+      } else if (head > 1024 && head * 2 >= buffer.length) {
+        buffer.splice(0, head);
+        head = 0;
+      }
+    } finally {
+      draining = false;
+    }
+  };
 
   const stream = new Readable({
     objectMode: true,
     read() {
       reading = true;
-      while (buffer.length > 0) {
-        const next = buffer.shift() ?? null;
-        if (!this.push(next)) {
-          reading = false;
-          break;
-        }
-        if (next === null) {
-          reading = false;
-          break;
-        }
-      }
+      drain(this);
     },
   });
 
-  const flushIfReading = (): void => {
-    if (!reading) return;
-    while (buffer.length > 0) {
-      const next = buffer.shift() ?? null;
-      if (!stream.push(next)) {
-        reading = false;
-        break;
-      }
-      if (next === null) {
-        reading = false;
-        break;
-      }
-    }
-  };
-
   return Object.assign(stream, {
     emitEvent(event: TestsStreamEvent): void {
+      if (ended) return;
       stream.emit(event.type, event.data);
       buffer.push(event);
-      flushIfReading();
+      if (reading) drain(stream);
     },
     endStream(): void {
+      if (ended) return;
+      ended = true;
       buffer.push(null);
-      flushIfReading();
+      if (reading) drain(stream);
     },
   });
 }
 
 function escapeTapText(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/#/g, '\\#').replace(/\r?\n/g, ' ');
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/#/g, '\\#')
+    .replace(/\r\n?|\n/g, ' ');
+}
+
+function yamlSingleQuote(value: string): string {
+  return `'${value.replace(/\r\n?|\n/g, ' ').replace(/'/g, "''")}'`;
+}
+
+function stripInvalidXmlChars(value: string): string {
+  let bad = false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      (code >= 0xd800 && code <= 0xdfff) ||
+      code === 0xfffe ||
+      code === 0xffff
+    ) {
+      bad = true;
+      break;
+    }
+  }
+  if (!bad) return value;
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) continue;
+    if (code === 0xfffe || code === 0xffff) continue;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value.slice(i, i + 2);
+        i += 1;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    out += value[i];
+  }
+  return out;
 }
 
 function escapeXml(value: string): string {
-  return value
+  return stripInvalidXmlChars(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -136,7 +186,10 @@ function escapeXml(value: string): string {
 }
 
 function escapeXmlComment(value: string): string {
-  return value.replace(/--/g, '- -');
+  let cleaned = stripInvalidXmlChars(value).replace(/-(?=-)/g, '- ');
+  if (cleaned.startsWith('-')) cleaned = ` ${cleaned}`;
+  if (cleaned.endsWith('-')) cleaned = `${cleaned} `;
+  return cleaned;
 }
 
 function readNesting(data: unknown): number {
@@ -204,7 +257,7 @@ function formatTapItem(rawEvent: unknown, state: { headerPrinted: boolean }): st
       out += `${indent}  ---\n`;
       out += `${indent}  duration_ms: ${details.durationMs}\n`;
       if (details.type) {
-        out += `${indent}  type: '${details.type}'\n`;
+        out += `${indent}  type: ${yamlSingleQuote(details.type)}\n`;
       }
       if (
         rawEvent.type === 'test:fail' &&
@@ -213,16 +266,16 @@ function formatTapItem(rawEvent: unknown, state: { headerPrinted: boolean }): st
         typeof data.line === 'number' &&
         typeof data.column === 'number'
       ) {
-        out += `${indent}  location: '${data.file}:${data.line}:${data.column}'\n`;
+        out += `${indent}  location: ${yamlSingleQuote(`${data.file}:${data.line}:${data.column}`)}\n`;
       }
       if (rawEvent.type === 'test:fail' && details.error !== undefined) {
         const err = details.error;
         if (isRecord(err) && typeof err.failureType === 'string') {
-          out += `${indent}  failureType: '${err.failureType}'\n`;
+          out += `${indent}  failureType: ${yamlSingleQuote(err.failureType)}\n`;
         }
         out += `${indent}  error: ${JSON.stringify(readErrorMessage(err))}\n`;
         if (isRecord(err) && typeof err.code === 'string') {
-          out += `${indent}  code: '${err.code}'\n`;
+          out += `${indent}  code: ${yamlSingleQuote(err.code)}\n`;
         }
       }
       out += `${indent}  ...\n`;
@@ -260,46 +313,60 @@ async function* tapReporter(source: AsyncIterable<unknown>): AsyncGenerator<stri
   const state = { headerPrinted: false };
   for await (const event of source) {
     const chunk = formatTapItem(event, state);
-    if (chunk.length > 0) {
-      yield chunk;
+    if (chunk.length > 0) yield chunk;
+  }
+}
+
+class DotFormatter {
+  #col = 0;
+  readonly #failed: Array<{ name: string; message: string }> = [];
+
+  formatEvent(rawEvent: unknown): string {
+    if (!isRecord(rawEvent) || typeof rawEvent.type !== 'string') return '';
+    if (rawEvent.type !== 'test:pass' && rawEvent.type !== 'test:fail') return '';
+    let out = rawEvent.type === 'test:pass' ? '.' : 'X';
+    this.#col += 1;
+    if (this.#col >= 80) {
+      out += '\n';
+      this.#col = 0;
     }
+    if (rawEvent.type === 'test:fail') {
+      const details = readDetails(rawEvent.data);
+      const failureType =
+        isRecord(details.error) && typeof details.error.failureType === 'string'
+          ? details.error.failureType
+          : undefined;
+      if (details.type !== 'suite' && failureType !== 'subtestsFailed') {
+        this.#failed.push({
+          name: readEventName(rawEvent.data),
+          message: readErrorMessage(details.error),
+        });
+      }
+    }
+    return out;
+  }
+
+  flush(): string {
+    let out = '\n';
+    if (this.#failed.length > 0) {
+      out += '\nFailed tests:\n\n';
+      for (const item of this.#failed) {
+        out += `${item.name}:\n  ${item.message}\n`;
+      }
+      this.#failed.length = 0;
+    }
+    this.#col = 0;
+    return out;
   }
 }
 
 async function* dotReporter(source: AsyncIterable<unknown>): AsyncGenerator<string> {
-  const columns = 80;
-  let col = 0;
-  const failed: Array<{ name: string; message: string }> = [];
-
+  const fmt = new DotFormatter();
   for await (const rawEvent of source) {
-    if (!isRecord(rawEvent) || typeof rawEvent.type !== 'string') continue;
-    if (rawEvent.type === 'test:pass' || rawEvent.type === 'test:fail') {
-      const symbol = rawEvent.type === 'test:pass' ? '.' : 'X';
-      yield symbol;
-      col += 1;
-      if (col >= columns) {
-        yield '\n';
-        col = 0;
-      }
-      if (rawEvent.type === 'test:fail') {
-        const details = readDetails(rawEvent.data);
-        if (details.type !== 'suite') {
-          failed.push({
-            name: readEventName(rawEvent.data),
-            message: readErrorMessage(details.error),
-          });
-        }
-      }
-    }
+    const chunk = fmt.formatEvent(rawEvent);
+    if (chunk.length > 0) yield chunk;
   }
-  yield '\n';
-  if (failed.length > 0) {
-    let summary = '\nFailed tests:\n\n';
-    for (const item of failed) {
-      summary += `${item.name}:\n  ${item.message}\n`;
-    }
-    yield summary;
-  }
+  yield fmt.flush();
 }
 
 interface JunitNode {
@@ -313,6 +380,17 @@ interface JunitNode {
   error?: unknown;
   children: JunitNode[];
   comment?: string;
+}
+
+function renderJunitFailureCase(node: JunitNode, indent: string): string {
+  const attrs = `name="${escapeXml(node.name)}" time="${node.durationSec}" classname="test"`;
+  const errMsg = readErrorMessage(node.error);
+  const failureType =
+    isRecord(node.error) && typeof node.error.failureType === 'string'
+      ? node.error.failureType
+      : 'testCodeFailure';
+  const stackText = node.error instanceof Error && node.error.stack ? node.error.stack : errMsg;
+  return `${indent}<testcase ${attrs}>\n${indent}\t<failure type="${escapeXml(failureType)}" message="${escapeXml(errMsg)}">\n${escapeXml(stackText)}\n${indent}\t</failure>\n${indent}</testcase>\n`;
 }
 
 function renderJunitNode(node: JunitNode, depth: number, hostname: string): string {
@@ -339,9 +417,28 @@ function renderJunitNode(node: JunitNode, depth: number, hostname: string): stri
         failures += 1;
       }
     }
+    const ownFailureType =
+      isRecord(node.error) && typeof node.error.failureType === 'string'
+        ? node.error.failureType
+        : undefined;
+    const isIgnored =
+      (node.skip !== undefined && node.skip !== false) ||
+      (node.todo !== undefined && node.todo !== false);
+    const hasOwnFailure =
+      node.error !== undefined &&
+      !isIgnored &&
+      ownFailureType !== 'subtestsFailed' &&
+      !(ownFailureType === undefined && node.type === 'suite' && failures > 0);
+    if (hasOwnFailure) {
+      tests += 1;
+      failures += 1;
+    }
     let xml = `${indent}<testsuite name="${escapeXml(node.name)}" time="${node.durationSec}" disabled="0" errors="0" tests="${tests}" failures="${failures}" skipped="${skipped}" hostname="${escapeXml(hostname)}">\n`;
     for (const child of node.children) {
       xml += renderJunitNode(child, depth + 1, hostname);
+    }
+    if (hasOwnFailure) {
+      xml += renderJunitFailureCase(node, `${indent}\t`);
     }
     xml += `${indent}</testsuite>\n`;
     return xml;
@@ -363,116 +460,150 @@ function renderJunitNode(node: JunitNode, depth: number, hostname: string): stri
     return `${indent}<testcase ${attrs}>\n${indent}\t<skipped type="todo"${msgAttr}/>\n${indent}</testcase>\n`;
   }
   if (node.error !== undefined) {
-    const errMsg = readErrorMessage(node.error);
-    const failureType =
-      isRecord(node.error) && typeof node.error.failureType === 'string'
-        ? node.error.failureType
-        : 'testCodeFailure';
-    const stackText = node.error instanceof Error && node.error.stack ? node.error.stack : errMsg;
-    return `${indent}<testcase ${attrs}>\n${indent}\t<failure type="${escapeXml(failureType)}" message="${escapeXml(errMsg)}">\n${escapeXml(stackText)}\n${indent}\t</failure>\n${indent}</testcase>\n`;
+    return renderJunitFailureCase(node, indent);
   }
   return `${indent}<testcase ${attrs}/>\n`;
 }
 
-function createJunitReporter(deps: TestRunnerBuiltinsDeps) {
-  let hostname = 'localhost';
+function getHostname(deps: TestRunnerBuiltinsDeps): string {
   try {
     const osMod = deps.loadModule('node:os');
     if (isRecord(osMod) && typeof osMod.hostname === 'function') {
       const h = osMod.hostname();
-      if (typeof h === 'string' && h.length > 0) hostname = h;
+      if (typeof h === 'string' && h.length > 0) return h;
     }
   } catch {
     // Default to localhost.
   }
+  return 'localhost';
+}
 
-  return async function* junitReporter(source: AsyncIterable<unknown>): AsyncGenerator<string> {
-    yield '<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n';
-    const root: JunitNode = {
+class JunitFormatter {
+  readonly #hostname: string;
+  #headerPrinted = false;
+  #root: JunitNode;
+  #stack: JunitNode[];
+
+  constructor(hostname: string) {
+    this.#hostname = hostname;
+    this.#root = this.#makeRoot();
+    this.#stack = [this.#root];
+  }
+
+  #makeRoot(): JunitNode {
+    return {
       kind: 'root',
       name: 'root',
       nesting: -1,
       durationSec: '0.000000',
       children: [],
     };
-    const stack: JunitNode[] = [root];
+  }
 
-    for await (const rawEvent of source) {
-      if (!isRecord(rawEvent) || typeof rawEvent.type !== 'string') continue;
-      const data = rawEvent.data;
-      const nesting = readNesting(data);
+  #ensureHeader(): string {
+    if (this.#headerPrinted) return '';
+    this.#headerPrinted = true;
+    return '<?xml version="1.0" encoding="utf-8"?>\n<testsuites>\n';
+  }
 
-      if (rawEvent.type === 'test:start') {
-        while (stack.length > 1 && stack[stack.length - 1].nesting >= nesting) {
-          stack.pop();
-        }
-        const node: JunitNode = {
+  formatEvent(rawEvent: unknown): string {
+    if (!isRecord(rawEvent) || typeof rawEvent.type !== 'string') return '';
+    let out = this.#ensureHeader();
+    const data = rawEvent.data;
+    const nesting = readNesting(data);
+    const stack = this.#stack;
+    const root = this.#root;
+
+    if (rawEvent.type === 'test:start') {
+      while (stack.length > 1 && stack[stack.length - 1].nesting >= nesting) {
+        stack.pop();
+      }
+      const node: JunitNode = {
+        kind: 'node',
+        name: readEventName(data),
+        nesting,
+        durationSec: '0.000000',
+        children: [],
+      };
+      stack[stack.length - 1].children.push(node);
+      stack.push(node);
+    } else if (rawEvent.type === 'test:pass' || rawEvent.type === 'test:fail') {
+      while (stack.length > 1 && stack[stack.length - 1].nesting > nesting) {
+        stack.pop();
+      }
+      let target = stack[stack.length - 1];
+      if (target === root || target.nesting !== nesting) {
+        target = {
           kind: 'node',
           name: readEventName(data),
           nesting,
           durationSec: '0.000000',
           children: [],
         };
-        stack[stack.length - 1].children.push(node);
-        stack.push(node);
-      } else if (rawEvent.type === 'test:pass' || rawEvent.type === 'test:fail') {
-        while (stack.length > 1 && stack[stack.length - 1].nesting > nesting) {
-          stack.pop();
+        root.children.push(target);
+      } else {
+        stack.pop();
+      }
+      const details = readDetails(data);
+      target.durationSec = (details.durationMs / 1000).toFixed(6);
+      target.type = details.type;
+      if (isRecord(data)) {
+        if (data.skip !== undefined) {
+          target.skip = typeof data.skip === 'string' ? data.skip : Boolean(data.skip);
         }
-        let target = stack[stack.length - 1];
-        if (target === root || target.nesting !== nesting) {
-          target = {
-            kind: 'node',
-            name: readEventName(data),
-            nesting,
-            durationSec: '0.000000',
-            children: [],
-          };
-          root.children.push(target);
-        } else {
-          stack.pop();
-        }
-        const details = readDetails(data);
-        target.durationSec = (details.durationMs / 1000).toFixed(6);
-        target.type = details.type;
-        if (isRecord(data)) {
-          if (data.skip !== undefined) {
-            target.skip = typeof data.skip === 'string' ? data.skip : Boolean(data.skip);
-          }
-          if (data.todo !== undefined) {
-            target.todo = typeof data.todo === 'string' ? data.todo : Boolean(data.todo);
-          }
-        }
-        if (rawEvent.type === 'test:fail') {
-          target.error = details.error ?? new Error('Test failed');
-        }
-        if (target.nesting === 0) {
-          const idx = root.children.indexOf(target);
-          if (idx !== -1) root.children.splice(idx, 1);
-          yield renderJunitNode(target, 1, hostname);
-        }
-      } else if (rawEvent.type === 'test:diagnostic') {
-        const msg = isRecord(data) && typeof data.message === 'string' ? data.message : '';
-        const commentNode: JunitNode = {
-          kind: 'comment',
-          name: '',
-          nesting,
-          durationSec: '0',
-          children: [],
-          comment: msg,
-        };
-        if (nesting === 0 && stack.length === 1) {
-          yield renderJunitNode(commentNode, 1, hostname);
-        } else {
-          stack[stack.length - 1].children.push(commentNode);
+        if (data.todo !== undefined) {
+          target.todo = typeof data.todo === 'string' ? data.todo : Boolean(data.todo);
         }
       }
+      if (rawEvent.type === 'test:fail') {
+        target.error = details.error ?? new Error('Test failed');
+      }
+      if (target.nesting === 0) {
+        const idx = root.children.indexOf(target);
+        if (idx !== -1) root.children.splice(idx, 1);
+        out += renderJunitNode(target, 1, this.#hostname);
+      }
+    } else if (rawEvent.type === 'test:diagnostic') {
+      const msg = isRecord(data) && typeof data.message === 'string' ? data.message : '';
+      const commentNode: JunitNode = {
+        kind: 'comment',
+        name: '',
+        nesting,
+        durationSec: '0',
+        children: [],
+        comment: msg,
+      };
+      if (nesting === 0 && stack.length === 1) {
+        out += renderJunitNode(commentNode, 1, this.#hostname);
+      } else {
+        stack[stack.length - 1].children.push(commentNode);
+      }
     }
+    return out;
+  }
 
-    for (const remaining of root.children) {
-      yield renderJunitNode(remaining, 1, hostname);
+  flush(): string {
+    let out = this.#ensureHeader();
+    for (const remaining of this.#root.children) {
+      out += renderJunitNode(remaining, 1, this.#hostname);
     }
-    yield '</testsuites>\n';
+    out += '</testsuites>\n';
+    this.#headerPrinted = false;
+    this.#root = this.#makeRoot();
+    this.#stack = [this.#root];
+    return out;
+  }
+}
+
+function createJunitReporter(deps: TestRunnerBuiltinsDeps) {
+  const hostname = getHostname(deps);
+  return async function* junitReporter(source: AsyncIterable<unknown>): AsyncGenerator<string> {
+    const fmt = new JunitFormatter(hostname);
+    for await (const rawEvent of source) {
+      const chunk = fmt.formatEvent(rawEvent);
+      if (chunk.length > 0) yield chunk;
+    }
+    yield fmt.flush();
   };
 }
 
@@ -582,6 +713,7 @@ class SpecFormatter {
     for (const fail of this.#failedTests) {
       out += `✖ ${fail.name}\n  ${fail.message}\n`;
     }
+    this.#failedTests.length = 0;
     return out;
   }
 }
@@ -670,7 +802,141 @@ function formatLcovSummary(
   return out;
 }
 
+function formatLcovEvent(chunk: unknown, fallbackCwd: () => string): string {
+  if (
+    isRecord(chunk) &&
+    chunk.type === 'test:coverage' &&
+    isRecord(chunk.data) &&
+    isRecord(chunk.data.summary) &&
+    Array.isArray(chunk.data.summary.files)
+  ) {
+    const workingDir =
+      typeof chunk.data.summary.workingDirectory === 'string'
+        ? chunk.data.summary.workingDirectory
+        : fallbackCwd();
+    return formatLcovSummary(workingDir, readCoverageFiles(chunk.data.summary.files));
+  }
+  return '';
+}
+
+interface SyncReporter {
+  write: (event: TestsStreamEvent) => string;
+  flush: () => string;
+}
+
+function createBuiltinSyncReporter(
+  name: string,
+  deps: TestRunnerBuiltinsDeps,
+): SyncReporter | undefined {
+  if (name === 'tap') {
+    const state = { headerPrinted: false };
+    return {
+      write: (ev) => formatTapItem(ev, state),
+      flush: () => {
+        state.headerPrinted = false;
+        return '';
+      },
+    };
+  }
+  if (name === 'spec') {
+    const fmt = new SpecFormatter();
+    return { write: (ev) => fmt.formatEvent(ev), flush: () => fmt.flushSummary() };
+  }
+  if (name === 'dot') {
+    const fmt = new DotFormatter();
+    return { write: (ev) => fmt.formatEvent(ev), flush: () => fmt.flush() };
+  }
+  if (name === 'junit') {
+    const fmt = new JunitFormatter(getHostname(deps));
+    return { write: (ev) => fmt.formatEvent(ev), flush: () => fmt.flush() };
+  }
+  if (name === 'lcov') {
+    return { write: (ev) => formatLcovEvent(ev, deps.cwd), flush: () => '' };
+  }
+  return undefined;
+}
+
+function writeDestination(
+  deps: TestRunnerBuiltinsDeps,
+  destination: string,
+  chunk: string,
+  buffers: Map<string, string>,
+): void {
+  if (!chunk) return;
+  if (destination === 'stdout') {
+    writeProcessStdout(deps, chunk);
+    return;
+  }
+  if (destination === 'stderr') {
+    if (isRecord(deps.process)) {
+      const stderr = deps.process.stderr;
+      if (isRecord(stderr) && typeof stderr.write === 'function') {
+        stderr.write.call(stderr, chunk);
+      }
+    }
+    return;
+  }
+  const abs = path.resolve(deps.cwd(), destination);
+  buffers.set(abs, (buffers.get(abs) ?? '') + chunk);
+}
+
+function flushDestinations(deps: TestRunnerBuiltinsDeps, buffers: Map<string, string>): void {
+  const mkdirSync = deps.fs.mkdirSync;
+  const writeFileSync = deps.fs.writeFileSync;
+  for (const [file, content] of buffers) {
+    if (typeof mkdirSync === 'function') {
+      mkdirSync.call(deps.fs, path.dirname(file), { recursive: true });
+    }
+    if (typeof writeFileSync === 'function') {
+      writeFileSync.call(deps.fs, file, content, 'utf8');
+    }
+  }
+  buffers.clear();
+}
+
 export function createDefaultStdoutSink(deps: TestRunnerBuiltinsDeps): EventSink {
+  const execArgv = getProcessExecArgv(deps);
+  const reporters = getExecArgvValues(execArgv, '--test-reporter');
+  const destinations = getExecArgvValues(execArgv, '--test-reporter-destination');
+  if (reporters.length > 0 || destinations.length > 0) {
+    if (reporters.length === 1 && destinations.length === 0) {
+      destinations.push('stdout');
+    }
+    if (reporters.length !== destinations.length) {
+      throw createInvalidArgValue(
+        '--test-reporter',
+        reporters,
+        "must match the number of specified '--test-reporter-destination'",
+      );
+    }
+    const entries: Array<{ reporter: SyncReporter; destination: string }> = [];
+    for (let i = 0; i < reporters.length; i += 1) {
+      const rep = createBuiltinSyncReporter(reporters[i], deps);
+      if (!rep) {
+        throw Object.assign(new Error(`Unsupported test reporter '${reporters[i]}'`), {
+          code: 'ERR_MODULE_NOT_FOUND',
+        });
+      }
+      entries.push({ reporter: rep, destination: destinations[i] });
+    }
+    const buffers = new Map<string, string>();
+    return (event: TestsStreamEvent): void => {
+      for (const entry of entries) {
+        writeDestination(deps, entry.destination, entry.reporter.write(event), buffers);
+      }
+      if (event.type === 'test:summary' && event.data.file === undefined) {
+        for (const entry of entries) {
+          if (entry.destination !== 'stdout' && entry.destination !== 'stderr') {
+            const abs = path.resolve(deps.cwd(), entry.destination);
+            if (!buffers.has(abs)) buffers.set(abs, '');
+          }
+          writeDestination(deps, entry.destination, entry.reporter.flush(), buffers);
+        }
+        flushDestinations(deps, buffers);
+      }
+    };
+  }
+
   const tapState = { headerPrinted: false };
   const specFormatter = new SpecFormatter();
   return (event: TestsStreamEvent): void => {
@@ -692,51 +958,29 @@ export function createReportersModule(deps: TestRunnerBuiltinsDeps): Record<stri
   const { Transform } = getStreamConstructors(deps);
   const junit = createJunitReporter(deps);
 
-  function createSpecTransform(): TransformInstance {
+  function spec(): TransformInstance {
     const formatter = new SpecFormatter();
     return new Transform({
       writableObjectMode: true,
       transform(chunk, _encoding, callback) {
         const text = formatter.formatEvent(chunk);
-        if (text.length > 0) {
-          this.push(text);
-        }
+        if (text.length > 0) this.push(text);
         callback();
       },
       flush(callback) {
         const tail = formatter.flushSummary();
-        if (tail.length > 0) {
-          this.push(tail);
-        }
+        if (tail.length > 0) this.push(tail);
         callback();
       },
     });
   }
 
-  function spec(): TransformInstance {
-    return createSpecTransform();
-  }
-
-  function createLcovTransform(): TransformInstance {
+  function lcov(): TransformInstance {
     return new Transform({
       writableObjectMode: true,
       transform(chunk, _encoding, callback) {
-        if (
-          isRecord(chunk) &&
-          chunk.type === 'test:coverage' &&
-          isRecord(chunk.data) &&
-          isRecord(chunk.data.summary) &&
-          Array.isArray(chunk.data.summary.files)
-        ) {
-          const workingDir =
-            typeof chunk.data.summary.workingDirectory === 'string'
-              ? chunk.data.summary.workingDirectory
-              : deps.cwd();
-          const text = formatLcovSummary(workingDir, readCoverageFiles(chunk.data.summary.files));
-          if (text.length > 0) {
-            this.push(text);
-          }
-        }
+        const text = formatLcovEvent(chunk, deps.cwd);
+        if (text.length > 0) this.push(text);
         callback();
       },
     });
@@ -772,9 +1016,8 @@ export function createReportersModule(deps: TestRunnerBuiltinsDeps): Record<stri
       configurable: true,
     },
     lcov: {
-      get() {
-        return createLcovTransform();
-      },
+      value: lcov,
+      writable: false,
       enumerable: true,
       configurable: true,
     },

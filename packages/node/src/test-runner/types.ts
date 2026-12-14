@@ -228,13 +228,29 @@ export function createInvalidArgValue(
   value: unknown,
   reason = 'is invalid',
 ): CodedError {
-  const rendered = typeof value === 'string' ? JSON.stringify(value) : String(value);
+  let rendered: string;
+  if (typeof value === 'string') rendered = JSON.stringify(value);
+  else {
+    try {
+      rendered = String(value);
+    } catch {
+      rendered = Object.prototype.toString.call(value);
+    }
+  }
   const err = new TypeError(`The argument '${name}' ${reason}. Received ${rendered}`);
   return Object.assign(err, { code: 'ERR_INVALID_ARG_VALUE' });
 }
 
+export function createOutOfRange(name: string, range: string, value: unknown): CodedError {
+  const err = new RangeError(
+    `The value of "${name}" is out of range. It must be ${range}. Received ${String(value)}`,
+  );
+  return Object.assign(err, { code: 'ERR_OUT_OF_RANGE' });
+}
+
 export function createInvalidState(message: string): CodedError {
-  const err = new Error(message);
+  const full = message.startsWith('Invalid state: ') ? message : `Invalid state: ${message}`;
+  const err = new Error(full);
   return Object.assign(err, { code: 'ERR_INVALID_STATE' });
 }
 
@@ -327,12 +343,90 @@ export function isProcessStdoutTTY(deps: TestRunnerBuiltinsDeps): boolean {
   return isRecord(stdout) && stdout.isTTY === true;
 }
 
+function isVirtualEvalPath(filePath: string): boolean {
+  const slash = filePath.lastIndexOf('/');
+  const base = slash >= 0 ? filePath.slice(slash + 1) : filePath;
+  return (
+    base === '[worker eval]' ||
+    base === '[test-runner].cjs' ||
+    /^\[eval\d*\](?:\.[mc]?[jt]s)?$/.test(base)
+  );
+}
+
+function isGuestLineUnwrapped(rawFile: string): boolean {
+  const errCtor = Error as unknown as {
+    prepareStackTrace?: (err: Error, stack: ReadonlyArray<Record<string, unknown>>) => unknown;
+  };
+  const prepare = errCtor.prepareStackTrace;
+  if (typeof prepare !== 'function') return false;
+  try {
+    const probe = (name: string): unknown =>
+      prepare(new Error(''), [
+        {
+          getFileName: () => name,
+          getScriptNameOrSourceURL: () => name,
+          getLineNumber: () => 0,
+          getColumnNumber: () => 1,
+          toString: () => `${name}:0:1`,
+        },
+      ]);
+    const out = probe(rawFile);
+    if (typeof out !== 'string' || out === `Error\n    at ${rawFile}:0:1`) return false;
+    // Distinguish the async-context script-map rewriter from an arbitrary user
+    // prepareStackTrace by checking that an unregistered frame passes through.
+    const unregistered = 'guest:/__unregistered_probe__.cjs';
+    return probe(unregistered) === `Error\n    at ${unregistered}:0:1`;
+  } catch {
+    return false;
+  }
+}
+
 export function extractCallerLocation(fallbackFile?: string): SourceLocation {
-  const stack = new Error().stack;
+  const errCtor = Error as unknown as { stackTraceLimit?: number };
+  const prevLimit = errCtor.stackTraceLimit;
+  const raisedLimit = typeof prevLimit === 'number' && prevLimit < 25;
+  let stack: unknown;
+  try {
+    if (raisedLimit) errCtor.stackTraceLimit = 25;
+    stack = new Error().stack;
+  } catch {
+    stack = undefined;
+  } finally {
+    if (raisedLimit) errCtor.stackTraceLimit = prevLimit;
+  }
   if (typeof stack === 'string') {
     const lines = stack.split('\n').slice(1);
     for (const rawLine of lines) {
       const trimmed = rawLine.trim();
+      const match =
+        /\(([^()]+):(\d+):(\d+)\)$/.exec(trimmed) ?? /at\s+([^\s()]+):(\d+):(\d+)$/.exec(trimmed);
+      if (!match) continue;
+      let file = match[1];
+      let line = Number.parseInt(match[2], 10);
+      const column = Number.parseInt(match[3], 10);
+      if (file.startsWith('guest:')) {
+        let decoded: string;
+        try {
+          decoded = decodeURI(file.slice(6));
+        } catch {
+          continue;
+        }
+        if (!decoded.startsWith('/') || isVirtualEvalPath(decoded)) continue;
+        if (!isGuestLineUnwrapped(file)) line = Math.max(1, line - 2);
+        return { file: decoded, line, column };
+      }
+      if (file.startsWith('http://') || file.startsWith('https://')) {
+        const encIdx = file.indexOf('file%3A%2F%2F');
+        if (encIdx < 0) continue;
+        try {
+          const decoded = decodeURIComponent(file.slice(encIdx));
+          const parsed = decodeURIComponent(new URL(decoded).pathname);
+          if (!parsed.startsWith('/') || isVirtualEvalPath(parsed)) continue;
+          return { file: parsed, line, column };
+        } catch {
+          continue;
+        }
+      }
       if (
         trimmed.includes('/test-runner/') ||
         trimmed.includes('/builtins/test-runner') ||
@@ -344,17 +438,7 @@ export function extractCallerLocation(fallbackFile?: string): SourceLocation {
       ) {
         continue;
       }
-      const match =
-        /\(([^()]+):(\d+):(\d+)\)$/.exec(trimmed) ?? /at\s+([^\s()]+):(\d+):(\d+)$/.exec(trimmed);
-      if (!match) continue;
-      let file = match[1];
-      if (
-        file.startsWith('[eval]') ||
-        file.startsWith('evalmachine') ||
-        file.startsWith('blob:') ||
-        file.startsWith('http://') ||
-        file.startsWith('https://')
-      ) {
+      if (file.startsWith('[eval]') || file.startsWith('evalmachine') || file.startsWith('blob:')) {
         continue;
       }
       if (file.startsWith('file://')) {
@@ -364,12 +448,8 @@ export function extractCallerLocation(fallbackFile?: string): SourceLocation {
           continue;
         }
       }
-      if (!file.startsWith('/')) continue;
-      return {
-        file,
-        line: Number.parseInt(match[2], 10),
-        column: Number.parseInt(match[3], 10),
-      };
+      if (!file.startsWith('/') || isVirtualEvalPath(file)) continue;
+      return { file, line, column };
     }
   }
   if (fallbackFile) {

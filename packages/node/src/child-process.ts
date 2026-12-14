@@ -828,6 +828,7 @@ export function createChildProcess(
 
       if (
         source.includes('child_process') ||
+        (source.includes('node:test') && /\brun\b/.test(source)) ||
         source.includes('spawnSync') ||
         source.includes('execFileSync') ||
         source.includes('execSync') ||

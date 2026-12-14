@@ -58,7 +58,14 @@ import { createZlibBuiltin } from './builtins/zlib';
 import { type PrepareSyncChild, installSyncWaitHelper } from './child-process';
 import { installSubtleCryptoKeyCapture } from './crypto-keys';
 import { parseEnv } from './env-file';
-import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from './exec-argv';
+import {
+  hasExecArgvFlag,
+  nodeOptionsRejectionMode,
+  parseExecArgv,
+  splitNodeArgv,
+  stripTestRunnerFlag,
+  warningFlags,
+} from './exec-argv';
 import { fileURLToPath, fileURLToPathBuffer, pathToFileURL } from './file-url';
 import { createFs } from './fs';
 import { ERRNO, nodeError } from './fs-errors';
@@ -527,8 +534,35 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     });
   }
   let startup: ReturnType<typeof parseExecArgv>;
+  let initialNodeArgv: string[] = boot.argv;
   try {
-    startup = parseExecArgv(boot.execArgv);
+    if (
+      boot.command === 'node' &&
+      !boot.thread &&
+      Array.isArray(boot.argv) &&
+      typeof boot.argv[0] === 'string' &&
+      boot.argv[0].startsWith('--') &&
+      (boot.execArgv === undefined || Array.isArray(boot.execArgv))
+    ) {
+      const baseExecArgv = Array.isArray(boot.execArgv) ? boot.execArgv : [];
+      const split = splitNodeArgv(boot.argv);
+      initialNodeArgv = split.argv;
+      try {
+        startup = parseExecArgv([...baseExecArgv, ...split.execArgv]);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        try {
+          output('stderr', `/bin/node: ${msg}\n`);
+        } catch {
+          // Best-effort startup diagnostic.
+        }
+        postExit(9);
+        self.close();
+        return;
+      }
+    } else {
+      startup = parseExecArgv(boot.execArgv);
+    }
   } catch (error) {
     fail(error);
     return;
@@ -547,7 +581,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     return Math.min(total, Math.max(0, Math.trunc(total - heap.used)));
   };
   const process = Object.assign(new EventEmitter(), {
-    argv: ['/bin/node', ...boot.argv],
+    argv: ['/bin/node', ...initialNodeArgv],
     // Metadata is mutable without changing the already parsed startup behavior.
     execArgv: [...startup.argv],
     execPath: '/bin/node',
@@ -1901,7 +1935,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     setImmediate: guestTimers.setImmediate,
   });
   const threads = createWorkerThreadsBuiltin({
-    defaults: () => ({ cwd, env: process.env, pid: process.pid, execArgv: startup.argv }),
+    defaults: () => ({
+      cwd,
+      env: process.env,
+      pid: process.pid,
+      execArgv: stripTestRunnerFlag(startup.argv),
+    }),
     retain: retainHandle,
     release: releaseHandle,
     output: emitOutput,
@@ -1932,7 +1971,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const consoleBuiltin = createConsoleBuiltin({ guestConsole, process });
   const childProcessBuiltin = (() => {
     const cp = createChildProcessBuiltin({
-      defaults: () => ({ cwd, env: process.env, execArgv: process.execArgv }),
+      defaults: () => ({
+        cwd,
+        env: process.env,
+        execArgv: Array.isArray(process.execArgv)
+          ? stripTestRunnerFlag(process.execArgv)
+          : process.execArgv,
+      }),
       retain: retainHandle,
       release: releaseHandle,
       emitOutput,
@@ -2154,9 +2199,33 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       idle();
       return;
     }
-    const argv = program?.[0] ? shellEntry(program[0], cwd, process.env, fs) : boot.argv;
+    let argv = program?.[0] ? shellEntry(program[0], cwd, process.env, fs) : initialNodeArgv;
+    if (program?.[0] && argv[0]?.startsWith('--')) {
+      const split = splitNodeArgv(argv);
+      try {
+        startup = parseExecArgv([...startup.argv, ...split.execArgv]);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        diagnostic(`/bin/node: ${msg}\n`);
+        postExit(9);
+        self.close();
+        return;
+      }
+      argv = split.argv;
+      process.execArgv = [...startup.argv];
+      const refreshed = warningFlags(startup.argv);
+      if (refreshed.noDeprecation) Object.assign(process, { noDeprecation: true });
+      if (refreshed.throwDeprecation) Object.assign(process, { throwDeprecation: true });
+      if (refreshed.traceDeprecation) Object.assign(process, { traceDeprecation: true });
+      if (refreshed.traceWarnings) Object.assign(process, { traceProcessWarnings: true });
+      if (refreshed.noWarnings || process.env.NODE_NO_WARNINGS === '1') {
+        process.removeAllListeners('warning');
+      }
+    }
+    const testRunnerMode = !boot.thread && hasExecArgvFlag(startup.argv, '--test');
     const entry = argv[0];
-    if (typeof entry !== 'string') throw fault('EINVAL', 'Missing process entry');
+    if (!testRunnerMode && typeof entry !== 'string')
+      throw fault('EINVAL', 'Missing process entry');
     if (boot.command === 'sh') process.argv = ['/bin/node', ...argv];
     // Node validates NODE_OPTIONS even when a command-line flag takes precedence.
     const environment = nodeOptionsRejectionMode(process.env.NODE_OPTIONS);
@@ -2167,8 +2236,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return;
     }
     rejectionMode = startup.unhandledRejections ?? environment.mode ?? rejectionMode;
-    const evalSource =
-      record(boot.thread) && typeof boot.thread.evalSource === 'string'
+    const evalSource = testRunnerMode
+      ? '// child_process\n'
+      : record(boot.thread) && typeof boot.thread.evalSource === 'string'
         ? boot.thread.evalSource
         : undefined;
     const isEvalEsm = (source: string): boolean => {
@@ -2183,8 +2253,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         return false;
       }
     };
-    const resolvedEntry =
-      evalSource !== undefined
+    const resolvedEntry = testRunnerMode
+      ? path.resolve(cwd, '[test-runner].cjs')
+      : evalSource !== undefined
         ? path.resolve(cwd, isEvalEsm(evalSource) ? '[eval1].mjs' : '[worker eval]')
         : path.resolve(cwd, entry);
     const wasmEntry = evalSource === undefined && isWasmBinary(fs, resolvedEntry);
@@ -2370,7 +2441,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       getBuiltinModule: (id: unknown) => {
         if (typeof id !== 'string') throw invalidArgType('id', 'of type string', id);
         if (!isBuiltin(id)) return undefined;
-        return loader.load(id.startsWith('node:') ? id : `node:${id}`);
+        const bare = id.startsWith('node:') ? id.slice(5) : id;
+        if (Object.hasOwn(loaderBuiltins, bare)) return loaderBuiltins[bare];
+        throw fault('ENOSYS', `Unsupported builtin node:${bare}`);
       },
     });
     registerExtraLibBuiltins(loaderBuiltins, {
@@ -2400,7 +2473,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       },
       module: loaderBuiltins.module,
     });
-    registerTestRunnerBuiltins(loaderBuiltins, {
+    const testRunnerHandle = registerTestRunnerBuiltins(loaderBuiltins, {
       process,
       fs: fsBuiltins.fs,
       cwd: () => cwd,
@@ -2413,8 +2486,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       hrtimeNs,
       retain: retainHandle,
       release: releaseHandle,
-      loadModule: loader.load,
+      loadModule: (id: string, parent?: string) => {
+        if (id.startsWith('node:') && isBuiltin(id)) {
+          const bare = id.slice(5);
+          if (Object.hasOwn(loaderBuiltins, bare)) return loaderBuiltins[bare];
+        }
+        return loader.load(id, parent);
+      },
       importModule: (specifier: string, parent = '/entry.mjs') => loader.import(parent, specifier),
+      moduleMocks: loader.moduleMocks,
       events: GuestEventEmitter,
       stream: streamBuiltins.stream,
       get util() {
@@ -2422,13 +2502,27 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       },
       asyncHooks: asyncHooksBuiltin,
       isEvaluating: () => evaluating,
+      entryFile: evalSource === undefined ? resolvedEntry : undefined,
+      exit: (code: number) => process.exit(code),
     });
     if (boot.thread) self.postMessage({ type: 'thread-online', version: VERSION });
     let failure: { error: unknown } | undefined;
+    let cjsFailed = false;
     try {
       // A CommonJS entry's throw is raised in the turn it happens; returning
       // from `uncaught` means a listener took it and the process goes on.
-      await loader.run(resolvedEntry, cwd, (error) => uncaught(error, 'uncaughtException'));
+      await loader.run(resolvedEntry, cwd, (error) => {
+        cjsFailed = true;
+        uncaught(error, 'uncaughtException');
+      });
+      if (testRunnerMode && !cjsFailed) {
+        const modBuiltin = loaderBuiltins.module;
+        if (typeof modBuiltin === 'function' || record(modBuiltin)) {
+          const cache = Reflect.get(modBuiltin, '_cache');
+          if (record(cache)) Reflect.deleteProperty(cache, resolvedEntry);
+        }
+        testRunnerHandle.runCli(argv);
+      }
     } catch (error) {
       failure = { error };
     }

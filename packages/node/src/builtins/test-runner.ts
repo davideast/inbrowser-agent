@@ -1,6 +1,27 @@
 import type { EventEmitter } from 'events';
-import { createTestModuleController } from '../test-runner/harness';
+import { type TestModuleController, createTestModuleController } from '../test-runner/harness';
 import { createReportersModule } from '../test-runner/reporters';
+
+export interface LoaderModuleMockEntry {
+  cache: boolean;
+  loadCjs: (format: string) => unknown;
+  getEsm: (format: string) => {
+    identity: string;
+    keys: string[];
+    cjsLike: boolean;
+    load: () => unknown;
+  };
+}
+
+export interface LoaderModuleMocks {
+  resolve: (
+    specifier: string,
+    callerFile: string,
+  ) => { url: string; format: string; cjsUrl?: string };
+  has: (url: string) => boolean;
+  install: (urls: readonly string[], entry: LoaderModuleMockEntry) => () => void;
+  cleanupEsm: (identities: readonly string[]) => void;
+}
 
 export interface TestRunnerBuiltinsDeps {
   process: EventEmitter;
@@ -17,26 +38,36 @@ export interface TestRunnerBuiltinsDeps {
   release: () => void;
   loadModule: (id: string, parent?: string) => unknown;
   importModule: (specifier: string, parent?: string) => Promise<unknown>;
+  moduleMocks?: LoaderModuleMocks;
   events: unknown;
   stream: unknown;
   util: Record<string, unknown>;
   asyncHooks: Record<string, unknown>;
   isEvaluating?: () => boolean;
+  entryFile?: string;
+  exit?: (code: number) => void;
+}
+
+export interface TestRunnerHandle {
+  runCli: (argv: readonly string[]) => void;
 }
 
 export function registerTestRunnerBuiltins(
   target: Record<string, unknown>,
   deps: TestRunnerBuiltinsDeps,
-): void {
-  let cachedTestExport: unknown;
+): TestRunnerHandle {
+  let controller: TestModuleController | undefined;
   let cachedReportersExport: Record<string, unknown> | undefined;
+  const getController = (): TestModuleController => {
+    controller ??= createTestModuleController(deps, target);
+    return controller;
+  };
 
   Object.defineProperty(target, 'test', {
     enumerable: true,
     configurable: true,
     get() {
-      cachedTestExport ??= createTestModuleController(deps, target).testExport;
-      return cachedTestExport;
+      return getController().testExport;
     },
   });
 
@@ -48,4 +79,10 @@ export function registerTestRunnerBuiltins(
       return cachedReportersExport;
     },
   });
+
+  return {
+    runCli(argv: readonly string[]): void {
+      getController().runCli(argv);
+    },
+  };
 }
