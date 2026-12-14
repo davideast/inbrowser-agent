@@ -435,6 +435,16 @@ export function createOpen(
       return extras.createReadStream({ ...base, fd: this });
     }
 
+    createWriteStream(options: unknown = undefined) {
+      if (!extras?.createWriteStream)
+        throw Object.assign(new Error('The createWriteStream() method is not implemented'), {
+          code: 'ERR_METHOD_NOT_IMPLEMENTED',
+        });
+      const base =
+        options !== null && typeof options === 'object' ? (options as Record<string, unknown>) : {};
+      return extras.createWriteStream({ ...base, fd: this });
+    }
+
     async [Symbol.asyncDispose](): Promise<void> {
       await this.close();
     }
