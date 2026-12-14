@@ -25,8 +25,14 @@
 //   IN THE SOFTWARE.
 import { Buffer } from 'buffer';
 import createShaHash from 'sha.js';
-import { captured } from './context-hook';
-import { invalidArgType, stringBytes, typeList, validateString, viewBytes } from './crypto-args';
+import {
+  invalidArgType,
+  stringBytes,
+  typeList,
+  validateString,
+  viewBytes,
+  wrapCallback,
+} from './crypto-args';
 import {
   EC_CURVE_INFO,
   type EcCurveName,
@@ -34,27 +40,31 @@ import {
   type ParsedPublicKey,
   type RsaPrivateData,
   type RsaPublicData,
-  bigIntToUnsignedBytes,
   bitLengthBigInt,
-  bytesToBigInt,
   ecdsaDerToP1363,
   ecdsaP1363ToDer,
   encodePrivateKeyDer,
   encodePublicKeyDer,
-  modPow,
   publicFromPrivateData,
+  validateRsaPrivateBounds,
+  validateRsaPublicBounds,
 } from './crypto-asn1';
 import { fipsEnabled } from './crypto-fips';
 import {
+  callRawSubtle,
   inspectKeyObjectSlot,
   resolvePrivateForSign,
   resolvePublicOrPrivateForVerify,
 } from './crypto-keys';
 import {
+  type ShaDigestName,
   ecdsaSignSync,
   ecdsaVerifySync,
   ed25519SignSync,
   ed25519VerifySync,
+  isEd25519VerifySafe,
+  keytypeUnsupportedError,
+  resolveSyncRsaSignPlan,
   rsaSignSync,
   rsaVerifySync,
 } from './crypto-rsa-sync';
@@ -155,8 +165,8 @@ export function createCryptoConstants(): Record<string, number | string> {
 }
 
 interface SignDigestInfo {
-  shaName: 'sha1' | 'sha256' | 'sha384' | 'sha512';
-  webHash: 'SHA-1' | 'SHA-256' | 'SHA-384' | 'SHA-512';
+  shaName: ShaDigestName;
+  webHash: 'SHA-1' | 'SHA-256' | 'SHA-384' | 'SHA-512' | undefined;
   size: number;
 }
 
@@ -167,6 +177,11 @@ const SIGN_DIGESTS: Record<string, SignDigestInfo> = {
   'rsa-sha1-2': { shaName: 'sha1', webHash: 'SHA-1', size: 20 },
   sha1withrsaencryption: { shaName: 'sha1', webHash: 'SHA-1', size: 20 },
   'ssl3-sha1': { shaName: 'sha1', webHash: 'SHA-1', size: 20 },
+  sha224: { shaName: 'sha224', webHash: undefined, size: 28 },
+  'sha-224': { shaName: 'sha224', webHash: undefined, size: 28 },
+  'sha2-224': { shaName: 'sha224', webHash: undefined, size: 28 },
+  'rsa-sha224': { shaName: 'sha224', webHash: undefined, size: 28 },
+  sha224withrsaencryption: { shaName: 'sha224', webHash: undefined, size: 28 },
   sha256: { shaName: 'sha256', webHash: 'SHA-256', size: 32 },
   'sha-256': { shaName: 'sha256', webHash: 'SHA-256', size: 32 },
   'sha2-256': { shaName: 'sha256', webHash: 'SHA-256', size: 32 },
@@ -186,7 +201,6 @@ const SIGN_DIGESTS: Record<string, SignDigestInfo> = {
 
 const NATIVE_ONLY_SIGN_DIGESTS = new Set(
   (
-    'sha224 sha-224 sha2-224 rsa-sha224 sha224withrsaencryption ' +
     'md5 rsa-md5 md5withrsaencryption ssl3-md5 md5-sha1 ' +
     'ripemd ripemd160 rmd160 rsa-ripemd160 ripemd160withrsa ' +
     'sha3-224 sha3-256 sha3-384 sha3-512 rsa-sha3-224 rsa-sha3-256 rsa-sha3-384 rsa-sha3-512 ' +
@@ -204,10 +218,7 @@ function resolveSignDigest(algorithm: string): SignDigestInfo {
     return SIGN_DIGESTS[lower];
   }
   if (NATIVE_ONLY_SIGN_DIGESTS.has(lower)) {
-    throw fault(
-      'ENOSYS',
-      `Digest algorithm '${algorithm}' is not supported by WebCrypto sign/verify`,
-    );
+    throw fault('ENOSYS', `Digest algorithm '${algorithm}' is not supported by sign/verify`);
   }
   throw Object.assign(new TypeError(`Invalid digest: ${algorithm}`), {
     code: 'ERR_CRYPTO_INVALID_DIGEST',
@@ -215,7 +226,8 @@ function resolveSignDigest(algorithm: string): SignDigestInfo {
 }
 
 const dataInputTypes = typeList(['string'], ['ArrayBuffer', 'Buffer', 'TypedArray', 'DataView']);
-const viewOnlyTypes = typeList([], ['Buffer', 'TypedArray', 'DataView']);
+const sigInputTypes = typeList([], ['ArrayBuffer', 'Buffer', 'TypedArray', 'DataView']);
+const ctxInputTypes = typeList([], ['Buffer', 'TypedArray', 'DataView']);
 
 function toBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   const copy = new Uint8Array(bytes.byteLength);
@@ -228,7 +240,7 @@ function getIntOption(name: string, options: unknown): number | undefined {
   const value = options[name];
   if (value !== undefined) {
     if (typeof value === 'number' && value === value >> 0) {
-      return value;
+      return value >> 0;
     }
     throw invalidArgValue(`options.${name}`, value);
   }
@@ -247,159 +259,52 @@ function getDsaEncoding(options: unknown): 'der' | 'ieee-p1363' {
   return 'der';
 }
 
-function mgf1(
-  hashName: 'sha1' | 'sha224' | 'sha256' | 'sha384' | 'sha512',
-  seed: Uint8Array,
-  maskLen: number,
-): Uint8Array {
-  const out = new Uint8Array(maskLen);
-  const seedBuf = Buffer.from(seed.buffer, seed.byteOffset, seed.byteLength);
-  const counter = Buffer.alloc(4);
-  let offset = 0;
-  for (let c = 0; offset < maskLen; c++) {
-    counter.writeUInt32BE(c, 0);
-    const block = createShaHash(hashName).update(seedBuf).update(counter).digest();
-    const take = Math.min(block.length, maskLen - offset);
-    out.set(block.subarray(0, take), offset);
-    offset += take;
+function getContextOption(options: unknown): Uint8Array | undefined {
+  if (!record(options) || options.context === undefined) return undefined;
+  const ctx = options.context;
+  if (!ArrayBuffer.isView(ctx)) {
+    throw invalidArgType('options.context', ctxInputTypes, ctx);
   }
-  return out;
+  const bytes = viewBytes(ctx) ?? new Uint8Array(0);
+  if (bytes.byteLength > 255) {
+    throw Object.assign(new RangeError('context string must be at most 255 bytes'), {
+      code: 'ERR_OUT_OF_RANGE',
+    });
+  }
+  return Uint8Array.from(bytes);
 }
 
-/**
- * Recovers the exact EMSA-PSS salt length from an RSA-PSS signature using the
- * public key `(n, e)` per RFC 8017 §9.1.2 so `RSA_PSS_SALTLEN_AUTO` (`-2` or
- * omitted in `crypto.verify`) can pass the exact numeric `saltLength` to
- * `crypto.subtle.verify`.
- */
-function recoverRsaPssSaltLength(
-  pub: RsaPublicData,
-  signature: Uint8Array,
-  digest: SignDigestInfo,
-): number | undefined {
-  const modulusBits = bitLengthBigInt(pub.n);
-  const k = Math.ceil(modulusBits / 8);
-  if (signature.byteLength !== k) return undefined;
-  const s = bytesToBigInt(signature);
-  if (s < 0n || s >= pub.n) return undefined;
-  const m = modPow(s, pub.e, pub.n);
-  const emBits = modulusBits - 1;
-  if (emBits <= 0) return undefined;
-  const emLen = Math.ceil(emBits / 8);
-  if (emLen < digest.size + 2) return undefined;
-  let em: Uint8Array;
-  try {
-    em = bigIntToUnsignedBytes(m, emLen);
-  } catch {
-    return undefined;
+function rejectNonEdContext(context: Uint8Array | undefined): void {
+  if (context !== undefined) {
+    throw Object.assign(new Error('Context parameter is unsupported'), {
+      code: 'ERR_CRYPTO_OPERATION_FAILED',
+    });
   }
-  if (em[emLen - 1] !== 0xbc) return undefined;
-  const dbLen = emLen - digest.size - 1;
-  const maskedDb = em.subarray(0, dbLen);
-  const h = em.subarray(dbLen, dbLen + digest.size);
-  const topBits = 8 * emLen - emBits;
-  const topMask = 0xff >>> topBits;
-  if ((maskedDb[0] & ~topMask) !== 0) return undefined;
-  const dbMask = mgf1(digest.shaName, h, dbLen);
-  const db = new Uint8Array(dbLen);
-  for (let i = 0; i < dbLen; i++) db[i] = maskedDb[i] ^ dbMask[i];
-  db[0] &= topMask;
-  let idx = 0;
-  while (idx < dbLen && db[idx] === 0x00) idx++;
-  if (idx >= dbLen || db[idx] !== 0x01) return undefined;
-  return dbLen - (idx + 1);
 }
 
-const ERR_KEYTYPE_UNSUPPORTED =
-  'error:03000096:digital envelope routines::operation not supported for this keytype';
-const ERR_INVALID_DIGEST_PROVIDER = 'error:1C80007A:Provider routines::invalid digest';
-const ERR_DIGEST_NOT_ALLOWED = 'error:1C8000AE:Provider routines::digest not allowed';
-const ERR_ILLEGAL_PADDING = 'error:1C8000A5:Provider routines::illegal or unsupported padding mode';
-const ERR_PSS_SALTLEN_TOO_SMALL = 'error:1C8000AC:Provider routines::pss saltlen too small';
-const ERR_DATA_TOO_LARGE = 'error:0200006E:rsa routines::data too large for key size';
+function invalidDigestProviderError(): Error {
+  return Object.assign(new Error('error:1C80007A:Provider routines::invalid digest'), {
+    code: 'ERR_OSSL_INVALID_DIGEST',
+  });
+}
 
-function resolveRsaSignOrVerifyPlan(
-  keyKind: 'rsa' | 'rsa-pss',
-  modulusBits: number,
-  pssConstraint: RsaPublicData['pss'],
-  explicitDigest: SignDigestInfo | undefined,
-  rsaPadding: number | undefined,
-  pssSaltLength: number | undefined,
-  mode: 'sign' | 'verify',
-): {
-  usePss: boolean;
-  digest: SignDigestInfo;
-  saltLength: number | 'auto';
-} {
-  if (keyKind === 'rsa-pss') {
-    const defaultDigestName = pssConstraint?.hashAlgorithm ?? 'sha256';
-    const digest = explicitDigest ?? resolveSignDigest(defaultDigestName);
-    if (pssConstraint?.hashAlgorithm && pssConstraint.hashAlgorithm !== digest.shaName) {
-      throw new Error(ERR_DIGEST_NOT_ALLOWED);
-    }
-    if (rsaPadding !== undefined && rsaPadding !== RSA_PKCS1_PSS_PADDING) {
-      throw new Error(ERR_ILLEGAL_PADDING);
-    }
-    if (pssConstraint?.mgf1HashAlgorithm && pssConstraint.mgf1HashAlgorithm !== digest.shaName) {
-      throw fault(
-        'ENOSYS',
-        'RSA-PSS keys with MGF1 hash differing from message hash are unsupported in WebCrypto',
-      );
-    }
-    const maxSalt = Math.ceil((modulusBits - 1) / 8) - digest.size - 2;
-    let resolvedSalt: number | 'auto';
-    if (pssSaltLength === undefined) {
-      if (mode === 'sign') {
-        resolvedSalt = pssConstraint?.saltLength ?? maxSalt;
-      } else {
-        resolvedSalt = pssConstraint?.saltLength ?? 'auto';
-      }
-    } else if (pssSaltLength === RSA_PSS_SALTLEN_DIGEST) {
-      resolvedSalt = digest.size;
-    } else if (pssSaltLength === RSA_PSS_SALTLEN_MAX_SIGN) {
-      resolvedSalt = mode === 'sign' ? maxSalt : 'auto';
-    } else if (pssSaltLength < -2) {
-      throw new Error(ERR_PSS_SALTLEN_TOO_SMALL);
-    } else {
-      resolvedSalt = pssSaltLength;
-    }
-    if (typeof resolvedSalt === 'number') {
-      if (pssConstraint?.saltLength !== undefined && resolvedSalt < pssConstraint.saltLength) {
-        throw new Error(ERR_PSS_SALTLEN_TOO_SMALL);
-      }
-      if (resolvedSalt > maxSalt) {
-        throw new Error(ERR_DATA_TOO_LARGE);
-      }
-    }
-    return { usePss: true, digest, saltLength: resolvedSalt };
-  }
+function readCkAlg(ck: CryptoKey): { name: string; hashName: string } {
+  const raw: unknown = ck.algorithm;
+  if (!record(raw)) return { name: '', hashName: '' };
+  const name = typeof raw.name === 'string' ? raw.name : '';
+  const hash = raw.hash;
+  const hashName = record(hash) && typeof hash.name === 'string' ? hash.name : '';
+  return { name, hashName };
+}
 
-  // keyKind === 'rsa'
-  const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
-  const padding = rsaPadding ?? RSA_PKCS1_PADDING;
-  if (padding === RSA_PKCS1_PADDING) {
-    return { usePss: false, digest, saltLength: 0 };
-  }
-  if (padding !== RSA_PKCS1_PSS_PADDING) {
-    throw new Error(ERR_ILLEGAL_PADDING);
-  }
-  const maxSalt = Math.ceil((modulusBits - 1) / 8) - digest.size - 2;
-  let resolvedSalt: number | 'auto';
-  if (pssSaltLength === undefined) {
-    resolvedSalt = mode === 'sign' ? maxSalt : 'auto';
-  } else if (pssSaltLength === RSA_PSS_SALTLEN_DIGEST) {
-    resolvedSalt = digest.size;
-  } else if (pssSaltLength === RSA_PSS_SALTLEN_MAX_SIGN) {
-    resolvedSalt = mode === 'sign' ? maxSalt : 'auto';
-  } else if (pssSaltLength < -2) {
-    throw new Error(ERR_PSS_SALTLEN_TOO_SMALL);
-  } else {
-    resolvedSalt = pssSaltLength;
-  }
-  if (typeof resolvedSalt === 'number' && resolvedSalt > maxSalt) {
-    throw new Error(ERR_DATA_TOO_LARGE);
-  }
-  return { usePss: true, digest, saltLength: resolvedSalt };
+function defaultRsaDigest(
+  kind: 'rsa' | 'rsa-pss',
+  pss: RsaPublicData['pss'],
+  explicit: SignDigestInfo | undefined,
+): SignDigestInfo {
+  if (explicit) return explicit;
+  if (kind === 'rsa-pss' && pss?.hashAlgorithm) return resolveSignDigest(pss.hashAlgorithm);
+  return SIGN_DIGESTS.sha256;
 }
 
 async function executeWebCryptoSign(
@@ -409,69 +314,90 @@ async function executeWebCryptoSign(
   rsaPadding: number | undefined,
   pssSaltLength: number | undefined,
   dsaEncoding: 'der' | 'ieee-p1363',
+  context: Uint8Array | undefined,
 ): Promise<Buffer> {
-  if (fipsEnabled()) {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
-  const subtle = globalThis.crypto.subtle;
+  if (fipsEnabled()) throw keytypeUnsupportedError();
   const priv = inspected.privateData;
   const keyKind = priv?.kind ?? inspected.nonExtractableType;
 
   if (!keyKind || keyKind === 'x25519' || keyKind === 'dh') {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+    throw keytypeUnsupportedError();
   }
 
   if (keyKind === 'ed25519') {
-    if (explicitDigest !== undefined) {
-      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
-        code: 'ERR_OSSL_INVALID_DIGEST',
-      });
+    if (explicitDigest !== undefined) throw invalidDigestProviderError();
+    if (context && context.byteLength > 0) {
+      if (priv && priv.kind === 'ed25519') {
+        return ed25519SignSync(priv.d, dataBytes, priv.x, context);
+      }
+      throw fault('ENOSYS', 'Ed25519 context signing requires an extractable key');
     }
     let ck: CryptoKey;
     if (priv && priv.kind === 'ed25519') {
       const pkcs8 = encodePrivateKeyDer(priv, 'pkcs8');
-      ck = await subtle.importKey('pkcs8', toBufferSource(pkcs8), { name: 'Ed25519' }, false, [
-        'sign',
-      ]);
-    } else if (inspected.cryptoKey) {
+      ck = (await callRawSubtle('importKey', [
+        'pkcs8',
+        toBufferSource(pkcs8),
+        { name: 'Ed25519' },
+        false,
+        ['sign'],
+      ])) as CryptoKey;
+    } else if (inspected.cryptoKey && inspected.cryptoKey.usages.includes('sign')) {
       ck = inspected.cryptoKey;
     } else {
-      throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+      throw keytypeUnsupportedError();
     }
-    const sig = await subtle.sign({ name: 'Ed25519' }, ck, dataBytes);
+    const sig = (await callRawSubtle('sign', [{ name: 'Ed25519' }, ck, dataBytes])) as ArrayBuffer;
     return Buffer.from(sig);
   }
 
+  rejectNonEdContext(context);
+
   if (keyKind === 'ec') {
     const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
+    if (digest.webHash === undefined) {
+      if (priv && priv.kind === 'ec') {
+        const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
+        return ecdsaSignSync(priv.namedCurve, priv.d, mHash, dsaEncoding);
+      }
+      throw fault('ENOSYS', 'SHA-224 sign on a non-extractable WebCrypto key is unsupported');
+    }
     const detailCurve = inspected.nonExtractableDetails?.namedCurve;
     const namedCurve: EcCurveName | undefined =
       priv && priv.kind === 'ec'
         ? priv.namedCurve
-        : typeof detailCurve === 'string' && detailCurve in EC_CURVE_INFO
-          ? (detailCurve as EcCurveName) // Safe: `detailCurve in EC_CURVE_INFO` narrows to EcCurveName.
+        : typeof detailCurve === 'string' && Object.hasOwn(EC_CURVE_INFO, detailCurve)
+          ? (detailCurve as EcCurveName)
           : undefined;
-    if (!namedCurve) {
-      throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-    }
+    if (!namedCurve) throw keytypeUnsupportedError();
     const curveInfo = EC_CURVE_INFO[namedCurve];
     let ck: CryptoKey;
     if (priv && priv.kind === 'ec') {
       const pkcs8 = encodePrivateKeyDer(priv, 'pkcs8');
-      ck = await subtle.importKey(
+      ck = (await callRawSubtle('importKey', [
         'pkcs8',
         toBufferSource(pkcs8),
         { name: 'ECDSA', namedCurve: curveInfo.jwkCrv },
         false,
         ['sign'],
-      );
-    } else if (inspected.cryptoKey) {
+      ])) as CryptoKey;
+    } else if (
+      inspected.cryptoKey &&
+      readCkAlg(inspected.cryptoKey).name === 'ECDSA' &&
+      inspected.cryptoKey.usages.includes('sign')
+    ) {
       ck = inspected.cryptoKey;
+    } else if (inspected.cryptoKey) {
+      throw fault('ENOSYS', 'Async sign on non-extractable non-ECDSA EC CryptoKey is unsupported');
     } else {
-      throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+      throw keytypeUnsupportedError();
     }
     const rawSig = new Uint8Array(
-      await subtle.sign({ name: 'ECDSA', hash: digest.webHash }, ck, dataBytes),
+      (await callRawSubtle('sign', [
+        { name: 'ECDSA', hash: digest.webHash },
+        ck,
+        dataBytes,
+      ])) as ArrayBuffer,
     );
     if (dsaEncoding === 'ieee-p1363') return Buffer.from(rawSig);
     return ecdsaP1363ToDer(rawSig, curveInfo.coordBytes);
@@ -480,41 +406,77 @@ async function executeWebCryptoSign(
   // RSA or RSA-PSS
   const rsaPriv: RsaPrivateData | undefined =
     priv && (priv.kind === 'rsa' || priv.kind === 'rsa-pss') ? priv : undefined;
+  if (rsaPriv && !validateRsaPrivateBounds(rsaPriv)) throw keytypeUnsupportedError();
+  const digest = defaultRsaDigest(keyKind, rsaPriv?.pss, explicitDigest);
   const modulusBits = rsaPriv
     ? bitLengthBigInt(rsaPriv.n)
     : Number(inspected.nonExtractableDetails?.modulusLength ?? 2048);
-  const plan = resolveRsaSignOrVerifyPlan(
+  const plan = resolveSyncRsaSignPlan(
     keyKind,
     modulusBits,
     rsaPriv?.pss,
-    explicitDigest,
+    digest.shaName,
     rsaPadding,
     pssSaltLength,
     'sign',
   );
-  let ck: CryptoKey;
-  if (rsaPriv) {
-    // Chromium's SubtleCrypto PKCS#8 importer requires the rsaEncryption OID.
-    const normalizedForImport: ParsedPrivateKey = { ...rsaPriv, kind: 'rsa', pss: undefined };
-    const pkcs8 = encodePrivateKeyDer(normalizedForImport, 'pkcs8');
-    ck = await subtle.importKey(
-      'pkcs8',
-      toBufferSource(pkcs8),
-      { name: plan.usePss ? 'RSA-PSS' : 'RSASSA-PKCS1-v1_5', hash: plan.digest.webHash },
-      false,
-      ['sign'],
-    );
-  } else if (inspected.cryptoKey) {
-    ck = inspected.cryptoKey;
-  } else {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+  // Pre-check PKCS#1 capacity / non-WebCrypto-supported cases via sync path.
+  const canUseSubtle =
+    digest.webHash !== undefined &&
+    plan.mgf1Hash === digest.shaName &&
+    modulusBits >= 512 &&
+    modulusBits % 8 === 0 &&
+    (plan.usePss || Math.ceil(modulusBits / 8) >= digest.size + 30);
+  if (rsaPriv && !canUseSubtle) {
+    const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
+    return rsaSignSync(rsaPriv, digest.shaName, mHash, rsaPadding, pssSaltLength);
   }
-  const signAlg = plan.usePss
-    ? // Safe: resolveRsaSignOrVerifyPlan(..., 'sign') always resolves saltLength to a number, never 'auto'.
-      { name: 'RSA-PSS', saltLength: plan.saltLength as number }
-    : { name: 'RSASSA-PKCS1-v1_5' };
-  const sig = await subtle.sign(signAlg, ck, dataBytes);
-  return Buffer.from(sig);
+  const wantAlgName = plan.usePss ? 'RSA-PSS' : 'RSASSA-PKCS1-v1_5';
+  if (rsaPriv && digest.webHash !== undefined) {
+    try {
+      const normalizedForImport: ParsedPrivateKey = { ...rsaPriv, kind: 'rsa', pss: undefined };
+      const pkcs8 = encodePrivateKeyDer(normalizedForImport, 'pkcs8');
+      const ck = (await callRawSubtle('importKey', [
+        'pkcs8',
+        toBufferSource(pkcs8),
+        { name: wantAlgName, hash: digest.webHash },
+        false,
+        ['sign'],
+      ])) as CryptoKey;
+      const signAlg = plan.usePss
+        ? { name: 'RSA-PSS', saltLength: plan.saltLength as number }
+        : { name: 'RSASSA-PKCS1-v1_5' };
+      const sig = (await callRawSubtle('sign', [signAlg, ck, dataBytes])) as ArrayBuffer;
+      return Buffer.from(sig);
+    } catch {
+      const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
+      return rsaSignSync(rsaPriv, digest.shaName, mHash, rsaPadding, pssSaltLength);
+    }
+  }
+  if (inspected.cryptoKey) {
+    const info = readCkAlg(inspected.cryptoKey);
+    if (
+      digest.webHash === undefined ||
+      info.name !== wantAlgName ||
+      info.hashName !== digest.webHash ||
+      !inspected.cryptoKey.usages.includes('sign')
+    ) {
+      throw fault(
+        'ENOSYS',
+        'Async sign on non-extractable RSA CryptoKey with a different hash or padding is unsupported',
+      );
+    }
+    const signAlg = plan.usePss
+      ? { name: 'RSA-PSS', saltLength: plan.saltLength as number }
+      : { name: 'RSASSA-PKCS1-v1_5' };
+    const sig = (await callRawSubtle('sign', [
+      signAlg,
+      inspected.cryptoKey,
+      dataBytes,
+    ])) as ArrayBuffer;
+    return Buffer.from(sig);
+  }
+  throw keytypeUnsupportedError();
 }
 
 async function executeWebCryptoVerify(
@@ -525,11 +487,9 @@ async function executeWebCryptoVerify(
   rsaPadding: number | undefined,
   pssSaltLength: number | undefined,
   dsaEncoding: 'der' | 'ieee-p1363',
+  context: Uint8Array | undefined,
 ): Promise<boolean> {
-  if (fipsEnabled()) {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
-  const subtle = globalThis.crypto.subtle;
+  if (fipsEnabled()) throw keytypeUnsupportedError();
   const pub: ParsedPublicKey | undefined =
     inspected.publicData ??
     (inspected.privateData
@@ -540,44 +500,66 @@ async function executeWebCryptoVerify(
   const keyKind = pub?.kind ?? inspected.nonExtractableType;
 
   if (!keyKind || keyKind === 'x25519' || keyKind === 'dh') {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+    throw keytypeUnsupportedError();
   }
 
   if (keyKind === 'ed25519') {
-    if (explicitDigest !== undefined) {
-      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
-        code: 'ERR_OSSL_INVALID_DIGEST',
-      });
+    if (explicitDigest !== undefined) throw invalidDigestProviderError();
+    if (context && context.byteLength > 0) {
+      if (pub && pub.kind === 'ed25519') {
+        return ed25519VerifySync(pub.x, dataBytes, sigBytes, context);
+      }
+      throw fault('ENOSYS', 'Ed25519 context verification requires an extractable public key');
     }
-    let ck: CryptoKey;
     if (pub && pub.kind === 'ed25519') {
-      const spki = encodePublicKeyDer(pub, 'spki');
-      ck = await subtle.importKey('spki', toBufferSource(spki), { name: 'Ed25519' }, false, [
-        'verify',
-      ]);
-    } else if (verifyCk) {
-      ck = verifyCk;
-    } else {
-      throw fault(
-        'ENOSYS',
-        'Verifying with an uncaptured non-extractable private CryptoKey is unsupported',
+      if (!isEd25519VerifySafe(pub.x, sigBytes)) return false;
+      try {
+        const spki = encodePublicKeyDer(pub, 'spki');
+        const ck = (await callRawSubtle('importKey', [
+          'spki',
+          toBufferSource(spki),
+          { name: 'Ed25519' },
+          false,
+          ['verify'],
+        ])) as CryptoKey;
+        return Boolean(
+          await callRawSubtle('verify', [{ name: 'Ed25519' }, ck, sigBytes, dataBytes]),
+        );
+      } catch {
+        return false;
+      }
+    }
+    if (verifyCk && verifyCk.usages.includes('verify')) {
+      if (sigBytes.byteLength !== 64) return false;
+      return Boolean(
+        await callRawSubtle('verify', [{ name: 'Ed25519' }, verifyCk, sigBytes, dataBytes]),
       );
     }
-    return subtle.verify({ name: 'Ed25519' }, ck, sigBytes, dataBytes);
+    throw fault(
+      'ENOSYS',
+      'Verifying with an uncaptured non-extractable private CryptoKey is unsupported',
+    );
   }
+
+  rejectNonEdContext(context);
 
   if (keyKind === 'ec') {
     const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
+    if (digest.webHash === undefined) {
+      if (pub && pub.kind === 'ec') {
+        const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
+        return ecdsaVerifySync(pub.namedCurve, pub.x, pub.y, mHash, sigBytes, dsaEncoding);
+      }
+      throw fault('ENOSYS', 'SHA-224 verify on a non-extractable WebCrypto key is unsupported');
+    }
     const detailCurve = inspected.nonExtractableDetails?.namedCurve;
     const namedCurve: EcCurveName | undefined =
       pub && pub.kind === 'ec'
         ? pub.namedCurve
-        : typeof detailCurve === 'string' && detailCurve in EC_CURVE_INFO
-          ? (detailCurve as EcCurveName) // Safe: `detailCurve in EC_CURVE_INFO` narrows to EcCurveName.
+        : typeof detailCurve === 'string' && Object.hasOwn(EC_CURVE_INFO, detailCurve)
+          ? (detailCurve as EcCurveName)
           : undefined;
-    if (!namedCurve) {
-      throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-    }
+    if (!namedCurve) throw keytypeUnsupportedError();
     const curveInfo = EC_CURVE_INFO[namedCurve];
     let p1363Sig: Uint8Array<ArrayBuffer>;
     if (dsaEncoding === 'der') {
@@ -591,85 +573,125 @@ async function executeWebCryptoVerify(
     let ck: CryptoKey;
     if (pub && pub.kind === 'ec') {
       const spki = encodePublicKeyDer(pub, 'spki');
-      ck = await subtle.importKey(
+      ck = (await callRawSubtle('importKey', [
         'spki',
         toBufferSource(spki),
         { name: 'ECDSA', namedCurve: curveInfo.jwkCrv },
         false,
         ['verify'],
-      );
-    } else if (verifyCk) {
+      ])) as CryptoKey;
+    } else if (
+      verifyCk &&
+      readCkAlg(verifyCk).name === 'ECDSA' &&
+      verifyCk.usages.includes('verify')
+    ) {
       ck = verifyCk;
     } else {
       throw fault(
         'ENOSYS',
-        'Verifying with an uncaptured non-extractable private CryptoKey is unsupported',
+        'Verifying with an incompatible or uncaptured non-extractable EC CryptoKey is unsupported',
       );
     }
-    return subtle.verify({ name: 'ECDSA', hash: digest.webHash }, ck, p1363Sig, dataBytes);
+    return Boolean(
+      await callRawSubtle('verify', [
+        { name: 'ECDSA', hash: digest.webHash },
+        ck,
+        p1363Sig,
+        dataBytes,
+      ]),
+    );
   }
 
   // RSA or RSA-PSS
   const rsaPub: RsaPublicData | undefined =
     pub && (pub.kind === 'rsa' || pub.kind === 'rsa-pss') ? pub : undefined;
+  const digest = defaultRsaDigest(keyKind, rsaPub?.pss, explicitDigest);
   const modulusBits = rsaPub
-    ? bitLengthBigInt(rsaPub.n)
+    ? rsaPub.n > 0n
+      ? bitLengthBigInt(rsaPub.n)
+      : 0
     : Number(inspected.nonExtractableDetails?.modulusLength ?? 2048);
-  const plan = resolveRsaSignOrVerifyPlan(
+  const plan = resolveSyncRsaSignPlan(
     keyKind,
     modulusBits,
     rsaPub?.pss,
-    explicitDigest,
+    digest.shaName,
     rsaPadding,
     pssSaltLength,
     'verify',
   );
+  if (plan.verifyReject) return false;
+  if (rsaPub && !validateRsaPublicBounds(rsaPub.n, rsaPub.e)) return false;
 
-  let numericSaltLen: number;
-  if (plan.usePss) {
-    if (plan.saltLength === 'auto') {
-      if (!rsaPub) {
-        throw fault(
-          'ENOSYS',
-          'RSA_PSS_SALTLEN_AUTO verification on a non-extractable CryptoKey requires explicit saltLength',
-        );
-      }
-      const recovered = recoverRsaPssSaltLength(rsaPub, sigBytes, plan.digest);
-      if (recovered === undefined) return false;
-      if (rsaPub.pss?.saltLength !== undefined && recovered < rsaPub.pss.saltLength) {
-        return false;
-      }
-      numericSaltLen = recovered;
-    } else {
-      numericSaltLen = plan.saltLength;
-    }
-  } else {
-    numericSaltLen = 0;
+  const k = Math.ceil(modulusBits / 8);
+  const canUseSubtle =
+    digest.webHash !== undefined &&
+    plan.mgf1Hash === digest.shaName &&
+    plan.saltLength !== 'auto' &&
+    sigBytes.byteLength === k &&
+    modulusBits >= 512 &&
+    modulusBits % 8 === 0;
+
+  if (rsaPub && !canUseSubtle) {
+    const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
+    return rsaVerifySync(rsaPub, digest.shaName, mHash, sigBytes, rsaPadding, pssSaltLength);
   }
 
-  let ck: CryptoKey;
-  if (rsaPub) {
-    const normalizedForImport: ParsedPublicKey = { ...rsaPub, kind: 'rsa', pss: undefined };
-    const spki = encodePublicKeyDer(normalizedForImport, 'spki');
-    ck = await subtle.importKey(
-      'spki',
-      toBufferSource(spki),
-      { name: plan.usePss ? 'RSA-PSS' : 'RSASSA-PKCS1-v1_5', hash: plan.digest.webHash },
-      false,
-      ['verify'],
-    );
-  } else if (verifyCk) {
-    ck = verifyCk;
-  } else {
+  const wantAlgName = plan.usePss ? 'RSA-PSS' : 'RSASSA-PKCS1-v1_5';
+  if (rsaPub && digest.webHash !== undefined) {
+    try {
+      const normalizedForImport: ParsedPublicKey = { ...rsaPub, kind: 'rsa', pss: undefined };
+      const spki = encodePublicKeyDer(normalizedForImport, 'spki');
+      const ck = (await callRawSubtle('importKey', [
+        'spki',
+        toBufferSource(spki),
+        { name: wantAlgName, hash: digest.webHash },
+        false,
+        ['verify'],
+      ])) as CryptoKey;
+      const verifyAlg = plan.usePss
+        ? { name: 'RSA-PSS', saltLength: plan.saltLength as number }
+        : { name: 'RSASSA-PKCS1-v1_5' };
+      return Boolean(await callRawSubtle('verify', [verifyAlg, ck, sigBytes, dataBytes]));
+    } catch {
+      const mHash = createShaHash(digest.shaName).update(Buffer.from(dataBytes)).digest();
+      return rsaVerifySync(rsaPub, digest.shaName, mHash, sigBytes, rsaPadding, pssSaltLength);
+    }
+  }
+  if (plan.usePss && plan.saltLength === 'auto') {
     throw fault(
       'ENOSYS',
-      'Verifying with an uncaptured non-extractable private CryptoKey is unsupported',
+      'RSA_PSS_SALTLEN_AUTO verification on a non-extractable CryptoKey requires explicit saltLength',
     );
   }
-  const verifyAlg = plan.usePss
-    ? { name: 'RSA-PSS', saltLength: numericSaltLen }
-    : { name: 'RSASSA-PKCS1-v1_5' };
-  return subtle.verify(verifyAlg, ck, sigBytes, dataBytes);
+  if (verifyCk) {
+    const info = readCkAlg(verifyCk);
+    if (
+      digest.webHash === undefined ||
+      info.name !== wantAlgName ||
+      info.hashName !== digest.webHash ||
+      !verifyCk.usages.includes('verify')
+    ) {
+      throw fault(
+        'ENOSYS',
+        'Async verify on non-extractable RSA CryptoKey with a different hash or padding is unsupported',
+      );
+    }
+    if (sigBytes.byteLength === 0 || sigBytes.byteLength > k) return false;
+    let sigUse = sigBytes;
+    if (sigBytes.byteLength < k) {
+      sigUse = new Uint8Array(k);
+      sigUse.set(sigBytes, k - sigBytes.byteLength);
+    }
+    const verifyAlg = plan.usePss
+      ? { name: 'RSA-PSS', saltLength: plan.saltLength as number }
+      : { name: 'RSASSA-PKCS1-v1_5' };
+    return Boolean(await callRawSubtle('verify', [verifyAlg, verifyCk, sigUse, dataBytes]));
+  }
+  throw fault(
+    'ENOSYS',
+    'Verifying with an uncaptured non-extractable private CryptoKey is unsupported',
+  );
 }
 
 function executeSyncSign(
@@ -679,10 +701,9 @@ function executeSyncSign(
   rsaPadding: number | undefined,
   pssSaltLength: number | undefined,
   dsaEncoding: 'der' | 'ieee-p1363',
+  context: Uint8Array | undefined,
 ): Buffer {
-  if (fipsEnabled()) {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
+  if (fipsEnabled()) throw keytypeUnsupportedError();
   const priv = inspected.privateData;
   if (!priv) {
     if (inspected.nonExtractableType) {
@@ -691,33 +712,22 @@ function executeSyncSign(
         'Synchronous crypto.sign on a non-extractable WebCrypto key is unsupported; pass a callback',
       );
     }
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+    throw keytypeUnsupportedError();
   }
-  if (priv.kind === 'x25519' || priv.kind === 'dh') {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
+  if (priv.kind === 'x25519' || priv.kind === 'dh') throw keytypeUnsupportedError();
   if (priv.kind === 'ed25519') {
-    if (explicitDigest !== undefined) {
-      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
-        code: 'ERR_OSSL_INVALID_DIGEST',
-      });
-    }
-    return ed25519SignSync(priv.d, rawData, priv.x);
+    if (explicitDigest !== undefined) throw invalidDigestProviderError();
+    return ed25519SignSync(priv.d, rawData, priv.x, context);
   }
+  rejectNonEdContext(context);
   const msgBuf = Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength);
   if (priv.kind === 'ec') {
     const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
     const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
     return ecdsaSignSync(priv.namedCurve, priv.d, mHash, dsaEncoding);
   }
-  if (priv.kind !== 'rsa' && priv.kind !== 'rsa-pss') {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
-  const defaultDigest =
-    priv.kind === 'rsa-pss' && priv.pss?.hashAlgorithm
-      ? resolveSignDigest(priv.pss.hashAlgorithm)
-      : SIGN_DIGESTS.sha256;
-  const digest = explicitDigest ?? defaultDigest;
+  if (priv.kind !== 'rsa' && priv.kind !== 'rsa-pss') throw keytypeUnsupportedError();
+  const digest = defaultRsaDigest(priv.kind, priv.pss, explicitDigest);
   const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
   return rsaSignSync(priv, digest.shaName, mHash, rsaPadding, pssSaltLength);
 }
@@ -730,10 +740,9 @@ function executeSyncVerify(
   rsaPadding: number | undefined,
   pssSaltLength: number | undefined,
   dsaEncoding: 'der' | 'ieee-p1363',
+  context: Uint8Array | undefined,
 ): boolean {
-  if (fipsEnabled()) {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
+  if (fipsEnabled()) throw keytypeUnsupportedError();
   const pub: ParsedPublicKey | undefined =
     inspected.publicData ??
     (inspected.privateData
@@ -746,33 +755,22 @@ function executeSyncVerify(
         'Synchronous crypto.verify on a non-extractable WebCrypto key is unsupported; pass a callback',
       );
     }
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
+    throw keytypeUnsupportedError();
   }
-  if (pub.kind === 'x25519' || pub.kind === 'dh') {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
+  if (pub.kind === 'x25519' || pub.kind === 'dh') throw keytypeUnsupportedError();
   if (pub.kind === 'ed25519') {
-    if (explicitDigest !== undefined) {
-      throw Object.assign(new Error(ERR_INVALID_DIGEST_PROVIDER), {
-        code: 'ERR_OSSL_INVALID_DIGEST',
-      });
-    }
-    return ed25519VerifySync(pub.x, rawData, rawSig);
+    if (explicitDigest !== undefined) throw invalidDigestProviderError();
+    return ed25519VerifySync(pub.x, rawData, rawSig, context);
   }
+  rejectNonEdContext(context);
   const msgBuf = Buffer.from(rawData.buffer, rawData.byteOffset, rawData.byteLength);
   if (pub.kind === 'ec') {
     const digest = explicitDigest ?? SIGN_DIGESTS.sha256;
     const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
     return ecdsaVerifySync(pub.namedCurve, pub.x, pub.y, mHash, rawSig, dsaEncoding);
   }
-  if (pub.kind !== 'rsa' && pub.kind !== 'rsa-pss') {
-    throw new Error(ERR_KEYTYPE_UNSUPPORTED);
-  }
-  const defaultDigest =
-    pub.kind === 'rsa-pss' && pub.pss?.hashAlgorithm
-      ? resolveSignDigest(pub.pss.hashAlgorithm)
-      : SIGN_DIGESTS.sha256;
-  const digest = explicitDigest ?? defaultDigest;
+  if (pub.kind !== 'rsa' && pub.kind !== 'rsa-pss') throw keytypeUnsupportedError();
+  const digest = defaultRsaDigest(pub.kind, pub.pss, explicitDigest);
   const mHash = createShaHash(digest.shaName).update(msgBuf).digest();
   return rsaVerifySync(pub, digest.shaName, mHash, rawSig, rsaPadding, pssSaltLength);
 }
@@ -807,6 +805,7 @@ export function createSignVerify(retain: () => () => void) {
     const rsaPadding = getIntOption('padding', key);
     const pssSaltLength = getIntOption('saltLength', key);
     const dsaEncoding = getDsaEncoding(key);
+    const context = getContextOption(key);
     const { keyObject } = resolvePrivateForSign(key);
     const explicitDigest = algStr !== undefined ? resolveSignDigest(algStr) : undefined;
     const inspected = inspectKeyObjectSlot(keyObject);
@@ -819,12 +818,13 @@ export function createSignVerify(retain: () => () => void) {
         rsaPadding,
         pssSaltLength,
         dsaEncoding,
+        context,
       );
     }
 
     const dataCopy = toBufferSource(rawData);
     // Safe: callback !== undefined && typeof callback === 'function' was verified above.
-    const done = captured(
+    const done = wrapCallback(
       callback as (this: object, err: Error | null, signature?: Buffer) => void,
     );
     const release = retain();
@@ -837,6 +837,7 @@ export function createSignVerify(retain: () => () => void) {
       rsaPadding,
       pssSaltLength,
       dsaEncoding,
+      context,
     ).then(
       (sig) => {
         queueMicrotask(() => {
@@ -876,20 +877,19 @@ export function createSignVerify(retain: () => () => void) {
     let rawData: Uint8Array;
     if (typeof data === 'string') {
       rawData = stringBytes(data, undefined);
-    } else if (ArrayBuffer.isView(data)) {
-      rawData = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    } else if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) {
-      throw invalidArgType('data', viewOnlyTypes, data);
     } else {
-      throw invalidArgType('data', dataInputTypes, data);
+      const view = viewBytes(data);
+      if (view === undefined) throw invalidArgType('data', dataInputTypes, data);
+      rawData = view;
     }
     const rsaPadding = getIntOption('padding', key);
     const pssSaltLength = getIntOption('saltLength', key);
     const dsaEncoding = getDsaEncoding(key);
-    if (!ArrayBuffer.isView(signature)) {
-      throw invalidArgType('signature', viewOnlyTypes, signature);
+    const context = getContextOption(key);
+    const rawSig = viewBytes(signature);
+    if (rawSig === undefined) {
+      throw invalidArgType('signature', sigInputTypes, signature);
     }
-    const rawSig = new Uint8Array(signature.buffer, signature.byteOffset, signature.byteLength);
     const { keyObject } = resolvePublicOrPrivateForVerify(key);
     const explicitDigest = algStr !== undefined ? resolveSignDigest(algStr) : undefined;
     const inspected = inspectKeyObjectSlot(keyObject);
@@ -903,13 +903,16 @@ export function createSignVerify(retain: () => () => void) {
         rsaPadding,
         pssSaltLength,
         dsaEncoding,
+        context,
       );
     }
 
     const dataCopy = toBufferSource(rawData);
     const sigCopy = toBufferSource(rawSig);
     // Safe: callback !== undefined && typeof callback === 'function' was verified above.
-    const done = captured(callback as (this: object, err: Error | null, result?: boolean) => void);
+    const done = wrapCallback(
+      callback as (this: object, err: Error | null, result?: boolean) => void,
+    );
     const release = retain();
     const job = {};
 
@@ -921,6 +924,7 @@ export function createSignVerify(retain: () => () => void) {
       rsaPadding,
       pssSaltLength,
       dsaEncoding,
+      context,
     ).then(
       (ok) => {
         queueMicrotask(() => {

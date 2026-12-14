@@ -649,15 +649,28 @@ describe('Lane R2b — node:buffer & node:crypto runtime parity', () => {
         expect.objectContaining({ code: 'ERR_OSSL_INVALID_DIGEST' }),
       );
 
-      // Preserves ENOSYS on one-shot sync crypto.sign/crypto.verify for non-extractable WebCrypto keys
+      // Non-extractable generateKey still yields a non-extractable CryptoKey to subtle,
+      // while KeyObject.from() + sync sign works as in Node v24.
       const nonExtPair = (await globalThis.crypto.subtle.generateKey(
         { name: 'ECDSA', namedCurve: 'P-256' },
         false,
         ['sign', 'verify'],
       )) as CryptoKeyPair;
+      expect(nonExtPair.privateKey.extractable).toBe(false);
+      let exportErr: unknown;
+      try {
+        await globalThis.crypto.subtle.exportKey('pkcs8', nonExtPair.privateKey);
+      } catch (err) {
+        exportErr = err;
+      }
+      expect(exportErr).toBeInstanceOf(DOMException);
+      // Node v24 subtle uses InvalidAccessException here; browsers use InvalidAccessError.
+      expect((exportErr as DOMException).name).toMatch(/^InvalidAccess(Error|Exception)$/);
       const nonExtPriv = crypto.KeyObject.from(nonExtPair.privateKey);
-      expect(() => callUntyped(crypto.sign, 'sha256', Buffer.from('a'), nonExtPriv)).toThrowError(
-        expect.objectContaining({ code: 'ENOSYS' }),
+      const nonExtPub = crypto.KeyObject.from(nonExtPair.publicKey);
+      const nonExtSig = callUntyped(crypto.sign, 'sha256', Buffer.from('a'), nonExtPriv) as Buffer;
+      expect(callUntyped(crypto.verify, 'sha256', Buffer.from('a'), nonExtPub, nonExtSig)).toBe(
+        true,
       );
     });
 

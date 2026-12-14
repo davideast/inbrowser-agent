@@ -318,14 +318,15 @@ export function viewBytes(value: unknown): Uint8Array | undefined {
   if (!info) return undefined;
   if (info.byteLength === 0 || isDetachedBuffer(info.buffer)) return new Uint8Array(0);
   const view = new Uint8Array(info.buffer, info.byteOffset, info.byteLength);
-  // Copy through when backing is cross-realm or has shadowed own metadata so
-  // downstream Buffer.from(view.buffer, ...) or `instanceof ArrayBuffer` are not tripped.
+  // Copy through for shared/cross-realm backings and shadowed own metadata so
+  // downstream Buffer.from(view.buffer, ...), TextDecoder, and subtle unwrapping are safe.
   const buf = info.buffer;
-  const sameRealm =
-    buf instanceof ArrayBuffer ||
-    (typeof SharedArrayBuffer === 'function' && buf instanceof SharedArrayBuffer);
-  if (!sameRealm || Object.hasOwn(buf, 'byteLength') || Object.hasOwn(buf, 'constructor')) {
-    return Uint8Array.from(view);
+  if (
+    !(buf instanceof ArrayBuffer) ||
+    Object.hasOwn(buf, 'byteLength') ||
+    Object.hasOwn(buf, 'constructor')
+  ) {
+    return new Uint8Array(view);
   }
   return view;
 }

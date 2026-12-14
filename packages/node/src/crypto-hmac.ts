@@ -17,7 +17,7 @@ import {
 } from './crypto-args';
 import { makeDigestHandle } from './crypto-digest';
 import { fipsDigestError, fipsEnabled } from './crypto-fips';
-import { KeyObject, extractSecretKeyBytes } from './crypto-keys';
+import { extractSecretKeyBytes, isKeyObject } from './crypto-keys';
 import { fault } from './protocol';
 
 // HMAC (RFC 2104) over the supported digests, and the Node `Hmac` class.
@@ -289,7 +289,7 @@ function macFinalizedError(): Error {
 }
 
 function extractMacKeyBytes(key: unknown): Uint8Array {
-  if (key instanceof KeyObject) {
+  if (isKeyObject(key)) {
     if (key.type !== 'secret') throw invalidArgType('key', macKeyTypes, key);
     return extractSecretKeyBytes(key, undefined);
   }

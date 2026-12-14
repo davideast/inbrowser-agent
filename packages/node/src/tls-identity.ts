@@ -1,6 +1,8 @@
 import { Buffer } from 'buffer';
+import { viewBytes } from './crypto-args';
 import { canonicalizeIP, isIP } from './net-address';
 import { invalidArgType, invalidArgValue, nodeError } from './node-errors';
+import { domainToASCII } from './url-domain';
 import { record } from './value-guards';
 
 export const CLIENT_RENEG_LIMIT = 3;
@@ -112,49 +114,49 @@ export function getCACertificates(type: unknown = 'default'): readonly string[] 
 }
 
 function convertProtocols(protocols: unknown[]): Buffer {
-  const lens = new Array<number>(protocols.length);
+  // Single pass snapshotting strings into encoded buffers avoids getter TOCTOU.
+  const parts: Uint8Array[] = [];
   let totalBytes = 0;
   for (let i = 0; i < protocols.length; i++) {
     const item = protocols[i];
-    let len: number;
-    if (typeof item === 'string') {
-      len = Buffer.byteLength(item, 'utf8');
-    } else if (item instanceof Uint8Array) {
-      len = item.byteLength;
-    } else if (ArrayBuffer.isView(item) || item instanceof ArrayBuffer) {
-      len = item.byteLength;
-    } else {
-      throw invalidArgType('string', ['string', 'Buffer', 'ArrayBuffer'], item);
+    if (typeof item !== 'string') {
+      throw invalidArgType(`protocols[${i}]`, 'string', item);
     }
-    if (len > 255) {
+    const bytes = Buffer.from(item, 'utf8');
+    if (bytes.byteLength === 0) {
+      throw invalidArgValue(`protocols[${i}]`, item, 'must be a non-empty string');
+    }
+    if (bytes.byteLength > 255) {
       throw nodeError(
         RangeError,
         'ERR_OUT_OF_RANGE',
-        `The byte length of the protocol at index ${i} exceeds the maximum length. It must be <= 255. Received ${len}`,
+        `The byte length of the protocol at index ${i} exceeds the maximum length. It must be <= 255. Received ${bytes.byteLength}`,
       );
     }
-    lens[i] = len;
-    totalBytes += 1 + len;
+    parts.push(bytes);
+    totalBytes += 1 + bytes.byteLength;
   }
 
   const buff = Buffer.allocUnsafe(totalBytes);
   let offset = 0;
-  for (let i = 0; i < protocols.length; i++) {
-    const len = lens[i]!;
-    const item = protocols[i];
-    buff[offset++] = len;
-    if (typeof item === 'string') {
-      buff.write(item, offset, 'utf8');
-    } else if (item instanceof Uint8Array) {
-      buff.set(item, offset);
-    } else if (ArrayBuffer.isView(item)) {
-      buff.set(new Uint8Array(item.buffer, item.byteOffset, item.byteLength), offset);
-    } else if (item instanceof ArrayBuffer) {
-      buff.set(new Uint8Array(item), offset);
-    }
-    offset += len;
+  for (const part of parts) {
+    buff[offset++] = part.byteLength;
+    buff.set(part, offset);
+    offset += part.byteLength;
   }
   return buff;
+}
+
+function validateALPNBuffer(buf: Buffer): void {
+  let off = 0;
+  while (off < buf.byteLength) {
+    const len = buf[off]!;
+    if (len === 0)
+      throw invalidArgValue('ALPNProtocols', buf, 'must not contain zero-length protocol');
+    off += 1 + len;
+    if (off > buf.byteLength)
+      throw invalidArgValue('ALPNProtocols', buf, 'contains truncated protocol');
+  }
 }
 
 function setAlpnOutput(out: unknown, value: Buffer): void {
@@ -167,15 +169,12 @@ function setAlpnOutput(out: unknown, value: Buffer): void {
 export function convertALPNProtocols(protocols: unknown, out?: unknown): void {
   if (Array.isArray(protocols)) {
     setAlpnOutput(out, convertProtocols(protocols));
-  } else if (protocols instanceof Uint8Array) {
-    setAlpnOutput(out, Buffer.from(protocols));
   } else if (ArrayBuffer.isView(protocols)) {
-    setAlpnOutput(
-      out,
-      Buffer.from(
-        protocols.buffer.slice(protocols.byteOffset, protocols.byteOffset + protocols.byteLength),
-      ),
-    );
+    const vb = viewBytes(protocols) ?? new Uint8Array(0);
+    // Single-arg Buffer.from copies regardless of vb aliasing `protocols`.
+    const buf = Buffer.from(vb);
+    validateALPNBuffer(buf);
+    setAlpnOutput(out, buf);
   }
 }
 
@@ -192,7 +191,7 @@ function splitHost(host: string): string[] {
 }
 
 function hasNonPrintableOrNonAscii(part: string): boolean {
-  return /[^\u0021-\u007F]/u.test(part);
+  return /[^\u0021-\u007E]/u.test(part);
 }
 
 function checkHostPattern(hostParts: string[], pattern: string, wildcards: boolean): boolean {
@@ -242,7 +241,7 @@ function splitEscapedAltNames(altNames: string): string[] {
   const result: string[] = [];
   let currentToken = '';
   let offset = 0;
-  while (offset !== altNames.length) {
+  while (offset < altNames.length) {
     const nextSep = altNames.indexOf(',', offset);
     const nextQuote = altNames.indexOf('"', offset);
     if (nextQuote !== -1 && (nextSep === -1 || nextQuote < nextSep)) {
@@ -255,6 +254,7 @@ function splitEscapedAltNames(altNames: string): string[] {
       currentToken += typeof parsed === 'string' ? parsed : String(parsed);
       offset = nextQuote + match[0].length;
     } else if (nextSep !== -1) {
+      if (altNames[nextSep + 1] !== ' ') throw altNameFormatError();
       currentToken += altNames.substring(offset, nextSep);
       result.push(currentToken);
       currentToken = '';
@@ -268,6 +268,23 @@ function splitEscapedAltNames(altNames: string): string[] {
   return result;
 }
 
+const FORBIDDEN_HOST_CP = /[\u0000\t\n\r #%/:<>?@[\\\]^|]/;
+
+function canonicalizeNoScope(ip: string): string {
+  if (isIP(ip) === 0) return '';
+  const pct = ip.indexOf('%');
+  return canonicalizeIP(pct === -1 ? ip : ip.slice(0, pct));
+}
+
+function altnameInvalid(reason: string, host: string, cert: unknown): Error {
+  return Object.assign(new Error(`Hostname/IP does not match certificate's altnames: ${reason}`), {
+    code: 'ERR_TLS_CERT_ALTNAME_INVALID',
+    reason,
+    host,
+    cert,
+  });
+}
+
 export function checkServerIdentity(hostname: unknown, cert: unknown): Error | undefined {
   if (!record(cert)) {
     throw new TypeError(`Cannot read properties of ${String(cert)} (reading 'subject')`);
@@ -277,7 +294,26 @@ export function checkServerIdentity(hostname: unknown, cert: unknown): Error | u
   const dnsNames: string[] = [];
   const ips: string[] = [];
 
-  let host = `${String(hostname)}`;
+  let host = `${hostname as string}`;
+  let ascii = domainToASCII(host);
+  // Some browser URL setters reject a leading dot that v24/ada accept; preserve
+  // `*.example.com` matching `.example.com` by probing with a dummy first label.
+  if (
+    ascii === '' &&
+    host.startsWith('.') &&
+    !host.startsWith('..') &&
+    !FORBIDDEN_HOST_CP.test(host)
+  ) {
+    const probe = domainToASCII(`a${host}`);
+    if (probe.startsWith('a.')) ascii = probe.slice(1);
+  }
+  const asciiNoFqdn = unfqdn(ascii);
+  host = unfqdn(host);
+  const hostIsIP = isIP(host) !== 0;
+
+  if (!hostIsIP && FORBIDDEN_HOST_CP.test(host)) {
+    return altnameInvalid('Host contains a forbidden host code point', host, cert);
+  }
 
   if (typeof altNames === 'string' && altNames.length > 0) {
     const splitAltNames = altNames.includes('"')
@@ -287,29 +323,33 @@ export function checkServerIdentity(hostname: unknown, cert: unknown): Error | u
       if (name.startsWith('DNS:')) {
         dnsNames.push(name.slice(4));
       } else if (name.startsWith('IP Address:')) {
-        ips.push(canonicalizeIP(name.slice(11)));
+        ips.push(canonicalizeNoScope(name.slice(11)));
       }
     }
   }
 
+  if (!hostIsIP && isIP(asciiNoFqdn) !== 0) {
+    return altnameInvalid('Host is a non-canonical IP address', host, cert);
+  }
+
   let valid = false;
   let reason = 'Unknown reason';
-
-  host = unfqdn(host);
 
   const subjectCn = subject?.CN;
   const hasSubjectCn =
     (typeof subjectCn === 'string' && subjectCn.length > 0) ||
     (Array.isArray(subjectCn) && subjectCn.length > 0);
 
-  if (isIP(host)) {
-    valid = ips.includes(canonicalizeIP(host));
+  if (hostIsIP) {
+    const ch = canonicalizeNoScope(host);
+    valid = ch !== '' && ips.includes(ch);
     if (!valid) {
       reason = `IP: ${host} is not in the cert's list: ${ips.join(', ')}`;
     }
   } else if (dnsNames.length > 0 || hasSubjectCn) {
-    const hostParts = splitHost(host);
-    const wildcard = (pattern: string) => checkHostPattern(hostParts, pattern, true);
+    const hostParts = splitHost(asciiNoFqdn);
+    const badHost = asciiNoFqdn === '' || hostParts.some(hasNonPrintableOrNonAscii);
+    const wildcard = (pattern: string) => !badHost && checkHostPattern(hostParts, pattern, true);
 
     if (dnsNames.length > 0) {
       valid = dnsNames.some(wildcard);
@@ -330,16 +370,6 @@ export function checkServerIdentity(hostname: unknown, cert: unknown): Error | u
     reason = 'Cert does not contain a DNS name';
   }
 
-  if (!valid) {
-    return Object.assign(
-      new Error(`Hostname/IP does not match certificate's altnames: ${reason}`),
-      {
-        code: 'ERR_TLS_CERT_ALTNAME_INVALID',
-        reason,
-        host,
-        cert,
-      },
-    );
-  }
+  if (!valid) return altnameInvalid(reason, host, cert);
   return undefined;
 }

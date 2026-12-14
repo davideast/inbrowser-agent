@@ -3,7 +3,12 @@ import * as stream from 'readable-stream/lib/stream.js';
 import { invalidArgType, received, setCryptoProcess } from '../crypto-args';
 import { createCipherClasses } from '../crypto-cipher';
 import { timingSafeEqual } from '../crypto-compare';
-import { createDiffieHellmanExports } from '../crypto-dh';
+import {
+  type DhKeyGenPlan,
+  createDiffieHellmanExports,
+  runDhKeyGen,
+  validateDhKeyGenOptions,
+} from '../crypto-dh';
 import { installFips } from '../crypto-fips';
 import { createHashClass, getHashes, hash } from '../crypto-hash';
 import { createHkdf } from '../crypto-hkdf';
@@ -117,8 +122,9 @@ export function createCryptoBuiltin({
   installSubtleCryptoKeyCapture(retain);
   const warned = new Set<string>();
   const warnOnce = (code: string, msg: string) => () => {
-    if (warned.has(code) || !process) return;
-    warned.add(code);
+    const key = `${code}:${msg}`;
+    if (warned.has(key) || !process) return;
+    warned.add(key);
     const emitWarning = Reflect.get(process, 'emitWarning');
     if (typeof emitWarning === 'function') {
       Reflect.apply(emitWarning, process, [msg, 'DeprecationWarning', code]);
@@ -158,7 +164,10 @@ export function createCryptoBuiltin({
     createSecretKey,
     createPublicKey,
     createPrivateKey,
-    ...createKeyGen(retain, schedule),
+    ...createKeyGen(retain, schedule, (msg, code) => warnOnce(code, msg)(), {
+      validate: validateDhKeyGenOptions,
+      run: (plan) => runDhKeyGen(plan as DhKeyGenPlan),
+    }),
     ...createSignVerify(retain),
     ...streamingSignVerify,
     ...rsaCipher,
@@ -178,7 +187,7 @@ export function createCryptoBuiltin({
     timingSafeEqual,
     randomBytes,
     randomInt,
-    ...createPrimes(retain),
+    ...createPrimes(retain, schedule),
     ...createRandomFill(retain),
     randomUUID,
     randomUUIDv7,

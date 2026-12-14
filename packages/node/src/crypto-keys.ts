@@ -29,7 +29,6 @@
 //   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 //   IN THE SOFTWARE.
 import { Buffer } from 'buffer';
-import { captured } from './context-hook';
 import {
   invalidArgType,
   stringBytes,
@@ -37,11 +36,13 @@ import {
   validateInteger,
   validateString,
   viewBytes,
+  wrapCallback,
 } from './crypto-args';
 import {
   type AsymmetricKeyTypeName,
   EC_CURVE_INFO,
   type EcCurveName,
+  MAX_RSA_MODULUS_BITS,
   type ParsedPrivateKey,
   type ParsedPublicKey,
   bigIntToUnsignedBytes,
@@ -53,10 +54,12 @@ import {
   decodePrivateKeyDer,
   decodePublicKeyDer,
   decodeSpkiDer,
+  deriveEcPublicCoords,
   deriveEd25519PublicKey,
   deriveX25519PublicKey,
   encodePrivateKeyDer,
   encodePublicKeyDer,
+  extractSpkiFromCertDer,
   fromBase64Url,
   invalidJwkError,
   isValidEcPoint,
@@ -65,11 +68,43 @@ import {
   resolveRsaPssKeygenParams,
   toBase64Url,
   unwrapPem,
+  validateRsaPrivateBounds,
+  validateRsaPublicBounds,
   wrapPem,
 } from './crypto-asn1';
+import { timingSafeEqual } from './crypto-compare';
+import { generatePrimeCore } from './crypto-prime';
 import { invalidArgValue, nodeError, validateObject } from './node-errors';
 import { fault, record } from './protocol';
 import { kCustomPromisifyArgsSymbol } from './util-promisify';
+
+const browserCrypto = globalThis.crypto;
+const browserSubtle = browserCrypto?.subtle;
+const browserGetRandomValues = browserCrypto?.getRandomValues.bind(browserCrypto);
+
+// Pre-capture unwrapped subtle references for internal async paths to avoid
+// polluting cryptoKeyCache / anyTrackedCryptoKeyCreated when we only need the primitive.
+type AnySubtleFn = (this: unknown, ...args: unknown[]) => Promise<unknown>;
+const rawSubtleFns: Partial<Record<string, AnySubtleFn>> = Object.create(null) as Partial<
+  Record<string, AnySubtleFn>
+>;
+if (typeof SubtleCrypto !== 'undefined') {
+  for (const m of ['generateKey', 'importKey', 'exportKey', 'sign', 'verify'] as const) {
+    const fn: unknown = Reflect.get(SubtleCrypto.prototype, m);
+    if (typeof fn === 'function') rawSubtleFns[m] = fn as AnySubtleFn;
+  }
+}
+
+export function callRawSubtle(
+  method: 'generateKey' | 'importKey' | 'exportKey' | 'sign' | 'verify',
+  args: unknown[],
+): Promise<unknown> {
+  const fn = rawSubtleFns[method];
+  if (!fn || !browserSubtle) {
+    return Promise.reject(fault('ENOSYS', `SubtleCrypto.${method} is unavailable`));
+  }
+  return Reflect.apply(fn, browserSubtle, args);
+}
 
 const INT32_MAX = 2147483647;
 const UINT32_MAX = 4294967295;
@@ -151,6 +186,9 @@ interface SyntheticCryptoKeySlot {
     | EcKeyImportParams
     | HmacImportParams
     | AesKeyAlgorithm;
+  /** Snapshotted algorithm/usages unaliased from getter-exposed objects. */
+  cleanAlgorithm?: Record<string, unknown>;
+  cleanUsages?: readonly KeyUsage[];
   materialized?: Promise<CryptoKey>;
 }
 
@@ -158,9 +196,24 @@ const internalHandles = new WeakSet<object>();
 const keySlots = new WeakMap<object, KeyHandle>();
 const detailsCache = new WeakMap<object, Record<string, unknown>>();
 const cryptoKeyCache = new WeakMap<CryptoKey, KeyObject>();
+const cryptoKeyIdentity = new WeakMap<CryptoKey, object>();
 const syntheticCryptoKeys = new WeakMap<object, SyntheticCryptoKeySlot>();
 let nativeCryptoKeyTypeGetter: ((this: unknown) => KeyType) | undefined;
 let anyTrackedCryptoKeyCreated = false;
+
+function getCryptoKeyIdentity(ck: CryptoKey): object {
+  let id = cryptoKeyIdentity.get(ck);
+  if (!id) {
+    id = {};
+    cryptoKeyIdentity.set(ck, id);
+  }
+  return id;
+}
+
+function sameCryptoKey(a: CryptoKey | undefined, b: CryptoKey | undefined): boolean {
+  if (a === undefined || b === undefined) return false;
+  return a === b || getCryptoKeyIdentity(a) === getCryptoKeyIdentity(b);
+}
 
 function cacheCryptoKey(ck: CryptoKey, ko: KeyObject): void {
   anyTrackedCryptoKeyCreated = true;
@@ -259,9 +312,8 @@ export function isCryptoKey(value: unknown): value is CryptoKey {
 function publicKeyEquals(a: ParsedPublicKey, b: ParsedPublicKey): boolean {
   if (a.kind !== b.kind) return false;
   if ((a.kind === 'rsa' || a.kind === 'rsa-pss') && (b.kind === 'rsa' || b.kind === 'rsa-pss')) {
-    return (
-      a.n === b.n && a.e === b.e && JSON.stringify(a.pss ?? null) === JSON.stringify(b.pss ?? null)
-    );
+    // OpenSSL EVP_PKEY_eq ignores embedded PSS params when comparing rsa-pss keys.
+    return a.n === b.n && a.e === b.e;
   }
   if (a.kind === 'ec' && b.kind === 'ec') {
     return a.namedCurve === b.namedCurve && bytesEqual(a.x, b.x) && bytesEqual(a.y, b.y);
@@ -281,26 +333,26 @@ function publicKeyEquals(a: ParsedPublicKey, b: ParsedPublicKey): boolean {
 function privateKeyEquals(a: ParsedPrivateKey, b: ParsedPrivateKey): boolean {
   if (a.kind !== b.kind) return false;
   if ((a.kind === 'rsa' || a.kind === 'rsa-pss') && (b.kind === 'rsa' || b.kind === 'rsa-pss')) {
-    return (
-      a.n === b.n &&
-      a.e === b.e &&
-      a.d === b.d &&
-      JSON.stringify(a.pss ?? null) === JSON.stringify(b.pss ?? null)
-    );
+    return a.n === b.n && a.e === b.e && a.d === b.d;
   }
   if (a.kind === 'ec' && b.kind === 'ec') {
-    return a.namedCurve === b.namedCurve && bytesEqual(a.d, b.d);
+    return a.namedCurve === b.namedCurve && secretBytesEqual(a.d, b.d);
   }
   if (
     (a.kind === 'ed25519' || a.kind === 'x25519') &&
     (b.kind === 'ed25519' || b.kind === 'x25519')
   ) {
-    return bytesEqual(a.d, b.d);
+    return secretBytesEqual(a.d, b.d);
   }
   if (a.kind === 'dh' && b.kind === 'dh') {
     return a.p === b.p && a.g === b.g && a.x === b.x;
   }
   return false;
+}
+
+function secretBytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  return timingSafeEqual(a, b);
 }
 
 function computeAsymmetricDetails(
@@ -449,7 +501,7 @@ function convertKeyUsagesSequence(value: unknown): KeyUsage[] {
   for (;;) {
     const step = iter.next();
     if (step.done) break;
-    const str = `${String(step.value)}`;
+    const str = `${step.value as string}`;
     const matched = VALID_KEY_USAGES.find((u) => u === str);
     if (matched === undefined) {
       const formatted = VALID_KEY_USAGES.map((u) => `'${u}'`).join(', ');
@@ -459,9 +511,10 @@ function convertKeyUsagesSequence(value: unknown): KeyUsage[] {
         `must be one of: ${formatted} (failed to convert value to 'KeyUsage')`,
       );
     }
-    out.push(matched);
+    if (!out.includes(matched)) out.push(matched);
   }
-  return out;
+  // Canonical usage order matches WebCrypto's recognized-usage intersection.
+  return VALID_KEY_USAGES.filter((u) => out.includes(u));
 }
 
 type DigestAlgorithmName = (typeof WEBCRYPTO_DIGEST_NAMES)[number];
@@ -708,6 +761,18 @@ function makeSyntheticCryptoKey(owner: KeyObject, spec: SyntheticCryptoKeySlot):
   if (typeof CryptoKey === 'undefined') {
     throw fault('ENOSYS', 'WebCrypto CryptoKey is unavailable in this environment');
   }
+  // Keep import metadata and clone source separate from the getter-exposed algorithm/usages.
+  const frozenAlg = cloneAlgorithmMeta(spec.algorithm);
+  const frozenUsages = Object.freeze([...spec.usages]);
+  spec.cleanAlgorithm = frozenAlg;
+  spec.cleanUsages = frozenUsages;
+  spec.algorithm = cloneAlgorithmMeta(frozenAlg);
+  spec.usages = [...frozenUsages];
+  if (typeof spec.importAlgorithm === 'object' && spec.importAlgorithm !== null) {
+    spec.importAlgorithm = cloneAlgorithmMeta(
+      spec.importAlgorithm as unknown as Record<string, unknown>,
+    ) as unknown as SyntheticCryptoKeySlot['importAlgorithm'];
+  }
   anyTrackedCryptoKeyCreated = true;
   // Safe: CryptoKey.prototype getters are interposed in installSubtleCryptoKeyCapture to read
   // syntheticCryptoKeys, and SubtleCrypto methods lazily materialize via rawImportKey.
@@ -809,7 +874,7 @@ function parseKeyEncodingOptions(
     ) {
       throw invalidArgValue(optionPath('passphrase', objName), passphrase);
     }
-    if (cipher != null || passphrase !== undefined) {
+    if (!isInput && (cipher != null || passphrase !== undefined)) {
       throw fault(
         'ENOSYS',
         'Encrypted private keys and passphrases are not supported in WebCrypto',
@@ -841,7 +906,7 @@ export class KeyObject {
     if (!isCryptoKey(key)) {
       throw invalidArgType('key', 'an instance of CryptoKey', key);
     }
-    return keyObjectFromCryptoKey(key);
+    return cloneKeyObjectForClonedCryptoKey(keyObjectFromCryptoKey(key), key);
   }
 
   equals(otherKeyObject: unknown): boolean {
@@ -852,16 +917,24 @@ export class KeyObject {
     const otherSlot = requireKeySlot(otherKeyObject);
     if (selfSlot.kind !== otherSlot.kind) return false;
     if (selfSlot.kind === 'secret' && otherSlot.kind === 'secret') {
-      if (selfSlot.bytes && otherSlot.bytes) return bytesEqual(selfSlot.bytes, otherSlot.bytes);
-      return selfSlot.cryptoKey !== undefined && selfSlot.cryptoKey === otherSlot.cryptoKey;
+      if (selfSlot.bytes && otherSlot.bytes)
+        return secretBytesEqual(selfSlot.bytes, otherSlot.bytes);
+      return sameCryptoKey(selfSlot.cryptoKey, otherSlot.cryptoKey);
     }
     if (selfSlot.kind === 'public' && otherSlot.kind === 'public') {
       if (selfSlot.data && otherSlot.data) return publicKeyEquals(selfSlot.data, otherSlot.data);
-      return selfSlot.cryptoKey !== undefined && selfSlot.cryptoKey === otherSlot.cryptoKey;
+      return sameCryptoKey(selfSlot.cryptoKey, otherSlot.cryptoKey);
     }
     if (selfSlot.kind === 'private' && otherSlot.kind === 'private') {
       if (selfSlot.data && otherSlot.data) return privateKeyEquals(selfSlot.data, otherSlot.data);
-      return selfSlot.cryptoKey !== undefined && selfSlot.cryptoKey === otherSlot.cryptoKey;
+      const sd = selfSlot.data
+        ? publicFromPrivateData(selfSlot.data)
+        : selfSlot.nonExtractableMeta?.pairedPublic?.data;
+      const od = otherSlot.data
+        ? publicFromPrivateData(otherSlot.data)
+        : otherSlot.nonExtractableMeta?.pairedPublic?.data;
+      if (sd && od) return publicKeyEquals(sd, od);
+      return sameCryptoKey(selfSlot.cryptoKey, otherSlot.cryptoKey);
     }
     return false;
   }
@@ -1028,7 +1101,7 @@ class AsymmetricKeyObject extends KeyObject {
       cached = computeAsymmetricDetails(data);
       detailsCache.set(this, cached);
     }
-    return cached;
+    return { ...cached };
   }
 }
 
@@ -1354,6 +1427,15 @@ export function inspectKeyObjectSlot(keyObj: KeyObject): {
 
 // --- JWK input parsing (matches keys.js lines 512-620) ---
 
+function decodeJwkB64(str: string, kind: 'RSA' | 'EC' | 'OKP', maxChars?: number): Uint8Array {
+  if (maxChars !== undefined && str.length > maxChars) throw invalidJwkError(kind);
+  try {
+    return fromBase64Url(str);
+  } catch {
+    throw invalidJwkError(kind);
+  }
+}
+
 function parseJwkInput(jwk: unknown, isPublic: true): ParsedPublicKey;
 function parseJwkInput(jwk: unknown, isPublic: false): ParsedPrivateKey;
 function parseJwkInput(jwk: unknown, isPublic: boolean): ParsedPublicKey | ParsedPrivateKey {
@@ -1369,8 +1451,8 @@ function parseJwkInput(jwk: unknown, isPublic: boolean): ParsedPublicKey | Parse
         throw fault('ENOSYS', `${crv} keys are not supported in WebCrypto`);
       }
       const kind = crv === 'Ed25519' ? 'ed25519' : 'x25519';
-      const x = fromBase64Url(xStr);
-      if (x.byteLength !== 32) throw invalidJwkError();
+      const x = decodeJwkB64(xStr, 'OKP', 64);
+      if (x.byteLength !== 32) throw invalidJwkError('OKP');
       return { kind, x };
     }
     const dStr = validateString(jwk.d, 'key.d');
@@ -1378,9 +1460,11 @@ function parseJwkInput(jwk: unknown, isPublic: boolean): ParsedPublicKey | Parse
       throw fault('ENOSYS', `${crv} keys are not supported in WebCrypto`);
     }
     const kind = crv === 'Ed25519' ? 'ed25519' : 'x25519';
-    const d = fromBase64Url(dStr);
-    if (d.byteLength !== 32) throw invalidJwkError();
+    const xIn = decodeJwkB64(xStr, 'OKP', 64);
+    const d = decodeJwkB64(dStr, 'OKP', 64);
+    if (xIn.byteLength !== 32 || d.byteLength !== 32) throw invalidJwkError('OKP');
     const x = kind === 'ed25519' ? deriveEd25519PublicKey(d) : deriveX25519PublicKey(d);
+    if (!bytesEqual(xIn, x)) throw invalidJwkError('OKP');
     return { kind, d, x };
   }
 
@@ -1394,25 +1478,30 @@ function parseJwkInput(jwk: unknown, isPublic: boolean): ParsedPublicKey | Parse
     if (!normalized || normalized === 'secp256k1') {
       throw fault('ENOSYS', 'EC curve secp256k1 is not supported in WebCrypto');
     }
-    const coordLen = EC_CURVE_INFO[normalized].coordBytes;
-    const x = fromBase64Url(xStr);
-    const y = fromBase64Url(yStr);
-    if (!isValidEcPoint(normalized, x, y)) throw invalidJwkError();
+    const info = EC_CURVE_INFO[normalized];
+    const x = decodeJwkB64(xStr, 'EC', 128);
+    const y = decodeJwkB64(yStr, 'EC', 128);
+    if (!isValidEcPoint(normalized, x, y)) throw invalidJwkError('EC');
     if (dStr === undefined) return { kind: 'ec', namedCurve: normalized, x, y };
-    const rawD = fromBase64Url(dStr);
-    if (rawD.byteLength !== coordLen) throw invalidJwkError();
+    const rawD = decodeJwkB64(dStr, 'EC', 128);
+    if (rawD.byteLength !== info.coordBytes) throw invalidJwkError('EC');
+    const di = bytesToBigInt(rawD);
+    if (di <= 0n || di >= info.n) throw invalidJwkError('EC');
+    const derived = deriveEcPublicCoords(normalized, rawD);
+    if (!bytesEqual(derived.x, x) || !bytesEqual(derived.y, y)) throw invalidJwkError('EC');
     return { kind: 'ec', namedCurve: normalized, d: rawD, x, y };
   }
 
-  // RSA
+  // RSA (bound decoded fields to MAX_RSA_MODULUS_BITS + a little slack for leading zeros).
+  const maxRsaChars = Math.ceil(((MAX_RSA_MODULUS_BITS / 8 + 16) * 4) / 3) + 4;
   const nStr = validateString(jwk.n, 'key.n');
   const eStr = validateString(jwk.e, 'key.e');
-  const nBytes = fromBase64Url(nStr);
-  const eBytes = fromBase64Url(eStr);
-  if (nBytes.byteLength === 0 || eBytes.byteLength === 0) throw invalidJwkError();
+  const nBytes = decodeJwkB64(nStr, 'RSA', maxRsaChars);
+  const eBytes = decodeJwkB64(eStr, 'RSA', maxRsaChars);
+  if (nBytes.byteLength === 0 || eBytes.byteLength === 0) throw invalidJwkError('RSA');
   const n = bytesToBigInt(nBytes);
   const e = bytesToBigInt(eBytes);
-  if (n <= 0n || e <= 0n) throw invalidJwkError();
+  if (!validateRsaPublicBounds(n, e)) throw invalidJwkError('RSA');
   if (isPublic) return { kind: 'rsa', n, e };
 
   const dStr = validateString(jwk.d, 'key.d');
@@ -1421,23 +1510,67 @@ function parseJwkInput(jwk: unknown, isPublic: boolean): ParsedPublicKey | Parse
   const dpStr = validateString(jwk.dp, 'key.dp');
   const dqStr = validateString(jwk.dq, 'key.dq');
   const qiStr = validateString(jwk.qi, 'key.qi');
-  return {
+  const decodeRsaBig = (raw: string): bigint => {
+    const b = decodeJwkB64(raw, 'RSA', maxRsaChars);
+    if (b.byteLength === 0) throw invalidJwkError('RSA');
+    const v = bytesToBigInt(b);
+    if (v <= 0n) throw invalidJwkError('RSA');
+    return v;
+  };
+  const priv: ParsedPrivateKey = {
     kind: 'rsa',
     n,
     e,
-    d: bytesToBigInt(fromBase64Url(dStr)),
-    p: bytesToBigInt(fromBase64Url(pStr)),
-    q: bytesToBigInt(fromBase64Url(qStr)),
-    dp: bytesToBigInt(fromBase64Url(dpStr)),
-    dq: bytesToBigInt(fromBase64Url(dqStr)),
-    qi: bytesToBigInt(fromBase64Url(qiStr)),
+    d: decodeRsaBig(dStr),
+    p: decodeRsaBig(pStr),
+    q: decodeRsaBig(qStr),
+    dp: decodeRsaBig(dpStr),
+    dq: decodeRsaBig(dqStr),
+    qi: decodeRsaBig(qiStr),
   };
+  if (!validateRsaPrivateBounds(priv)) throw invalidJwkError('RSA');
+  return priv;
 }
 
 // --- PEM & DER asymmetric input parsing ---
 
+const SPKI_PEM_LABELS: ReadonlySet<string> = new Set(['PUBLIC KEY', 'RSA PUBLIC KEY']);
+const CERT_KEY_PEM_LABELS: ReadonlySet<string> = new Set([
+  'CERTIFICATE',
+  'X509 CERTIFICATE',
+  'TRUSTED CERTIFICATE',
+]);
+const PUBLIC_PEM_LABELS: ReadonlySet<string> = new Set([
+  'PUBLIC KEY',
+  'RSA PUBLIC KEY',
+  'PRIVATE KEY',
+  'RSA PRIVATE KEY',
+  'EC PRIVATE KEY',
+  'ENCRYPTED PRIVATE KEY',
+  'CERTIFICATE',
+  'X509 CERTIFICATE',
+  'TRUSTED CERTIFICATE',
+]);
+
+const PRIVATE_PEM_LABELS: ReadonlySet<string> = new Set([
+  'PRIVATE KEY',
+  'RSA PRIVATE KEY',
+  'EC PRIVATE KEY',
+  'ENCRYPTED PRIVATE KEY',
+]);
+
 function parsePemAsPublic(pemText: string): ParsedPublicKey {
-  const { label, der } = unwrapPem(pemText);
+  // Prefer explicit public, then certificate, then private fallback, matching OpenSSL load order.
+  let found: { label: string; der: Uint8Array } | undefined;
+  for (const subset of [SPKI_PEM_LABELS, CERT_KEY_PEM_LABELS]) {
+    try {
+      found = unwrapPem(pemText, subset, true);
+      break;
+    } catch {
+      // try next category
+    }
+  }
+  const { label, der } = found ?? unwrapPem(pemText, PUBLIC_PEM_LABELS, true);
   switch (label) {
     case 'PUBLIC KEY':
       return decodeSpkiDer(der);
@@ -1449,6 +1582,11 @@ function parsePemAsPublic(pemText: string): ParsedPublicKey {
       return publicFromPrivateData(decodePrivateKeyDer(der, 'pkcs1'));
     case 'EC PRIVATE KEY':
       return publicFromPrivateData(decodePrivateKeyDer(der, 'sec1'));
+    case 'CERTIFICATE':
+    case 'X509 CERTIFICATE':
+      return decodeSpkiDer(extractSpkiFromCertDer(der, false));
+    case 'TRUSTED CERTIFICATE':
+      return decodeSpkiDer(extractSpkiFromCertDer(der, true));
     default:
       throw Object.assign(new Error('error:1E08010C:DECODER routines::unsupported'), {
         code: 'ERR_OSSL_UNSUPPORTED',
@@ -1457,7 +1595,7 @@ function parsePemAsPublic(pemText: string): ParsedPublicKey {
 }
 
 function parsePemAsPrivate(pemText: string): ParsedPrivateKey {
-  const { label, der } = unwrapPem(pemText);
+  const { label, der } = unwrapPem(pemText, PRIVATE_PEM_LABELS);
   switch (label) {
     case 'PRIVATE KEY':
       return decodePkcs8Der(der);
@@ -1473,7 +1611,7 @@ function parsePemAsPrivate(pemText: string): ParsedPrivateKey {
 }
 
 function bytesToUtf8(data: Uint8Array): string {
-  return new TextDecoder().decode(data);
+  return new TextDecoder().decode(data.buffer instanceof ArrayBuffer ? data : new Uint8Array(data));
 }
 
 const createPrivateAllowedTypes = typeList(
@@ -1839,16 +1977,26 @@ function cloneKeyObjectForClonedCryptoKey(origKo: KeyObject, clonedCk: CryptoKey
 function cloneSyntheticCryptoKey(origSyn: CryptoKey, spec: SyntheticCryptoKeySlot): CryptoKey {
   // Safe: CryptoKey.prototype getters read syntheticCryptoKeys, and SubtleCrypto materializes lazily.
   const clonedCk = Object.create(CryptoKey.prototype) as CryptoKey;
+  const baseAlg = spec.cleanAlgorithm ?? spec.algorithm;
+  const baseUsages = spec.cleanUsages ?? spec.usages;
   const clonedSpec: SyntheticCryptoKeySlot = {
     type: spec.type,
     extractable: spec.extractable,
-    algorithm: cloneAlgorithmMeta(spec.algorithm),
-    usages: [...spec.usages],
+    algorithm: cloneAlgorithmMeta(baseAlg),
+    usages: [...baseUsages],
     importFormat: spec.importFormat,
     importData: toBufferSource(spec.importData),
-    importAlgorithm: spec.importAlgorithm,
+    importAlgorithm:
+      typeof spec.importAlgorithm === 'object' && spec.importAlgorithm !== null
+        ? (cloneAlgorithmMeta(
+            spec.importAlgorithm as unknown as Record<string, unknown>,
+          ) as unknown as SyntheticCryptoKeySlot['importAlgorithm'])
+        : spec.importAlgorithm,
+    cleanAlgorithm: cloneAlgorithmMeta(baseAlg),
+    cleanUsages: Object.freeze([...baseUsages]),
   };
   syntheticCryptoKeys.set(clonedCk, clonedSpec);
+  cryptoKeyIdentity.set(clonedCk, getCryptoKeyIdentity(origSyn));
   const origKo = cryptoKeyCache.get(origSyn);
   if (origKo) {
     cacheCryptoKey(clonedCk, cloneKeyObjectForClonedCryptoKey(origKo, clonedCk));
@@ -1856,9 +2004,30 @@ function cloneSyntheticCryptoKey(origSyn: CryptoKey, spec: SyntheticCryptoKeySlo
   return clonedCk;
 }
 
-function isPlainCloneContainer(obj: object): obj is Record<string, unknown> {
+const nativeObjToString = Object.prototype.toString;
+
+function isWalkableGenericObject(obj: object): boolean {
   const proto: unknown = Object.getPrototypeOf(obj);
-  return proto === Object.prototype || proto === null;
+  if (proto === Object.prototype || proto === null) return true;
+  if (ArrayBuffer.isView(obj) || isCryptoKey(obj)) return false;
+  // Userland class instances clone into plain objects; reject exotic/platform/branded objects.
+  let cur: object | null = obj;
+  let hops = 0;
+  while (cur !== null && cur !== Object.prototype) {
+    if (hops++ > 64 || Object.hasOwn(cur, Symbol.toStringTag)) return false;
+    cur = Object.getPrototypeOf(cur);
+  }
+  const tag = Reflect.apply(nativeObjToString, obj, []);
+  return tag === '[object Object]' || tag === '[object Arguments]';
+}
+
+function defineDataProp(target: object, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
 }
 
 function installStructuredCloneCapture(): void {
@@ -1887,44 +2056,49 @@ function installStructuredCloneCapture(): void {
       const visitedScan = new Set<object>();
       let foundSynthetic = false;
       let foundNativeCached = false;
+      let foundAccessor = false;
+      const scanStack: unknown[] = [value];
 
-      const scanGraph = (node: unknown): void => {
-        if (typeof node !== 'object' || node === null) return;
-        if (syntheticCryptoKeys.has(node)) {
-          foundSynthetic = true;
-          return;
+      try {
+        while (scanStack.length > 0) {
+          const node = scanStack.pop();
+          if (typeof node !== 'object' || node === null) continue;
+          if (syntheticCryptoKeys.has(node)) {
+            foundSynthetic = true;
+            continue;
+          }
+          // Safe: cryptoKeyCache only stores CryptoKey keys and WeakMap.has tolerates any object.
+          if (cryptoKeyCache.has(node as CryptoKey)) {
+            foundNativeCached = true;
+            continue;
+          }
+          if (visitedScan.has(node)) continue;
+          visitedScan.add(node);
+          if (node instanceof Map) {
+            for (const [k, v] of node.entries()) {
+              scanStack.push(k, v);
+            }
+          } else if (node instanceof Set) {
+            for (const v of node.values()) scanStack.push(v);
+          } else if (Array.isArray(node) || isWalkableGenericObject(node)) {
+            for (const key of Object.keys(node)) {
+              const desc = Object.getOwnPropertyDescriptor(node, key);
+              if (!desc) continue;
+              if ('value' in desc) {
+                const v: unknown = desc.value;
+                if (typeof v === 'object' && v !== null) scanStack.push(v);
+              } else {
+                foundAccessor = true;
+              }
+            }
+          }
         }
-        // Safe: syntheticCryptoKeys was checked first; cryptoKeyCache only stores CryptoKey keys.
-        if (cryptoKeyCache.has(node as CryptoKey)) {
-          foundNativeCached = true;
-          return;
-        }
-        if (visitedScan.has(node)) return;
-        visitedScan.add(node);
-        if (Array.isArray(node)) {
-          for (const key of Object.keys(node)) {
-            const desc = Object.getOwnPropertyDescriptor(node, key);
-            if (desc && 'value' in desc) scanGraph(desc.value);
-          }
-        } else if (node instanceof Map) {
-          for (const [k, v] of node.entries()) {
-            scanGraph(k);
-            scanGraph(v);
-          }
-        } else if (node instanceof Set) {
-          for (const v of node.values()) {
-            scanGraph(v);
-          }
-        } else if (isPlainCloneContainer(node)) {
-          for (const key of Object.keys(node)) {
-            const desc = Object.getOwnPropertyDescriptor(node, key);
-            if (desc && 'value' in desc) scanGraph(desc.value);
-          }
-        }
-      };
+      } catch {
+        // Defer proxy/exotic failures to native structuredClone.
+        return Reflect.apply(nativeStructuredClone, this, callArgs);
+      }
 
-      scanGraph(value);
-      if (!foundSynthetic && !foundNativeCached) {
+      if (!foundSynthetic && !foundNativeCached && !foundAccessor) {
         return Reflect.apply(nativeStructuredClone, this, callArgs);
       }
 
@@ -1933,12 +2107,17 @@ function installStructuredCloneCapture(): void {
         object,
         { origCk: CryptoKey; spec: SyntheticCryptoKeySlot }
       >();
-      const origToRep = new WeakMap<object, object>();
+      const origToRep = new Map<object, object>();
+      const needsBuild = foundSynthetic || foundAccessor;
 
-      const buildReplaced = (node: unknown): unknown => {
+      const shellOrLeaf = (
+        node: unknown,
+        work: Array<{ src: object; rep: object; kind: 'arr' | 'obj' | 'map' | 'set' }>,
+      ): unknown => {
         if (typeof node !== 'object' || node === null) return node;
         const spec = syntheticCryptoKeys.get(node);
         if (spec) {
+          foundSynthetic = true;
           let marker = origSynToMarker.get(node);
           if (!marker) {
             marker = {};
@@ -1948,58 +2127,74 @@ function installStructuredCloneCapture(): void {
           }
           return marker;
         }
-        const existingRep = origToRep.get(node);
-        if (existingRep) return existingRep;
+        if (cryptoKeyCache.has(node as CryptoKey)) {
+          foundNativeCached = true;
+          return node;
+        }
+        const existing = origToRep.get(node);
+        if (existing) return existing;
         if (Array.isArray(node)) {
-          const repArr: unknown[] = new Array(node.length);
-          origToRep.set(node, repArr);
-          // Safe: Array instances are index/property records for own enumerable keys.
-          const repRec = repArr as unknown as Record<string, unknown>;
-          const srcRec = node as unknown as Record<string, unknown>;
-          for (const key of Object.keys(node)) {
-            repRec[key] = buildReplaced(srcRec[key]);
-          }
-          return repArr;
+          const rep: unknown[] = new Array(node.length);
+          origToRep.set(node, rep);
+          work.push({ src: node, rep, kind: 'arr' });
+          return rep;
         }
         if (node instanceof Map) {
-          const repMap = new Map<unknown, unknown>();
-          origToRep.set(node, repMap);
-          for (const [k, v] of node.entries()) {
-            repMap.set(buildReplaced(k), buildReplaced(v));
-          }
-          return repMap;
+          const rep = new Map<unknown, unknown>();
+          origToRep.set(node, rep);
+          work.push({ src: node, rep, kind: 'map' });
+          return rep;
         }
         if (node instanceof Set) {
-          const repSet = new Set<unknown>();
-          origToRep.set(node, repSet);
-          for (const v of node.values()) {
-            repSet.add(buildReplaced(v));
-          }
-          return repSet;
+          const rep = new Set<unknown>();
+          origToRep.set(node, rep);
+          work.push({ src: node, rep, kind: 'set' });
+          return rep;
         }
-        if (isPlainCloneContainer(node)) {
-          // Safe: Object.create(null) constructs an empty null-prototype record.
-          const repObj: Record<string, unknown> =
-            Object.getPrototypeOf(node) === null
-              ? (Object.create(null) as Record<string, unknown>)
-              : {};
-          origToRep.set(node, repObj);
-          for (const key of Object.keys(node)) {
-            repObj[key] = buildReplaced(node[key]);
-          }
-          return repObj;
+        if (isWalkableGenericObject(node)) {
+          const rep: Record<string, unknown> = {};
+          origToRep.set(node, rep);
+          work.push({ src: node, rep, kind: 'obj' });
+          return rep;
         }
         return node;
       };
 
-      const repRoot = foundSynthetic ? buildReplaced(value) : value;
+      let repRoot: unknown = value;
+      if (needsBuild) {
+        const work: Array<{ src: object; rep: object; kind: 'arr' | 'obj' | 'map' | 'set' }> = [];
+        repRoot = shellOrLeaf(value, work);
+        for (let wi = 0; wi < work.length; wi++) {
+          const task = work[wi]!;
+          if (task.kind === 'map') {
+            const dst = task.rep as Map<unknown, unknown>;
+            for (const [k, v] of (task.src as Map<unknown, unknown>).entries()) {
+              dst.set(shellOrLeaf(k, work), shellOrLeaf(v, work));
+            }
+          } else if (task.kind === 'set') {
+            const dst = task.rep as Set<unknown>;
+            for (const v of (task.src as Set<unknown>).values()) {
+              dst.add(shellOrLeaf(v, work));
+            }
+          } else {
+            const srcRec = task.src as Record<string, unknown>;
+            for (const key of Object.keys(task.src)) {
+              if (!Object.prototype.propertyIsEnumerable.call(task.src, key)) continue;
+              defineDataProp(task.rep, key, shellOrLeaf(srcRec[key], work));
+            }
+          }
+        }
+      }
+
       const repArgs = arguments.length > 1 ? [repRoot, options] : [repRoot];
       const clonedRoot = Reflect.apply(nativeStructuredClone, this, repArgs);
+      if (!foundSynthetic && !foundNativeCached) return clonedRoot;
 
       const restoredContainers = new WeakSet<object>();
       const clonedMarkerToSyn = new WeakMap<object, CryptoKey>();
+      const restoreWork: Array<{ rep: object; clone: object }> = [];
 
-      const restoreCloned = (repNode: unknown, cloneNode: unknown): unknown => {
+      const mapChild = (repNode: unknown, cloneNode: unknown): unknown => {
         if (typeof repNode === 'object' && repNode !== null) {
           const synEntry = markerToOrigSyn.get(repNode);
           if (synEntry && typeof cloneNode === 'object' && cloneNode !== null) {
@@ -2010,62 +2205,69 @@ function installStructuredCloneCapture(): void {
             }
             return synClone;
           }
-        }
-        if (isCryptoKey(repNode) && isCryptoKey(cloneNode)) {
-          const cachedKo = cryptoKeyCache.get(repNode);
-          if (cachedKo && !cryptoKeyCache.has(cloneNode)) {
-            cacheCryptoKey(cloneNode, cloneKeyObjectForClonedCryptoKey(cachedKo, cloneNode));
-          }
-          return cloneNode;
-        }
-        if (typeof cloneNode !== 'object' || cloneNode === null) return cloneNode;
-        if (restoredContainers.has(cloneNode)) return cloneNode;
-        restoredContainers.add(cloneNode);
-
-        if (Array.isArray(repNode) && Array.isArray(cloneNode)) {
-          // Safe: Array instances are index/property records for own enumerable keys.
-          const cloneRec = cloneNode as unknown as Record<string, unknown>;
-          for (const key of Object.keys(repNode)) {
-            const desc = Object.getOwnPropertyDescriptor(repNode, key);
-            if (desc && 'value' in desc) {
-              cloneRec[key] = restoreCloned(desc.value, cloneRec[key]);
+          if (isCryptoKey(repNode) && isCryptoKey(cloneNode)) {
+            cryptoKeyIdentity.set(cloneNode, getCryptoKeyIdentity(repNode));
+            const cachedKo = cryptoKeyCache.get(repNode);
+            if (cachedKo && !cryptoKeyCache.has(cloneNode)) {
+              cacheCryptoKey(cloneNode, cloneKeyObjectForClonedCryptoKey(cachedKo, cloneNode));
             }
+            return cloneNode;
           }
-        } else if (repNode instanceof Map && cloneNode instanceof Map) {
-          const repEntries = Array.from(repNode.entries());
-          const cloneEntries = Array.from(cloneNode.entries());
-          cloneNode.clear();
-          const count = Math.min(repEntries.length, cloneEntries.length);
-          for (let i = 0; i < count; i++) {
-            const [rk, rv] = repEntries[i];
-            const [ck, cv] = cloneEntries[i];
-            cloneNode.set(restoreCloned(rk, ck), restoreCloned(rv, cv));
-          }
-        } else if (repNode instanceof Set && cloneNode instanceof Set) {
-          const repVals = Array.from(repNode.values());
-          const cloneVals = Array.from(cloneNode.values());
-          cloneNode.clear();
-          const count = Math.min(repVals.length, cloneVals.length);
-          for (let i = 0; i < count; i++) {
-            cloneNode.add(restoreCloned(repVals[i], cloneVals[i]));
-          }
-        } else if (
-          typeof repNode === 'object' &&
-          repNode !== null &&
-          isPlainCloneContainer(repNode) &&
-          isPlainCloneContainer(cloneNode)
-        ) {
-          for (const key of Object.keys(repNode)) {
-            const desc = Object.getOwnPropertyDescriptor(repNode, key);
-            if (desc && 'value' in desc) {
-              cloneNode[key] = restoreCloned(desc.value, cloneNode[key]);
+          if (
+            typeof cloneNode === 'object' &&
+            cloneNode !== null &&
+            !restoredContainers.has(cloneNode)
+          ) {
+            if (
+              (Array.isArray(repNode) && Array.isArray(cloneNode)) ||
+              (repNode instanceof Map && cloneNode instanceof Map) ||
+              (repNode instanceof Set && cloneNode instanceof Set) ||
+              (isWalkableGenericObject(repNode) &&
+                (Object.getPrototypeOf(cloneNode) === Object.prototype ||
+                  Object.getPrototypeOf(cloneNode) === null))
+            ) {
+              restoredContainers.add(cloneNode);
+              restoreWork.push({ rep: repNode, clone: cloneNode });
             }
           }
         }
         return cloneNode;
       };
 
-      return restoreCloned(repRoot, clonedRoot);
+      const outRoot = mapChild(repRoot, clonedRoot);
+      for (let ri = 0; ri < restoreWork.length; ri++) {
+        const { rep, clone } = restoreWork[ri]!;
+        if (rep instanceof Map && clone instanceof Map) {
+          const repEntries = Array.from(rep.entries());
+          const cloneEntries = Array.from(clone.entries());
+          clone.clear();
+          const count = Math.min(repEntries.length, cloneEntries.length);
+          for (let i = 0; i < count; i++) {
+            const [rk, rv] = repEntries[i]!;
+            const [ck, cv] = cloneEntries[i]!;
+            clone.set(mapChild(rk, ck), mapChild(rv, cv));
+          }
+        } else if (rep instanceof Set && clone instanceof Set) {
+          const repVals = Array.from(rep.values());
+          const cloneVals = Array.from(clone.values());
+          clone.clear();
+          const count = Math.min(repVals.length, cloneVals.length);
+          for (let i = 0; i < count; i++) {
+            clone.add(mapChild(repVals[i], cloneVals[i]));
+          }
+        } else {
+          for (const key of Object.keys(rep)) {
+            if (!Object.hasOwn(clone, key)) continue;
+            const rd = Object.getOwnPropertyDescriptor(rep, key);
+            const cd = Object.getOwnPropertyDescriptor(clone, key);
+            if (rd && 'value' in rd && cd && 'value' in cd) {
+              const next = mapChild(rd.value, cd.value);
+              if (next !== cd.value) defineDataProp(clone, key, next);
+            }
+          }
+        }
+      }
+      return outRoot;
     },
   }.structuredClone;
 
@@ -2149,18 +2351,60 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
   const hasSyntheticKey = (val: unknown): val is object =>
     typeof val === 'object' && val !== null && syntheticCryptoKeys.has(val);
 
+  const snapshotValue = (val: unknown, depth: number): unknown => {
+    if (typeof val !== 'object' || val === null || depth > 4) return val;
+    if (syntheticCryptoKeys.has(val) || isCryptoKey(val)) return val;
+    if (ArrayBuffer.isView(val)) {
+      try {
+        const buf = val.buffer;
+        if (!(buf instanceof ArrayBuffer) || Reflect.get(buf, 'detached') === true) return val;
+        if (val.byteLength === 0) return new Uint8Array(0);
+      } catch {
+        return val;
+      }
+      const vb = viewBytes(val);
+      return vb ? toBufferSource(vb) : val;
+    }
+    if (val instanceof ArrayBuffer) {
+      if (Reflect.get(val, 'detached') === true) return val;
+      return val.slice(0);
+    }
+    if (Array.isArray(val)) return val.map((item) => snapshotValue(item, depth + 1));
+    // Iterable usages like Set or custom object: copy plain/inherited enumerable plus standard WebCrypto fields.
+    const protoObj: unknown = Object.getPrototypeOf(val);
+    if (protoObj !== Object.prototype && protoObj !== null) {
+      // Fall back to `in` enumeration for custom proto algorithm wrappers if small, else keep.
+      const iterFn: unknown = Reflect.get(val, Symbol.iterator);
+      if (typeof iterFn === 'function') {
+        return Array.from(val as Iterable<unknown>, (item) => snapshotValue(item, depth + 1));
+      }
+      const tag = Reflect.apply(nativeObjToString, val, []);
+      if (tag !== '[object Object]') return val;
+    }
+    const out: Record<string, unknown> = {};
+    for (const k in val as Record<string, unknown>) {
+      if (k === '__proto__') continue;
+      out[k] = snapshotValue((val as Record<string, unknown>)[k], depth + 1);
+    }
+    return out;
+  };
+
   const materializeSynthetic = (subtleReceiver: unknown, keyObj: object): Promise<CryptoKey> => {
     const spec = syntheticCryptoKeys.get(keyObj)!;
     if (!spec.materialized) {
       if (!rawImport) {
         return Promise.reject(fault('ENOSYS', 'SubtleCrypto.importKey is unavailable'));
       }
+      const impAlg =
+        typeof spec.importAlgorithm === 'object' && spec.importAlgorithm !== null
+          ? cloneAlgorithmMeta(spec.importAlgorithm as unknown as Record<string, unknown>)
+          : spec.importAlgorithm;
       spec.materialized = Reflect.apply(rawImport, subtleReceiver, [
         spec.importFormat,
-        spec.importData,
-        spec.importAlgorithm,
+        toBufferSource(spec.importData),
+        impAlg,
         spec.extractable,
-        spec.usages,
+        [...(spec.cleanUsages ?? spec.usages)],
       ]).catch((err: unknown) => {
         spec.materialized = undefined;
         throw err;
@@ -2169,9 +2413,50 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
     return spec.materialized;
   };
 
-  const captureSingleCryptoKey = async (subtleReceiver: unknown, ck: CryptoKey): Promise<void> => {
-    if (!rawExport) return;
-    if (ck.extractable) {
+  const algNameOf = (arg: unknown): string => {
+    if (typeof arg === 'string') return arg.toUpperCase();
+    if (record(arg) && typeof arg.name === 'string') return arg.name.toUpperCase();
+    return '';
+  };
+
+  const reimportNonExtractable = async (
+    subtleReceiver: unknown,
+    ck: CryptoKey,
+  ): Promise<CryptoKey | undefined> => {
+    if (!rawExport || !rawImport || !ck.extractable) return undefined;
+    const fmt = ck.type === 'secret' ? 'raw' : ck.type === 'public' ? 'spki' : 'pkcs8';
+    const exported = await Reflect.apply(rawExport, subtleReceiver, [fmt, ck]);
+    if (!(exported instanceof ArrayBuffer)) return undefined;
+    const bytes = new Uint8Array(exported);
+    const alg = cloneAlgorithmMeta(readAlgorithmRecord(ck));
+    const nonExt = await Reflect.apply(rawImport, subtleReceiver, [
+      fmt,
+      toBufferSource(bytes),
+      alg,
+      false,
+      [...ck.usages],
+    ]);
+    if (!isCryptoKey(nonExt)) return undefined;
+    if (ck.type === 'secret') {
+      cacheCryptoKey(nonExt, new SecretKeyObject(makeSecretHandle(bytes, nonExt)));
+    } else if (ck.type === 'public') {
+      cacheCryptoKey(nonExt, new PublicKeyObject(makePublicHandle(decodeSpkiDer(bytes), nonExt)));
+    } else {
+      cacheCryptoKey(
+        nonExt,
+        new PrivateKeyObject(makePrivateHandle(decodePkcs8Der(bytes), nonExt)),
+      );
+    }
+    return nonExt;
+  };
+
+  const captureSingleCryptoKey = async (
+    subtleReceiver: unknown,
+    ck: CryptoKey,
+    fallbackBitLen?: number,
+  ): Promise<void> => {
+    if (cryptoKeyCache.has(ck)) return;
+    if (ck.extractable && rawExport) {
       if (ck.type === 'secret') {
         const raw = await Reflect.apply(rawExport, subtleReceiver, ['raw', ck]);
         if (raw instanceof ArrayBuffer) {
@@ -2194,6 +2479,15 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
           );
         }
       }
+    } else if (
+      ck.type === 'secret' &&
+      fallbackBitLen !== undefined &&
+      typeof readAlgorithmRecord(ck).length !== 'number'
+    ) {
+      cacheCryptoKey(
+        ck,
+        new SecretKeyObject(makeNonExtractableSecretHandle(Math.floor(fallbackBitLen / 8), ck)),
+      );
     } else {
       fallbackNonExtractableFromCryptoKey(ck);
     }
@@ -2208,42 +2502,163 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
       [name](this: unknown, ...args: unknown[]): Promise<unknown> {
         let importFormat = '';
         let importSnapshot: Uint8Array | Record<string, unknown> | undefined;
-        if (name === 'importKey') {
-          importFormat = typeof args[0] === 'string' ? args[0] : '';
-          const keyData = args[1];
-          const bytes = viewBytes(keyData);
-          if (bytes !== undefined) importSnapshot = Uint8Array.from(bytes);
-          else if (record(keyData)) importSnapshot = { ...keyData };
-        }
+        let synArg1: object | undefined;
+        let synArg2: object | undefined;
+        let synAlgPub: object | undefined;
+        let extIdx = -1;
+        let wantsNonExtCapture = false;
+        let wantsKdfUnwrapCapture = false;
+        let kdfFallbackBits: number | undefined;
+        let baseArgs = args;
+        try {
+          if (name === 'importKey') {
+            importFormat = typeof args[0] === 'string' ? args[0] : '';
+            const keyData = args[1];
+            const bytes = viewBytes(keyData);
+            if (bytes !== undefined) importSnapshot = Uint8Array.from(bytes);
+            else if (record(keyData)) importSnapshot = { ...keyData };
+          }
 
-        const synArg1 = args.length > 1 && hasSyntheticKey(args[1]) ? args[1] : undefined;
-        const synArg2 = args.length > 2 && hasSyntheticKey(args[2]) ? args[2] : undefined;
-        const algArg = args[0];
-        const synAlgPub =
-          record(algArg) && hasSyntheticKey(algArg.public) ? algArg.public : undefined;
+          synArg1 = args.length > 1 && hasSyntheticKey(args[1]) ? args[1] : undefined;
+          synArg2 = args.length > 2 && hasSyntheticKey(args[2]) ? args[2] : undefined;
+          const algArg = args[0];
+          synAlgPub =
+            (name === 'deriveBits' || name === 'deriveKey') &&
+            record(algArg) &&
+            hasSyntheticKey(algArg.public)
+              ? algArg.public
+              : undefined;
+
+          const validReceiver = this instanceof SubtleCrypto;
+          extIdx = !validReceiver
+            ? -1
+            : name === 'generateKey' && args.length >= 3
+              ? 1
+              : name === 'deriveKey' && args.length >= 5
+                ? 3
+                : name === 'unwrapKey' && args.length >= 7
+                  ? 5
+                  : -1;
+          const targetAlgIdx = name === 'generateKey' ? 0 : name === 'deriveKey' ? 2 : 4;
+          const targetAlgName = extIdx !== -1 ? algNameOf(args[targetAlgIdx]) : '';
+          const isKdfTarget = targetAlgName === 'HKDF' || targetAlgName === 'PBKDF2';
+          wantsNonExtCapture =
+            extIdx !== -1 &&
+            !args[extIdx] &&
+            !isKdfTarget &&
+            rawExport !== undefined &&
+            rawImport !== undefined;
+          wantsKdfUnwrapCapture =
+            name === 'unwrapKey' &&
+            extIdx !== -1 &&
+            !args[extIdx] &&
+            isKdfTarget &&
+            args[0] === 'raw' &&
+            rawExport !== undefined &&
+            rawImport !== undefined;
+          if (isKdfTarget && extIdx !== -1) {
+            const ta = args[targetAlgIdx];
+            if (
+              record(ta) &&
+              typeof ta.length === 'number' &&
+              Number.isFinite(ta.length) &&
+              ta.length >= 0
+            ) {
+              kdfFallbackBits = ta.length;
+            }
+          }
+
+          const needsSnapshot =
+            synArg1 !== undefined ||
+            synArg2 !== undefined ||
+            synAlgPub !== undefined ||
+            wantsNonExtCapture ||
+            wantsKdfUnwrapCapture;
+          if (needsSnapshot) {
+            baseArgs = args.map((a) => snapshotValue(a, 0));
+          }
+        } catch (err) {
+          return Promise.reject(err);
+        }
 
         const release = retain();
         let pending: Promise<unknown>;
 
-        if (synArg1 || synArg2 || synAlgPub) {
+        const invokeResolved = async (useArgs: unknown[]): Promise<unknown> => {
+          const resolvedArgs = [...useArgs];
+          const ra0 = resolvedArgs[0];
+          if (record(ra0) && hasSyntheticKey(ra0.public)) {
+            resolvedArgs[0] = { ...ra0, public: await materializeSynthetic(this, ra0.public) };
+          }
+          if (resolvedArgs.length > 1 && hasSyntheticKey(resolvedArgs[1])) {
+            resolvedArgs[1] = await materializeSynthetic(this, resolvedArgs[1]);
+          }
+          if (resolvedArgs.length > 2 && hasSyntheticKey(resolvedArgs[2])) {
+            resolvedArgs[2] = await materializeSynthetic(this, resolvedArgs[2]);
+          }
+          const inner: unknown = Reflect.apply(original, this, resolvedArgs);
+          if (!(inner instanceof Promise)) {
+            throw fault('EPROTO', `SubtleCrypto.${name} did not return a promise`);
+          }
+          return inner;
+        };
+
+        if (wantsNonExtCapture) {
           pending = (async () => {
-            const resolvedArgs = [...args];
-            if (synAlgPub && record(algArg)) {
-              const realPub = await materializeSynthetic(this, synAlgPub);
-              resolvedArgs[0] = {
-                ...algArg,
-                ...(algArg.name !== undefined ? { name: algArg.name } : {}),
-                public: realPub,
-              };
+            const extArgs = [...baseArgs];
+            extArgs[extIdx] = true;
+            let genRes: unknown;
+            try {
+              genRes = await invokeResolved(extArgs);
+            } catch {
+              return invokeResolved(baseArgs);
             }
-            if (synArg1) resolvedArgs[1] = await materializeSynthetic(this, synArg1);
-            if (synArg2) resolvedArgs[2] = await materializeSynthetic(this, synArg2);
-            const inner: unknown = Reflect.apply(original, this, resolvedArgs);
-            if (!(inner instanceof Promise)) {
-              throw fault('EPROTO', `SubtleCrypto.${name} did not return a promise`);
+            try {
+              if (isCryptoKey(genRes)) {
+                const ne = await reimportNonExtractable(this, genRes);
+                if (ne) return ne;
+              } else if (
+                record(genRes) &&
+                isCryptoKey(genRes.publicKey) &&
+                isCryptoKey(genRes.privateKey)
+              ) {
+                const nePriv = await reimportNonExtractable(this, genRes.privateKey);
+                await captureSingleCryptoKey(this, genRes.publicKey);
+                if (nePriv) return { publicKey: genRes.publicKey, privateKey: nePriv };
+              }
+            } catch {
+              // Fall back to direct non-extractable call if re-import bridge fails.
             }
-            return inner;
+            return invokeResolved(baseArgs);
           })();
+        } else if (wantsKdfUnwrapCapture) {
+          pending = (async () => {
+            // Unwrap first with real target to enforce usage/format/key checks.
+            const real = await invokeResolved(baseArgs);
+            if (isCryptoKey(real) && rawExport) {
+              try {
+                const probeArgs = [...baseArgs];
+                probeArgs[4] = { name: 'HMAC', hash: 'SHA-256' };
+                probeArgs[5] = true;
+                probeArgs[6] = ['sign'];
+                const probe = await invokeResolved(probeArgs);
+                if (isCryptoKey(probe)) {
+                  const raw = await Reflect.apply(rawExport, this, ['raw', probe]);
+                  if (raw instanceof ArrayBuffer) {
+                    cacheCryptoKey(
+                      real,
+                      new SecretKeyObject(makeSecretHandle(new Uint8Array(raw), real)),
+                    );
+                  }
+                }
+              } catch {
+                // Zero-length or unsupported unwrap probe leaves fallback metadata.
+              }
+            }
+            return real;
+          })();
+        } else if (synArg1 || synArg2 || synAlgPub) {
+          pending = invokeResolved(baseArgs);
         } else {
           let rawResult: unknown;
           try {
@@ -2277,7 +2692,7 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
             .then(async (res) => {
               try {
                 if (isCryptoKey(res)) {
-                  await captureSingleCryptoKey(this, res);
+                  await captureSingleCryptoKey(this, res, kdfFallbackBits);
                 } else if (
                   record(res) &&
                   isCryptoKey(res.publicKey) &&
@@ -2285,25 +2700,19 @@ export function installSubtleCryptoKeyCapture(retain: () => () => void): void {
                 ) {
                   const pubCk = res.publicKey;
                   const privCk = res.privateKey;
-                  let pubHandle: PublicKeyHandle | undefined;
-                  if (pubCk.extractable && rawExport) {
-                    const spki = await Reflect.apply(rawExport, this, ['spki', pubCk]);
-                    if (spki instanceof ArrayBuffer) {
-                      pubHandle = makePublicHandle(decodeSpkiDer(new Uint8Array(spki)), pubCk);
-                      cacheCryptoKey(pubCk, new PublicKeyObject(pubHandle));
-                    }
-                  } else {
-                    const pubKo = fallbackNonExtractableFromCryptoKey(pubCk);
-                    const pubSlot = keySlots.get(pubKo);
-                    if (pubSlot && pubSlot.kind === 'public') pubHandle = pubSlot;
-                  }
-                  if (privCk.extractable) {
-                    await captureSingleCryptoKey(this, privCk);
-                  } else {
-                    const nonExtKo = fallbackNonExtractableFromCryptoKey(privCk);
-                    const slot = keySlots.get(nonExtKo);
-                    if (slot && slot.kind === 'private' && slot.nonExtractableMeta && pubHandle) {
-                      slot.nonExtractableMeta.pairedPublic = pubHandle;
+                  await captureSingleCryptoKey(this, pubCk);
+                  const pubKo = cryptoKeyCache.get(pubCk);
+                  const pubSlot = pubKo ? keySlots.get(pubKo) : undefined;
+                  const pubHandle = pubSlot && pubSlot.kind === 'public' ? pubSlot : undefined;
+                  if (!cryptoKeyCache.has(privCk)) {
+                    if (privCk.extractable) {
+                      await captureSingleCryptoKey(this, privCk);
+                    } else {
+                      const nonExtKo = fallbackNonExtractableFromCryptoKey(privCk);
+                      const slot = keySlots.get(nonExtKo);
+                      if (slot && slot.kind === 'private' && slot.nonExtractableMeta && pubHandle) {
+                        slot.nonExtractableMeta.pairedPublic = pubHandle;
+                      }
                     }
                   }
                 }
@@ -2365,12 +2774,112 @@ function validateSymmetricKeyGen(
 function fillRandomBytes(byteLength: number): Uint8Array {
   const buf = new Uint8Array(byteLength);
   for (let off = 0; off < byteLength; off += 65536) {
-    globalThis.crypto.getRandomValues(buf.subarray(off, Math.min(off + 65536, byteLength)));
+    browserGetRandomValues(buf.subarray(off, Math.min(off + 65536, byteLength)));
   }
   return buf;
 }
 
-export function createKeyGen(retain: () => () => void, schedule: (callback: () => void) => void) {
+function gcdBig(a: bigint, b: bigint): bigint {
+  let x = a;
+  let y = b;
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function modInvBig(a: bigint, m: bigint): bigint {
+  let oldR = ((a % m) + m) % m;
+  let r = m;
+  let oldS = 1n;
+  let s = 0n;
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  if (oldR !== 1n) throw new Error('Key generation failed');
+  return oldS < 0n ? oldS + m : oldS;
+}
+
+// Synchronous JS RSA generation bound (async path offloads standard requests to SubtleCrypto up to MAX_RSA_MODULUS_BITS).
+const MAX_SYNC_RSA_GEN_BITS = 4096;
+
+function generateRsaPrivateSync(
+  kind: 'rsa' | 'rsa-pss',
+  modulusLength: number,
+  publicExponent: number,
+  pss: ReturnType<typeof resolveRsaPssKeygenParams>,
+): ParsedPrivateKey {
+  if (modulusLength < 512) {
+    throw new Error('error:1C8000AB:Provider routines::key size too small');
+  }
+  if (modulusLength > MAX_SYNC_RSA_GEN_BITS) {
+    throw Object.assign(new Error('error:02000083:rsa routines::modulus too large'), {
+      code: 'ERR_OSSL_RSA_MODULUS_TOO_LARGE',
+    });
+  }
+  if (publicExponent < 3 || (publicExponent & 1) === 0) {
+    throw new Error('error:020000B2:rsa routines::pub exponent out of range');
+  }
+  const e = BigInt(publicExponent);
+  const pBits = Math.floor((modulusLength + 1) / 2);
+  const qBits = modulusLength - pBits;
+  const pickPrime = (bits: number): bigint => {
+    for (let i = 0; i < 2048; i++) {
+      const cand = generatePrimeCore(bits, false, undefined, undefined);
+      if (gcdBig(cand - 1n, e) === 1n) return cand;
+    }
+    throw new Error('Key generation failed');
+  };
+  for (let attempt = 0; attempt < 32; attempt++) {
+    let p = pickPrime(pBits);
+    let q = pickPrime(qBits);
+    if (p === q) continue;
+    if (p < q) [p, q] = [q, p];
+    const n = p * q;
+    if (bitLengthBigInt(n) !== modulusLength) continue;
+    const pm1 = p - 1n;
+    const qm1 = q - 1n;
+    const lambda = (pm1 / gcdBig(pm1, qm1)) * qm1;
+    const d = modInvBig(e, lambda);
+    const dp = d % pm1;
+    const dq = d % qm1;
+    const qi = modInvBig(q, p);
+    const priv: ParsedPrivateKey = { kind, n, e, d, p, q, dp, dq, qi, pss };
+    if (validateRsaPrivateBounds(priv)) return priv;
+  }
+  throw new Error('Key generation failed');
+}
+
+function generateEcPrivateSync(curve: EcCurveName): ParsedPrivateKey {
+  const info = EC_CURVE_INFO[curve];
+  const topBits = info.coordBytes * 8 - bitLengthBigInt(info.n);
+  const topMask = topBits > 0 ? 0xff >>> topBits : 0xff;
+  for (;;) {
+    const buf = fillRandomBytes(info.coordBytes);
+    buf[0]! &= topMask;
+    const scalar = bytesToBigInt(buf);
+    if (scalar >= 1n && scalar < info.n) {
+      const { x, y } = deriveEcPublicCoords(curve, buf);
+      return { kind: 'ec', namedCurve: curve, d: buf, x, y };
+    }
+  }
+}
+
+export interface DhKeyGenHooks {
+  validate(options: Record<string, unknown>): unknown;
+  run(plan: unknown): { p: bigint; g: bigint; x: bigint; y: bigint };
+}
+
+export function createKeyGen(
+  retain: () => () => void,
+  schedule: (callback: () => void) => void,
+  warnOnce?: (msg: string, code: string) => void,
+  dhHooks?: DhKeyGenHooks,
+) {
   function generateKey(type: unknown, options: unknown, callback?: unknown): void {
     let actualOptions = options;
     let actualCallback = callback;
@@ -2381,131 +2890,75 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
     if (typeof actualCallback !== 'function') {
       throw invalidArgType('callback', 'of type function', actualCallback);
     }
-    const { keyType, bitLength, byteLength } = validateSymmetricKeyGen(type, actualOptions);
+    const { byteLength } = validateSymmetricKeyGen(type, actualOptions);
     // Safe: typeof actualCallback === 'function' was verified above.
-    const done = captured(
+    const done = wrapCallback(
       actualCallback as (this: object, err: Error | null, key?: SecretKeyObject) => void,
     );
     const release = retain();
     const job = {};
 
-    const subtle = globalThis.crypto.subtle;
-    if (
-      (keyType === 'aes' && bitLength !== 192) ||
-      (keyType === 'hmac' && bitLength % 8 === 0 && bitLength <= 16384)
-    ) {
-      const alg =
-        keyType === 'aes'
-          ? { name: 'AES-GCM', length: bitLength }
-          : { name: 'HMAC', hash: 'SHA-256', length: bitLength };
-      const usages: KeyUsage[] = keyType === 'aes' ? ['encrypt', 'decrypt'] : ['sign', 'verify'];
-      subtle
-        .generateKey(alg, true, usages)
-        .then((ck) => {
-          // Safe: AES-GCM and HMAC generateKey always resolve to a single CryptoKey.
-          return subtle.exportKey('raw', ck as CryptoKey);
-        })
-        .then(
-          (raw) => {
-            queueMicrotask(() => {
-              try {
-                const keyObj = new SecretKeyObject(makeSecretHandle(new Uint8Array(raw)));
-                Reflect.apply(done, job, [null, keyObj]);
-              } finally {
-                release();
-              }
-            });
-          },
-          (err: unknown) => {
-            queueMicrotask(() => {
-              try {
-                Reflect.apply(done, job, [err instanceof Error ? err : new Error(String(err))]);
-              } finally {
-                release();
-              }
-            });
-          },
-        );
-      return;
-    }
-
     schedule(() => {
+      let keyObj: SecretKeyObject | undefined;
+      let err: Error | undefined;
       try {
-        const buf = fillRandomBytes(byteLength);
-        Reflect.apply(done, job, [null, new SecretKeyObject(makeSecretHandle(buf))]);
+        keyObj = new SecretKeyObject(makeSecretHandle(fillRandomBytes(byteLength)));
+      } catch (caught: unknown) {
+        err = caught instanceof Error ? caught : new Error(String(caught));
+      }
+      try {
+        if (err) Reflect.apply(done, job, [err]);
+        else Reflect.apply(done, job, [null, keyObj]);
       } finally {
         release();
       }
     });
   }
 
-  function generateKeyPair(type: unknown, options: unknown, callback?: unknown): void {
-    let actualOptions = options;
-    let actualCallback = callback;
-    if (typeof actualOptions === 'function') {
-      actualCallback = actualOptions;
-      actualOptions = undefined;
-    }
-    if (typeof actualCallback !== 'function') {
-      throw invalidArgType('callback', 'of type function', actualCallback);
-    }
-    const keyType = validateString(type, 'type');
+  type KeyPairPlan =
+    | {
+        kind: 'rsa' | 'rsa-pss';
+        modulusLength: number;
+        publicExponent: number;
+        pss: ReturnType<typeof resolveRsaPssKeygenParams>;
+      }
+    | { kind: 'ec'; curve: EcCurveName }
+    | { kind: 'ed25519' | 'x25519' }
+    | { kind: 'dh'; dhPlan: unknown };
 
+  interface ValidatedKeyPair {
+    plan: KeyPairPlan;
+    publicKeyEncodingOpt: unknown;
+    privateKeyEncodingOpt: unknown;
+    hasPubEnc: boolean;
+    hasPrivEnc: boolean;
+  }
+
+  function validateKeyPairRequest(type: unknown, actualOptions: unknown): ValidatedKeyPair {
+    const keyType = validateString(type, 'type');
     const optsObj = record(actualOptions) ? actualOptions : undefined;
     const publicKeyEncodingOpt = optsObj?.publicKeyEncoding;
     const privateKeyEncodingOpt = optsObj?.privateKeyEncoding;
 
-    let pubEnc: ParsedEncodingOptions | undefined;
+    let hasPubEnc = false;
     if (publicKeyEncodingOpt != null) {
       if (typeof publicKeyEncodingOpt !== 'object') {
         throw invalidArgValue('options.publicKeyEncoding', publicKeyEncodingOpt);
       }
-      pubEnc = parseKeyEncodingOptions(publicKeyEncodingOpt, keyType, true, 'publicKeyEncoding');
+      parseKeyEncodingOptions(publicKeyEncodingOpt, keyType, true, 'publicKeyEncoding');
+      hasPubEnc = true;
     }
-    let privEnc: ParsedEncodingOptions | undefined;
+    let hasPrivEnc = false;
     if (privateKeyEncodingOpt != null) {
       if (typeof privateKeyEncodingOpt !== 'object') {
         throw invalidArgValue('options.privateKeyEncoding', privateKeyEncodingOpt);
       }
-      privEnc = parseKeyEncodingOptions(
-        privateKeyEncodingOpt,
-        keyType,
-        false,
-        'privateKeyEncoding',
-      );
+      parseKeyEncodingOptions(privateKeyEncodingOpt, keyType, false, 'privateKeyEncoding');
+      hasPrivEnc = true;
     }
     if (actualOptions !== undefined) {
       validateObject(actualOptions, 'options');
     }
-
-    // Safe: typeof actualCallback === 'function' was verified above.
-    const done = captured(
-      actualCallback as (
-        this: object,
-        err: Error | null,
-        publicKey?: unknown,
-        privateKey?: unknown,
-      ) => void,
-    );
-    const job = {};
-
-    const deliverGenerated = (
-      build: () => { pubData: ParsedPublicKey; privData: ParsedPrivateKey },
-    ) => {
-      let pubOut: unknown;
-      let privOut: unknown;
-      try {
-        const { pubData, privData } = build();
-        const pubObj = new PublicKeyObject(makePublicHandle(pubData));
-        const privObj = new PrivateKeyObject(makePrivateHandle(privData));
-        pubOut = pubEnc ? pubObj.export(publicKeyEncodingOpt) : pubObj;
-        privOut = privEnc ? privObj.export(privateKeyEncodingOpt) : privObj;
-      } catch (err: unknown) {
-        Reflect.apply(done, job, [err instanceof Error ? err : new Error(String(err))]);
-        return;
-      }
-      Reflect.apply(done, job, [null, pubOut, privOut]);
-    };
 
     if (keyType === 'rsa' || keyType === 'rsa-pss') {
       validateObject(actualOptions, 'options');
@@ -2515,69 +2968,41 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
           ? 0x10001
           : validateUint32(actualOptions.publicExponent, 'options.publicExponent');
 
-      let pssResolved: ReturnType<typeof resolveRsaPssKeygenParams>;
+      let pss: ReturnType<typeof resolveRsaPssKeygenParams>;
       if (keyType === 'rsa-pss') {
         const saltLength =
           actualOptions.saltLength === undefined
             ? undefined
             : validateInteger(actualOptions.saltLength, 'options.saltLength', 0, INT32_MAX);
+        let rawHash = actualOptions.hashAlgorithm;
+        if (rawHash === undefined && actualOptions.hash !== undefined) {
+          warnOnce?.(
+            '"options.hash" is deprecated, use "options.hashAlgorithm" instead.',
+            'DEP0154',
+          );
+          rawHash = actualOptions.hash;
+        }
+        let rawMgf1 = actualOptions.mgf1HashAlgorithm;
+        if (rawMgf1 === undefined && actualOptions.mgf1Hash !== undefined) {
+          warnOnce?.(
+            '"options.mgf1Hash" is deprecated, use "options.mgf1HashAlgorithm" instead.',
+            'DEP0154',
+          );
+          rawMgf1 = actualOptions.mgf1Hash;
+        }
         const hashAlgorithm =
-          actualOptions.hashAlgorithm === undefined
-            ? undefined
-            : validateString(actualOptions.hashAlgorithm, 'options.hashAlgorithm');
+          rawHash === undefined ? undefined : validateString(rawHash, 'options.hashAlgorithm');
         const mgf1HashAlgorithm =
-          actualOptions.mgf1HashAlgorithm === undefined
-            ? undefined
-            : validateString(actualOptions.mgf1HashAlgorithm, 'options.mgf1HashAlgorithm');
-        pssResolved = resolveRsaPssKeygenParams({
-          hashAlgorithm,
-          mgf1HashAlgorithm,
-          saltLength,
-        });
+          rawMgf1 === undefined ? undefined : validateString(rawMgf1, 'options.mgf1HashAlgorithm');
+        pss = resolveRsaPssKeygenParams({ hashAlgorithm, mgf1HashAlgorithm, saltLength });
       }
-
-      const release = retain();
-      const subtle = globalThis.crypto.subtle;
-      const rsaAlg: RsaHashedKeyGenParams = {
-        name: keyType === 'rsa' ? 'RSASSA-PKCS1-v1_5' : 'RSA-PSS',
-        modulusLength,
-        publicExponent: uint32BigEndianBytes(publicExponent),
-        hash: 'SHA-256',
+      return {
+        plan: { kind: keyType, modulusLength, publicExponent, pss },
+        publicKeyEncodingOpt,
+        privateKeyEncodingOpt,
+        hasPubEnc,
+        hasPrivEnc,
       };
-      subtle
-        .generateKey(rsaAlg, true, ['sign', 'verify'])
-        // Safe: asymmetric RSASSA-PKCS1-v1_5 / RSA-PSS generateKey always resolves to CryptoKeyPair.
-        .then((pair) => subtle.exportKey('jwk', (pair as CryptoKeyPair).privateKey))
-        .then(
-          (jwk) => {
-            queueMicrotask(() => {
-              try {
-                deliverGenerated(() => {
-                  const parsed = parseJwkInput(jwk, false);
-                  if (parsed.kind !== 'rsa') throw invalidJwkError();
-                  const privData: ParsedPrivateKey = {
-                    ...parsed,
-                    kind: keyType,
-                    pss: pssResolved,
-                  };
-                  return { pubData: publicFromPrivateData(privData), privData };
-                });
-              } finally {
-                release();
-              }
-            });
-          },
-          (err: unknown) => {
-            queueMicrotask(() => {
-              try {
-                Reflect.apply(done, job, [err instanceof Error ? err : new Error(String(err))]);
-              } finally {
-                release();
-              }
-            });
-          },
-        );
-      return;
     }
 
     if (keyType === 'ec') {
@@ -2599,72 +3024,34 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
       if (normalized === 'secp256k1') {
         throw fault('ENOSYS', 'EC curve secp256k1 is not supported in WebCrypto');
       }
-      const webCrv = EC_CURVE_INFO[normalized].jwkCrv;
-      const release = retain();
-      const subtle = globalThis.crypto.subtle;
-      subtle
-        .generateKey({ name: 'ECDSA', namedCurve: webCrv }, true, ['sign', 'verify'])
-        // Safe: asymmetric ECDSA generateKey always resolves to CryptoKeyPair.
-        .then((pair) => subtle.exportKey('jwk', (pair as CryptoKeyPair).privateKey))
-        .then(
-          (jwk) => {
-            queueMicrotask(() => {
-              try {
-                deliverGenerated(() => {
-                  const privData = parseJwkInput(jwk, false);
-                  return { pubData: publicFromPrivateData(privData), privData };
-                });
-              } finally {
-                release();
-              }
-            });
-          },
-          (err: unknown) => {
-            queueMicrotask(() => {
-              try {
-                Reflect.apply(done, job, [err instanceof Error ? err : new Error(String(err))]);
-              } finally {
-                release();
-              }
-            });
-          },
-        );
-      return;
+      return {
+        plan: { kind: 'ec', curve: normalized },
+        publicKeyEncodingOpt,
+        privateKeyEncodingOpt,
+        hasPubEnc,
+        hasPrivEnc,
+      };
     }
 
     if (keyType === 'ed25519' || keyType === 'x25519') {
-      const release = retain();
-      const subtle = globalThis.crypto.subtle;
-      const algName = keyType === 'ed25519' ? 'Ed25519' : 'X25519';
-      const usages: KeyUsage[] = keyType === 'ed25519' ? ['sign', 'verify'] : ['deriveBits'];
-      subtle
-        .generateKey({ name: algName }, true, usages)
-        // Safe: asymmetric Ed25519 / X25519 generateKey always resolves to CryptoKeyPair.
-        .then((pair) => subtle.exportKey('jwk', (pair as CryptoKeyPair).privateKey))
-        .then(
-          (jwk) => {
-            queueMicrotask(() => {
-              try {
-                deliverGenerated(() => {
-                  const privData = parseJwkInput(jwk, false);
-                  return { pubData: publicFromPrivateData(privData), privData };
-                });
-              } finally {
-                release();
-              }
-            });
-          },
-          (err: unknown) => {
-            queueMicrotask(() => {
-              try {
-                Reflect.apply(done, job, [err instanceof Error ? err : new Error(String(err))]);
-              } finally {
-                release();
-              }
-            });
-          },
-        );
-      return;
+      return {
+        plan: { kind: keyType },
+        publicKeyEncodingOpt,
+        privateKeyEncodingOpt,
+        hasPubEnc,
+        hasPrivEnc,
+      };
+    }
+
+    if (keyType === 'dh' && dhHooks) {
+      validateObject(actualOptions, 'options');
+      return {
+        plan: { kind: 'dh', dhPlan: dhHooks.validate(actualOptions) },
+        publicKeyEncodingOpt,
+        privateKeyEncodingOpt,
+        hasPubEnc,
+        hasPrivEnc,
+      };
     }
 
     if (keyType === 'ed448' || keyType === 'x448' || keyType === 'dsa' || keyType === 'dh') {
@@ -2672,6 +3059,133 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
     }
 
     throw invalidArgValue('type', keyType, 'must be a supported key type');
+  }
+
+  function runKeyPairSync(plan: KeyPairPlan): ParsedPrivateKey {
+    if (plan.kind === 'rsa' || plan.kind === 'rsa-pss') {
+      return generateRsaPrivateSync(plan.kind, plan.modulusLength, plan.publicExponent, plan.pss);
+    }
+    if (plan.kind === 'ec') return generateEcPrivateSync(plan.curve);
+    if (plan.kind === 'ed25519' || plan.kind === 'x25519') {
+      const d = fillRandomBytes(32);
+      const x = plan.kind === 'ed25519' ? deriveEd25519PublicKey(d) : deriveX25519PublicKey(d);
+      return { kind: plan.kind, d, x };
+    }
+    if (plan.kind === 'dh') {
+      const dh = dhHooks!.run(plan.dhPlan);
+      return { kind: 'dh', p: dh.p, g: dh.g, x: dh.x, y: dh.y };
+    }
+    throw new Error('Unsupported key kind');
+  }
+
+  function encodeKeyPair(
+    req: ValidatedKeyPair,
+    privData: ParsedPrivateKey,
+  ): { publicKey: unknown; privateKey: unknown } {
+    const pubObj = new PublicKeyObject(makePublicHandle(publicFromPrivateData(privData)));
+    const privObj = new PrivateKeyObject(makePrivateHandle(privData));
+    return {
+      publicKey: req.hasPubEnc ? pubObj.export(req.publicKeyEncodingOpt) : pubObj,
+      privateKey: req.hasPrivEnc ? privObj.export(req.privateKeyEncodingOpt) : privObj,
+    };
+  }
+
+  function generateKeyPair(type: unknown, options: unknown, callback?: unknown): void {
+    let actualOptions = options;
+    let actualCallback = callback;
+    if (typeof actualOptions === 'function') {
+      actualCallback = actualOptions;
+      actualOptions = undefined;
+    }
+    if (typeof actualCallback !== 'function') {
+      throw invalidArgType('callback', 'of type function', actualCallback);
+    }
+    const req = validateKeyPairRequest(type, actualOptions);
+
+    // Safe: typeof actualCallback === 'function' was verified above.
+    const done = wrapCallback(
+      actualCallback as (
+        this: object,
+        err: Error | null,
+        publicKey?: unknown,
+        privateKey?: unknown,
+      ) => void,
+    );
+    const job = {};
+
+    const deliverPriv = (build: () => ParsedPrivateKey) => {
+      let out: { publicKey: unknown; privateKey: unknown };
+      try {
+        out = encodeKeyPair(req, build());
+      } catch (err: unknown) {
+        Reflect.apply(done, job, [err instanceof Error ? err : new Error(String(err))]);
+        return;
+      }
+      Reflect.apply(done, job, [null, out.publicKey, out.privateKey]);
+    };
+
+    const plan = req.plan;
+    if (
+      (plan.kind === 'rsa' || plan.kind === 'rsa-pss') &&
+      plan.modulusLength >= 512 &&
+      plan.modulusLength <= MAX_RSA_MODULUS_BITS &&
+      plan.modulusLength % 8 === 0 &&
+      (plan.publicExponent === 3 || plan.publicExponent === 0x10001)
+    ) {
+      const release = retain();
+      const rsaAlg: RsaHashedKeyGenParams = {
+        name: plan.kind === 'rsa' ? 'RSASSA-PKCS1-v1_5' : 'RSA-PSS',
+        modulusLength: plan.modulusLength,
+        publicExponent: uint32BigEndianBytes(plan.publicExponent),
+        hash: 'SHA-256',
+      };
+      callRawSubtle('generateKey', [rsaAlg, true, ['sign', 'verify']])
+        .then((pair) => callRawSubtle('exportKey', ['jwk', (pair as CryptoKeyPair).privateKey]))
+        .then(
+          (jwk) => {
+            queueMicrotask(() => {
+              try {
+                deliverPriv(() => {
+                  const parsed = parseJwkInput(jwk, false);
+                  if (parsed.kind !== 'rsa') throw invalidJwkError('RSA');
+                  return { ...parsed, kind: plan.kind, pss: plan.pss };
+                });
+              } finally {
+                release();
+              }
+            });
+          },
+          (err: unknown) => {
+            if (plan.modulusLength <= MAX_SYNC_RSA_GEN_BITS) {
+              schedule(() => {
+                try {
+                  deliverPriv(() => runKeyPairSync(plan));
+                } finally {
+                  release();
+                }
+              });
+              return;
+            }
+            queueMicrotask(() => {
+              try {
+                Reflect.apply(done, job, [err instanceof Error ? err : new Error(String(err))]);
+              } finally {
+                release();
+              }
+            });
+          },
+        );
+      return;
+    }
+
+    const release = retain();
+    schedule(() => {
+      try {
+        deliverPriv(() => runKeyPairSync(plan));
+      } finally {
+        release();
+      }
+    });
   }
 
   Object.defineProperty(generateKeyPair, kCustomPromisifyArgsSymbol, {
@@ -2688,11 +3202,12 @@ export function createKeyGen(retain: () => () => void, schedule: (callback: () =
     configurable: true,
   });
 
-  function generateKeyPairSync(): never {
-    throw fault(
-      'ENOSYS',
-      'Synchronous keypair generation is unsupported in the browser WebCrypto runtime; use crypto.generateKeyPair',
-    );
+  function generateKeyPairSync(
+    type: unknown,
+    options?: unknown,
+  ): { publicKey: unknown; privateKey: unknown } {
+    const req = validateKeyPairRequest(type, options);
+    return encodeKeyPair(req, runKeyPairSync(req.plan));
   }
 
   return {
