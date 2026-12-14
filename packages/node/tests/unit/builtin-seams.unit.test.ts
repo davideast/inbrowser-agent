@@ -255,7 +255,8 @@ describe('Wave R1 modular builtin registry seams', () => {
       guestClearTimeout,
       kCustomPromisifiedSymbol: kPromisify,
     });
-    expect(timersBuiltins.timers).toBe(guestTimers);
+    expect(timersBuiltins.timers.setTimeout).toBe(guestTimers.setTimeout);
+    expect(timersBuiltins.timers.promises).toBe(timersBuiltins['timers/promises']);
     expect(Reflect.get(guestSetTimeout, kPromisify)).toBe(
       timersBuiltins['timers/promises'].setTimeout,
     );
