@@ -29,18 +29,143 @@ interface Edit {
   rank: number;
 }
 
-const HELPER = /^var (__async(?:Generator)?\d*) = /gm;
+const HELPER_HINT = /^var __async(?:Generator)?\d* = /m;
+
+function collectPatternNames(pattern: unknown, out: Set<string>): void {
+  if (!isNode(pattern)) return;
+  if (pattern.type === 'Identifier' && typeof pattern.name === 'string') out.add(pattern.name);
+  else if (pattern.type === 'ArrayPattern' && Array.isArray(pattern.elements))
+    for (const el of pattern.elements) collectPatternNames(el, out);
+  else if (pattern.type === 'ObjectPattern' && Array.isArray(pattern.properties))
+    for (const prop of pattern.properties)
+      collectPatternNames(isNode(prop) && prop.type === 'Property' ? prop.value : prop, out);
+  else if (pattern.type === 'AssignmentPattern') collectPatternNames(pattern.left, out);
+  else if (pattern.type === 'RestElement') collectPatternNames(pattern.argument, out);
+}
+
+/** Top-level bindings declared by `tree`, plus whether it has async/async-generator functions. */
+function inputInfo(tree: Node): { declared: Set<string>; hasA: boolean; hasG: boolean } {
+  const declared = new Set<string>();
+  let hasA = false;
+  let hasG = false;
+  const walk = (value: unknown, inFn: boolean, top: boolean): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) walk(item, inFn, top);
+      return;
+    }
+    if (!isNode(value)) return;
+    const ty = value.type;
+    const isFn =
+      ty === 'FunctionDeclaration' ||
+      ty === 'FunctionExpression' ||
+      ty === 'ArrowFunctionExpression';
+    if (isFn && value.async === true) {
+      if (value.generator === true) hasG = true;
+      else hasA = true;
+    }
+    if (!inFn) {
+      if (ty === 'FunctionDeclaration') collectPatternNames(value.id, declared);
+      else if (ty === 'VariableDeclaration' && Array.isArray(value.declarations)) {
+        if (top || value.kind === 'var')
+          for (const d of value.declarations) if (isNode(d)) collectPatternNames(d.id, declared);
+      } else if (top && ty === 'ClassDeclaration') collectPatternNames(value.id, declared);
+      else if (top && ty === 'ImportDeclaration' && Array.isArray(value.specifiers))
+        for (const sp of value.specifiers) if (isNode(sp)) collectPatternNames(sp.local, declared);
+    }
+    const nextFn = inFn || isFn || ty === 'StaticBlock';
+    const nextTop =
+      !nextFn &&
+      (ty === 'Program' ||
+        (top &&
+          (ty === 'ExportNamedDeclaration' ||
+            ty === 'ExportDefaultDeclaration' ||
+            ty === 'LabeledStatement')));
+    for (const [k, child] of Object.entries(value))
+      if (k !== 'type' && typeof child === 'object' && child !== null) walk(child, nextFn, nextTop);
+  };
+  walk(tree, false, true);
+  return { declared, hasA, hasG };
+}
+
+function tryParse(text: string, module: boolean): Node | undefined {
+  try {
+    const parsed: unknown = parse(text, {
+      ecmaVersion: 'latest',
+      sourceType: module ? 'module' : 'script',
+      allowReturnOutsideFunction: true,
+      allowAwaitOutsideFunction: module,
+      allowHashBang: true,
+    });
+    return isNode(parsed) ? parsed : undefined;
+  } catch {
+    if (module) return undefined;
+    // CJS `_compile` and generated bodies are top-level to esbuild but wrapped
+    // inside `new Function` by the loader; an unlowered top-level `using` is
+    // legal there yet rejected by a script parse, so retry as a module.
+    try {
+      const parsed: unknown = parse(text, {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        allowReturnOutsideFunction: true,
+      });
+      return isNode(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+}
 
 /**
- * The helpers the compiler injected into `output`. A guest identifier with the
- * same spelling makes the compiler rename its own helper, so a name that also
- * occurs in `input` is the guest's, not the compiler's.
+ * The helpers the compiler injected into `outputTree`. esbuild renames its own
+ * helper around top-level/unbound guest names (and renames shadowed local guest
+ * names instead), so matching top-level boilerplate and excluding top-level
+ * `input` bindings ignores `__async` inside comments, strings, properties or
+ * nested locals that do not rename the helper.
  */
-function injectedHelpers(output: string, input: string): Map<string, 'a' | 'g'> {
+function injectedHelpers(outputTree: Node, input: string, module: boolean): Map<string, 'a' | 'g'> {
   const helpers = new Map<string, 'a' | 'g'>();
-  for (const [, name] of output.matchAll(HELPER))
-    if (!new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(input))
-      helpers.set(name, name.startsWith('__asyncGenerator') ? 'g' : 'a');
+  const body = Array.isArray(outputTree.body) ? outputTree.body : [];
+  const candidates: [string, 'a' | 'g'][] = [];
+  for (const stmt of body) {
+    if (!isNode(stmt) || stmt.type !== 'VariableDeclaration' || stmt.kind !== 'var') continue;
+    if (!Array.isArray(stmt.declarations) || stmt.declarations.length !== 1) continue;
+    const decl = stmt.declarations[0];
+    if (!isNode(decl) || !isNode(decl.id) || decl.id.type !== 'Identifier') continue;
+    const name = typeof decl.id.name === 'string' ? decl.id.name : '';
+    if (!/^__async(?:Generator)?\d*$/.test(name)) continue;
+    const init = decl.init;
+    if (
+      !isNode(init) ||
+      init.type !== 'ArrowFunctionExpression' ||
+      !Array.isArray(init.params) ||
+      init.params.length !== 3 ||
+      !isNode(init.body) ||
+      init.body.type !== 'BlockStatement'
+    )
+      continue;
+    const pn = init.params.map((p) =>
+      isNode(p) && p.type === 'Identifier' && typeof p.name === 'string' ? p.name : '',
+    );
+    if (
+      !/^__this\d*$/.test(pn[0]) ||
+      !/^__arguments\d*$/.test(pn[1]) ||
+      !/^generator\d*$/.test(pn[2])
+    )
+      continue;
+    candidates.push([name, name.startsWith('__asyncGenerator') ? 'g' : 'a']);
+  }
+  if (candidates.length === 0) return helpers;
+  const inputTree = tryParse(input, module);
+  if (inputTree) {
+    const info = inputInfo(inputTree);
+    for (const [name, kind] of candidates) {
+      if (info.declared.has(name)) continue;
+      if (kind === 'a' ? info.hasA : info.hasG) helpers.set(name, kind);
+    }
+    return helpers;
+  }
+  for (const [name, kind] of candidates)
+    if (!new RegExp(`(?<![\\w$])${name}(?![\\w$])`).test(input)) helpers.set(name, kind);
   return helpers;
 }
 
@@ -59,31 +184,11 @@ export function markLowered(
   module: boolean,
 ): { source: string; insertions: Map<number, number[]> } {
   const unchanged = { source: output, insertions: new Map<number, number[]>() };
-  const helpers = injectedHelpers(output, input);
+  if (!HELPER_HINT.test(output)) return unchanged;
+  const tree = tryParse(output, module);
+  if (!tree) return unchanged;
+  const helpers = injectedHelpers(tree, input, module);
   if (helpers.size === 0) return unchanged;
-  let tree: unknown;
-  try {
-    tree = parse(output, {
-      ecmaVersion: 'latest',
-      sourceType: module ? 'module' : 'script',
-      allowReturnOutsideFunction: true,
-      allowAwaitOutsideFunction: module,
-    });
-  } catch {
-    if (module) return unchanged;
-    // CJS `_compile` and generated bodies are top-level to esbuild but wrapped
-    // inside `new Function` by the loader; an unlowered top-level `using` is
-    // legal there yet rejected by a script parse, so retry as a module.
-    try {
-      tree = parse(output, {
-        ecmaVersion: 'latest',
-        sourceType: 'module',
-        allowReturnOutsideFunction: true,
-      });
-    } catch {
-      return unchanged;
-    }
-  }
   const edits: Edit[] = [];
   const open = (node: Node, text: string) =>
     edits.push({ position: node.start, text, rank: 2 + 1 / (1 + node.end - node.start) });
@@ -188,6 +293,7 @@ export function markLowered(
 
   // Statements that mark hoisted declarations, by the offset they go at.
   const scopeMarks = new Map<number, string>();
+  const needsSemiAt = new Set<number>();
   const scopeStart = (body: Node, statements: unknown[]): number => {
     // A hashbang line stays first; the loader removes it after compilation.
     let position =
@@ -198,10 +304,17 @@ export function markLowered(
           : output.startsWith('#!')
             ? output.indexOf('\n') + 1
             : body.start;
+    let sawDirective = false;
     for (const item of statements)
-      if (isNode(item) && item.type === 'ExpressionStatement' && typeof item.directive === 'string')
+      if (
+        isNode(item) &&
+        item.type === 'ExpressionStatement' &&
+        typeof item.directive === 'string'
+      ) {
         position = item.end;
-      else break;
+        sawDirective = true;
+      } else break;
+    if (sawDirective && position > 0 && output[position - 1] !== ';') needsSemiAt.add(position);
     return position;
   };
   /**
@@ -227,9 +340,20 @@ export function markLowered(
         guard(node);
         const name = isNode(node.id) && typeof node.id.name === 'string' ? node.id.name : undefined;
         // A declaration is initialized when its scope is entered, so its mark
-        // goes first in that scope. An anonymous default export has no binding
-        // to mark and stays an ordinary function.
-        if (name && scope && parent) {
+        // goes first in that scope. An anonymous default export gets a synthetic
+        // local binding to preserve hoisting and is renamed back to "default".
+        if (
+          !name &&
+          scope?.type === 'Program' &&
+          parent?.type === 'ExportDefaultDeclaration' &&
+          output.startsWith('function', node.start)
+        ) {
+          const synth = `${runtime}_d`;
+          edits.push({ position: node.start + 8, text: ` ${synth}`, rank: 1 });
+          const statements = Array.isArray(scope.body) ? scope.body : [];
+          const at = scopeStart(scope, statements);
+          scopeMarks.set(at, (scopeMarks.get(at) ?? '') + `${mark}(${synth}, "default", true);`);
+        } else if (name && scope && parent) {
           const statements = Array.isArray(scope.body) ? scope.body : [];
           const text = `${mark}(${name});`;
           if (parent.type === 'SwitchCase')
@@ -320,7 +444,8 @@ export function markLowered(
   for (const { node, scope, name, at, text } of declarations)
     if (declared.get(scope)?.get(name) === node)
       scopeMarks.set(at, (scopeMarks.get(at) ?? '') + text);
-  for (const [position, text] of scopeMarks) statement(position, text);
+  for (const [position, text] of scopeMarks)
+    statement(position, (needsSemiAt.has(position) ? ';' : '') + text);
   for (const [container, info] of containers)
     if (container.type === 'ClassBody') {
       // Methods install before static blocks/fields; inserting at the start of the
@@ -406,12 +531,13 @@ export function createLoweredMarks(runtime: string) {
   };
   const mark =
     (prototype: object) =>
-    (fn: unknown, name?: string): unknown => {
+    (fn: unknown, name?: string, force?: boolean): unknown => {
       if (typeof fn === 'function') {
         setPrototypeOf(fn, prototype);
         // A function's own `name` is a data property; reading it calls nothing.
         // The descriptor has no prototype, so inherited `get`/`set` are not read.
-        if (name !== undefined && fn.name === '') defineProperty(fn, 'name', nameDescriptor(name));
+        if (name !== undefined && (force === true || fn.name === ''))
+          defineProperty(fn, 'name', nameDescriptor(name));
       }
       return fn;
     };

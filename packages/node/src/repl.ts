@@ -1,5 +1,5 @@
 import type { EventEmitter } from 'events';
-import { parse as acornParse } from 'acorn';
+import { Parser as AcornParser, parse as acornParse, tokTypes as acornTokTypes } from 'acorn';
 import path from 'path-browserify';
 import { inspect as fallbackInspect } from 'util/';
 import { builtinModules as fallbackBuiltinModules } from './builtin-modules';
@@ -149,54 +149,75 @@ function collectPatternNames(pattern: unknown, out: string[]): void {
   }
 }
 
-function containsTopLevelAwait(node: unknown): boolean {
-  const stack: unknown[] = [node];
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    if (Array.isArray(cur)) {
-      for (const child of cur) stack.push(child);
-      continue;
-    }
-    if (!isRecord(cur)) continue;
-    const t = cur.type;
-    if (
-      t === 'FunctionDeclaration' ||
-      t === 'FunctionExpression' ||
-      t === 'ArrowFunctionExpression'
-    ) {
-      continue;
-    }
-    if (t === 'AwaitExpression') return true;
-    if (t === 'ForOfStatement' && cur.await === true) return true;
-    for (const val of Object.values(cur)) {
-      if (val !== null && typeof val === 'object') {
-        stack.push(val);
-      }
-    }
-  }
-  return false;
-}
-
 function isObjectLiteralCandidate(src: string): boolean {
   const trimmed = src.trim();
   return trimmed.startsWith('{') && trimmed.endsWith('}');
 }
 
-function isRecoverableSyntaxError(err: unknown, code: string): boolean {
-  if (!(err instanceof SyntaxError)) return false;
-  const msg = err.message;
-  if (
-    /Unexpected end of input/i.test(msg) ||
-    /Unterminated/i.test(msg) ||
-    /Unexpected token \)/i.test(msg)
-  ) {
-    const pos = Reflect.get(err, 'pos');
-    if (typeof pos === 'number') {
-      return pos >= code.trimEnd().length;
+interface RecoverableParserLike {
+  type: unknown;
+  input: string;
+  lastTokStart: number;
+  pos: number;
+  nextToken(): void;
+  raise(pos: number, message: string): never;
+}
+
+let recoverableFlag = false;
+const RecoverableParser = AcornParser.extend((Base) => {
+  // Acorn exposes nextToken/raise/type at runtime but not on public Parser types.
+  const BaseCtor = Base as unknown as new (...args: unknown[]) => RecoverableParserLike;
+  class RecoverableSubclass extends BaseCtor {
+    override nextToken(): void {
+      super.nextToken();
+      if (this.type === acornTokTypes.eof) recoverableFlag = true;
     }
-    return /Unexpected end of input|Unterminated/i.test(msg);
+    override raise(pos: number, message: string): never {
+      if (message === 'Unterminated template' || message === 'Unterminated comment') {
+        recoverableFlag = true;
+      } else if (message === 'Unterminated string constant') {
+        const token = this.input.slice(this.lastTokStart, this.pos);
+        if (/\\(?:\r\n?|\n|\u2028|\u2029)$/.test(token)) recoverableFlag = true;
+      }
+      return super.raise(pos, message);
+    }
+  }
+  return RecoverableSubclass as unknown as typeof Base;
+});
+
+function isRecoverableError(code: string, allowAwait = false): boolean {
+  // Leading `{` may be an incomplete object literal wrapped later by defaultEval.
+  if (/^\s*\{/.test(code) && isRecoverableError(`(${code}`, allowAwait)) return true;
+  recoverableFlag = false;
+  try {
+    RecoverableParser.parse(code, {
+      ecmaVersion: 'latest',
+      sourceType: 'script',
+      allowAwaitOutsideFunction: allowAwait,
+    });
+    return false;
+  } catch {
+    return recoverableFlag;
+  } finally {
+    recoverableFlag = false;
+  }
+}
+
+function hasStrictDirective(statements: readonly AstNode[]): boolean {
+  for (const st of statements) {
+    if (typeof st.directive !== 'string') return false;
+    if (st.directive === 'use strict') return true;
   }
   return false;
+}
+
+function directivePrologueEnd(statements: readonly AstNode[]): number {
+  let end = -1;
+  for (const st of statements) {
+    if (typeof st.directive === 'string') end = st.end;
+    else break;
+  }
+  return end;
 }
 
 interface PreparedReplCode {
@@ -204,151 +225,301 @@ interface PreparedReplCode {
   isAsync: boolean;
 }
 
+const ASYNC_PREFIX = '(async () => {\n';
+const ASYNC_SUFFIX = '\n})()';
+
+/** Parses async-wrapped source and returns the arrow block body iff wrapper bounds are intact. */
+function parseAsyncWrapped(rawCode: string): { wrapped: string; block: AstNode } {
+  const wrapped = `${ASYNC_PREFIX}${rawCode}${ASYNC_SUFFIX}`;
+  const ast: unknown = acornParse(wrapped, { ecmaVersion: 'latest', sourceType: 'script' });
+  if (!isAstNode(ast) || !Array.isArray(ast.body) || ast.body.length !== 1)
+    throw new SyntaxError('Unexpected token');
+  const stmt = ast.body[0];
+  if (!isAstNode(stmt) || stmt.type !== 'ExpressionStatement')
+    throw new SyntaxError('Unexpected token');
+  const call = stmt.expression;
+  if (
+    !isAstNode(call) ||
+    call.type !== 'CallExpression' ||
+    !Array.isArray(call.arguments) ||
+    call.arguments.length !== 0
+  )
+    throw new SyntaxError('Unexpected token');
+  const arrow = call.callee;
+  if (
+    !isAstNode(arrow) ||
+    arrow.type !== 'ArrowFunctionExpression' ||
+    arrow.async !== true ||
+    !Array.isArray(arrow.params) ||
+    arrow.params.length !== 0
+  )
+    throw new SyntaxError('Unexpected token');
+  const block = arrow.body;
+  if (
+    !isAstNode(block) ||
+    block.type !== 'BlockStatement' ||
+    !Array.isArray(block.body) ||
+    block.start !== ASYNC_PREFIX.length - 2 ||
+    block.end !== ASYNC_PREFIX.length + rawCode.length + 2
+  )
+    throw new SyntaxError('Unexpected token');
+  return { wrapped, block };
+}
+
+function isValidWrappedObject(wrappedObj: string): boolean {
+  try {
+    const { block } = parseAsyncWrapped(wrappedObj);
+    const body = Array.isArray(block.body) ? block.body : [];
+    return body.length === 1 && isAstNode(body[0]) && body[0].type === 'ExpressionStatement';
+  } catch {
+    return false;
+  }
+}
+
+interface TlaAnalysis {
+  containsAwait: boolean;
+  containsReturn: boolean;
+  hoistedVars: Set<string>;
+  fnHoists: string[];
+  edits: Array<{ start: number; end: number; text: string }>;
+}
+
+function analyzeTla(wrapped: string, block: AstNode, strict: boolean): TlaAnalysis {
+  const hoistedVars = new Set<string>();
+  const fnHoists: string[] = [];
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  let containsAwait = false;
+  let containsReturn = false;
+
+  const visit = (node: unknown, parent: AstNode | undefined, parentKey: string): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, parent, parentKey);
+      return;
+    }
+    if (!isAstNode(node)) return;
+    const ty = node.type;
+    if (ty === 'FunctionExpression' || ty === 'ArrowFunctionExpression' || ty === 'StaticBlock')
+      return;
+    if (ty === 'AwaitExpression') containsAwait = true;
+    if (ty === 'ForOfStatement' && node.await === true) containsAwait = true;
+    if (ty === 'ReturnStatement') containsReturn = true;
+
+    const isTop = parent === block && parentKey === 'body';
+    if (ty === 'FunctionDeclaration') {
+      if (isAstNode(node.id) && typeof node.id.name === 'string') {
+        const name = node.id.name;
+        if (isTop) {
+          hoistedVars.add(name);
+          const anon =
+            wrapped.slice(node.start, node.id.start) + wrapped.slice(node.id.end, node.end);
+          fnHoists.push(`void (${name} = ${anon});`);
+          edits.push({ start: node.start, end: node.end, text: ';' });
+        } else if (!strict) {
+          // Sloppy block function: keep block hoist and publish on top-level `this`.
+          hoistedVars.add(name);
+          if (parent?.type === 'BlockStatement') {
+            edits.push({ start: node.start, end: node.start, text: `this.${name} = ${name}; ` });
+          } else {
+            edits.push({
+              start: node.start,
+              end: node.end,
+              text: `{ this.${name} = ${name}; ${wrapped.slice(node.start, node.end)} }`,
+            });
+          }
+        }
+      }
+      return;
+    }
+    if (
+      ty === 'ClassDeclaration' &&
+      isTop &&
+      isAstNode(node.id) &&
+      typeof node.id.name === 'string'
+    ) {
+      const name = node.id.name;
+      hoistedVars.add(name);
+      edits.push({
+        start: node.start,
+        end: node.end,
+        text: `void (${name} = ${wrapped.slice(node.start, node.end)});`,
+      });
+      // Still scan extends/computed keys for await; methods stop at FunctionExpression/StaticBlock.
+    }
+    if (
+      ty === 'VariableDeclaration' &&
+      Array.isArray(node.declarations) &&
+      (node.kind === 'var' || (isTop && (node.kind === 'let' || node.kind === 'const')))
+    ) {
+      const decls = node.declarations.filter(isAstNode);
+      const names: string[] = [];
+      for (const d of decls) collectPatternNames(d.id, names);
+      for (const n of names) hoistedVars.add(n);
+      if (
+        parentKey === 'left' &&
+        (parent?.type === 'ForInStatement' || parent?.type === 'ForOfStatement')
+      ) {
+        const id = decls[0]?.id;
+        if (isAstNode(id))
+          edits.push({ start: node.start, end: node.end, text: wrapped.slice(id.start, id.end) });
+      } else {
+        const parts: string[] = [];
+        for (const d of decls) {
+          if (!isAstNode(d.id)) continue;
+          if (isAstNode(d.init)) {
+            parts.push(
+              `(${wrapped.slice(d.id.start, d.id.end)} = (${wrapped.slice(d.init.start, d.init.end)}))`,
+            );
+          } else if (node.kind !== 'var') {
+            parts.push(`(${wrapped.slice(d.id.start, d.id.end)} = undefined)`);
+          }
+        }
+        if (parentKey === 'init' && parent?.type === 'ForStatement') {
+          edits.push({ start: node.start, end: node.end, text: parts.join(', ') });
+        } else {
+          edits.push({
+            start: node.start,
+            end: node.end,
+            text: parts.length > 0 ? `void (${parts.join(', ')});` : ';',
+          });
+        }
+      }
+      // Continue visiting initializers so `var x = await p` registers await;
+      // any nested var would be inside a function expression and ignored.
+    }
+
+    for (const [k, val] of Object.entries(node)) {
+      if (k === 'type' || k === 'start' || k === 'end') continue;
+      if (val !== null && typeof val === 'object') visit(val, node, k);
+    }
+  };
+
+  visit(block.body, block, 'body');
+  return { containsAwait, containsReturn, hoistedVars, fnHoists, edits };
+}
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new SyntaxError(String(err));
+}
+
+function applyReplEdits(
+  src: string,
+  edits: ReadonlyArray<{ start: number; end: number; text: string }>,
+): string {
+  if (edits.length === 0) return src;
+  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
+  let out = '';
+  let cur = 0;
+  for (const e of sorted) {
+    if (e.start < cur) continue;
+    out += src.slice(cur, e.start) + e.text;
+    cur = e.end;
+  }
+  return out + src.slice(cur);
+}
+
 /**
  * Rewrites REPL input into `var`-hoisted code compatible with `vm.runInContext`,
  * supporting persistent `const`/`let`/`class` bindings, `{ a: 1 }` object literal
- * convenience wrapping, and top-level `await`.
+ * convenience wrapping, strict mode, and top-level `await`.
  */
-function prepareReplCode(rawCode: string, strictMode: boolean): PreparedReplCode {
-  // Try object literal convenience wrapping `{ a: 1 }` -> `({ a: 1 })` first when no `;` at end
+function prepareReplCode(inputCode: string, strictMode: boolean): PreparedReplCode {
+  let rawCode = inputCode;
   if (isObjectLiteralCandidate(rawCode)) {
+    const wrappedObj = `(${rawCode.trim()}\n)`;
+    if (isValidWrappedObject(wrappedObj)) rawCode = wrappedObj;
+  }
+
+  const strictPrefix = strictMode ? "'use strict'; void 0;\n" : '';
+
+  if (/\bawait\b/.test(rawCode)) {
+    let parsed: { wrapped: string; block: AstNode } | undefined;
+    let asyncErr: unknown;
     try {
-      const wrappedObj = `(${rawCode}\n)`;
-      acornParse(wrappedObj, { ecmaVersion: 'latest', sourceType: 'script' });
-      return { script: strictMode ? `'use strict';\n${wrappedObj}` : wrappedObj, isAsync: false };
-    } catch {
-      // Fall through to normal statement/TLA parsing
+      parsed = parseAsyncWrapped(rawCode);
+    } catch (err) {
+      asyncErr = err;
+    }
+
+    if (parsed) {
+      const statements = Array.isArray(parsed.block.body)
+        ? parsed.block.body.filter(isAstNode)
+        : [];
+      const innerStrict = strictMode || hasStrictDirective(statements);
+      const analysis = analyzeTla(parsed.wrapped, parsed.block, innerStrict);
+      if (analysis.containsAwait && !analysis.containsReturn) {
+        // Wrap the trailing expression as `{ value: (expr) }` so promise-valued
+        // results (e.g. `(await x).p`) are not implicitly awaited again.
+        for (let i = statements.length - 1; i >= 0; i--) {
+          const st = statements[i];
+          if (st.type === 'EmptyStatement') continue;
+          if (st.type === 'ExpressionStatement' && isAstNode(st.expression)) {
+            const exprText = parsed.wrapped.slice(st.expression.start, st.expression.end);
+            analysis.edits.push({
+              start: st.start,
+              end: st.end,
+              text: `return { value: (${exprText}) };`,
+            });
+          }
+          break;
+        }
+        if (analysis.fnHoists.length > 0) {
+          const dEnd = directivePrologueEnd(statements);
+          const at = dEnd >= 0 ? dEnd : ASYNC_PREFIX.length;
+          const semi = dEnd >= 0 && parsed.wrapped[dEnd - 1] !== ';' ? ';' : '';
+          analysis.edits.unshift({
+            start: at,
+            end: at,
+            text: semi + analysis.fnHoists.join('') + '\n',
+          });
+        }
+        const rewritten = applyReplEdits(parsed.wrapped, analysis.edits);
+        const hoistPrefix =
+          analysis.hoistedVars.size > 0 ? `var ${[...analysis.hoistedVars].join(', ')};\n` : '';
+        return { script: `${strictPrefix}${hoistPrefix}${rewritten}`, isAsync: true };
+      }
+      // No top-level await or a stray `return`: fall through to sync handling.
+    } else if (asyncErr) {
+      const stripped = rawCode.replace(/\bawait\b/g, '');
+      if (isRecoverableError(rawCode, true) && isRecoverableError(stripped, false)) {
+        throw new Recoverable(toError(asyncErr));
+      }
+      // If the error precedes the first await, defer to the standard sync parse
+      // error (and if stripped code is valid for a dangling `await`, match v24's
+      // fall-through to sync execution/ReferenceError).
+      const errPos = isRecord(asyncErr) ? Reflect.get(asyncErr, 'pos') : undefined;
+      const awaitPos = rawCode.indexOf('await');
+      const beforeAwait =
+        typeof errPos === 'number' && awaitPos >= 0 && errPos - ASYNC_PREFIX.length < awaitPos;
+      let danglingFallthrough = false;
+      if (
+        !beforeAwait &&
+        typeof errPos === 'number' &&
+        errPos >= ASYNC_PREFIX.length + rawCode.trimEnd().length
+      ) {
+        try {
+          acornParse(stripped, { ecmaVersion: 'latest', sourceType: 'script' });
+          acornParse(rawCode, { ecmaVersion: 'latest', sourceType: 'script' });
+          danglingFallthrough = true;
+        } catch {
+          danglingFallthrough = false;
+        }
+      }
+      if (!beforeAwait && !danglingFallthrough) throw asyncErr;
     }
   }
 
-  // Check if code contains top-level `await` by parsing inside `(async () => { ... })()`
-  const asyncPrefix = '(async () => { ';
-  const asyncSuffix = '\n})()';
-  const asyncWrapped = `${asyncPrefix}${rawCode}${asyncSuffix}`;
   let parsedProgram: AstNode | undefined;
-  let parsedAsAsync = false;
-
   try {
-    const ast: unknown = acornParse(rawCode, {
-      ecmaVersion: 'latest',
-      sourceType: 'script',
-    });
+    const ast: unknown = acornParse(rawCode, { ecmaVersion: 'latest', sourceType: 'script' });
     if (isAstNode(ast)) parsedProgram = ast;
   } catch (syncErr) {
-    if (rawCode.includes('await')) {
-      try {
-        const ast: unknown = acornParse(asyncWrapped, {
-          ecmaVersion: 'latest',
-          sourceType: 'script',
-        });
-        if (isAstNode(ast)) parsedProgram = ast;
-        parsedAsAsync = true;
-      } catch (asyncErr) {
-        if (
-          isRecoverableSyntaxError(asyncErr, asyncWrapped) ||
-          isRecoverableSyntaxError(syncErr, rawCode)
-        ) {
-          throw new Recoverable(
-            syncErr instanceof Error ? syncErr : new SyntaxError(String(syncErr)),
-          );
-        }
-        throw syncErr;
-      }
-    } else {
-      if (isRecoverableSyntaxError(syncErr, rawCode)) {
-        throw new Recoverable(
-          syncErr instanceof Error ? syncErr : new SyntaxError(String(syncErr)),
-        );
-      }
-      throw syncErr;
+    if (isRecoverableError(rawCode, false)) {
+      throw new Recoverable(toError(syncErr));
     }
+    throw syncErr;
   }
 
-  if (parsedAsAsync && parsedProgram) {
-    const bodyArr = Reflect.get(parsedProgram, 'body');
-    const exprStmt = Array.isArray(bodyArr) ? bodyArr[0] : undefined;
-    const callExpr = isRecord(exprStmt) ? exprStmt.expression : undefined;
-    const arrowFn = isRecord(callExpr) ? callExpr.callee : undefined;
-    const blockBody = isRecord(arrowFn) ? arrowFn.body : undefined;
-    if (
-      !isRecord(blockBody) ||
-      !Array.isArray(blockBody.body) ||
-      !containsTopLevelAwait(blockBody)
-    ) {
-      throw new SyntaxError('Unexpected await');
-    }
-    const statements = blockBody.body.filter(isAstNode);
-    const hoistedVars = new Set<string>();
-    const edits: Array<{ start: number; end: number; text: string }> = [];
-
-    for (let idx = 0; idx < statements.length; idx += 1) {
-      const stmt = statements[idx];
-      const isLast = idx === statements.length - 1;
-      if (stmt.type === 'VariableDeclaration' && Array.isArray(stmt.declarations)) {
-        const decls = stmt.declarations.filter(isAstNode);
-        const assignParts: string[] = [];
-        for (const d of decls) {
-          const names: string[] = [];
-          collectPatternNames(d.id, names);
-          for (const n of names) hoistedVars.add(n);
-          if (isAstNode(d.id)) {
-            const idText = asyncWrapped.slice(d.id.start, d.id.end);
-            const initText = isAstNode(d.init)
-              ? asyncWrapped.slice(d.init.start, d.init.end)
-              : 'undefined';
-            assignParts.push(`(${idText} = ${initText})`);
-          }
-        }
-        edits.push({
-          start: stmt.start,
-          end: stmt.end,
-          text: `void (${assignParts.join(', ')});`,
-        });
-      } else if (
-        stmt.type === 'ClassDeclaration' &&
-        isRecord(stmt.id) &&
-        typeof stmt.id.name === 'string'
-      ) {
-        const name = stmt.id.name;
-        hoistedVars.add(name);
-        const classExpr = asyncWrapped.slice(stmt.start, stmt.end);
-        edits.push({
-          start: stmt.start,
-          end: stmt.end,
-          text: `void (${name} = ${classExpr});`,
-        });
-      } else if (
-        stmt.type === 'FunctionDeclaration' &&
-        isRecord(stmt.id) &&
-        typeof stmt.id.name === 'string'
-      ) {
-        const name = stmt.id.name;
-        hoistedVars.add(name);
-        const fnText = asyncWrapped.slice(stmt.start, stmt.end);
-        edits.push({
-          start: stmt.start,
-          end: stmt.end,
-          text: `${fnText}; void (${name});`,
-        });
-      } else if (isLast && stmt.type === 'ExpressionStatement' && isAstNode(stmt.expression)) {
-        const exprText = asyncWrapped.slice(stmt.expression.start, stmt.expression.end);
-        edits.push({
-          start: stmt.start,
-          end: stmt.end,
-          text: `return (${exprText});`,
-        });
-      }
-    }
-
-    let rewritten = asyncWrapped;
-    for (const edit of edits.sort((a, b) => b.start - a.start)) {
-      rewritten = rewritten.slice(0, edit.start) + edit.text + rewritten.slice(edit.end);
-    }
-    const hoistPrefix = hoistedVars.size > 0 ? `var ${[...hoistedVars].join(', ')}; ` : '';
-    return { script: `${hoistPrefix}${rewritten}`, isAsync: true };
-  }
-
-  // Synchronous script: rewrite top-level `let`/`const`/`class` into `var` so `vm.runInContext` persists them!
+  // Rewrite top-level `let`/`const`/`class` into `var` so vm bindings persist across lines.
   const bodyStatements = Array.isArray(parsedProgram?.body)
     ? parsedProgram.body.filter(isAstNode)
     : [];
@@ -358,7 +529,7 @@ function prepareReplCode(rawCode: string, strictMode: boolean): PreparedReplCode
   for (const stmt of bodyStatements) {
     if (
       stmt.type === 'VariableDeclaration' &&
-      stmt.kind !== 'var' &&
+      (stmt.kind === 'let' || stmt.kind === 'const') &&
       Array.isArray(stmt.declarations)
     ) {
       const decls = stmt.declarations.filter(isAstNode);
@@ -368,7 +539,7 @@ function prepareReplCode(rawCode: string, strictMode: boolean): PreparedReplCode
         if (isAstNode(d.id)) {
           const idText = rawCode.slice(d.id.start, d.id.end);
           const initText = isAstNode(d.init)
-            ? rawCode.slice(d.init.start, d.init.end)
+            ? `(${rawCode.slice(d.init.start, d.init.end)})`
             : 'undefined';
           assignParts.push(`(${idText} = ${initText})`);
         }
@@ -394,14 +565,90 @@ function prepareReplCode(rawCode: string, strictMode: boolean): PreparedReplCode
     }
   }
 
-  let out = rawCode;
-  for (const edit of edits.sort((a, b) => b.start - a.start)) {
-    out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
-  }
   const uniqueHoisted = [...new Set(hoistedVars)];
-  const hoistCode = uniqueHoisted.length > 0 ? `var ${uniqueHoisted.join(', ')};\n` : '';
-  const strictPrefix = strictMode && uniqueHoisted.length === 0 ? `'use strict';\n` : '';
-  return { script: `${strictPrefix}${hoistCode}${out}`, isAsync: false };
+  if (uniqueHoisted.length > 0) {
+    const dEnd = directivePrologueEnd(bodyStatements);
+    const at = dEnd >= 0 ? dEnd : 0;
+    const semi = dEnd >= 0 && rawCode[dEnd - 1] !== ';' ? ';' : '';
+    edits.unshift({ start: at, end: at, text: `${semi}var ${uniqueHoisted.join(', ')};\n` });
+  }
+  const out = applyReplEdits(rawCode, edits);
+  return { script: `${strictPrefix}${out}`, isAsync: false };
+}
+
+// Node/Web globals exposed on a fresh non-global REPL context.
+const EXTRA_CONTEXT_GLOBALS = [
+  'AbortController',
+  'AbortSignal',
+  'Blob',
+  'BroadcastChannel',
+  'Buffer',
+  'ByteLengthQueuingStrategy',
+  'CloseEvent',
+  'CompressionStream',
+  'CountQueuingStrategy',
+  'Crypto',
+  'CryptoKey',
+  'CustomEvent',
+  'DOMException',
+  'DecompressionStream',
+  'Event',
+  'EventTarget',
+  'File',
+  'FormData',
+  'Headers',
+  'MessageChannel',
+  'MessageEvent',
+  'MessagePort',
+  'Navigator',
+  'Performance',
+  'PerformanceEntry',
+  'PerformanceMark',
+  'PerformanceMeasure',
+  'PerformanceObserver',
+  'PerformanceObserverEntryList',
+  'PerformanceResourceTiming',
+  'ReadableByteStreamController',
+  'ReadableStream',
+  'ReadableStreamBYOBReader',
+  'ReadableStreamBYOBRequest',
+  'ReadableStreamDefaultController',
+  'ReadableStreamDefaultReader',
+  'Request',
+  'Response',
+  'SubtleCrypto',
+  'TextDecoder',
+  'TextDecoderStream',
+  'TextEncoder',
+  'TextEncoderStream',
+  'TransformStream',
+  'TransformStreamDefaultController',
+  'URL',
+  'URLPattern',
+  'URLSearchParams',
+  'WebSocket',
+  'WritableStream',
+  'WritableStreamDefaultController',
+  'WritableStreamDefaultWriter',
+  'atob',
+  'btoa',
+  'clearImmediate',
+  'clearInterval',
+  'clearTimeout',
+  'crypto',
+  'fetch',
+  'navigator',
+  'performance',
+  'queueMicrotask',
+  'setImmediate',
+  'setInterval',
+  'setTimeout',
+  'structuredClone',
+] as const;
+
+function turnOffEditorMode(repl: ReplServerInstance): void {
+  repl.editorMode = false;
+  repl.setPrompt(repl._initialPrompt);
 }
 
 export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
@@ -418,12 +665,11 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
       ? { ...deps.util.inspect.defaultOptions, showProxy: true }
       : { showProxy: true };
 
-  const writer = Object.assign(
-    function writer(obj: unknown): string {
-      return inspectFn(obj, writerOptions);
-    },
+  const writer: ((obj: unknown) => string) & { options: Record<string, unknown> } = Object.assign(
+    (obj: unknown): string => inspectFn(obj, writer.options),
     { options: writerOptions },
   );
+  Object.defineProperty(writer, 'name', { configurable: true, value: 'writer' });
 
   const rawReadline = deps.readline;
   if (!isObjectOrFunction(rawReadline) || typeof rawReadline.Interface !== 'function') {
@@ -456,7 +702,9 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     loadBuiltin: (id: string) => unknown,
   ): void {
     for (const name of builtinLibs) {
-      if (name.includes('/') || Object.prototype.hasOwnProperty.call(context, name)) {
+      // `crypto` is WebCrypto on global (inherited on WorkerGlobalScope in browsers);
+      // shadowing it with node:crypto would break / recurse WebCrypto accessors.
+      if (name.includes('/') || name === 'crypto' || name in context) {
         continue;
       }
       const setReal = (val: unknown): void => {
@@ -593,10 +841,26 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
         self.lastError = e;
       }
       let errText = '';
-      if (isRecord(e) && typeof e.stack === 'string') {
-        errText = e.stack;
-      } else {
+      try {
         errText = self.writer(e);
+      } catch {
+        errText = '';
+      }
+      if (e instanceof Error) {
+        if (
+          typeof e.stack === 'string' &&
+          e.stack.length > 0 &&
+          Object.keys(e).length === 0 &&
+          !errText.includes('\n    at ')
+        ) {
+          errText = e.stack;
+        } else if (errText.startsWith('[') && errText.endsWith(']') && !errText.includes('\n')) {
+          errText = errText.slice(1, -1);
+        } else if (errText === '' && typeof e.stack === 'string') {
+          errText = e.stack;
+        }
+      } else if (errText === '' && isRecord(e) && typeof e.stack === 'string') {
+        errText = e.stack;
       }
       const prefixed = errText.startsWith('Uncaught') ? errText : `Uncaught ${errText}`;
       self.output.write(prefixed.endsWith('\n') ? prefixed : `${prefixed}\n`);
@@ -625,6 +889,27 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
       configurable: true,
     });
 
+    const invokeCb = (
+      cb: (err: unknown, result?: unknown) => void,
+      args: [unknown] | [unknown, unknown],
+    ): void => {
+      try {
+        Reflect.apply(cb, undefined, args);
+      } catch (cbErr) {
+        if (Reflect.get(deps.process, 'domain') === self._domain) self._domain.exit();
+        throw cbErr;
+      }
+    };
+
+    const emitEvalError = (execErr: unknown): void => {
+      const pd = Reflect.get(deps.process, 'domain');
+      if (isObjectOrFunction(pd) && typeof pd.emit === 'function') {
+        Reflect.apply(pd.emit, pd, ['error', execErr]);
+        return;
+      }
+      self._domain.emit('error', execErr);
+    };
+
     const defaultEval = (
       code: string,
       context: Record<string, unknown>,
@@ -632,19 +917,19 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
       cb: (err: unknown, result?: unknown) => void,
     ): void => {
       if (code.trim() === '') {
-        cb(null);
+        invokeCb(cb, [null]);
         return;
       }
       let prepared: PreparedReplCode;
       try {
         prepared = prepareReplCode(code, self.replMode === REPL_MODE_STRICT);
       } catch (parseErr) {
-        cb(parseErr);
+        invokeCb(cb, [parseErr]);
         return;
       }
 
+      let evaluated: unknown;
       try {
-        let evaluated: unknown;
         if (self.useGlobal) {
           const runThis = vmRecord.runInThisContext;
           if (typeof runThis !== 'function') {
@@ -662,46 +947,73 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
             { filename: file },
           ]);
         }
-
-        if (
-          prepared.isAsync &&
-          evaluated !== null &&
-          (typeof evaluated === 'object' || typeof evaluated === 'function')
-        ) {
-          const thenCandidate = Reflect.get(evaluated, 'then');
-          if (typeof thenCandidate === 'function') {
-            Reflect.apply(thenCandidate, evaluated, [
-              (val: unknown) => cb(null, val),
-              (err: unknown) => cb(err ?? new Error('Unhandled rejection')),
-            ]);
-            return;
-          }
-        }
-
-        cb(null, evaluated);
       } catch (execErr) {
-        cb(execErr);
+        emitEvalError(execErr);
+        return;
       }
+
+      if (
+        prepared.isAsync &&
+        evaluated !== null &&
+        (typeof evaluated === 'object' || typeof evaluated === 'function')
+      ) {
+        let thenCandidate: unknown;
+        try {
+          thenCandidate = Reflect.get(evaluated, 'then');
+        } catch (execErr) {
+          emitEvalError(execErr);
+          return;
+        }
+        if (typeof thenCandidate === 'function') {
+          try {
+            Reflect.apply(thenCandidate, evaluated, [
+              (val: unknown) => {
+                const unwrapped = isRecord(val) && Object.hasOwn(val, 'value') ? val.value : val;
+                cb(null, unwrapped);
+              },
+              (rejErr: unknown) => {
+                self._domain.emit('error', rejErr);
+              },
+            ]);
+          } catch (execErr) {
+            emitEvalError(execErr);
+          }
+          return;
+        }
+      }
+
+      invokeCb(cb, [null, evaluated]);
     };
 
     if (resolvedEval !== undefined && typeof resolvedEval !== 'function') {
       throw invalidArgType('options.eval', 'function', resolvedEval);
     }
-    if (typeof resolvedEval === 'function') {
-      // Invariant: narrowed `resolvedEval` to function above.
-      self.eval = resolvedEval as ReplServerInstance['eval'];
-    } else {
-      self.eval = defaultEval;
-    }
+    const baseEval: ReplServerInstance['eval'] =
+      typeof resolvedEval === 'function'
+        ? (resolvedEval as ReplServerInstance['eval'])
+        : defaultEval;
+    self.eval = self._domain.bind(
+      baseEval as unknown as (...args: unknown[]) => unknown,
+    ) as unknown as ReplServerInstance['eval'];
 
     if (typeof options.writer === 'function') {
       // Invariant: narrowed `options.writer` to function above.
       self.writer = options.writer as ReplServerInstance['writer'];
     } else {
-      self.writer = writer;
-    }
-    if (self.writer === writer) {
-      writerOptions.colors = self.useColors;
+      const instOpts: Record<string, unknown> = Object.create(writer.options) as Record<
+        string,
+        unknown
+      >;
+      instOpts.colors = self.useColors;
+      const instWriter = Object.assign(
+        function replWriter(obj: unknown): string {
+          const base = isRecord(writer.options) ? writer.options : {};
+          const own = isRecord(instWriter.options) ? instWriter.options : {};
+          return inspectFn(obj, { ...base, ...own });
+        },
+        { options: instOpts },
+      );
+      self.writer = instWriter;
     }
 
     const rawCommands: Record<string, ReplCommand> = Object.create(null);
@@ -710,6 +1022,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     self.resetContext();
 
     let sawSIGINT = false;
+    let sawCtrlD = false;
 
     self.on('close', () => {
       if (!closed) {
@@ -726,6 +1039,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
       if (typeof clearLineFn === 'function') {
         Reflect.apply(clearLineFn, self, []);
       }
+      turnOffEditorMode(self);
       if (!hasBuffered && currentLine.length === 0) {
         if (sawSIGINT) {
           self.close();
@@ -762,11 +1076,13 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
         const keyword = match?.[1];
         const rest = match?.[2] ?? '';
         if (keyword && Object.prototype.hasOwnProperty.call(self.commands, keyword)) {
+          sawCtrlD = false;
           const entry = self.commands[keyword];
           Reflect.apply(entry.action, self, [rest]);
           return;
         }
         if (!self[kBufferedCommandSymbol]) {
+          sawCtrlD = false;
           self.output.write('Invalid REPL keyword\n');
           self.clearBufferedCommand();
           self.displayPrompt();
@@ -778,15 +1094,17 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
       self.lines.push(cmd);
       const resourceName = `REPL${nextReplId}`;
       nextReplId += 1;
+      const fromCtrlD = sawCtrlD;
+      sawCtrlD = false;
 
       function finish(err: unknown, ret?: unknown): void {
-        if (err) {
-          if (err instanceof Recoverable) {
+        if (err !== null && err !== undefined) {
+          if (err instanceof Recoverable && !fromCtrlD) {
             self[kBufferedCommandSymbol] += `${cmd}\n`;
             self.displayPrompt();
             return;
           }
-          const actualErr = isRecord(err) && 'err' in err && err.err ? err.err : err;
+          const actualErr = err instanceof Recoverable ? err.err : err;
           self._domain.emit('error', actualErr);
           return;
         }
@@ -805,6 +1123,34 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
 
       self.eval(evalCmd, self.context, resourceName, finish);
     });
+
+    const baseTty = Reflect.get(self, '_ttyWrite');
+    if (typeof baseTty === 'function') {
+      const ttyWrite = (d: unknown, key: unknown): void => {
+        Reflect.apply(baseTty, self, [d, key]);
+      };
+      Reflect.set(self, '_ttyWrite', (d: unknown, rawKey: unknown) => {
+        const key = isRecord(rawKey) ? rawKey : {};
+        if (self.editorMode && self.terminal) {
+          if (key.ctrl && !key.shift) {
+            if (key.name === 'd') {
+              turnOffEditorMode(self);
+              sawCtrlD = true;
+              try {
+                ttyWrite(d, { name: 'return' });
+              } finally {
+                sawCtrlD = false;
+              }
+              return;
+            }
+            if (key.name === 'n' || key.name === 'p') return;
+          } else if (key.name === 'up' || key.name === 'down') {
+            return;
+          }
+        }
+        ttyWrite(d, rawKey);
+      });
+    }
 
     self.displayPrompt();
     return self;
@@ -825,7 +1171,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
   ): void {
     let promptStr = this._initialPrompt;
     if (this[kBufferedCommandSymbol].length > 0) {
-      promptStr = '... ';
+      promptStr = '| ';
     }
     this.setPrompt(promptStr);
     this.prompt(preserveCursor);
@@ -864,25 +1210,62 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
         throw new Error('vm.createContext is unavailable');
       }
       const seed: Record<string, unknown> = {
-        console: deps.console,
         process: deps.process,
-        Buffer: Reflect.get(globalThis, 'Buffer'),
-        setTimeout: Reflect.get(globalThis, 'setTimeout'),
-        clearTimeout: Reflect.get(globalThis, 'clearTimeout'),
-        setInterval: Reflect.get(globalThis, 'setInterval'),
-        clearInterval: Reflect.get(globalThis, 'clearInterval'),
-        setImmediate: Reflect.get(globalThis, 'setImmediate'),
-        clearImmediate: Reflect.get(globalThis, 'clearImmediate'),
-        queueMicrotask: Reflect.get(globalThis, 'queueMicrotask'),
       };
-      seed.global = seed;
-      seed.globalThis = seed;
+      for (const name of EXTRA_CONTEXT_GLOBALS) {
+        if (name in globalThis) seed[name] = Reflect.get(globalThis, name);
+      }
+      const ConsoleCtor = Reflect.get(deps.console, 'Console');
+      let ctxConsole: unknown = deps.console;
+      if (typeof ConsoleCtor === 'function' && this.output) {
+        try {
+          ctxConsole = Reflect.construct(ConsoleCtor, [this.output]);
+        } catch {
+          ctxConsole = deps.console;
+        }
+      }
+      seed.console = ctxConsole;
       const createdCtx: unknown = Reflect.apply(createCtx, vmRecord, [seed]);
       if (!isRecord(createdCtx)) {
         throw new Error('vm.createContext did not return an object');
       }
       context = createdCtx;
+      const runCtx = vmRecord.runInContext;
+      if (typeof runCtx === 'function') {
+        context.global = Reflect.apply(runCtx, vmRecord, ['globalThis', context]);
+      }
     }
+
+    let replModule: unknown;
+    const ModCtor =
+      typeof moduleObj === 'function'
+        ? moduleObj
+        : isObjectOrFunction(moduleObj) && typeof moduleObj.Module === 'function'
+          ? moduleObj.Module
+          : undefined;
+    if (typeof ModCtor === 'function') {
+      try {
+        replModule = Reflect.construct(ModCtor, ['<repl>']);
+      } catch {
+        replModule = undefined;
+      }
+    }
+    if (!isRecord(replModule)) {
+      replModule = {
+        id: '<repl>',
+        exports: {},
+        filename: null,
+        loaded: false,
+        children: [],
+        paths: [],
+      };
+    }
+    Object.defineProperty(context, 'module', {
+      configurable: true,
+      writable: true,
+      enumerable: false,
+      value: replModule,
+    });
 
     let replReq: ((id: string) => unknown) | undefined;
     if (isObjectOrFunction(moduleObj) && typeof moduleObj.createRequire === 'function') {
@@ -890,15 +1273,20 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
         const reqPath = path.resolve(deps.cwd(), '<repl>');
         const created = Reflect.apply(moduleObj.createRequire, moduleObj, [reqPath]);
         if (typeof created === 'function') {
-          replReq = (id: string) => Reflect.apply(created, undefined, [id]);
+          replReq = created as (id: string) => unknown;
         }
       } catch {
         // Ignore if createRequire rejects synthetic path
       }
     }
     if (replReq) {
-      context.require = replReq;
-      addBuiltinsToContext(context, replReq);
+      Object.defineProperty(context, 'require', {
+        configurable: true,
+        writable: true,
+        enumerable: false,
+        value: replReq,
+      });
+      addBuiltinsToContext(context, (id) => Reflect.apply(replReq, undefined, [id]));
     }
 
     return context;
@@ -955,6 +1343,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     repl.defineCommand('break', {
       help: 'Sometimes you get stuck, this gets you out',
       action() {
+        turnOffEditorMode(this);
         this.clearBufferedCommand();
         this.displayPrompt();
       },
@@ -966,6 +1355,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     repl.defineCommand('clear', {
       help: clearHelp,
       action() {
+        turnOffEditorMode(this);
         this.clearBufferedCommand();
         if (!this.useGlobal) {
           this.output.write('Clearing context...\n');
@@ -1037,17 +1427,23 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
             stats.isFile() &&
             typeof readSync === 'function'
           ) {
+            const content = String(Reflect.apply(readSync, fsObj, [file, 'utf8']));
+            let wroteOk = false;
             this.editorMode = true;
             this.setPrompt('');
-            const content = String(Reflect.apply(readSync, fsObj, [file, 'utf8']));
-            this.write(content);
-            this.editorMode = false;
-            this.setPrompt(this._initialPrompt);
+            try {
+              this.write(content);
+              wroteOk = true;
+            } finally {
+              turnOffEditorMode(this);
+              if (!wroteOk) this.clearBufferedCommand();
+            }
             this.write('\n');
-          } else {
-            this.output.write(`Failed to load: ${file} is not a valid file\n`);
+            return;
           }
+          this.output.write(`Failed to load: ${file} is not a valid file\n`);
         } catch (err) {
+          turnOffEditorMode(this);
           if (isRecord(err) && err.code === 'ERR_MISSING_ARGS' && typeof err.message === 'string') {
             this.output.write(`${err.message}\n`);
           } else {

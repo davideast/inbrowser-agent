@@ -39,6 +39,91 @@ function removeInsertions(pairs: readonly number[], column: number): number {
   return index - shift + 1;
 }
 
+/** One loader text replacement after compilation, stored with zero-based line/column spans. */
+export interface PostEdit {
+  bl: number;
+  bc: number;
+  bel: number;
+  bec: number;
+  fl: number;
+  fc: number;
+  fel: number;
+  fec: number;
+}
+
+/** Builds reverse-map spans for non-overlapping edits applied to `before`. */
+export function buildPostEdits(
+  before: string,
+  edits: readonly { start: number; end: number; text: string }[],
+): PostEdit[] {
+  if (edits.length === 0) return [];
+  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
+  const out: PostEdit[] = [];
+  let pos = 0;
+  let bl = 0;
+  let bc = 0;
+  let fl = 0;
+  let fc = 0;
+  const advance = (text: string, from: number, to: number): [number, number] => {
+    let lines = 0;
+    let lastNl = -1;
+    for (let i = text.indexOf('\n', from); i >= 0 && i < to; i = text.indexOf('\n', i + 1)) {
+      lines++;
+      lastNl = i;
+    }
+    return [lines, lastNl < 0 ? to - from : to - lastNl - 1];
+  };
+  for (const e of sorted) {
+    if (e.start < pos) continue;
+    const [gl, gc] = advance(before, pos, e.start);
+    if (gl > 0) {
+      bl += gl;
+      fl += gl;
+      bc = gc;
+      fc = gc;
+    } else {
+      bc += gc;
+      fc += gc;
+    }
+    const sbl = bl;
+    const sbc = bc;
+    const sfl = fl;
+    const sfc = fc;
+    const [rl, rc] = advance(before, e.start, e.end);
+    if (rl > 0) {
+      bl += rl;
+      bc = rc;
+    } else bc += rc;
+    const [il, ic] = advance(e.text, 0, e.text.length);
+    if (il > 0) {
+      fl += il;
+      fc = ic;
+    } else fc += ic;
+    out.push({ bl: sbl, bc: sbc, bel: bl, bec: bc, fl: sfl, fc: sfc, fel: fl, fec: fc });
+    pos = e.end;
+  }
+  return out;
+}
+
+function unapplyPostEdits(
+  edits: readonly PostEdit[],
+  line0: number,
+  col1: number,
+): [number, number] {
+  const fc = col1 - 1;
+  let lineDelta = 0;
+  let lastEndLine = -1;
+  let lastColDelta = 0;
+  for (const e of edits) {
+    if (line0 < e.fl || (line0 === e.fl && fc < e.fc)) break;
+    if (line0 < e.fel || (line0 === e.fel && fc < e.fec)) return [e.bl, e.bc + 1];
+    lineDelta = e.fel - e.bel;
+    lastEndLine = e.fel;
+    lastColDelta = e.fec - e.bec;
+  }
+  return [line0 - lineDelta, (line0 === lastEndLine ? fc - lastColDelta : fc) + 1];
+}
+
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const MAP_COMMENT = '//# sourceMappingURL=data:application/json;base64,';
 
@@ -97,7 +182,7 @@ export function decodeMappings(mappings: string): number[][] {
  * its frames keep the positions the engine reported.
  */
 export function createScriptMaps(limit: number) {
-  type Script = ScriptOrigin & { encoded?: string; lines?: number[][] };
+  type Script = ScriptOrigin & { encoded?: string; lines?: number[][]; postEdits?: PostEdit[] };
   const scripts = new Map<string, Script>();
   let retained = 0;
   return {
@@ -114,6 +199,16 @@ export function createScriptMaps(limit: number) {
       retained += size;
       scripts.set(name, { ...origin, encoded });
     },
+    /** Records import/meta/hashbang rewrites applied to a registered script after compile. */
+    adjust(
+      name: string,
+      before: string,
+      edits: readonly { start: number; end: number; text: string }[],
+    ): void {
+      const script = scripts.get(name);
+      if (!script || edits.length === 0) return;
+      script.postEdits = buildPostEdits(before, edits);
+    },
     /**
      * The original position for an engine-reported one (both one-based).
      * `undefined`: the script is not registered. `'generated'`: the position is
@@ -122,7 +217,9 @@ export function createScriptMaps(limit: number) {
     locate(name: string, line: number, column: number): Position | 'generated' | undefined {
       const script = scripts.get(name);
       if (!script) return undefined;
-      const generatedLine = line - 1 - script.lineOffset;
+      let generatedLine = line - 1 - script.lineOffset;
+      if (script.postEdits)
+        [generatedLine, column] = unapplyPostEdits(script.postEdits, generatedLine, column);
       const inserted = script.insertions?.get(generatedLine);
       if (inserted) column = removeInsertions(inserted, column);
       let position: Position;

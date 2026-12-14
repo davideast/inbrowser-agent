@@ -88,15 +88,22 @@ export function createLoader(
   builtins: Record<string, unknown>,
   globals: Record<string, unknown>,
   transport: {
-    compileContext?: (
+    compileContext?: ((
       source: string,
       filename: string,
       options?: {
         generated?: boolean;
         module?: number;
         script?: { name: string; lineOffset: number };
+        vmEvalHandled?: boolean;
       },
-    ) => string;
+    ) => string) & {
+      adjust?: (
+        name: string,
+        before: string,
+        edits: readonly { start: number; end: number; text: string }[],
+      ) => void;
+    };
     /** Experimental async context: frames for ESM graph evaluation. */
     moduleContext?: {
       open(evaluation: number): void;
@@ -899,12 +906,24 @@ export function createLoader(
       // CJS owns a synchronous wrapper. Redirect only dynamic import tokens;
       // hooks can compile source without changing the canonical filesystem.
       const [imports] = parse(source, filename);
-      for (const item of [...imports].reverse()) {
+      const cjsEdits: { start: number; end: number; text: string }[] = [];
+      if (source.startsWith('#!')) {
+        const nl = source.indexOf('\n');
+        cjsEdits.push({ start: 0, end: nl < 0 ? source.length : nl, text: '' });
+      }
+      for (const item of imports) {
         if (item.t === 2) {
-          source =
-            source.slice(0, item.ss) +
-            `${bridge}.import.bind(null,${JSON.stringify(filename)})` +
-            source.slice(item.d);
+          cjsEdits.push({
+            start: item.ss,
+            end: item.d,
+            text: `${bridge}.import.bind(null,${JSON.stringify(filename)})`,
+          });
+        }
+      }
+      if (cjsEdits.length > 0) {
+        transport.compileContext?.adjust?.(label, source, cjsEdits);
+        for (const edit of cjsEdits.sort((a, b) => b.start - a.start)) {
+          source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
         }
       }
       const require = makeRequire(filename, this);
@@ -914,7 +933,7 @@ export function createLoader(
         'module',
         '__filename',
         '__dirname',
-        source.replace(/^#![^\n]*/, '') + '\n//# sourceURL=' + label,
+        source + '\n//# sourceURL=' + label,
       );
       return fn.call(this.exports, this.exports, require, this, filename, path.dirname(filename));
     }
@@ -1052,8 +1071,17 @@ export function createLoader(
     }),
   );
   builtins.vm = createVm({
-    compile: (source) => transport.compileContext?.(source, 'vm') ?? source,
+    compile: (source, vmEvalHandled) =>
+      transport.compileContext?.(
+        source,
+        'vm',
+        vmEvalHandled ? { vmEvalHandled: true } : undefined,
+      ) ?? source,
     evaluate: (source) => evaluateScript(source),
+    nativeEval: evaluateScript,
+    validateFunction: (args) => {
+      new NativeFunction(...args);
+    },
     evaluateInScope: (thisValue, holder) =>
       Reflect.apply(evaluateInVmScope, thisValue, [evaluateScript, holder]),
     holderName: vmHolder,
@@ -1445,6 +1473,7 @@ export function createLoader(
           throw fault('ENOSYS', 'Source/defer imports are not yet supported');
         }
       }
+      if (edits.length > 0) transport.compileContext?.adjust?.(url, source, edits);
       for (const edit of edits.sort((a, b) => b.start - a.start)) {
         source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
       }
@@ -1623,7 +1652,7 @@ export function createLoader(
         Object.defineProperty(Context, 'length', { configurable: true, value: 1 });
         Object.defineProperty(Native.prototype, 'constructor', {
           configurable: true,
-          writable: !global,
+          writable: global,
           value: Context,
         });
         if (global)
