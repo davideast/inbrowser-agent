@@ -1311,7 +1311,7 @@ export function extractSecretKeyBytes(key: unknown, encoding: unknown): Uint8Arr
 export function extractHkdfSecretKeyBytes(ikm: unknown): Uint8Array | undefined {
   if (!isKeyObject(ikm)) return undefined;
   const slot = requireKeySlot(ikm);
-  if (slot.kind !== 'secret') return undefined;
+  if (slot.kind !== 'secret') throw invalidKeyObjectType(slot.kind, 'secret');
   if (!slot.bytes) {
     throw fault('ENOSYS', 'HKDF with a non-extractable WebCrypto key is unsupported');
   }

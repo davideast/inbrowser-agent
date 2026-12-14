@@ -111,8 +111,10 @@ describe('Node v24.23.0 runtime defect fixes (v8, wasi, crypto)', () => {
     expect(hash('sha-384', 'hello', 'hex')).toBe(hash('sha384', 'hello', 'hex'));
     expect(hash('sha2-224', 'hello', 'hex')).toBe(hash('sha224', 'hello', 'hex'));
 
+    expect(hash('md5', 'hello', 'hex')).toBe('5d41402abc4b2a76b9719d911017c592');
+
     // Truly unsupported OpenSSL digests still fail explicitly with ENOSYS.
-    expect(() => hash('md5', 'hello', 'hex')).toThrowError(
+    expect(() => hash('ripemd160', 'hello', 'hex')).toThrowError(
       expect.objectContaining({ code: 'ENOSYS' }),
     );
     // Unknown digest names fail with Node's "Digest method ... is not supported" message.

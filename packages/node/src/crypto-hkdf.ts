@@ -1,3 +1,4 @@
+import { kMaxLength } from 'buffer';
 import {
   invalidArgType,
   outOfRange,
@@ -7,12 +8,13 @@ import {
   validateInteger,
   validateString,
   viewBytes,
+  wrapCallback,
 } from './crypto-args';
 import { fipsEnabled } from './crypto-fips';
 import { hmac } from './crypto-hmac';
 import { extractHkdfSecretKeyBytes } from './crypto-keys';
 
-// HKDF (RFC 5869) over the HMAC in crypto-hmac.ts, with Node 22's validation
+// HKDF (RFC 5869) over the HMAC in crypto-hmac.ts, with Node's validation
 // order, error codes and ArrayBuffer result.
 
 const ikmTypes = typeList(
@@ -55,7 +57,7 @@ function validateParameters(
   }
   const saltBytes = byteSource(salt, 'salt');
   const infoBytes = byteSource(info, 'info');
-  const keyLength = validateInteger(length, 'length', 0, Number.MAX_SAFE_INTEGER);
+  const keyLength = validateInteger(length, 'length', 0, kMaxLength);
   if (infoBytes.byteLength > 1024)
     throw outOfRange('info', 'must not contain more than 1024 bytes', infoBytes.byteLength);
   return { digest: digestName, ikm: ikmBytes, salt: saltBytes, info: infoBytes, length: keyLength };
@@ -71,12 +73,16 @@ function prepare(parameters: Parameters) {
   return digest;
 }
 
-function derive(parameters: Parameters, digest: ReturnType<typeof resolveDigest>): ArrayBuffer {
+function derive(
+  parameters: Parameters,
+  digest: ReturnType<typeof resolveDigest>,
+  fips = fipsEnabled(),
+): ArrayBuffer {
   // Node's FIPS-without-provider state fails the derivation the same way a zero length does.
-  if (parameters.length === 0 || fipsEnabled()) throw new Error('Deriving bits failed');
+  if (parameters.length === 0 || fips) throw new Error('Deriving bits failed');
   const prk = hmac(
     digest,
-    parameters.salt.length === 0 ? new Uint8Array(digest.size) : parameters.salt,
+    parameters.salt.byteLength === 0 ? new Uint8Array(digest.size) : parameters.salt,
     parameters.ikm,
   );
   const output = new Uint8Array(parameters.length);
@@ -106,17 +112,29 @@ export function createHkdf(defer: (callback: () => void) => void) {
       if (typeof callback !== 'function')
         throw invalidArgType('callback', 'of type function', callback);
       const resolved = prepare(parameters);
+      // Snapshot now so post-call zeroing/detachment or FIPS toggles cannot
+      // perturb derivation on the deferred turn (matches pbkdf2/scrypt).
+      const snap: Parameters = {
+        ...parameters,
+        ikm: Uint8Array.from(parameters.ikm),
+        salt: Uint8Array.from(parameters.salt),
+        info: Uint8Array.from(parameters.info),
+      };
+      const fipsAtStart = fipsEnabled();
+      const done = wrapCallback(
+        callback as (this: object, err: Error | null, key?: ArrayBuffer) => void,
+      );
       defer(() => {
         let key: ArrayBuffer | undefined;
         let failure: Error | null = null;
         try {
-          key = derive(parameters, resolved);
+          key = derive(snap, resolved, fipsAtStart);
         } catch (error) {
-          failure = error as Error;
+          failure = error instanceof Error ? error : new Error(String(error));
         }
         // Node calls the callback with its internal job as `this`.
-        if (failure === null) Reflect.apply(callback, {}, [null, key]);
-        else Reflect.apply(callback, {}, [failure]);
+        if (failure === null) Reflect.apply(done, {}, [null, key]);
+        else Reflect.apply(done, {}, [failure]);
       });
     },
   };

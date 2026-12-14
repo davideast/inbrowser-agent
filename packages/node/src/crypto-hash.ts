@@ -1,24 +1,24 @@
 import { Buffer } from 'buffer';
 import type { Transform } from 'stream';
 import * as stream from 'readable-stream/lib/stream.js';
-import shaHash from 'sha.js';
 import {
   decodeText,
   encodeText,
   invalidArgType,
   resolveDigest,
   stringBytes,
+  stripStreamEncoding,
   textEncoding,
   typeList,
   validateInteger,
   validateString,
   viewBytes,
 } from './crypto-args';
+import { type DigestHandle, type DigestName, makeDigestHandle } from './crypto-digest';
 import { fipsDigestError, fipsEnabled } from './crypto-fips';
-import { encodeOutput } from './crypto-hmac';
+import { encodeOutput, validateOutputEncoding } from './crypto-hmac';
 
-type ShaHandle = ReturnType<typeof shaHash>;
-const algorithms: shaHash.Algorithm[] = ['sha1', 'sha224', 'sha256', 'sha384', 'sha512'];
+const algorithms: DigestName[] = ['md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512'];
 const dataTypes = typeList(['string'], ['Buffer', 'TypedArray', 'DataView']);
 
 function finalizedError(): Error {
@@ -27,7 +27,32 @@ function finalizedError(): Error {
   });
 }
 
-function updateBytes(data: unknown, encoding: unknown): Buffer {
+function updateFailedError(): Error {
+  return Object.assign(new Error('Hash update failed'), {
+    code: 'ERR_CRYPTO_HASH_UPDATE_FAILED',
+  });
+}
+
+function finalError(): Error {
+  return Object.assign(new Error('error:030000BC:digital envelope routines::final error'), {
+    library: 'digital envelope routines',
+    reason: 'final error',
+    code: 'ERR_OSSL_EVP_FINAL_ERROR',
+  });
+}
+
+function notXofError(): Error {
+  return Object.assign(
+    new Error('error:030000B2:digital envelope routines::not XOF or invalid length'),
+    {
+      library: 'digital envelope routines',
+      reason: 'not XOF or invalid length',
+      code: 'ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH',
+    },
+  );
+}
+
+function updateBytes(data: unknown, encoding: unknown): Uint8Array {
   if (typeof data === 'string') {
     const name = textEncoding(encoding);
     if (name === 'hex' && data.length % 2 !== 0) {
@@ -47,36 +72,37 @@ function updateBytes(data: unknown, encoding: unknown): Buffer {
   if (!bytes) {
     throw invalidArgType('data', dataTypes, data);
   }
-  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
-
-function cloneShaState(algName: shaHash.Algorithm, source: ShaHandle): ShaHandle {
-  const cloned = shaHash(algName);
-  for (const key of Object.keys(source)) {
-    if (key === '_w') continue;
-    const val: unknown = Reflect.get(source, key);
-    if (Buffer.isBuffer(val)) {
-      Reflect.set(cloned, key, Buffer.from(val));
-    } else if (val instanceof Uint8Array) {
-      Reflect.set(cloned, key, Buffer.from(val.buffer, val.byteOffset, val.byteLength));
-    } else if (typeof val === 'number' || typeof val === 'boolean') {
-      Reflect.set(cloned, key, val);
-    }
-  }
-  return cloned;
+  return bytes;
 }
 
 class CloneSource {
   constructor(
-    readonly algName: shaHash.Algorithm,
-    readonly handle: ShaHandle,
+    readonly algName: DigestName,
+    readonly size: number,
+    readonly handle: DigestHandle | null,
   ) {}
 }
 
 interface HashState {
-  algName: shaHash.Algorithm;
-  handle: ShaHandle;
+  algName: DigestName;
+  size: number;
+  /** null once the underlying handle has been finalized (digest or _flush). */
+  handle: DigestHandle | null;
+  /** Cached output, cleared by digest()/end() for GC or missing on post-flush copies. */
+  cached: Buffer | null;
+  /** Node's JS-level kFinalized (set by digest(), not _flush). */
   finalized: boolean;
+}
+
+function finalizeHandle(state: HashState): Buffer {
+  if (state.handle) {
+    const out = state.handle.digest();
+    state.handle = null;
+    state.cached = out;
+    return out;
+  }
+  if (state.cached) return state.cached;
+  throw finalError();
 }
 
 export interface HashInstance extends Transform {
@@ -130,51 +156,53 @@ export function createHashClass(
         internalCall = prev;
       }
     }
-    let algName: shaHash.Algorithm;
-    let handle: ShaHandle;
+    let algName: DigestName;
+    let size: number;
+    let handle: DigestHandle | null;
 
-    const xofLen =
+    const rawXof =
       typeof options === 'object' && options !== null && 'outputLength' in options
         ? Reflect.get(options, 'outputLength')
         : undefined;
-    if (xofLen !== undefined) {
-      validateInteger(xofLen, 'options.outputLength', 0, 0xffffffff);
-    }
+    const xofLen =
+      rawXof !== undefined
+        ? validateInteger(rawXof, 'options.outputLength', 0, 0xffffffff)
+        : undefined;
 
     if (isCopy) {
       algName = algorithm.algName;
-      handle = cloneShaState(algName, algorithm.handle);
+      size = algorithm.size;
+      if (xofLen !== undefined && xofLen !== size) throw notXofError();
+      handle = algorithm.handle ? algorithm.handle.clone() : null;
     } else {
       const rawAlg = validateString(algorithm, 'algorithm');
-      const digest = resolveDigest(rawAlg);
+      let digest: ReturnType<typeof resolveDigest>;
+      try {
+        digest = resolveDigest(rawAlg);
+      } catch (err) {
+        if (
+          err instanceof Error &&
+          (err as { code?: unknown }).code === 'ERR_CRYPTO_INVALID_DIGEST'
+        )
+          throw new Error('Digest method not supported');
+        throw err;
+      }
       if (fipsEnabled()) {
         throw fipsDigestError('hash');
       }
-      if (xofLen !== undefined && xofLen !== digest.size) {
-        throw Object.assign(
-          new Error('error:030000BE:digital envelope routines::not XOF or invalid length'),
-          {
-            code: 'ERR_OSSL_EVP_NOT_XOF_OR_INVALID_LENGTH',
-          },
-        );
-      }
+      if (xofLen !== undefined && xofLen !== digest.size) throw notXofError();
       algName = digest.name;
-      handle = shaHash(algName);
+      size = digest.size;
+      handle = makeDigestHandle(algName);
     }
 
-    states.set(this, { algName, handle, finalized: false });
-
-    const encodingOpt =
-      typeof options === 'object' && options !== null && 'encoding' in options
-        ? Reflect.get(options, 'encoding')
-        : undefined;
-    const streamOpts =
-      encodingOpt === 'buffer' && typeof options === 'object' && options !== null
-        ? { ...options, encoding: undefined }
-        : options;
+    states.set(this, { algName, size, handle, cached: null, finalized: false });
 
     // Invariant: TransformClass is the bundled stream Transform constructor.
-    (TransformClass as unknown as (this: object, opts?: unknown) => void).call(this, streamOpts);
+    (TransformClass as unknown as (this: object, opts?: unknown) => void).call(
+      this,
+      stripStreamEncoding(options),
+    );
     const writableState = Reflect.get(this, '_writableState');
     if (typeof writableState === 'object' && writableState !== null) {
       Reflect.set(writableState, 'decodeStrings', false);
@@ -197,7 +225,11 @@ export function createHashClass(
       value: function update(this: object, data: unknown, encoding?: unknown) {
         const state = stateOf(this);
         if (state.finalized) throw finalizedError();
-        state.handle.update(updateBytes(data, encoding));
+        const bytes = updateBytes(data, encoding);
+        if (bytes.byteLength > 0) {
+          if (!state.handle) throw updateFailedError();
+          state.handle.update(bytes);
+        }
         return this;
       },
     },
@@ -207,9 +239,10 @@ export function createHashClass(
       value: function digest(this: object, outputEncoding?: unknown) {
         const state = stateOf(this);
         if (state.finalized) throw finalizedError();
-        const bytes = Buffer.from(state.handle.digest());
+        const enc = validateOutputEncoding(outputEncoding || undefined);
+        const bytes = Buffer.from(finalizeHandle(state));
         state.finalized = true;
-        return encodeOutput(bytes, outputEncoding || undefined);
+        return encodeOutput(bytes, enc);
       },
     },
     copy: {
@@ -220,7 +253,7 @@ export function createHashClass(
         if (state.finalized) throw finalizedError();
         // Invariant: CloneSource is accepted internally by HashFn.
         return new (HashFn as unknown as new (alg: unknown, opts?: unknown) => HashInstance)(
-          new CloneSource(state.algName, state.handle),
+          new CloneSource(state.algName, state.size, state.handle),
           options,
         );
       },
@@ -236,12 +269,14 @@ export function createHashClass(
       ) {
         try {
           const state = stateOf(this);
-          if (state.finalized) throw finalizedError();
           const buf =
             typeof chunk === 'string'
               ? stringBytes(chunk, encoding)
               : updateBytes(chunk, undefined);
-          state.handle.update(buf);
+          if (buf.byteLength > 0) {
+            if (!state.handle) throw updateFailedError();
+            state.handle.update(buf);
+          }
           callback();
         } catch (err) {
           callback(err instanceof Error ? err : new Error(String(err)));
@@ -257,11 +292,7 @@ export function createHashClass(
       ) {
         try {
           const state = stateOf(this);
-          if (!state.finalized) {
-            const bytes = Buffer.from(state.handle.digest());
-            state.finalized = true;
-            this.push(bytes);
-          }
+          this.push(Buffer.from(finalizeHandle(state)));
           callback();
         } catch (err) {
           callback(err instanceof Error ? err : new Error(String(err)));
@@ -285,16 +316,12 @@ export function createHashClass(
 
 const defaultHash = createHashClass(stream.Transform);
 
-/** sha.js's createHash behind Node's Hash Transform class and FIPS-mode refusal. */
+/** createHash over sha.js/md5 behind Node's Hash Transform class and FIPS-mode refusal. */
 export const Hash = defaultHash.Hash;
 export const createHash = defaultHash.createHash;
 
 export function getHashes() {
   return [...algorithms];
-}
-
-function toBase64Url(bytes: Buffer): string {
-  return bytes.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
 
 function invalidHashOutputEncoding(value: string): TypeError {
@@ -352,12 +379,11 @@ export function hash(algorithm: unknown, input: unknown, options?: unknown) {
       `Output length ${outputLength} is invalid for ${alg}, which does not support XOF`,
     );
   }
-  const bytes =
+  const inputBytes =
     typeof input === 'string'
-      ? input
-      : Buffer.from(input.buffer, input.byteOffset, input.byteLength);
-  const digest = Buffer.from(shaHash(resolved.name).update(bytes).digest());
+      ? Buffer.from(input, 'utf8')
+      : (viewBytes(input) ?? new Uint8Array(0));
+  const digest = makeDigestHandle(resolved.name).update(inputBytes).digest();
   if (normalizedEncoding === 'buffer') return digest;
-  if (normalizedEncoding === 'base64url') return toBase64Url(digest);
   return encodeText(digest, normalizedEncoding);
 }
