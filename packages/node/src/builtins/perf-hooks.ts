@@ -3,6 +3,7 @@ import { createPerfHooks } from '../perf-hooks';
 
 export interface PerfHooksBuiltinDeps {
   setImmediate: (callback: () => void) => unknown;
+  clearImmediate?: (timer: unknown) => void;
   hrtimeNs: () => bigint;
   setTimeout?: (fn: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => unknown;
   clearTimeout?: (timer: unknown) => void;
@@ -15,6 +16,7 @@ export interface PerfHooksBuiltinDeps {
 
 export function createPerfHooksBuiltin({
   setImmediate,
+  clearImmediate,
   hrtimeNs,
   setInterval,
   clearInterval,
@@ -22,6 +24,7 @@ export function createPerfHooksBuiltin({
   bootNow,
 }: PerfHooksBuiltinDeps) {
   return createPerfHooks(setImmediate, {
+    clearImmediate,
     hrtimeNs,
     setInterval,
     clearInterval,

@@ -46,7 +46,7 @@ function isUtilizationLike(v: unknown): v is { idle: number; active: number } {
 }
 
 function computeWorkerElu(startMs: number, util1?: unknown, util2?: unknown): UtilizationSnapshot {
-  if (util2 !== undefined) {
+  if (util2) {
     if (!isUtilizationLike(util1) || !isUtilizationLike(util2)) {
       throw nodeError(
         TypeError,
@@ -57,11 +57,10 @@ function computeWorkerElu(startMs: number, util1?: unknown, util2?: unknown): Ut
     const idle = util1.idle - util2.idle;
     const active = util1.active - util2.active;
     const total = idle + active;
-    return { idle, active, utilization: total <= 0 ? 0 : active / total };
+    return { idle, active, utilization: active === 0 && total === 0 ? 0 : active / total };
   }
   const elapsed = Math.max(0, performance.now() - startMs);
-  const current = { idle: 0, active: elapsed, utilization: elapsed > 0 ? 1 : 0 };
-  if (util1 !== undefined) {
+  if (util1) {
     if (!isUtilizationLike(util1)) {
       throw nodeError(
         TypeError,
@@ -69,12 +68,12 @@ function computeWorkerElu(startMs: number, util1?: unknown, util2?: unknown): Ut
         'The "utilization1" argument must be an eventLoopUtilization object.',
       );
     }
-    const idle = current.idle - util1.idle;
-    const active = current.active - util1.active;
+    const idle = 0 - util1.idle;
+    const active = elapsed - util1.active;
     const total = idle + active;
-    return { idle, active, utilization: total <= 0 ? 0 : active / total };
+    return { idle, active, utilization: active === 0 && total === 0 ? 0 : active / total };
   }
-  return current;
+  return { idle: 0, active: elapsed, utilization: elapsed > 0 ? 1 : 0 };
 }
 
 export function createWorkerThreads(
