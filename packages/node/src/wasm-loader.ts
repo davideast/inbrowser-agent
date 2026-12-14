@@ -122,17 +122,37 @@ const inflightCompilations = new Map<string, Promise<WebAssembly.Module>>();
 const keyEpochs = new Map<string, number>();
 let cacheEpoch = 0;
 
+const hostUtf8Decoder =
+  typeof globalThis.TextDecoder === 'function'
+    ? new globalThis.TextDecoder('utf-8', { ignoreBOM: true })
+    : undefined;
+const hostUtf8Decode =
+  hostUtf8Decoder && typeof globalThis.TextDecoder.prototype.decode === 'function'
+    ? globalThis.TextDecoder.prototype.decode.bind(hostUtf8Decoder)
+    : undefined;
+
 /**
- * Reads a NUL-terminated ASCII/UTF-8 diagnostic string from `WebAssembly.Memory`
- * using unsigned 32-bit pointer arithmetic (`ptr >>> 0`).
+ * Reads a NUL-terminated UTF-8 string from `WebAssembly.Memory` using
+ * unsigned 32-bit pointer arithmetic (`ptr >>> 0`).
  */
 export function readWasmCString(memory: WebAssembly.Memory, ptr: number, fallback: string): string {
   const start = ptr >>> 0;
   if (start === 0) return fallback;
-  const bytes = new HostUint8Array(memory.buffer);
+  const buf = memory.buffer;
+  if (start >= buf.byteLength) return fallback;
+  const bytes = new HostUint8Array(buf);
   let end = start;
   while (end < bytes.length && bytes[end] !== 0) end++;
   if (end === start) return fallback;
+  if (hostUtf8Decode) {
+    // SharedArrayBuffer-backed wasm memories are rejected by TextDecoder.decode in browsers.
+    if (HostSharedArrayBuffer && buf instanceof HostSharedArrayBuffer) {
+      const copy = new HostUint8Array(end - start);
+      for (let i = start; i < end; i++) copy[i - start] = bytes[i];
+      return hostUtf8Decode(copy);
+    }
+    return hostUtf8Decode(new HostUint8Array(buf, start, end - start));
+  }
   let out = '';
   for (let i = start; i < end; i++) out += String.fromCharCode(bytes[i]);
   return out;
