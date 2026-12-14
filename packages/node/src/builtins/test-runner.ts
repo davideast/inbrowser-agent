@@ -21,6 +21,7 @@ export interface TestRunnerBuiltinsDeps {
   stream: unknown;
   util: Record<string, unknown>;
   asyncHooks: Record<string, unknown>;
+  isEvaluating?: () => boolean;
 }
 
 export function registerTestRunnerBuiltins(

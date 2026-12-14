@@ -1941,6 +1941,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         return getUtilBuiltins().util;
       },
       asyncHooks: asyncHooksBuiltin,
+      isEvaluating: () => evaluating,
     });
     if (boot.thread) self.postMessage({ type: 'thread-online', version: VERSION });
     let failure: { error: unknown } | undefined;

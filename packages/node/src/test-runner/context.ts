@@ -5,9 +5,10 @@ import {
   type WaitForOptions,
   createInvalidArgType,
   createInvalidArgValue,
-  createTestFailureError,
   isRecord,
 } from './types';
+
+const TIMEOUT_MAX = 2_147_483_647;
 
 export interface ContextBackingNode {
   readonly name: string;
@@ -210,7 +211,10 @@ export class TestContext {
       if (
         rawWait !== undefined &&
         typeof rawWait !== 'boolean' &&
-        (typeof rawWait !== 'number' || Number.isNaN(rawWait) || rawWait < 0)
+        (typeof rawWait !== 'number' ||
+          !Number.isFinite(rawWait) ||
+          rawWait < 0 ||
+          rawWait > TIMEOUT_MAX)
       ) {
         throw createInvalidArgType('options.wait', 'boolean or number', rawWait);
       }
@@ -268,7 +272,7 @@ export class TestContext {
     this.#node.registerHook('afterEach', fn, options);
   }
 
-  async waitFor(condition: () => unknown, options?: WaitForOptions): Promise<unknown> {
+  waitFor(condition: () => unknown, options?: WaitForOptions): Promise<unknown> {
     if (typeof condition !== 'function') {
       throw createInvalidArgType('condition', 'Function', condition);
     }
@@ -279,46 +283,113 @@ export class TestContext {
         throw createInvalidArgType('options', 'Object', options);
       }
       if (options.interval !== undefined) {
-        if (typeof options.interval !== 'number' || options.interval < 0) {
+        if (
+          typeof options.interval !== 'number' ||
+          !Number.isFinite(options.interval) ||
+          options.interval < 0 ||
+          options.interval > TIMEOUT_MAX
+        ) {
           throw createInvalidArgType('options.interval', 'number', options.interval);
         }
         interval = options.interval;
       }
       if (options.timeout !== undefined) {
-        if (typeof options.timeout !== 'number' || options.timeout < 0) {
+        if (
+          typeof options.timeout !== 'number' ||
+          !Number.isFinite(options.timeout) ||
+          options.timeout < 0 ||
+          options.timeout > TIMEOUT_MAX
+        ) {
           throw createInvalidArgType('options.timeout', 'number', options.timeout);
         }
         timeout = options.timeout;
       }
     }
 
-    const startNs = this.#node.deps.hrtimeNs();
-    const timeoutNs = BigInt(Math.round(timeout * 1_000_000));
-    let lastError: unknown;
+    const signal = this.#node.signal;
+    const makeAbortError = (): Error => {
+      if (this.#node.error) return this.#node.error;
+      const reason = signal.reason;
+      if (reason instanceof Error) return reason;
+      const err = new Error('The test was aborted');
+      err.name = 'AbortError';
+      if (reason !== undefined) {
+        Object.assign(err, { cause: reason });
+      }
+      return err;
+    };
 
-    for (;;) {
-      if (this.#node.signal.aborted) {
-        throw createTestFailureError(
-          this.#node.signal.reason ?? new Error('Test aborted'),
-          'cancelledByParent',
-        );
-      }
-      try {
-        return await condition();
-      } catch (err) {
-        lastError = err;
-      }
-      const elapsedNs = this.#node.deps.hrtimeNs() - startNs;
-      if (elapsedNs >= timeoutNs) {
-        const timeoutErr = new Error(`waitFor() timed out after ${timeout}ms`);
-        if (lastError !== undefined) {
-          Object.assign(timeoutErr, { cause: lastError });
-        }
-        throw createTestFailureError(timeoutErr, 'testTimeoutFailure');
-      }
-      await new Promise<void>((resolve) => {
-        this.#node.deps.setTimeout(() => resolve(), interval);
-      });
+    if (signal.aborted) {
+      return Promise.reject(makeAbortError());
     }
+
+    const deps = this.#node.deps;
+    const startNs = deps.hrtimeNs();
+    const timeoutNs = BigInt(Math.round(timeout * 1_000_000));
+
+    return new Promise<unknown>((resolve, reject) => {
+      let settled = false;
+      let hasCause = false;
+      let lastCause: unknown;
+      let pollerId: unknown;
+      let timeoutId: unknown;
+
+      const onAbort = (): void => {
+        finish(false, makeAbortError());
+      };
+
+      const finish = (ok: boolean, value: unknown): void => {
+        if (settled) return;
+        settled = true;
+        if (pollerId !== undefined) {
+          deps.clearTimeout(pollerId);
+          pollerId = undefined;
+        }
+        if (timeoutId !== undefined) {
+          deps.clearTimeout(timeoutId);
+          timeoutId = undefined;
+        }
+        signal.removeEventListener('abort', onAbort);
+        if (ok) resolve(value);
+        else reject(value);
+      };
+
+      const failTimeout = (): void => {
+        const err = new Error('waitFor() timed out');
+        if (hasCause) {
+          Object.assign(err, { cause: lastCause });
+        }
+        finish(false, err);
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+      timeoutId = deps.setTimeout(() => {
+        timeoutId = undefined;
+        failTimeout();
+      }, timeout);
+
+      const poll = async (): Promise<void> => {
+        if (settled) return;
+        try {
+          const result = await condition();
+          finish(true, result);
+        } catch (err) {
+          if (settled) return;
+          hasCause = true;
+          lastCause = err;
+          const elapsedNs = deps.hrtimeNs() - startNs;
+          if (elapsedNs >= timeoutNs) {
+            failTimeout();
+            return;
+          }
+          pollerId = deps.setTimeout(() => {
+            pollerId = undefined;
+            void poll();
+          }, interval);
+        }
+      };
+
+      void poll();
+    });
   }
 }

@@ -14,6 +14,8 @@ import {
 } from './types';
 
 export interface RunHarnessBridge {
+  getEnclosingFileHarness(): object | undefined;
+  withRunLock<R>(enclosing: object | undefined, fn: () => Promise<R>): Promise<R>;
   runWithFileHarness<R>(
     fileContext: FileHarnessContext,
     fn: () => Promise<R>,
@@ -220,7 +222,10 @@ export function createRunFunction(
     }
     if (
       optsRecord.timeout !== undefined &&
-      (typeof optsRecord.timeout !== 'number' || optsRecord.timeout < 0)
+      (typeof optsRecord.timeout !== 'number' ||
+        Number.isNaN(optsRecord.timeout) ||
+        optsRecord.timeout < 0 ||
+        (Number.isFinite(optsRecord.timeout) && optsRecord.timeout > 2_147_483_647))
     ) {
       throw createInvalidArgType('options.timeout', 'non-negative number', optsRecord.timeout);
     }
@@ -305,11 +310,12 @@ export function createRunFunction(
           (optsRecord.setup as (root: TestsStreamHandle) => unknown)
         : undefined;
 
+    const enclosing = bridge.getEnclosingFileHarness();
     const stream = createTestsStream(deps);
     deps.retain();
 
     deps.setImmediate(() => {
-      void (async () => {
+      void bridge.withRunLock(enclosing, async () => {
         const runStartNs = deps.hrtimeNs();
         const aggregateCounts: TestSummaryCounts = {
           tests: 0,
@@ -330,7 +336,29 @@ export function createRunFunction(
 
         try {
           if (setupFn) {
-            await setupFn(stream);
+            try {
+              await setupFn(stream);
+            } catch (setupErr) {
+              anyFailed = true;
+              aggregateCounts.tests += 1;
+              aggregateCounts.fail += 1;
+              aggregateCounts.topLevel += 1;
+              const wrapped = createTestFailureError(setupErr, 'testCodeFailure');
+              stream.emitEvent({
+                type: 'test:start',
+                data: { nesting: 0, name: '<setup>' },
+              });
+              stream.emitEvent({
+                type: 'test:fail',
+                data: {
+                  name: '<setup>',
+                  nesting: 0,
+                  testNumber: aggregateCounts.topLevel,
+                  details: { duration_ms: 0, type: 'test', error: wrapped },
+                },
+              });
+              resolvedFiles = [];
+            }
           }
 
           for (let i = 0; i < resolvedFiles.length; i += 1) {
@@ -351,6 +379,7 @@ export function createRunFunction(
                   testNamePatterns: namePatterns,
                   testSkipPatterns: skipPatterns,
                   updateSnapshots: updateSnapshotsOption,
+                  topLevelOffset: aggregateCounts.topLevel,
                   sink: (ev) => stream.emitEvent(ev),
                 },
                 async () => {
@@ -399,11 +428,26 @@ export function createRunFunction(
                 data: { nesting: 0, name: filePath, file: filePath },
               });
               stream.emitEvent({
+                type: 'test:complete',
+                data: {
+                  name: filePath,
+                  nesting: 0,
+                  testNumber: aggregateCounts.topLevel,
+                  file: filePath,
+                  details: {
+                    duration_ms: fileDurationMs,
+                    type: 'test',
+                    passed: false,
+                    error: wrapped,
+                  },
+                },
+              });
+              stream.emitEvent({
                 type: 'test:fail',
                 data: {
                   name: filePath,
                   nesting: 0,
-                  testNumber: i + 1,
+                  testNumber: aggregateCounts.topLevel,
                   file: filePath,
                   details: {
                     duration_ms: fileDurationMs,
@@ -454,7 +498,7 @@ export function createRunFunction(
           stream.endStream();
           deps.release();
         }
-      })();
+      });
     });
 
     return stream;
