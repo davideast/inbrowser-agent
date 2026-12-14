@@ -31,7 +31,7 @@ const encodings = Object.freeze([
   'base64url',
 ]);
 
-const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+const utf8Decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
 const HEX_TABLE: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
@@ -84,8 +84,8 @@ function encodeBase64(bytes: Uint8Array, urlSafe: boolean): string {
 }
 
 function decode(state: Uint8Array, buf: ArrayBufferView): string {
-  const raw = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  const len = raw.byteLength;
+  const len = buf.byteLength;
+  const raw = len === 0 ? new Uint8Array(0) : new Uint8Array(buf.buffer, buf.byteOffset, len);
   const enc = state[kEncodingField];
 
   if (enc === ENC_ASCII) return decodeAscii(raw, 0, len);

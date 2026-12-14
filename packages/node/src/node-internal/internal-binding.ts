@@ -354,21 +354,25 @@ export function previewEntries(
 }
 
 function compareUint8Arrays(a: ArrayBufferView, b: ArrayBufferView): number {
-  const ua =
-    a instanceof Uint8Array && a.BYTES_PER_ELEMENT === 1
-      ? a
-      : new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
-  const ub =
-    b instanceof Uint8Array && b.BYTES_PER_ELEMENT === 1
-      ? b
-      : new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-  const len = Math.min(ua.byteLength, ub.byteLength);
-  for (let i = 0; i < len; i++) {
-    const diff = ua[i] - ub[i];
-    if (diff !== 0) return diff < 0 ? -1 : 1;
+  const aLen = a.byteLength;
+  const bLen = b.byteLength;
+  const len = Math.min(aLen, bLen);
+  if (len > 0) {
+    const ua =
+      a instanceof Uint8Array && a.BYTES_PER_ELEMENT === 1
+        ? a
+        : new Uint8Array(a.buffer, a.byteOffset, aLen);
+    const ub =
+      b instanceof Uint8Array && b.BYTES_PER_ELEMENT === 1
+        ? b
+        : new Uint8Array(b.buffer, b.byteOffset, bLen);
+    for (let i = 0; i < len; i++) {
+      const diff = ua[i] - ub[i];
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+    }
   }
-  if (ua.byteLength === ub.byteLength) return 0;
-  return ua.byteLength < ub.byteLength ? -1 : 1;
+  if (aLen === bLen) return 0;
+  return aLen < bLen ? -1 : 1;
 }
 
 const utilBinding = {

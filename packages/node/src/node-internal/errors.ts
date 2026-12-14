@@ -271,10 +271,10 @@ export function determineSpecificType(value: unknown): string {
       return `function ${value.name}`;
     case 'object': {
       const ctor: unknown = Reflect.get(value, 'constructor');
-      if (ctor && typeof ctor === 'object' && 'name' in ctor) {
+      if (ctor && typeof ctor === 'object' && 'name' in ctor && ctor.name) {
         return `an instance of ${String(ctor.name)}`;
       }
-      if (typeof ctor === 'function' && 'name' in ctor) {
+      if (typeof ctor === 'function' && ctor.name) {
         return `an instance of ${ctor.name}`;
       }
       return `${inspectValue(value, { depth: -1 })}`;
@@ -317,6 +317,14 @@ const kTypes = [
 
 E('ERR_AMBIGUOUS_ARGUMENT', 'The "%s" argument is ambiguous. %s', TypeError);
 E('ERR_ASSERTION', '%s', Error);
+E(
+  'ERR_BUFFER_OUT_OF_BOUNDS',
+  (name?: unknown) =>
+    name
+      ? `"${String(name)}" is outside of buffer bounds`
+      : 'Attempt to access memory outside buffer bounds',
+  RangeError,
+);
 E('ERR_CONSTRUCT_CALL_REQUIRED', 'Class constructor %s cannot be invoked without `new`', TypeError);
 E(
   'ERR_FALSY_VALUE_REJECTION',
@@ -492,6 +500,13 @@ E(
     if (err === undefined) return msg;
     return `${msg} (${String(err)})`;
   },
+  Error,
+);
+E('ERR_INVALID_BUFFER_SIZE', 'Buffer size must be a multiple of %s', RangeError);
+E(
+  'ERR_STRING_TOO_LONG',
+  (max: unknown = 0x1fffffe8) =>
+    `Cannot create a string longer than 0x${Number(max).toString(16)} characters`,
   Error,
 );
 E('ERR_UNKNOWN_ENCODING', 'Unknown encoding: %s', TypeError);
