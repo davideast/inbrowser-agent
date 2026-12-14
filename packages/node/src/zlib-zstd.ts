@@ -561,6 +561,7 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     WasmCodecHandle,
     asZlibOptions,
     parseNumericParams,
+    validateDictionary,
     schedule,
     retain,
     processCallback,
@@ -1206,6 +1207,12 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
     constructor(opts: unknown, mode: number, maxParam: number) {
       const options = asZlibOptions(opts);
       const parsed = parseNumericParams(options, maxParam, zstdInvalidParam, true);
+      // The bundled zstd wasm exports no loadDictionary/refPrefix symbols.
+      // Validate the option type and ignore valid dictionaries; compressed
+      // output is a standard dict-free frame (decodable with or without a raw
+      // dictionary), but decoding external dict-compressed frames requires a
+      // wasm rebuild. See docs/guide/limits.md.
+      validateDictionary(options?.dictionary);
       const handle = new ZstdHandle(mode, maxParam);
       const writeState = new Uint32Array(2);
       handle.init(
@@ -1230,6 +1237,10 @@ export function createZstdClasses(deps: ZlibCodecDeps): {
       super(opts, ZSTD_DECOMPRESS, MAX_ZSTD_DPARAM);
     }
   }
+
+  Object.defineProperty(Zstd, 'name', { value: 'Zstd', configurable: true });
+  Object.defineProperty(ZstdCompress, 'name', { value: 'ZstdCompress', configurable: true });
+  Object.defineProperty(ZstdDecompress, 'name', { value: 'ZstdDecompress', configurable: true });
 
   return { ZstdCompress, ZstdDecompress };
 }

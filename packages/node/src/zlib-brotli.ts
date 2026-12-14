@@ -202,9 +202,12 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
 } {
   const {
     Zlib: ZlibParent,
+    ZlibBase: ZlibBaseParent,
     WasmCodecHandle,
     asZlibOptions,
     parseNumericParams,
+    validateDictionary,
+    warnNoNew,
     schedule,
     retain,
     processCallback,
@@ -477,11 +480,12 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
 
         if (status === BROTLI_DECODER_RESULT_ERROR) {
           const errCode = wasm.BrotliDecoderGetErrorCode(state);
-          const rawName = readWasmCString(
+          let rawName = readWasmCString(
             wasm.memory,
             wasm.BrotliDecoderErrorString(errCode) >>> 0,
             'UNKNOWN',
           );
+          if (rawName === 'ERROR_FORMAT_FL_SPACE') rawName = 'ERROR_FORMAT_CL_SPACE';
           const code = rawName.startsWith('_') ? `ERR_${rawName}` : `ERR__${rawName}`;
           return {
             message: 'Decompression failed',
@@ -544,28 +548,49 @@ export function createBrotliClasses(deps: ZlibCodecDeps): {
     }
   }
 
-  class Brotli extends ZlibParent {
-    constructor(opts: unknown, mode: number) {
-      const options = asZlibOptions(opts);
-      const parsed = parseNumericParams(options, MAX_BROTLI_PARAM, brotliInvalidParam);
-      const handle = new BrotliHandle(mode);
-      const writeState = new Uint32Array(2);
-      handle.init(parsed, writeState, processCallback);
-      super(options, mode, { handle, defaultFlush: BROTLI_DEFAULT_FLUSH, writeState });
-    }
+  function Brotli(this: ZlibBase, opts: unknown, mode: number) {
+    const options = asZlibOptions(opts);
+    const parsed = parseNumericParams(options, MAX_BROTLI_PARAM, brotliInvalidParam);
+    // wasm-brotli@2.0.2 predates BrotliDecoderAttachDictionary (RFC 9842 shared
+    // dictionaries; its legacy encoder LZ77-prefix API also diverges once
+    // pos + dict exceeds the backward window). Validate the option type and
+    // ignore valid dictionaries to keep `params`/`reset` callers working; see
+    // docs/guide/limits.md for the cross-peer interop caveat.
+    validateDictionary(options?.dictionary);
+    const handle = new BrotliHandle(mode);
+    const writeState = new Uint32Array(2);
+    handle.init(parsed, writeState, processCallback);
+    Reflect.apply(ZlibBaseParent as unknown as CallableFunction, this, [
+      options,
+      mode,
+      handle,
+      BROTLI_DEFAULT_FLUSH,
+      writeState,
+    ]);
   }
+  Object.setPrototypeOf(Brotli.prototype, ZlibParent.prototype);
+  Object.setPrototypeOf(Brotli, ZlibParent);
+  Object.defineProperty(Brotli, 'name', { value: 'Brotli', configurable: true });
 
-  // Safe: Reflect.construct creates a genuine Brotli/Transform instance whether called with or without `new`.
-  const BrotliCompress = function BrotliCompress(this: unknown, opts?: unknown): ZlibBase {
-    return Reflect.construct(Brotli, [opts, BROTLI_ENCODE], new.target || BrotliCompress);
+  const BrotliCompress = function BrotliCompress(this: unknown, opts?: unknown) {
+    if (!(this instanceof BrotliCompress)) {
+      warnNoNew('BrotliCompress');
+      return Reflect.construct(BrotliCompress, [opts]);
+    }
+    Brotli.call(this as ZlibBase, opts, BROTLI_ENCODE);
+    return undefined;
   } as unknown as BrotliStreamConstructor;
   Object.setPrototypeOf(BrotliCompress.prototype, Brotli.prototype);
   Object.setPrototypeOf(BrotliCompress, Brotli);
   Object.defineProperty(BrotliCompress, 'name', { value: 'BrotliCompress', configurable: true });
 
-  // Safe: Reflect.construct creates a genuine Brotli/Transform instance whether called with or without `new`.
-  const BrotliDecompress = function BrotliDecompress(this: unknown, opts?: unknown): ZlibBase {
-    return Reflect.construct(Brotli, [opts, BROTLI_DECODE], new.target || BrotliDecompress);
+  const BrotliDecompress = function BrotliDecompress(this: unknown, opts?: unknown) {
+    if (!(this instanceof BrotliDecompress)) {
+      warnNoNew('BrotliDecompress');
+      return Reflect.construct(BrotliDecompress, [opts]);
+    }
+    Brotli.call(this as ZlibBase, opts, BROTLI_DECODE);
+    return undefined;
   } as unknown as BrotliStreamConstructor;
   Object.setPrototypeOf(BrotliDecompress.prototype, Brotli.prototype);
   Object.setPrototypeOf(BrotliDecompress, Brotli);

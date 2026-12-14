@@ -20,8 +20,14 @@ function ReadableStreamTee(stream: unknown): [ReadableStream, ReadableStream] {
   return stream.tee();
 }
 
+export interface StreamBuiltinOptions {
+  CompressionStream?: typeof globalThis.CompressionStream;
+  DecompressionStream?: typeof globalThis.DecompressionStream;
+}
+
 export function createStreamBuiltins(
   capture?: (fn: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
+  options?: StreamBuiltinOptions,
 ) {
   // Node binds these two completion callbacks to the context that registered them.
   const bindCompletion = <Fn extends (...args: never[]) => unknown>(fn: Fn) =>
@@ -62,8 +68,8 @@ export function createStreamBuiltins(
       CountQueuingStrategy,
       TextEncoderStream,
       TextDecoderStream,
-      CompressionStream,
-      DecompressionStream,
+      CompressionStream: options?.CompressionStream ?? CompressionStream,
+      DecompressionStream: options?.DecompressionStream ?? DecompressionStream,
     },
   };
 }
