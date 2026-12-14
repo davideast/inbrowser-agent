@@ -636,7 +636,8 @@ export class BrowserContainer {
       this.bridges = new PreviewBridges(previewOrigin.origin, {
         containerId: this.id,
         policy,
-        forward: (message, port, onHead) => void this.forwardHttp(message, port, onHead, true),
+        forward: (message, port, onHead, origin) =>
+          void this.forwardHttp(message, port, onHead, true, origin),
         socket: (message, port, origin, cookie) =>
           void this.forwardSocket(message, port, origin, true, cookie),
         previewClient: (message, port, origin) =>
@@ -1351,6 +1352,7 @@ export class BrowserContainer {
     port: MessagePort,
     onHead?: PreviewHeadHook,
     fromBridge = false,
+    origin = fromBridge ? '' : location.origin,
   ) {
     let relayOpen = false;
     const fail = (status = 503, text = 'Guest unavailable') => {
@@ -1441,6 +1443,20 @@ export class BrowserContainer {
         fail(400, 'Bad request');
         return;
       }
+      // Re-populate Host authoritatively from the trusted preview or host origin
+      // after stripping any caller-supplied value above (matches forwardSocket).
+      let expectedHost = '';
+      try {
+        expectedHost = new URL(origin).host;
+      } catch {
+        fail(400, 'Bad request');
+        return;
+      }
+      if (!expectedHost) {
+        fail(400, 'Bad request');
+        return;
+      }
+      headers.host = expectedHost;
       if (
         bodyLength !== null &&
         (bodyLength > 0 || (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'))

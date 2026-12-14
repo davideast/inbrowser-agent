@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "total": 22,
-  "ok": 14,
+  "ok": 19,
   "coreTotal": 21,
-  "coreOk": 14,
+  "coreOk": 19,
   "passing": [
     "zod",
     "ajv",
@@ -14,10 +14,15 @@
     "chalk",
     "resolve",
     "types-node",
+    "tar",
     "jose",
+    "pino",
+    "express",
+    "hono",
     "ws",
     "typescript",
     "prettier",
+    "eslint",
     "drizzle-orm"
   ],
   "omitOptional": []

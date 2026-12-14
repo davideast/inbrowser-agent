@@ -523,6 +523,81 @@ describe('installLocked concurrency, dedup, and PackageCacheStore', () => {
     expect(data.size).toBe(0);
   });
 
+  it('allows packed dependency prepare scripts while rejecting root prepare and packed install hooks', async () => {
+    const { tgz, integrity } = makeTarball({
+      name: 'with-prepare',
+      version: '1.0.0',
+      scripts: { prepare: 'husky' },
+    });
+    const url = 'https://registry.npmjs.org/with-prepare/-/with-prepare-1.0.0.tgz';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => makeResponse(tgz)),
+    );
+    const lock = {
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'app', version: '1.0.0', dependencies: { 'with-prepare': '1.0.0' } },
+        'node_modules/with-prepare': { version: '1.0.0', resolved: url, integrity },
+      },
+    };
+    const { fs: okFs, mounted } = makeFs(
+      { name: 'app', version: '1.0.0', dependencies: { 'with-prepare': '1.0.0' } },
+      lock,
+    );
+    await installLocked(okFs, '/app', new AbortController().signal, false, { cacheStore: null });
+    expect(mounted.length).toBeGreaterThan(0);
+
+    const { fs: rootPrepFs } = makeFs(
+      {
+        name: 'app',
+        version: '1.0.0',
+        scripts: { prepare: 'npm run build' },
+        dependencies: { 'with-prepare': '1.0.0' },
+      },
+      lock,
+    );
+    await expectErrorCode(
+      () =>
+        installLocked(rootPrepFs, '/app', new AbortController().signal, false, {
+          cacheStore: null,
+        }),
+      'ENOSYS',
+    );
+
+    for (const hook of ['preinstall', 'install', 'postinstall'] as const) {
+      const bad = makeTarball({
+        name: 'bad-hook',
+        version: '1.0.0',
+        scripts: { [hook]: 'echo nope' },
+      });
+      const badUrl = `https://registry.npmjs.org/bad-hook/-/bad-hook-1.0.0.tgz`;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => makeResponse(bad.tgz)),
+      );
+      const { fs: badFs } = makeFs(
+        { name: 'app', version: '1.0.0', dependencies: { 'bad-hook': '1.0.0' } },
+        {
+          lockfileVersion: 3,
+          packages: {
+            '': { name: 'app', version: '1.0.0', dependencies: { 'bad-hook': '1.0.0' } },
+            'node_modules/bad-hook': {
+              version: '1.0.0',
+              resolved: badUrl,
+              integrity: bad.integrity,
+            },
+          },
+        },
+      );
+      await expectErrorCode(
+        () =>
+          installLocked(badFs, '/app', new AbortController().signal, false, { cacheStore: null }),
+        'ENOSYS',
+      );
+    }
+  });
+
   it('aborts all sibling in-flight fetches on caller abort or first failure', async () => {
     const a = makeTarball({ name: 'a', version: '1.0.0' });
     const b = makeTarball({ name: 'b', version: '1.0.0' });

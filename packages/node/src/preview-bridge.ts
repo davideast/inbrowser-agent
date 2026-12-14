@@ -39,9 +39,15 @@ interface BridgeHost {
   readonly policy: ResourcePolicy;
   /**
    * Relays one `http` message and its exchange port, as for the root worker;
-   * `onHead` rewrites the guest's response head before the preview worker sees it.
+   * `onHead` rewrites the guest's response head before the preview worker sees it,
+   * and `origin` supplies the authoritative preview origin for the `Host` header.
    */
-  forward(message: Record<string, unknown>, port: MessagePort, onHead?: PreviewHeadHook): void;
+  forward(
+    message: Record<string, unknown>,
+    port: MessagePort,
+    onHead?: PreviewHeadHook,
+    origin?: string,
+  ): void;
   /** Relays one page WebSocket from `origin` into the guest's upgrade handler. */
   socket(
     message: Record<string, unknown>,
@@ -357,7 +363,7 @@ class Bridge {
     // returns a clean 400 head/end instead of reply.close() dangling until alive.
     const headers = normalizeRequestHeaders(data.headers, this.host.policy.http.headerBytes);
     if (!validPreviewUrl(data.url) || !validPreviewMethod(data.method) || !headers) {
-      this.host.forward({ type: 'http' }, reply);
+      this.host.forward({ type: 'http' }, reply, undefined, this.origin);
       return;
     }
     const path = data.url.split('?')[0];
@@ -415,6 +421,7 @@ class Bridge {
           cookies: this.cookies.store(values, path, Date.now(), mirrorToken),
         };
       },
+      this.origin,
     );
   }
   /** Tells the worker the host is gone, asks the bridge to unregister it, then removes the frame. */
