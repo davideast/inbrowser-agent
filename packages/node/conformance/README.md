@@ -43,3 +43,12 @@ PORT=4680 NODE_ORACLE_BIN="$HOME/.local/node-v24.23.0/bin/node" \
 bun run --cwd packages/node conformance:upstream -- --strict-no-regress
 bun run --cwd packages/node conformance:upstream -- --filter "^test-url-" --verbose
 ```
+
+## Real-world npm compatibility suite
+
+`compat/run-compat.mjs` runs pinned real-world npm workloads from `compat/workloads.mjs` end to end in headless Chromium through `BrowserContainer.install()`, `spawn()`, and (for HTTP/WebSocket servers) `preview()`. Lockfiles (v3, generated with `npm install --package-lock-only --ignore-scripts`) and fetched `registry.npmjs.org` tarballs are cached under `~/.cache/inbrowser-compat/` (not committed); pass `--live` to bypass the read-through proxy and fetch straight from `registry.npmjs.org` under `COEP: require-corp`. When a default install fails with `ENOSYS`, it retries with `omitOptional: true` and records both outcomes. `compat/baseline-v1.json` tracks passing workloads on `main`; excluded from the npm tarball and CI.
+
+```bash
+bun run --cwd packages/node conformance:compat -- --strict-no-regress
+bun run --cwd packages/node conformance:compat -- --live --filter "^zod$"
+```
