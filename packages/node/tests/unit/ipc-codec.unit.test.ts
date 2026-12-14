@@ -121,11 +121,19 @@ describe('encodeAdvanced/decodeAdvanced collections', () => {
     expect(restored).toEqual({ x: 1 });
   });
 
-  it('rejects a class instance that is not a supported structured type', () => {
+  it('downgrades ordinary class instances to plain objects and rejects uncloneable exotics', () => {
     class Custom {
       value = 1;
+      get ignored() {
+        return 2;
+      }
     }
-    expect(() => encodeAdvanced(new Custom())).toThrow(/Unsupported advanced IPC object/);
+    const restored = roundTrip(new Custom()) as Record<string, unknown>;
+    expect(Object.getPrototypeOf(restored)).toBe(Object.prototype);
+    expect(restored).toEqual({ value: 1 });
+    expect(() => encodeAdvanced(new WeakMap())).toThrow(/could not be cloned/);
+    expect(() => encodeAdvanced(Promise.resolve(1))).toThrow(/could not be cloned/);
+    expect(() => encodeAdvanced(new SharedArrayBuffer(4))).toThrow(/SharedArrayBuffer/);
   });
 });
 

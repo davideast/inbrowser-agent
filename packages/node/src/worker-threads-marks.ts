@@ -1,16 +1,21 @@
+import { captured } from './context-hook';
 import { nodeError } from './node-errors';
 import { record } from './protocol';
 
 const untransferables = new WeakSet<object>();
 const uncloneables = new WeakSet<object>();
-const unrefedPorts = new WeakSet<MessagePort>();
-const peerPorts = new WeakMap<MessagePort, MessagePort>();
-const portQueues = new WeakMap<MessagePort, unknown[]>();
+const refedNativePorts = new WeakSet<MessagePort>();
 const threadPortReceivers = new WeakMap<object, () => { message: unknown } | undefined>();
 
+let anyUntransferable = false;
+let anyUncloneable = false;
+
 export const NativeMessageChannel: typeof MessageChannel = globalThis.MessageChannel;
+export const NativeBroadcastChannel: typeof BroadcastChannel | undefined =
+  typeof globalThis.BroadcastChannel === 'function' ? globalThis.BroadcastChannel : undefined;
 const NativeMessagePortProto: object | null =
   typeof globalThis.MessagePort === 'function' ? globalThis.MessagePort.prototype : null;
+const hostStructuredClone = globalThis.structuredClone.bind(globalThis);
 
 export function isNativeMessagePort(value: unknown): value is MessagePort {
   return (
@@ -25,15 +30,36 @@ export function isThreadPort(value: unknown): boolean {
   return typeof value === 'object' && value !== null && threadPortReceivers.has(value);
 }
 
+type ThreadPortMover = (port: object) => object;
+let threadPortMover: ThreadPortMover | undefined;
+
+export function registerThreadPortMover(mover: ThreadPortMover): void {
+  threadPortMover = mover;
+}
+
+type StructuredClonePortHandler = (
+  value: unknown,
+  transfer: unknown[],
+  delegate: (nextValue: unknown, nextTransfer: Transferable[]) => unknown,
+) => unknown;
+let structuredClonePortHandler: StructuredClonePortHandler | undefined;
+
+export function registerStructuredClonePortHandler(handler: StructuredClonePortHandler): void {
+  structuredClonePortHandler = handler;
+}
+
 let channelSupportInstalled = false;
+let structuredCloneWrapped = false;
 
 export function markAsUntransferable(object: unknown): void {
   if ((typeof object === 'object' && object !== null) || typeof object === 'function') {
     untransferables.add(object);
+    anyUntransferable = true;
   }
 }
 
 export function isMarkedAsUntransferable(object: unknown): boolean {
+  if (!anyUntransferable) return false;
   if ((typeof object !== 'object' || object === null) && typeof object !== 'function') {
     return false;
   }
@@ -43,17 +69,52 @@ export function isMarkedAsUntransferable(object: unknown): boolean {
 export function markAsUncloneable(object: unknown): void {
   if ((typeof object === 'object' && object !== null) || typeof object === 'function') {
     uncloneables.add(object);
+    anyUncloneable = true;
   }
 }
 
 export function isMarkedAsUncloneable(object: unknown): boolean {
+  if (!anyUncloneable) return false;
   if ((typeof object !== 'object' || object === null) && typeof object !== 'function') {
     return false;
   }
   return uncloneables.has(object);
 }
 
+export function hasAnyUncloneable(): boolean {
+  return anyUncloneable;
+}
+
+/**
+ * Node's v8 serializer ignores the uncloneable bit on JS built-in value types
+ * (arrays, ArrayBuffers/views, Map/Set, Date/RegExp, boxed primitives) and only
+ * consults it for ordinary/host objects, errors and blobs.
+ */
+export function isEffectiveUncloneable(value: unknown): boolean {
+  if (!isMarkedAsUncloneable(value)) return false;
+  if (typeof value === 'function') return true;
+  if (typeof value !== 'object' || value === null) return false;
+  if (
+    Array.isArray(value) ||
+    value instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) ||
+    ArrayBuffer.isView(value) ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof Date ||
+    value instanceof RegExp ||
+    value instanceof Boolean ||
+    value instanceof Number ||
+    value instanceof String ||
+    (typeof BigInt === 'function' && value instanceof BigInt)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function assertTransferableAllowed(transfer: readonly unknown[]): void {
+  if (!anyUntransferable) return;
   for (const item of transfer) {
     if (isMarkedAsUntransferable(item)) {
       throw new DOMException('Cannot transfer object of unsupported type.', 'DataCloneError');
@@ -62,34 +123,46 @@ export function assertTransferableAllowed(transfer: readonly unknown[]): void {
 }
 
 export function assertCloneableGraph(root: unknown): void {
+  if (!anyUncloneable) return;
   const seen = new Set<object>();
   const stack: unknown[] = [root];
+  let steps = 0;
   while (stack.length > 0) {
+    if (++steps > 2_000_000) {
+      throw new DOMException('Cannot clone object of unsupported type.', 'DataCloneError');
+    }
     const cur = stack.pop();
     if (cur === null || (typeof cur !== 'object' && typeof cur !== 'function')) continue;
-    if (isMarkedAsUncloneable(cur)) {
+    if (isEffectiveUncloneable(cur)) {
       throw new DOMException('Cannot clone object of unsupported type.', 'DataCloneError');
     }
     if (typeof cur !== 'object' || seen.has(cur)) continue;
     seen.add(cur);
+    if (
+      cur instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer === 'function' && cur instanceof SharedArrayBuffer) ||
+      ArrayBuffer.isView(cur) ||
+      cur instanceof Date ||
+      cur instanceof RegExp ||
+      cur instanceof Boolean ||
+      cur instanceof Number ||
+      cur instanceof String ||
+      (typeof BigInt === 'function' && cur instanceof BigInt) ||
+      (typeof Blob === 'function' && cur instanceof Blob) ||
+      isNativeMessagePort(cur) ||
+      isThreadPort(cur)
+    ) {
+      continue;
+    }
     if (cur instanceof Map) {
-      for (const [k, v] of cur.entries()) {
-        stack.push(k, v);
-      }
+      for (const [k, v] of cur.entries()) stack.push(k, v);
     } else if (cur instanceof Set) {
-      for (const item of cur.values()) {
-        stack.push(item);
-      }
-    } else if (Array.isArray(cur)) {
-      for (let i = 0; i < cur.length; i++) {
-        if (i in cur) stack.push(cur[i]);
-      }
-    } else if (!ArrayBuffer.isView(cur) && !(cur instanceof ArrayBuffer)) {
+      for (const item of cur.values()) stack.push(item);
+    } else if (cur instanceof Error) {
+      if (Object.hasOwn(cur, 'cause')) stack.push(Reflect.get(cur, 'cause'));
+    } else {
       for (const key of Object.keys(cur)) {
-        const desc = Object.getOwnPropertyDescriptor(cur, key);
-        if (desc && 'value' in desc) {
-          stack.push(desc.value);
-        }
+        stack.push(Reflect.get(cur, key));
       }
     }
   }
@@ -103,8 +176,8 @@ export function registerThreadPortReceiver(
 }
 
 export function ensureChannelPrototypes(): void {
-  if (typeof globalThis.BroadcastChannel === 'function') {
-    const bcProto = globalThis.BroadcastChannel.prototype;
+  if (NativeBroadcastChannel) {
+    const bcProto = NativeBroadcastChannel.prototype;
     if (typeof Reflect.get(bcProto, 'ref', bcProto) !== 'function') {
       Object.defineProperties(bcProto, {
         ref: {
@@ -133,7 +206,7 @@ export function ensureChannelPrototypes(): void {
       Object.defineProperties(mpProto, {
         ref: {
           value: function ref(this: MessagePort) {
-            unrefedPorts.delete(this);
+            refedNativePorts.add(this);
             return this;
           },
           writable: true,
@@ -142,7 +215,7 @@ export function ensureChannelPrototypes(): void {
         },
         unref: {
           value: function unref(this: MessagePort) {
-            unrefedPorts.add(this);
+            refedNativePorts.delete(this);
             return this;
           },
           writable: true,
@@ -151,7 +224,7 @@ export function ensureChannelPrototypes(): void {
         },
         hasRef: {
           value: function hasRef(this: MessagePort) {
-            return !unrefedPorts.has(this);
+            return refedNativePorts.has(this);
           },
           writable: true,
           enumerable: true,
@@ -172,89 +245,60 @@ export function ensureChannelPrototypes(): void {
       },
     });
   }
+}
 
-  if (
-    typeof globalThis.MessageChannel === 'function' &&
-    typeof globalThis.MessagePort === 'function'
-  ) {
-    const CurrentChannel = globalThis.MessageChannel;
-    const WrappedChannel = function MessageChannel(this: unknown, ...args: unknown[]) {
-      if (!new.target) {
-        throw new TypeError("Class constructor MessageChannel cannot be invoked without 'new'");
-      }
-      // Reflect.construct invokes CurrentChannel (including async-context binding if installed) and returns a MessageChannel.
-      const ch = Reflect.construct(CurrentChannel, args, new.target) as MessageChannel;
-      peerPorts.set(ch.port1, ch.port2);
-      peerPorts.set(ch.port2, ch.port1);
-      return ch;
-    };
-    WrappedChannel.prototype = CurrentChannel.prototype;
-    Object.defineProperty(WrappedChannel, 'name', { configurable: true, value: 'MessageChannel' });
-    Object.defineProperty(globalThis, 'MessageChannel', {
-      configurable: true,
-      writable: true,
-      value: WrappedChannel,
-    });
-
-    const mpProto = globalThis.MessagePort.prototype;
-    const origPostMessage = mpProto.postMessage;
-    const origClose = mpProto.close;
-
-    Object.defineProperty(mpProto, 'postMessage', {
-      configurable: true,
-      writable: true,
-      enumerable: true,
-      value: function postMessage(this: MessagePort, value: unknown, transferOrOptions?: unknown) {
-        const transferList = Array.isArray(transferOrOptions)
-          ? transferOrOptions
-          : record(transferOrOptions) && Array.isArray(transferOrOptions.transfer)
-            ? transferOrOptions.transfer
-            : undefined;
-        if (transferList) {
-          assertTransferableAllowed(transferList);
-          for (const item of transferList) {
-            if (isNativeMessagePort(item)) {
-              const peer = peerPorts.get(item);
-              if (peer) peerPorts.delete(peer);
-              peerPorts.delete(item);
-              portQueues.delete(item);
-            }
-          }
-        }
-        assertCloneableGraph(value);
-        const peer = peerPorts.get(this);
-        if (peer && (!transferList || transferList.length === 0)) {
-          const cloned = structuredClone(value);
-          let q = portQueues.get(peer);
-          if (!q) {
-            q = [];
-            portQueues.set(peer, q);
-          }
-          if (q.length < 1024) {
-            q.push(cloned);
-          }
-          return Reflect.apply(origPostMessage, this, [cloned]);
-        }
-        if (arguments.length <= 1) {
-          return Reflect.apply(origPostMessage, this, [value]);
-        }
-        return Reflect.apply(origPostMessage, this, [value, transferOrOptions]);
-      },
-    });
-
-    Object.defineProperty(mpProto, 'close', {
-      configurable: true,
-      writable: true,
-      enumerable: true,
-      value: function close(this: MessagePort) {
-        portQueues.delete(this);
-        const peer = peerPorts.get(this);
-        if (peer) peerPorts.delete(peer);
-        peerPorts.delete(this);
-        return Reflect.apply(origClose, this, []);
-      },
-    });
+export function installStructuredCloneMarks(): void {
+  if (structuredCloneWrapped) return;
+  let owner: object | null = globalThis;
+  let desc: PropertyDescriptor | undefined;
+  while (owner && !(desc = Object.getOwnPropertyDescriptor(owner, 'structuredClone'))) {
+    owner = Object.getPrototypeOf(owner);
   }
+  if (!owner || typeof desc?.value !== 'function') return;
+  structuredCloneWrapped = true;
+  // Invariant: desc.value narrowed callable above.
+  const baseClone = desc.value as (this: unknown, ...args: unknown[]) => unknown;
+  const wrapped = {
+    structuredClone(this: unknown, value: unknown, options?: unknown): unknown {
+      if (arguments.length === 0) {
+        return Reflect.apply(baseClone, this, []);
+      }
+      let transfer: unknown[] | undefined;
+      let nextOptions = options;
+      if (record(options) && 'transfer' in options) {
+        const raw = options.transfer;
+        if (raw !== undefined) {
+          if (
+            raw !== null &&
+            typeof raw === 'object' &&
+            typeof Reflect.get(raw, Symbol.iterator) === 'function'
+          ) {
+            // Invariant: narrowed to iterable object above.
+            transfer = Array.from(raw as Iterable<unknown>);
+            nextOptions = { transfer };
+          } else {
+            nextOptions = { transfer: raw };
+          }
+        }
+      }
+      if (transfer) assertTransferableAllowed(transfer);
+      assertCloneableGraph(value);
+      if (transfer && structuredClonePortHandler && transfer.some(isThreadPort)) {
+        return structuredClonePortHandler(value, transfer, (nv, nt) =>
+          Reflect.apply(baseClone, this, [nv, { transfer: nt }]),
+        );
+      }
+      if (arguments.length === 1) {
+        return Reflect.apply(baseClone, this, [value]);
+      }
+      return Reflect.apply(baseClone, this, [value, nextOptions]);
+    },
+  }.structuredClone;
+  Object.defineProperty(wrapped, 'length', {
+    configurable: true,
+    value: baseClone.length,
+  });
+  Object.defineProperty(owner, 'structuredClone', { ...desc, value: wrapped });
 }
 
 export function receiveMessageOnPort(port: unknown): { message: unknown } | undefined {
@@ -265,10 +309,7 @@ export function receiveMessageOnPort(port: unknown): { message: unknown } | unde
     }
   }
   if (isNativeMessagePort(port)) {
-    const q = portQueues.get(port);
-    if (!q || q.length === 0) return undefined;
-    const message = q.shift();
-    return { message };
+    return undefined;
   }
   throw nodeError(
     TypeError,
@@ -277,21 +318,238 @@ export function receiveMessageOnPort(port: unknown): { message: unknown } | unde
   );
 }
 
-export function moveMessagePortToContext<T>(port: T, contextifiedSandbox: unknown): T {
-  const isPort = isThreadPort(port) || isNativeMessagePort(port);
-  if (!isPort) {
+export function moveMessagePortToContext<T>(
+  port: T,
+  contextifiedSandbox: unknown,
+  isVmContext?: (obj: object) => boolean,
+): T {
+  const isThread = isThreadPort(port);
+  if (!isThread && !isNativeMessagePort(port)) {
     throw nodeError(
       TypeError,
       'ERR_INVALID_ARG_TYPE',
       'The "port" argument must be an instance of MessagePort.',
     );
   }
-  if (typeof contextifiedSandbox !== 'object' || contextifiedSandbox === null) {
-    throw nodeError(
-      TypeError,
-      'ERR_INVALID_ARG_TYPE',
-      'The "contextifiedSandbox" argument must be an object.',
-    );
+  if (
+    typeof contextifiedSandbox !== 'object' ||
+    contextifiedSandbox === null ||
+    (isVmContext && !isVmContext(contextifiedSandbox))
+  ) {
+    throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', 'Invalid context argument');
+  }
+  if (isThread && threadPortMover && typeof port === 'object' && port !== null) {
+    // Invariant: mover returns an equivalent MessagePort wrapper instance.
+    return threadPortMover(port) as T;
+  }
+  if (isNativeMessagePort(port)) {
+    try {
+      // Invariant: cloning a native MessagePort with transfer returns a MessagePort.
+      return hostStructuredClone(port, { transfer: [port] }) as unknown as T;
+    } catch {
+      const inert = new NativeMessageChannel();
+      inert.port1.close();
+      inert.port2.close();
+      return inert.port1 as unknown as T;
+    }
   }
   return port;
+}
+
+type BcHandler = ((this: BroadcastChannel, ev: MessageEvent) => unknown) | null;
+
+export function createScopedBroadcastChannel(
+  retain: () => void,
+  release: () => void,
+  prefix: string,
+): typeof BroadcastChannel {
+  const Native = NativeBroadcastChannel;
+  class ScopedBroadcastChannel extends EventTarget {
+    readonly #name: string;
+    #native: BroadcastChannel | undefined;
+    #closed = false;
+    #held = false;
+    #onmessage: BcHandler = null;
+    #onmessageerror: BcHandler = null;
+    readonly #onMsgBound: EventListener;
+    readonly #onErrBound: EventListener;
+
+    constructor(name: string) {
+      if (arguments.length === 0) {
+        throw nodeError(TypeError, 'ERR_MISSING_ARGS', 'The "name" argument must be specified');
+      }
+      super();
+      this.#name = `${name}`;
+      if (!Native) {
+        throw new ReferenceError('BroadcastChannel is not defined');
+      }
+      this.#onMsgBound = (ev: Event) => {
+        if (typeof this.#onmessage === 'function') {
+          Reflect.apply(this.#onmessage, this, [ev]);
+        }
+      };
+      this.#onErrBound = (ev: Event) => {
+        if (typeof this.#onmessageerror === 'function') {
+          Reflect.apply(this.#onmessageerror, this, [ev]);
+        }
+      };
+      const native = new Native(`${prefix}${this.#name}`);
+      const dispatch = captured((type: string, data: unknown) => {
+        if (this.#closed) return;
+        this.dispatchEvent(new MessageEvent(type, { data }));
+      });
+      native.onmessage = (ev: MessageEvent) => dispatch('message', ev.data);
+      native.onmessageerror = (ev: MessageEvent) => dispatch('messageerror', ev.data);
+      this.#native = native;
+      this.#held = true;
+      retain();
+    }
+
+    get name(): string {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      return this.#name;
+    }
+
+    get onmessage(): BcHandler {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      return this.#onmessage;
+    }
+
+    set onmessage(value: unknown) {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      const next = typeof value === 'function' ? (value as BcHandler) : null;
+      if (next === null && this.#onmessage !== null) {
+        this.removeEventListener('message', this.#onMsgBound);
+      } else if (next !== null && this.#onmessage === null) {
+        this.addEventListener('message', this.#onMsgBound);
+      }
+      this.#onmessage = next;
+    }
+
+    get onmessageerror(): BcHandler {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      return this.#onmessageerror;
+    }
+
+    set onmessageerror(value: unknown) {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      const next = typeof value === 'function' ? (value as BcHandler) : null;
+      if (next === null && this.#onmessageerror !== null) {
+        this.removeEventListener('messageerror', this.#onErrBound);
+      } else if (next !== null && this.#onmessageerror === null) {
+        this.addEventListener('messageerror', this.#onErrBound);
+      }
+      this.#onmessageerror = next;
+    }
+
+    postMessage(message: unknown): void {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      if (arguments.length === 0) {
+        throw nodeError(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
+      }
+      if (this.#closed || !this.#native) {
+        throw new DOMException('BroadcastChannel is closed.', 'InvalidStateError');
+      }
+      assertCloneableGraph(message);
+      this.#native.postMessage(message);
+    }
+
+    close(): void {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      if (this.#closed) return;
+      this.#closed = true;
+      if (this.#native) {
+        this.#native.onmessage = null;
+        this.#native.onmessageerror = null;
+        this.#native.close();
+        this.#native = undefined;
+      }
+      if (this.#held) {
+        this.#held = false;
+        release();
+      }
+    }
+
+    ref(): this {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      if (!this.#closed && !this.#held) {
+        this.#held = true;
+        retain();
+      }
+      return this;
+    }
+
+    unref(): this {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      if (!this.#closed && this.#held) {
+        this.#held = false;
+        release();
+      }
+      return this;
+    }
+  }
+  Object.defineProperty(ScopedBroadcastChannel, 'name', {
+    configurable: true,
+    value: 'BroadcastChannel',
+  });
+  Object.defineProperty(ScopedBroadcastChannel.prototype, Symbol.toStringTag, {
+    configurable: true,
+    value: 'BroadcastChannel',
+  });
+  // Invariant: ScopedBroadcastChannel implements the BroadcastChannel Web API shape plus ref/unref.
+  return ScopedBroadcastChannel as unknown as typeof BroadcastChannel;
 }

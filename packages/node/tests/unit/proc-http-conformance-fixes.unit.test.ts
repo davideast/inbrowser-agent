@@ -55,8 +55,14 @@ describe('Node 24 child_process & http conformance fixes', () => {
     expect(rtCyclic).toBeInstanceOf(Error);
     expect(rtCyclic.cause).toBe(rtCyclic);
 
-    class SubError extends Error {}
-    expect(() => encodeAdvanced(new SubError('sub'))).toThrow(/Unsupported advanced IPC object/);
+    class SubError extends Error {
+      code = 'DROPPED';
+    }
+    const sub = decodeAdvanced(encodeAdvanced(new SubError('sub'))) as Error & { code?: unknown };
+    expect(sub.constructor).toBe(Error);
+    expect(sub.message).toBe('sub');
+    expect(sub.code).toBeUndefined();
+    expect(() => encodeAdvanced(new WeakSet())).toThrow(/could not be cloned/);
   });
 
   it('HttpChunks preserves rawTrailers wire casing alongside lowercase trailers', () => {

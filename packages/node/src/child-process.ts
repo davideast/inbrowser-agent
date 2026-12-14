@@ -22,6 +22,7 @@ import { type StdioBindings, VERSION, fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
 import { kCustomPromisifiedSymbol } from './util-promisify';
 import { isWasmBinary } from './wasi';
+import { NativeMessageChannel } from './worker-threads-marks';
 
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
@@ -957,8 +958,8 @@ export function createChildProcess(
     }
     const { prepared, routes } = prepareStdioRoutes(slots);
     const ignored = { stdout: slots[1] === 'ignore', stderr: slots[2] === 'ignore' };
-    const ipcPorts = wantsIpc ? new MessageChannel() : undefined;
-    const channel = new MessageChannel();
+    const ipcPorts = wantsIpc ? new NativeMessageChannel() : undefined;
+    const channel = new NativeMessageChannel();
     let settled = false;
     let finished = false;
     let exitPending = false;
@@ -2038,7 +2039,7 @@ export function createChildProcess(
       stdout: routes.stdout ? inheritedPipes[routes.stdout] : new SharedArrayBuffer(4),
       stderr: routes.stderr ? inheritedPipes[routes.stderr] : new SharedArrayBuffer(4),
     };
-    const channel = new MessageChannel();
+    const channel = new NativeMessageChannel();
     const hasInputBytes = slots[0] === 'pipe' && inputBytes !== null && inputBytes.byteLength > 0;
     const sab = new SharedArrayBuffer(SYNC_HEADER_BYTES + SYNC_DEFAULT_PAYLOAD_BYTES);
     const control = new Int32Array(sab, 0, 16);

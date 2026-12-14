@@ -96,12 +96,15 @@ import { ShellError, parseShell, shellEntry } from './shell';
 import { runShell } from './shell-runner';
 import { createStdin } from './stdin';
 import { type TerminalDimensions, terminalDimensions } from './terminal';
+import { closeAllThreadPortsOnExit, installPortLiveness } from './thread-port';
 import { installUncaughtOffer } from './uncaught-hook';
 import { formatWithOptions } from './util-format';
 import { setLoweredFunctionKind } from './util-inspect';
 import { kCustomPromisifiedSymbol } from './util-promisify';
 import { createWasiClass, isWasmBinary } from './wasi';
 import { installWhatwgEncoding } from './whatwg-encoding';
+import { serializeThreadError } from './worker-threads';
+import { NativeMessageChannel } from './worker-threads-marks';
 
 installBufferOutputEncodings();
 installWhatwgEncoding();
@@ -175,6 +178,21 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         boot.thread.processId < 1 ||
         (boot.thread.name !== undefined && typeof boot.thread.name !== 'string') ||
         (boot.thread.evalSource !== undefined && typeof boot.thread.evalSource !== 'string') ||
+        (boot.thread.threadId !== undefined &&
+          (typeof boot.thread.threadId !== 'number' ||
+            !Number.isSafeInteger(boot.thread.threadId) ||
+            boot.thread.threadId < 1)) ||
+        (boot.thread.parentTid !== undefined &&
+          (typeof boot.thread.parentTid !== 'number' ||
+            !Number.isSafeInteger(boot.thread.parentTid) ||
+            boot.thread.parentTid < 0)) ||
+        (boot.thread.tidSab !== undefined &&
+          (!(boot.thread.tidSab instanceof SharedArrayBuffer) ||
+            boot.thread.tidSab.byteLength !== 4)) ||
+        (boot.thread.scope !== undefined &&
+          (typeof boot.thread.scope !== 'string' || boot.thread.scope.length > 128)) ||
+        (boot.thread.dataUrl !== undefined && typeof boot.thread.dataUrl !== 'boolean') ||
+        (boot.thread.resourceLimits !== undefined && !record(boot.thread.resourceLimits)) ||
         (boot.thread.threadPorts !== undefined &&
           (!Array.isArray(boot.thread.threadPorts) ||
             !boot.thread.threadPorts.every((item) => item instanceof MessagePort))))) ||
@@ -227,6 +245,21 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   let handledSigterm = 0;
   let handledSigint = 0;
   let getIpcSent: (() => number) | undefined = undefined;
+  let getThreadSent: (() => number) | undefined = undefined;
+  const bootThreadRec = record(boot.thread) ? boot.thread : undefined;
+  const processScope =
+    typeof bootThreadRec?.scope === 'string' ? bootThreadRec.scope : crypto.randomUUID();
+  const threadIdSab =
+    bootThreadRec?.tidSab instanceof SharedArrayBuffer
+      ? bootThreadRec.tidSab
+      : new SharedArrayBuffer(4);
+  const logicalThreadId = bootThreadRec
+    ? typeof bootThreadRec.threadId === 'number'
+      ? bootThreadRec.threadId
+      : boot.pid
+    : 0;
+  installPortLiveness(processScope, logicalThreadId);
+  let vmIsContext: ((obj: object) => boolean) | undefined;
   let getListenerCount: ((sig: 'SIGTERM' | 'SIGINT') => number) | undefined = undefined;
   const asyncContext = boot.asyncContext === 'experimental' ? createAsyncContext() : undefined;
   if (asyncContext) installCapture(asyncContext.capture);
@@ -386,7 +419,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     if (exitPosted) return;
     exitPosted = true;
     const code = Number.isFinite(rawCode) ? Math.trunc(rawCode) | 0 : 1;
-    const ipcSent = getIpcSent?.();
+    try {
+      closeAllThreadPortsOnExit();
+    } catch {
+      // Best-effort teardown notification.
+    }
+    const ipcSent = getIpcSent?.() ?? (boot.thread ? getThreadSent?.() : undefined);
     self.postMessage({
       type: 'exit',
       code,
@@ -403,14 +441,34 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     for (;;) Atomics.wait(parked, 0, 0);
   };
   const report = (error: unknown) => {
-    if (boot.thread)
+    if (boot.thread) {
+      let errName = 'Error';
+      let errMsg: string;
+      if (error instanceof Error) {
+        try {
+          if (typeof error.name === 'string') errName = error.name;
+        } catch {
+          // Ignore accessor failures.
+        }
+        try {
+          errMsg = typeof error.message === 'string' ? error.message : String(error.message);
+        } catch {
+          errMsg = 'Worker error';
+        }
+      } else {
+        errMsg = printable(error);
+      }
+      const serialized = serializeThreadError(error);
+      const threadSent = getThreadSent?.();
       self.postMessage({
         type: 'thread-error',
         version: VERSION,
-        name: error instanceof Error ? error.name : 'Error',
-        message: error instanceof Error ? error.message : printable(error),
+        name: errName,
+        message: errMsg,
+        ...(serialized !== undefined ? { serialized } : {}),
+        ...(threadSent !== undefined ? { threadSent } : {}),
       });
-    else {
+    } else {
       fatalOutput = true;
       try {
         output('stderr', error instanceof Error ? error.stack : printable(error));
@@ -580,7 +638,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     return Math.min(total, Math.max(0, Math.trunc(total - heap.used)));
   };
   const process = Object.assign(new EventEmitter(), {
-    argv: ['/bin/node', ...initialNodeArgv],
+    argv:
+      bootThreadRec?.dataUrl === true
+        ? ['/bin/node', ...initialNodeArgv.slice(1)]
+        : ['/bin/node', ...initialNodeArgv],
     // Metadata is mutable without changing the already parsed startup behavior.
     execArgv: [...startup.argv],
     execPath: '/bin/node',
@@ -1060,8 +1121,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   installIdentity(process, process.execPath);
   const diagnosticReport = createReport({
     process,
-    // A worker thread's id is its boot pid (createWorkerThreads); the main thread is 0.
-    threadId: boot.thread ? boot.pid : 0,
+    // The worker thread's logical id (or 0 on the main thread).
+    threadId: logicalThreadId,
     writeFile: (target, text) => {
       if (!fs.writeFileSync) throw fault('EPROTO', 'Missing filesystem write');
       fs.writeFileSync(target, text);
@@ -1821,7 +1882,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   // material for KeyObject.from across importKey, generateKey, deriveKey, and unwrapKey.
   installSubtleCryptoKeyCapture(holdHandle);
   // Native Blob and body reads settle off-thread too; see native-read-retention.ts.
-  retainNativeReads(holdHandle);
+  retainNativeReads(holdHandle, `ibl:${processScope}:`);
   const streamBuiltins = createStreamBuiltins(asyncContext?.capture);
   const getNetBuiltin = memoizeOnce(() =>
     createNetBuiltin({
@@ -1998,24 +2059,42 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       cwd,
       env: process.env,
       pid: process.pid,
-      execArgv: stripTestRunnerFlag(startup.argv),
+      execArgv: stripTestRunnerFlag(Array.isArray(process.execArgv) ? process.execArgv : []),
     }),
     retain: retainHandle,
     release: releaseHandle,
     output: emitOutput,
+    scope: processScope,
+    tidSab: threadIdSab,
+    installGlobals: true,
+    isVmContext: (obj) => (vmIsContext ? vmIsContext(obj) : false),
     context:
-      record(boot.thread) && boot.thread.port instanceof MessagePort && typeof boot.pid === 'number'
+      bootThreadRec && bootThreadRec.port instanceof MessagePort && typeof boot.pid === 'number'
         ? {
-            port: boot.thread.port,
-            data: boot.thread.data,
-            id: boot.pid,
-            ...(typeof boot.thread.name === 'string' ? { name: boot.thread.name } : {}),
-            ...(Array.isArray(boot.thread.threadPorts)
+            port: bootThreadRec.port,
+            data: bootThreadRec.data,
+            id: logicalThreadId,
+            ...(typeof bootThreadRec.parentTid === 'number'
+              ? { parentTid: bootThreadRec.parentTid }
+              : {}),
+            scope: processScope,
+            tidSab: threadIdSab,
+            ...(typeof bootThreadRec.name === 'string' ? { name: bootThreadRec.name } : {}),
+            ...(Array.isArray(bootThreadRec.threadPorts)
               ? {
-                  threadPorts: boot.thread.threadPorts.filter(
+                  threadPorts: bootThreadRec.threadPorts.filter(
                     (item): item is MessagePort => item instanceof MessagePort,
                   ),
                 }
+              : {}),
+            ...(bootThreadRec.portStates !== undefined
+              ? { portStates: bootThreadRec.portStates }
+              : {}),
+            ...(bootThreadRec.environmentData !== undefined
+              ? { environmentData: bootThreadRec.environmentData }
+              : {}),
+            ...(bootThreadRec.resourceLimits !== undefined
+              ? { resourceLimits: bootThreadRec.resourceLimits }
               : {}),
           }
         : undefined,
@@ -2027,6 +2106,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     clearTimeout: guestClearTimeout,
     setImmediate: guestTimers.setImmediate,
   });
+  if (bootThreadRec) getThreadSent = threads.sentCount;
   const consoleBuiltin = createConsoleBuiltin({ guestConsole, process });
   const childProcessBuiltin = (() => {
     const cp = createChildProcessBuiltin({
@@ -2293,7 +2373,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     const resolvedEntry = testRunnerMode
       ? path.resolve(cwd, '[test-runner].cjs')
       : evalSource !== undefined
-        ? path.resolve(cwd, isEvalEsm(evalSource) ? '[eval1].mjs' : '[worker eval]')
+        ? path.resolve(
+            cwd,
+            bootThreadRec?.dataUrl === true || isEvalEsm(evalSource)
+              ? '[eval1].mjs'
+              : '[worker eval]',
+          )
         : path.resolve(cwd, entry);
     const wasmEntry = evalSource === undefined && isWasmBinary(fs, resolvedEntry);
     const syncHelperReady = !wasmEntry
@@ -2379,6 +2464,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         configurable: true,
       },
     });
+    threads.installGlobalChannels();
     let sqliteBuiltin: ReturnType<typeof createSqliteBuiltin> | undefined;
     const loaderBuiltins: Record<string, unknown> = Object.defineProperty(
       Object.assign(createLoaderBuiltins(), { perf_hooks: perfHooksBuiltin }),
@@ -2472,7 +2558,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         // only delays the import, as a busy disk delays a native one.
         publish: (modules) =>
           new Promise<void>((resolve, reject) => {
-            const channel = new MessageChannel();
+            const channel = new NativeMessageChannel();
             channel.port1.onmessage = (event: MessageEvent<unknown>) => {
               channel.port1.close();
               try {
@@ -2572,6 +2658,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       entryFile: evalSource === undefined ? resolvedEntry : undefined,
       exit: (code: number) => process.exit(code),
     });
+    vmIsContext = (obj) => {
+      const vm = loaderBuiltins.vm;
+      if (!record(vm) || typeof vm.isContext !== 'function') return false;
+      try {
+        return Boolean(Reflect.apply(vm.isContext, vm, [obj]));
+      } catch {
+        return false;
+      }
+    };
     if (boot.thread) self.postMessage({ type: 'thread-online', version: VERSION });
     let failure: { error: unknown } | undefined;
     let cjsFailed = false;

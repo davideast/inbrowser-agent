@@ -185,9 +185,9 @@ describe('Wave R2.0 modular builtin registry seams', () => {
     mc.port1.close();
     mc.port2.close();
     expect(() => new main.module.Worker('')).toThrowError(
-      expect.objectContaining({ code: 'EINVAL' }),
+      expect.objectContaining({ code: 'ERR_WORKER_PATH' }),
     );
-    expect(() => new main.module.Worker('/entry.js', { resourceLimits: {} })).toThrowError(
+    expect(() => new main.module.Worker('/entry.js', { env: main.module.SHARE_ENV })).toThrowError(
       expect.objectContaining({ code: 'ENOSYS' }),
     );
     main.ready();

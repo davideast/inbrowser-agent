@@ -323,7 +323,12 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
 
     it('supports receiveMessageOnPort on MessagePort & parentPort, moveMessagePortToContext, and postMessageToThread', async () => {
       const child = makeThreads(true);
-      const mc = new globalThis.MessageChannel();
+      const MC = child.wt.MessageChannel as new () => {
+        port1: { postMessage(v: unknown): void; close(): void };
+        port2: { postMessage(v: unknown): void; close(): void };
+      };
+      const mc = new MC();
+      let movedPort: { close(): void } | undefined;
       try {
         const receiveMessageOnPort = child.wt.receiveMessageOnPort as (
           port: unknown,
@@ -360,7 +365,15 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
 
         expect(() => moveMessagePortToContext({}, {})).toThrow(TypeError);
         expect(() => moveMessagePortToContext(mc.port1, null)).toThrow(TypeError);
-        expect(moveMessagePortToContext(mc.port1, {})).toBe(mc.port1);
+        const moved = moveMessagePortToContext(mc.port1, {}) as typeof mc.port1;
+        movedPort = moved;
+        expect(moved).not.toBe(mc.port1);
+        expect(moved).toBeInstanceOf(globalThis.MessagePort);
+        // Original is detached/inert; moved port still communicates with port2.
+        mc.port1.postMessage({ dropped: true });
+        expect(receiveMessageOnPort(mc.port2)).toBeUndefined();
+        moved.postMessage({ kept: true });
+        expect(receiveMessageOnPort(mc.port2)).toEqual({ message: { kept: true } });
 
         await expect(postMessageToThread('bad', {})).rejects.toMatchObject({
           code: 'ERR_INVALID_ARG_TYPE',
@@ -369,6 +382,7 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
           code: 'ERR_WORKER_MESSAGING_FAILED',
         });
       } finally {
+        movedPort?.close();
         mc.port1.close();
         mc.port2.close();
         child.channel.port1.close();

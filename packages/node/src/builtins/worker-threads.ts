@@ -1,13 +1,7 @@
 import type { EventEmitter } from 'events';
-import { createWorkerThreads } from '../worker-threads';
+import { type CreateWorkerThreadsContext, createWorkerThreads } from '../worker-threads';
 
-export interface WorkerThreadsContext {
-  port: MessagePort;
-  data: unknown;
-  id: number;
-  name?: string;
-  threadPorts?: MessagePort[];
-}
+export type WorkerThreadsContext = CreateWorkerThreadsContext;
 
 export interface WorkerThreadsBuiltinDeps {
   defaults: () => { cwd: string; env: Record<string, unknown>; pid: number; execArgv: string[] };
@@ -15,6 +9,10 @@ export interface WorkerThreadsBuiltinDeps {
   release: () => void;
   output: (stream: 'stdout' | 'stderr', bytes: Uint8Array) => void;
   context?: WorkerThreadsContext;
+  scope?: string;
+  tidSab?: SharedArrayBuffer;
+  isVmContext?: (obj: object) => boolean;
+  installGlobals?: boolean;
   process?: EventEmitter;
   events?: unknown;
   stream?: unknown;
@@ -30,6 +28,15 @@ export function createWorkerThreadsBuiltin({
   release,
   output,
   context,
+  scope,
+  tidSab,
+  isVmContext,
+  installGlobals,
 }: WorkerThreadsBuiltinDeps) {
-  return createWorkerThreads(defaults, retain, release, output, context);
+  return createWorkerThreads(defaults, retain, release, output, context, {
+    scope,
+    tidSab,
+    isVmContext,
+    installGlobals,
+  });
 }

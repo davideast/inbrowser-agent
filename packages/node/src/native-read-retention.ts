@@ -4,6 +4,8 @@
 // settles. Node keeps its loop alive for these reads. Each read here holds the process
 // until it settles, as the WebCrypto operations in process.ts do.
 
+import { captured } from './context-hook';
+
 /** `retain` holds the process and returns the function that releases it. */
 type Retain = () => () => void;
 
@@ -213,8 +215,42 @@ function retainBodyReads(retain: Retain) {
   }
 }
 
-/** Holds the process across pending navigator.locks / worker_threads.locks operations. */
-export function retainLockManager(retain: Retain) {
+function unprefixLock(lock: unknown, prefix: string): unknown {
+  if (!prefix || typeof lock !== 'object' || lock === null) return lock;
+  const rawName: unknown = Reflect.get(lock, 'name');
+  if (typeof rawName !== 'string' || !rawName.startsWith(prefix)) return lock;
+  const name = rawName.slice(prefix.length);
+  const mode: unknown = Reflect.get(lock, 'mode');
+  return new Proxy(lock, {
+    get(target, prop) {
+      if (prop === 'name') return name;
+      if (prop === 'mode') return mode;
+      return Reflect.get(target, prop, target);
+    },
+  });
+}
+
+function unprefixLockInfos(list: unknown, prefix: string): unknown[] {
+  if (!Array.isArray(list)) return [];
+  const out: unknown[] = [];
+  for (const entry of list) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    const rawName: unknown = Reflect.get(entry, 'name');
+    if (typeof rawName !== 'string' || !rawName.startsWith(prefix)) continue;
+    out.push({ ...entry, name: rawName.slice(prefix.length) });
+  }
+  return out;
+}
+
+/**
+ * Holds the process across pending navigator.locks / worker_threads.locks operations
+ * and scopes lock names by `prefix` when supplied so forked/sibling processes in the
+ * same origin do not share exclusive locks or query() visibility. For request() with
+ * a thenable callback, only grant acquisition and post-callback teardown are held so
+ * a callback awaiting unref'd or never-resolving work does not pin exit (unlike Node
+ * uncontended grant, browser grant is cross-task and still requires the grant hold).
+ */
+export function retainLockManager(retain: Retain, prefix = '') {
   const lockManagerCtor = Reflect.get(globalThis, 'LockManager') as
     | { prototype?: object }
     | undefined;
@@ -227,13 +263,130 @@ export function retainLockManager(retain: Retain) {
       if (candidate && candidate !== Object.prototype) prototype = candidate;
     }
   }
-  if (prototype) {
-    retainMethods(prototype, ['request', 'query'], retain);
+  if (!prototype) return;
+
+  const queryDesc = Object.getOwnPropertyDescriptor(prototype, 'query');
+  const origQuery: unknown = queryDesc?.value;
+  if (queryDesc && typeof origQuery === 'function') {
+    const wrappedQuery = {
+      query(this: unknown, ...args: unknown[]): unknown {
+        const release = retain();
+        let pending: unknown;
+        try {
+          pending = Reflect.apply(origQuery, this, args);
+        } catch (error) {
+          release();
+          throw error;
+        }
+        if (!(pending instanceof Promise)) {
+          release();
+          return pending;
+        }
+        const scoped = prefix
+          ? pending.then((snap: unknown) => {
+              if (typeof snap !== 'object' || snap === null) return snap;
+              return {
+                held: unprefixLockInfos(Reflect.get(snap, 'held'), prefix),
+                pending: unprefixLockInfos(Reflect.get(snap, 'pending'), prefix),
+              };
+            })
+          : pending;
+        return scoped.finally(release);
+      },
+    }.query;
+    Object.defineProperty(wrappedQuery, 'length', { value: origQuery.length });
+    Object.defineProperty(prototype, 'query', { ...queryDesc, value: wrappedQuery });
+  }
+
+  const reqDesc = Object.getOwnPropertyDescriptor(prototype, 'request');
+  const origRequest: unknown = reqDesc?.value;
+  if (reqDesc && typeof origRequest === 'function') {
+    const wrappedRequest = {
+      request(this: unknown, ...args: unknown[]): unknown {
+        const nextArgs = args.slice();
+        if (prefix && nextArgs.length >= 2 && typeof nextArgs[0] !== 'symbol') {
+          let nameStr: string;
+          try {
+            nameStr = String(nextArgs[0]);
+          } catch (error) {
+            return Promise.reject(error);
+          }
+          // Leading '-' is reserved per spec and must still reject natively.
+          nextArgs[0] = nameStr.startsWith('-') ? nameStr : `${prefix}${nameStr}`;
+        }
+        const release = retain();
+        let released = false;
+        const doRelease = () => {
+          if (released) return;
+          released = true;
+          release();
+        };
+        let requestSettled = false;
+        let teardownRelease: (() => void) | undefined;
+        const cbIdx =
+          nextArgs.length >= 3 && typeof nextArgs[2] === 'function'
+            ? 2
+            : typeof nextArgs[1] === 'function'
+              ? 1
+              : -1;
+        if (cbIdx !== -1) {
+          // Invariant: narrowed callable at cbIdx above.
+          const userCb = nextArgs[cbIdx] as (lock: unknown) => unknown;
+          nextArgs[cbIdx] = captured((lock: unknown) => {
+            const result: unknown = Reflect.apply(userCb, undefined, [unprefixLock(lock, prefix)]);
+            if (result !== null && (typeof result === 'object' || typeof result === 'function')) {
+              let settled: Promise<unknown> | undefined;
+              if (result instanceof Promise) {
+                settled = result;
+              } else {
+                const thenFn: unknown = Reflect.get(result, 'then');
+                if (typeof thenFn === 'function') {
+                  settled = new Promise((resolve, reject) => {
+                    Reflect.apply(thenFn, result, [resolve, reject]);
+                  });
+                }
+              }
+              if (settled) {
+                doRelease();
+                return settled.finally(() => {
+                  if (!requestSettled && !teardownRelease) teardownRelease = retain();
+                });
+              }
+            }
+            return result;
+          });
+        }
+        let pending: unknown;
+        try {
+          pending = Reflect.apply(origRequest, this, nextArgs);
+        } catch (error) {
+          requestSettled = true;
+          doRelease();
+          throw error;
+        }
+        if (!(pending instanceof Promise)) {
+          requestSettled = true;
+          doRelease();
+          return pending;
+        }
+        return pending.finally(() => {
+          requestSettled = true;
+          doRelease();
+          if (teardownRelease) {
+            const drop = teardownRelease;
+            teardownRelease = undefined;
+            drop();
+          }
+        });
+      },
+    }.request;
+    Object.defineProperty(wrappedRequest, 'length', { value: origRequest.length });
+    Object.defineProperty(prototype, 'request', { ...reqDesc, value: wrappedRequest });
   }
 }
 
 /** Holds the process across Blob/File, Response/Request body reads, WebAssembly, and Web Locks APIs. */
-export function retainNativeReads(retain: Retain) {
+export function retainNativeReads(retain: Retain, lockPrefix = '') {
   retainMethods(Blob.prototype, ['arrayBuffer', 'bytes', 'text'], retain);
   retainBlobStream(retain);
   retainBodyReads(retain);
@@ -244,5 +397,5 @@ export function retainNativeReads(retain: Retain) {
       retain,
     );
   }
-  retainLockManager(retain);
+  retainLockManager(retain, lockPrefix);
 }
