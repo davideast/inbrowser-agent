@@ -57,6 +57,8 @@ export interface LifecycleHost {
     /** The guest promise behind an engine promise and the frame that created it. */
     promise(native: object): { promise: object; run(fn: () => void): void } | undefined;
   };
+  /** Worker threads exit with 1 (after error emission) rather than 7 when uncaught handlers throw. */
+  isThread?: boolean;
 }
 
 const ORIGINATED =
@@ -223,7 +225,7 @@ export function createLifecycle(host: LifecycleHost) {
         } else delivered = process.emit('uncaughtException', error, origin);
       } catch (inner) {
         // A throw from the handler itself ends the process without `exit`.
-        fatal(inner, () => 7);
+        fatal(inner, () => (host.isThread ? 1 : 7));
       }
       if (delivered || exiting) return;
       beginExit();

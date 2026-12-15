@@ -125,6 +125,63 @@ const asyncFunctionPrototype = Reflect.getPrototypeOf(async () => {});
 const asyncGeneratorFunctionPrototype = Reflect.getPrototypeOf(async function* () {});
 const shimNextTick = browserProcess.nextTick.bind(browserProcess);
 
+function createProcessEnvProxy(initial: unknown): Record<string, string | undefined> {
+  const backing: Record<string, string> = Object.create(null);
+  if (record(initial)) {
+    for (const [key, value] of Object.entries(initial)) {
+      if (value !== undefined) backing[key] = String(value);
+    }
+  }
+  const definePropErr = (message: string) =>
+    Object.assign(new TypeError(message), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
+  return new Proxy(backing, {
+    get(target, prop) {
+      if (typeof prop === 'symbol') return undefined;
+      return Reflect.get(target, prop, target);
+    },
+    set(target, prop, value) {
+      if (typeof prop === 'symbol')
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      if (typeof value === 'symbol')
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      return Reflect.defineProperty(target, prop, {
+        value: String(value),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    },
+    has(target, prop) {
+      if (typeof prop === 'symbol') return false;
+      return prop in target;
+    },
+    deleteProperty(target, prop) {
+      if (typeof prop === 'symbol') return true;
+      return Reflect.deleteProperty(target, prop);
+    },
+    defineProperty(target, prop, descriptor) {
+      if ('get' in descriptor || 'set' in descriptor) {
+        throw definePropErr("'process.env' does not accept an accessor(getter/setter) descriptor");
+      }
+      if (!descriptor.configurable || !descriptor.writable || !descriptor.enumerable) {
+        throw definePropErr(
+          "'process.env' only accepts a configurable, writable, and enumerable data descriptor",
+        );
+      }
+      if (typeof prop === 'symbol')
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      if (typeof descriptor.value === 'symbol')
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      return Reflect.defineProperty(target, prop, {
+        value: String(descriptor.value),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    },
+  });
+}
+
 // process.hrtime has no syscall: it derives a monotonic nanosecond count from
 // the browser's own performance clock rather than a host time source. Browser
 // engines coarsen performance.now() for fingerprinting resistance, so this
@@ -709,7 +766,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // Metadata is mutable without changing the already parsed startup behavior.
     execArgv: [...startup.argv],
     execPath: '/bin/node',
-    env: { ...(record(boot.options.env) ? boot.options.env : {}) },
+    env: createProcessEnvProxy(boot.options.env),
     pid:
       record(boot.thread) && typeof boot.thread.processId === 'number'
         ? boot.thread.processId
@@ -1279,6 +1336,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     microtask: hostQueueMicrotask,
     tick: (fn) => process.nextTick(fn),
     context: asyncContext?.lifecycle,
+    isThread: Boolean(boot.thread),
   });
   let rejectionMode = startup.unhandledRejections ?? 'throw';
   uncaught = lifecycle.uncaught;

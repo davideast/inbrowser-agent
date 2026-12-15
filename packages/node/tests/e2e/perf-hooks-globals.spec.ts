@@ -85,7 +85,43 @@ test('eager perf_hooks globals, top-level imports, worker elu diffs, and advisor
           await new Promise((r) => setTimeout(r, 30));
           assert.equal(eld.exceeds, 0);
           assert.equal(eld.count, 0);
-          eld.disable();
+          eld[Symbol.dispose]();
+          assert.equal(eld.disable(), false);
+
+          // measure detail, milestone measure names, nodeTiming.uvMetricsInfoBigInt, and inspect.
+          const util = await import('node:util');
+          const dm = performance.measure('detail-only', { detail: 'trace-detail' });
+          assert.ok(util.inspect(dm).includes('trace-detail'));
+          const nm = performance.measure('boot-span', 'nodeStart', 'bootstrapComplete');
+          assert.equal(nm.startTime, 0);
+          assert.equal(typeof performance.nodeTiming.uvMetricsInfoBigInt.loopCount, 'bigint');
+          assert.equal(
+            Object.hasOwn(JSON.parse(JSON.stringify(performance)).nodeTiming, 'uvMetricsInfoBigInt'),
+            false,
+          );
+
+          // process.env Proxy semantics.
+          const sym = Symbol('env');
+          process.env.ENV_TEST = undefined;
+          assert.equal(process.env.ENV_TEST, 'undefined');
+          delete process.env.ENV_TEST;
+          assert.equal(process.env.ENV_TEST, undefined);
+          assert.equal(process.env[sym], undefined);
+          assert.throws(() => { process.env[sym] = '1'; }, TypeError);
+          assert.throws(() => { process.env.ENV_TEST = sym; }, TypeError);
+          assert.throws(() => Object.defineProperty(process.env, 'ENV_DEF', { value: 'x' }), {
+            code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY',
+          });
+
+          // FileHandle.readableWebStream standard + BYOB reading.
+          const { open } = await import('node:fs/promises');
+          const fh = await open('/global-only.mjs', 'r');
+          const dec = new TextDecoder();
+          let streamed = '';
+          for await (const chunk of fh.readableWebStream()) streamed += dec.decode(chunk);
+          assert.ok(streamed.includes('PERF_OK'));
+          assert.throws(() => fh.readableWebStream(), { code: 'ERR_INVALID_STATE' });
+          await fh.close();
 
           console.log('PERF_OK');
         `,
