@@ -769,3 +769,64 @@ test('child node -e/-p CLI flags and diagnostics_channel module/child/worker hoo
   expect(result.code).toBe(0);
   expect(result.stdout).toBe('PR1_OK');
 });
+
+test('Function constructors route dynamic import() through guest module loader in main and Worker threads', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/target.mjs':
+          'export const value = "from-esm"; export function getAnswer() { return 42; }\n',
+        '/main.mjs': `
+          import assert from 'node:assert/strict';
+          import { pathToFileURL } from 'node:url';
+          import { Worker } from 'node:worker_threads';
+
+          const importer = new Function('spec', 'return import(spec)');
+          const mod = await importer('/target.mjs');
+          assert.strictEqual(mod.value, 'from-esm');
+
+          const AsyncFunction = (async () => {}).constructor;
+          const asyncImporter = new AsyncFunction('spec', 'const m = await import(spec); return m.getAnswer();');
+          assert.strictEqual(await asyncImporter('./target.mjs'), 42);
+
+          // Pure non-import Function remains intact with no rewrite overhead.
+          const add = new Function('a', 'b', 'return a + b;');
+          assert.strictEqual(add(2, 3), 5);
+
+          // Tinypool-style worker dynamic import via Function("specifier", "return import(specifier)").
+          const workerRes = await new Promise((resolve, reject) => {
+            const w = new Worker(\`
+              const { parentPort } = require('node:worker_threads');
+              const { pathToFileURL } = require('node:url');
+              const fn = new Function('specifier', 'return import(specifier)');
+              fn(pathToFileURL('/target.mjs').href)
+                .then((m) => parentPort.postMessage({ ok: true, answer: m.getAnswer() }))
+                .catch((e) => parentPort.postMessage({ ok: false, err: String(e) }));
+            \`, { eval: true });
+            w.once('message', resolve);
+            w.once('error', reject);
+          });
+          assert.deepStrictEqual(workerRes, { ok: true, answer: 42 });
+          console.log('FN_IMPORT_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/main.mjs']);
+      return {
+        code: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.stderr).toBe('');
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe('FN_IMPORT_OK');
+});

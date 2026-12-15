@@ -1006,7 +1006,11 @@ async function once(emitter, name, options = kEmptyObject) {
     throw new AbortError(undefined, { cause: signal.reason });
   return new Promise((resolve, reject) => {
     const errorListener = (err) => {
-      emitter.removeListener(name, resolver);
+      if (typeof emitter.removeListener === 'function') {
+        emitter.removeListener(name, resolver);
+      } else if (typeof emitter.removeEventListener === 'function') {
+        emitter.removeEventListener(name, resolver, { __proto__: null, once: true });
+      }
       if (signal != null) {
         eventTargetAgnosticRemoveListener(signal, 'abort', abortListener);
       }

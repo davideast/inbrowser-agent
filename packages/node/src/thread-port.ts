@@ -18,6 +18,7 @@ import {
   isNativeMessagePort,
   isThreadPort,
   registerStructuredClonePortHandler,
+  registerThreadPortClosedCheck,
   registerThreadPortMover,
   registerThreadPortReceiver,
 } from './worker-threads-marks';
@@ -1175,6 +1176,25 @@ export function createThreadPort(
     maybeFinishPeerClose();
   };
 
+  const dropIncomingEntries = (dropped: readonly IncomingEntry[], peer?: ThreadPortControl) => {
+    if (peer) {
+      for (const entry of dropped) {
+        if (entry.needsAck) peer.ackSent(entry.id);
+      }
+      peer.notifyPeerClose();
+    }
+    for (const entry of dropped) {
+      for (const np of entry.nestedPorts) threadPortControls.get(np)?.closeForDrop();
+      for (const raw of entry.rawNativePorts) {
+        try {
+          raw.close();
+        } catch {
+          // Best effort.
+        }
+      }
+    }
+  };
+
   const stop = () => {
     if (closed) return;
     closed = true;
@@ -1197,7 +1217,7 @@ export function createThreadPort(
         // Peer gone.
       }
     }
-    const dropped = incoming.splice(0);
+    const dropped = draining ? [] : incoming.splice(0);
     pending.clear();
     if (attached) {
       port.onmessage = null;
@@ -1217,22 +1237,10 @@ export function createThreadPort(
     target.removeListener('removeListener', onRemoveListener);
     refed = false;
     sync();
-    if (peer) {
-      for (const entry of dropped) {
-        if (entry.needsAck) peer.ackSent(entry.id);
-      }
+    if (peer && draining) {
       peer.notifyPeerClose();
     }
-    for (const entry of dropped) {
-      for (const np of entry.nestedPorts) threadPortControls.get(np)?.closeForDrop();
-      for (const raw of entry.rawNativePorts) {
-        try {
-          raw.close();
-        } catch {
-          // Best effort.
-        }
-      }
-    }
+    dropIncomingEntries(dropped, draining ? undefined : peer);
     emitCloseAsync();
   };
 
@@ -1290,7 +1298,7 @@ export function createThreadPort(
     if (draining || !ready || closed) return;
     draining = true;
     try {
-      while (ready && !closed && incoming.length > 0) {
+      while (ready && incoming.length > 0) {
         const next = incoming.shift();
         if (!next) break;
         sendAckFor(next);
@@ -1305,6 +1313,9 @@ export function createThreadPort(
       }
     } finally {
       draining = false;
+      if (closed && incoming.length > 0) {
+        dropIncomingEntries(incoming.splice(0));
+      }
       maybeFinishPeerClose();
     }
   });
@@ -2028,6 +2039,7 @@ export function createThreadPort(
     maybeFinishPeerClose();
     return { message: next.value };
   });
+  registerThreadPortClosedCheck(api, () => closed && !detached);
 
   if (!lazy) {
     if (peerTid !== undefined && !peerClosed) setPeerTidInternal(peerTid, peerTidConfirmed);

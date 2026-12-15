@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "total": 22,
-  "ok": 21,
-  "coreTotal": 21,
-  "coreOk": 21,
+  "total": 24,
+  "ok": 23,
+  "coreTotal": 23,
+  "coreOk": 23,
   "passing": [
     "zod",
     "ajv",
@@ -25,7 +25,9 @@
     "typescript",
     "prettier",
     "eslint",
-    "drizzle-orm"
+    "drizzle-orm",
+    "vite6",
+    "vitest3"
   ],
-  "omitOptional": []
+  "omitOptional": ["vite6", "vitest3"]
 }

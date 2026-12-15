@@ -1622,34 +1622,7 @@ export function createLoader(
         }) ?? stripped;
       // CJS owns a synchronous wrapper. Redirect only dynamic import tokens;
       // hooks can compile source without changing the canonical filesystem.
-      if (/\bimport\b/.test(source)) {
-        let imports: ReturnType<typeof parse>[0];
-        try {
-          [imports] = parse(source, filename);
-        } catch (err) {
-          throw err instanceof SyntaxError
-            ? err
-            : new SyntaxError(err instanceof Error ? err.message : String(err));
-        }
-        const cjsEdits: { start: number; end: number; text: string }[] = [];
-        for (const item of imports) {
-          if (item.t === 2) {
-            cjsEdits.push({
-              start: item.ss,
-              end: item.d,
-              text: `${bridge}.import.bind(null,${JSON.stringify(filename)})`,
-            });
-          } else if (item.t > 3) {
-            throw fault('ENOSYS', 'Source/defer imports are not yet supported');
-          }
-        }
-        if (cjsEdits.length > 0) {
-          transport.compileContext?.adjust?.(label, source, cjsEdits);
-          for (const edit of cjsEdits.sort((a, b) => b.start - a.start)) {
-            source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
-          }
-        }
-      }
+      source = rewriteDynamicImports(source, filename, label).source;
       const require = makeRequire(filename, this);
       const isPrintEval = forceEvalPrintTarget === filename;
       if (isPrintEval) forceEvalPrintTarget = undefined;
@@ -1921,6 +1894,46 @@ export function createLoader(
   const modules = new Map<string, string>();
   const bridgeKey = '__guestModules_' + crypto.randomUUID().replaceAll('-', '');
   const bridge = `globalThis[${JSON.stringify(bridgeKey)}]`;
+  function rewriteDynamicImports(
+    sourceText: string,
+    parentId: string,
+    adjustLabel?: string,
+  ): { source: string; changed: boolean } {
+    if (!/\bimport\b/.test(sourceText)) {
+      return { source: sourceText, changed: false };
+    }
+    let imports: ReturnType<typeof parse>[0];
+    try {
+      [imports] = parse(sourceText, parentId || 'input.js');
+    } catch (err) {
+      throw err instanceof SyntaxError
+        ? err
+        : new SyntaxError(err instanceof Error ? err.message : String(err));
+    }
+    const edits: { start: number; end: number; text: string }[] = [];
+    for (const item of imports) {
+      if (item.t === 2) {
+        edits.push({
+          start: item.ss,
+          end: item.d,
+          text: `${bridge}.import.bind(null,${JSON.stringify(parentId)})`,
+        });
+      } else if (item.t > 3) {
+        throw fault('ENOSYS', 'Source/defer imports are not yet supported');
+      }
+    }
+    if (edits.length === 0) {
+      return { source: sourceText, changed: false };
+    }
+    if (adjustLabel !== undefined) {
+      transport.compileContext?.adjust?.(adjustLabel, sourceText, edits);
+    }
+    let out = sourceText;
+    for (const edit of edits.sort((a, b) => b.start - a.start)) {
+      out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+    }
+    return { source: out, changed: true };
+  }
   let preparation: Promise<unknown> = Promise.resolve();
   let nextEvaluation = 1;
   const evaluations = new Map<string, Promise<unknown>>();
@@ -2641,18 +2654,26 @@ export function createLoader(
   ): Promise<void> {
     // This realm belongs to one guest process. Native ESM resolves globals in
     // that realm, as does CJS through its ordinary five-argument wrapper.
-    if (transport.compileContext) {
+    // Every function constructor routes dynamic import() through the loader
+    // bridge (and lowers async syntax when compileContext is enabled).
+    {
       const compile = transport.compileContext;
-      // Every function constructor is a compilation surface. Native parsing
-      // validates parameter/body boundaries before transformation; generators
-      // stay generators, and async bodies are lowered like any other source.
       const install = (Native: FunctionConstructor, global: boolean) => {
         // biome-ignore lint/complexity/useArrowFunction: must be constructible via new Function
         const Context = function (...args: unknown[]) {
           const original = new Native(...args.map(String));
-          return new NativeFunction(
-            compile('return (' + original.toString() + ');', 'Function', { generated: true }),
-          )();
+          let wrappedSource = 'return (' + original.toString() + ');';
+          let needsWrap = false;
+          if (compile) {
+            wrappedSource = compile(wrappedSource, 'Function', { generated: true });
+            needsWrap = true;
+          }
+          const rewritten = rewriteDynamicImports(wrappedSource, '');
+          if (rewritten.changed) {
+            wrappedSource = rewritten.source;
+            needsWrap = true;
+          }
+          return needsWrap ? new NativeFunction(wrappedSource)() : original;
         };
         Context.prototype = Native.prototype;
         Object.defineProperty(Context, 'name', { configurable: true, value: Native.name });

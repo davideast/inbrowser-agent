@@ -553,3 +553,102 @@ test('runs chained setImmediate without 4ms clamp while preserving microtask ord
   expect(parsed.trace).toEqual(['i1', 'm1', 'i2', 'nt1', 'nt2:42']);
   expect(parsed.errors).toEqual(['tick-boom']);
 });
+
+test('supports AbortSignal cancellation and validation across spawn, fork, exec, and execFile', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/stay.cjs': 'setInterval(() => {}, 1000);\n',
+        '/fast.cjs': 'setTimeout(() => {}, 10);\n',
+        '/check.mjs': `
+          import assert from 'node:assert/strict';
+          import { exec, execFile, fork, spawn } from 'node:child_process';
+          import { promisify } from 'node:util';
+
+          const execAsync = promisify(exec);
+          const execFileAsync = promisify(execFile);
+
+          assert.throws(() => execAsync('echo hi', { signal: {} }), {
+            name: 'TypeError',
+            code: 'ERR_INVALID_ARG_TYPE',
+          });
+          assert.throws(() => execAsync('echo hi', { signal: () => {} }), {
+            name: 'TypeError',
+            code: 'ERR_INVALID_ARG_TYPE',
+          });
+
+          await assert.rejects(
+            () => execAsync('node /stay.cjs', { signal: AbortSignal.abort('pre-boom') }),
+            { name: 'AbortError', cause: 'pre-boom' },
+          );
+
+          {
+            const ac = new AbortController();
+            const p = execFileAsync(process.execPath, ['/stay.cjs'], { signal: ac.signal });
+            ac.abort(new Error('mid-boom'));
+            await assert.rejects(p, (err) => err?.name === 'AbortError' && err?.cause?.message === 'mid-boom');
+          }
+
+          {
+            const cp = fork('/stay.cjs', {
+              signal: AbortSignal.abort(),
+              killSignal: 'SIGKILL',
+            });
+            const [err, exitArgs] = await Promise.all([
+              new Promise((resolve) => cp.once('error', resolve)),
+              new Promise((resolve) => cp.once('exit', (code, sig) => resolve([code, sig]))),
+            ]);
+            assert.strictEqual(err.name, 'AbortError');
+            assert.deepStrictEqual(exitArgs, [null, 'SIGKILL']);
+          }
+
+          {
+            const ac = new AbortController();
+            const cp = spawn(process.execPath, ['/stay.cjs'], { signal: ac.signal });
+            const errP = new Promise((resolve) => cp.once('error', resolve));
+            const exitP = new Promise((resolve) => cp.once('exit', (code, sig) => resolve([code, sig])));
+            setTimeout(() => ac.abort('spawn-abort'), 20);
+            const [err, exitArgs] = await Promise.all([errP, exitP]);
+            assert.strictEqual(err.name, 'AbortError');
+            assert.strictEqual(err.cause, 'spawn-abort');
+            assert.deepStrictEqual(exitArgs, [null, 'SIGTERM']);
+          }
+
+          // Aborting after normal exit does not emit a post-exit error.
+          {
+            const ac = new AbortController();
+            const cp = fork('/fast.cjs', { signal: ac.signal });
+            let gotError = false;
+            cp.on('error', () => { gotError = true; });
+            await new Promise((resolve) => cp.once('exit', () => {
+              ac.abort();
+              resolve();
+            }));
+            await new Promise((r) => setTimeout(r, 20));
+            assert.strictEqual(gotError, false);
+          }
+
+          console.log('ABORT_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/check.mjs']);
+      return {
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.stderr).toBe('');
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toBe('ABORT_OK');
+});

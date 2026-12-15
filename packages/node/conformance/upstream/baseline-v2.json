@@ -1,12 +1,13 @@
 {
   "upstreamVersion": "v24.23.0",
   "total": 636,
-  "ok": 292,
+  "ok": 298,
   "flaky": ["test-performance-many-marks.js", "test-worker-message-port-message-before-close.js"],
   "passing": [
     "test-atomics-wake.js",
     "test-bad-unicode.js",
     "test-beforeexit-event-exit.js",
+    "test-child-process-exec-abortcontroller-promisified.js",
     "test-child-process-exec-timeout-kill.js",
     "test-child-process-default-env.js",
     "test-child-process-fork-and-spawn.js",
@@ -251,8 +252,11 @@
     "test-worker-exit-from-uncaught-exception.js",
     "test-worker-fs-stat-watcher.js",
     "test-worker-invalid-workerdata.js",
+    "test-worker-message-event.js",
     "test-worker-message-channel.js",
     "test-worker-message-mark-as-uncloneable.js",
+    "test-worker-message-port-close-while-receiving.js",
+    "test-worker-message-port-close.js",
     "test-worker-message-port-arraybuffer.js",
     "test-worker-message-port-message-port-transferring.js",
     "test-worker-message-port-multiple-sharedarraybuffers.js",
@@ -264,6 +268,7 @@
     "test-worker-message-port-terminate-transfer-list.js",
     "test-worker-message-port-transfer-terminate.js",
     "test-worker-message-transfer-port-mark-as-untransferable.js",
+    "test-worker-messaging-errors-invalid.js",
     "test-worker-nested-on-process-exit.js",
     "test-worker-nested-uncaught.js",
     "test-worker-onmessage-not-a-function.js",
@@ -295,6 +300,7 @@
     "test-worker-voluntarily-exit-followed-by-addition.js",
     "test-worker-vm-context-terminate.js",
     "test-worker-workerdata-messageport.js",
-    "test-worker.js"
+    "test-worker.js",
+    "test-worker-message-port-message-before-close.js"
   ]
 }

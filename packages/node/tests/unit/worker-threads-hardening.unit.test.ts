@@ -294,4 +294,19 @@ describe('thread-port, clone, and ipc hardening', () => {
     inner.port1.close();
     inner.port2.close();
   });
+
+  it('drains already-queued messages if closed inside a message listener and drops later posts', async () => {
+    const ch = createThreadMessageChannel(noop, noop);
+    const seen: unknown[] = [];
+    ch.port1.on('message', (msg: unknown) => {
+      seen.push(msg);
+      ch.port1.close();
+      ch.port2.postMessage('after-close');
+    });
+    ch.port2.postMessage('foo');
+    ch.port2.postMessage('bar');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen).toEqual(['foo', 'bar']);
+    ch.port2.close();
+  });
 });
