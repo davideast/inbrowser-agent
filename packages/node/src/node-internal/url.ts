@@ -287,11 +287,15 @@ function nonConstructible(
   return fn;
 }
 
-function toUSVString(value: unknown): string {
-  const s = `${value as string}`;
-  // lib types may lack toWellFormed on target es2022.
+// lib types may lack toWellFormed on target es2022.
+const strToWellFormed: ((this: string) => string) | undefined = (() => {
   const wf: unknown = Reflect.get(String.prototype, 'toWellFormed');
-  return typeof wf === 'function' ? (Reflect.apply(wf, s, []) as string) : s;
+  return typeof wf === 'function' ? (wf as (this: string) => string) : undefined;
+})();
+
+function toUSVString(value: unknown): string {
+  const s = typeof value === 'string' ? value : `${value as string}`;
+  return strToWellFormed ? strToWellFormed.call(s) : s;
 }
 
 let whatwgInstalled = false;
@@ -393,28 +397,74 @@ export function installGuestWhatwg(): void {
   for (const [name, minArgs, missing] of methodSpecs) {
     const orig: unknown = Reflect.get(uspProto, name);
     if (typeof orig !== 'function') continue;
-    origMethods.set(name, orig as (...args: unknown[]) => unknown);
-    const wrapped = nonConstructible(
-      name,
-      minArgs,
-      function (this: unknown, args: unknown[]): unknown {
-        if (!isBrandedUSP(this)) throw new codes.ERR_INVALID_THIS('URLSearchParams');
-        if (args.length < minArgs) throw new codes.ERR_MISSING_ARGS(...missing);
-        if (minArgs === 0) return Reflect.apply(orig, this, []);
-        // Coerce in JS so Symbol/toString failures are bare (no browser "Failed to execute" prefix).
-        const coerced: string[] = [toUSVString(args[0])];
-        if (minArgs === 2) {
-          coerced.push(toUSVString(args[1]));
-        } else if (
-          (name === 'delete' || name === 'has') &&
-          args.length >= 2 &&
-          args[1] !== undefined
-        ) {
-          coerced.push(toUSVString(args[1]));
-        }
-        return Reflect.apply(orig, this, coerced);
-      },
-    );
+    const origFn = orig as (this: unknown, ...args: unknown[]) => unknown;
+    origMethods.set(name, origFn);
+    let wrapped: (this: unknown, ...args: unknown[]) => unknown;
+    if (minArgs === 0) {
+      wrapped = {
+        [name](this: unknown): unknown {
+          try {
+            return origFn.call(this);
+          } catch {
+            throw new codes.ERR_INVALID_THIS('URLSearchParams');
+          }
+        },
+      }[name];
+      defineNamedFn(wrapped, name, 0);
+    } else if (minArgs === 1 && name !== 'delete' && name !== 'has') {
+      wrapped = {
+        [name](this: unknown, a0: unknown): unknown {
+          if (arguments.length >= 1 && typeof a0 === 'string') {
+            const k = strToWellFormed ? strToWellFormed.call(a0) : a0;
+            try {
+              return origFn.call(this, k);
+            } catch (err) {
+              if (!isBrandedUSP(this)) throw new codes.ERR_INVALID_THIS('URLSearchParams');
+              throw err;
+            }
+          }
+          if (!isBrandedUSP(this)) throw new codes.ERR_INVALID_THIS('URLSearchParams');
+          if (arguments.length < 1) throw new codes.ERR_MISSING_ARGS(...missing);
+          return origFn.call(this, toUSVString(a0));
+        },
+      }[name];
+      defineNamedFn(wrapped, name, 1);
+    } else {
+      wrapped = {
+        [name](this: unknown, a0: unknown, a1: unknown): unknown {
+          const argc = arguments.length;
+          if (
+            argc >= minArgs &&
+            typeof a0 === 'string' &&
+            (minArgs === 1 ? a1 === undefined || typeof a1 === 'string' : typeof a1 === 'string')
+          ) {
+            const k = strToWellFormed ? strToWellFormed.call(a0) : a0;
+            try {
+              if (minArgs === 2 || (argc >= 2 && a1 !== undefined)) {
+                const v = strToWellFormed ? strToWellFormed.call(a1 as string) : (a1 as string);
+                return origFn.call(this, k, v);
+              }
+              return origFn.call(this, k);
+            } catch (err) {
+              if (!isBrandedUSP(this)) throw new codes.ERR_INVALID_THIS('URLSearchParams');
+              throw err;
+            }
+          }
+          if (!isBrandedUSP(this)) throw new codes.ERR_INVALID_THIS('URLSearchParams');
+          if (argc < minArgs) throw new codes.ERR_MISSING_ARGS(...missing);
+          // Coerce in JS so Symbol/toString failures are bare (no browser "Failed to execute" prefix).
+          const k = toUSVString(a0);
+          if (
+            minArgs === 2 ||
+            ((name === 'delete' || name === 'has') && argc >= 2 && a1 !== undefined)
+          ) {
+            return origFn.call(this, k, toUSVString(a1));
+          }
+          return origFn.call(this, k);
+        },
+      }[name];
+      defineNamedFn(wrapped, name, minArgs);
+    }
     Object.defineProperty(uspProto, name, {
       value: wrapped,
       writable: true,
@@ -476,11 +526,18 @@ export function installGuestWhatwg(): void {
   });
 
   if (origSizeGet) {
+    const getSize = {
+      'get size'(this: unknown): unknown {
+        try {
+          return origSizeGet.call(this);
+        } catch {
+          throw new codes.ERR_INVALID_THIS('URLSearchParams');
+        }
+      },
+    }['get size'];
+    defineNamedFn(getSize, 'get size', 0);
     Object.defineProperty(uspProto, 'size', {
-      get: nonConstructible('get size', 0, function (this: unknown): unknown {
-        if (!isBrandedUSP(this)) throw new codes.ERR_INVALID_THIS('URLSearchParams');
-        return Reflect.apply(origSizeGet, this, []);
-      }) as () => number,
+      get: getSize as () => number,
       set: undefined,
       enumerable: true,
       configurable: true,
@@ -605,11 +662,19 @@ export function installGuestWhatwg(): void {
   for (const name of ['toString', 'toJSON'] as const) {
     const orig: unknown = Reflect.get(urlProto, name);
     if (typeof orig !== 'function') continue;
+    const origFn = orig as (this: unknown) => unknown;
+    const wrapped = {
+      [name](this: unknown): unknown {
+        try {
+          return origFn.call(this);
+        } catch {
+          throw new TypeError(receiverMsg);
+        }
+      },
+    }[name];
+    defineNamedFn(wrapped, name, 0);
     Object.defineProperty(urlProto, name, {
-      value: nonConstructible(name, 0, function (this: unknown): unknown {
-        if (!isBrandedURL(this)) throw new TypeError(receiverMsg);
-        return Reflect.apply(orig, this, []);
-      }),
+      value: wrapped,
       writable: true,
       enumerable: true,
       configurable: true,
@@ -635,29 +700,50 @@ export function installGuestWhatwg(): void {
     if (!desc?.get) continue;
     const oGet = desc.get;
     const getMsg = prop === 'href' || prop === 'search' ? receiverMsg : fieldMsg;
-    const get = nonConstructible(`get ${prop}`, 0, function (this: unknown): unknown {
-      if (!isBrandedURL(this)) throw new TypeError(getMsg);
-      return Reflect.apply(oGet, this, []);
-    });
+    const getName = `get ${prop}`;
+    const get = {
+      [getName](this: unknown): unknown {
+        try {
+          return oGet.call(this);
+        } catch {
+          throw new TypeError(getMsg);
+        }
+      },
+    }[getName];
+    defineNamedFn(get, getName, 0);
     let set: ((this: unknown, ...args: unknown[]) => unknown) | undefined;
     if (desc.set) {
       const oSet = desc.set;
+      const setName = `set ${prop}`;
       if (prop === 'href') {
-        set = nonConstructible('set href', 1, function (this: unknown, args: unknown[]): void {
-          const str = `${args[0] as string}`;
-          if (!isBrandedURL(this)) throw new TypeError(fieldMsg);
-          try {
-            Reflect.apply(oSet, this, [str]);
-          } catch {
-            throw new codes.ERR_INVALID_URL(str);
-          }
-        });
+        set = {
+          [setName](this: unknown, val: unknown): void {
+            const str = typeof val === 'string' ? val : `${val as string}`;
+            try {
+              oSet.call(this, str);
+            } catch {
+              if (!isBrandedURL(this)) throw new TypeError(fieldMsg);
+              throw new codes.ERR_INVALID_URL(str);
+            }
+          },
+        }[setName];
       } else {
-        set = nonConstructible(`set ${prop}`, 1, function (this: unknown, args: unknown[]): void {
-          if (!isBrandedURL(this)) throw new TypeError(fieldMsg);
-          Reflect.apply(oSet, this, [`${args[0] as string}`]);
-        });
+        set = {
+          [setName](this: unknown, val: unknown): void {
+            if (typeof val === 'string') {
+              try {
+                oSet.call(this, val);
+                return;
+              } catch {
+                throw new TypeError(fieldMsg);
+              }
+            }
+            if (!isBrandedURL(this)) throw new TypeError(fieldMsg);
+            oSet.call(this, `${val as string}`);
+          },
+        }[setName];
       }
+      defineNamedFn(set, setName, 1);
     }
     Object.defineProperty(urlProto, prop, {
       get,

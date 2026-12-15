@@ -36,9 +36,29 @@ const sharedArrayBufferByteLengthGetter =
 
 const nativeIsView = ArrayBuffer.isView;
 const nativeIsArray = Array.isArray;
+const uint8Proto = Uint8Array.prototype;
 const arrayBufferProto = ArrayBuffer.prototype;
 const sharedArrayBufferProto =
   typeof SharedArrayBuffer === 'function' ? SharedArrayBuffer.prototype : undefined;
+let fastBufferProto: object | undefined;
+
+export function setFastBufferProto(proto: object): void {
+  fastBufferProto = proto;
+}
+
+/** True when `value` is an unshadowed Uint8Array or guest Buffer instance. */
+export function isUnshadowedUint8(value: unknown): value is Uint8Array {
+  if (!nativeIsView(value)) return false;
+  const proto = safeGetProto(value);
+  if (proto !== uint8Proto && (fastBufferProto === undefined || proto !== fastBufferProto)) {
+    return false;
+  }
+  return (
+    !Object.hasOwn(value, 'byteLength') &&
+    !Object.hasOwn(value, 'buffer') &&
+    !Object.hasOwn(value, 'byteOffset')
+  );
+}
 
 function applyGetter(getter: (() => unknown) | undefined, value: unknown): unknown {
   if (!getter || value === null || typeof value !== 'object') return undefined;
@@ -151,6 +171,17 @@ const EMPTY_BYTES = new Uint8Array(0);
 
 /** Byte view of any TypedArray or DataView; detached/empty views yield an empty Uint8Array. */
 export function viewAsUint8(value: ArrayBufferView): Uint8Array {
+  if (
+    safeGetProto(value) === uint8Proto &&
+    !Object.hasOwn(value, 'byteLength') &&
+    !Object.hasOwn(value, 'buffer') &&
+    !Object.hasOwn(value, 'byteOffset') &&
+    !Object.hasOwn(value, 'subarray') &&
+    !Object.hasOwn(value, 'set')
+  ) {
+    const u8 = value as Uint8Array;
+    return u8.byteLength === 0 ? EMPTY_BYTES : u8;
+  }
   if (isTypedArray(value)) {
     const taLen = applyGetter(typedArrayByteLengthGetter, value);
     if (typeof taLen !== 'number' || taLen === 0) return EMPTY_BYTES;
@@ -193,6 +224,28 @@ const nativeTextDecode = TextDecoder.prototype.decode;
 const UTF8_CHUNK_BYTES = 8 * 1024 * 1024;
 
 export function isUtf8(input: unknown): boolean {
+  if (isUnshadowedUint8(input)) {
+    const len = input.byteLength;
+    if (len === 0) return true;
+    if (len <= 256) {
+      let ascii = true;
+      for (let i = 0; i < len; i++) {
+        if ((input[i]! & 0x80) !== 0) {
+          ascii = false;
+          break;
+        }
+      }
+      if (ascii) return true;
+    }
+    if (len <= UTF8_CHUNK_BYTES) {
+      try {
+        nativeTextDecode.call(strictUtf8, unsharedBytes(input));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
   const bytes = bytesOf(input);
   if (bytes.byteLength === 0) return true;
   if (bytes.byteLength <= UTF8_CHUNK_BYTES) {

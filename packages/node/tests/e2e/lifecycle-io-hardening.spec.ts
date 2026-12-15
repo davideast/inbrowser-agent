@@ -491,3 +491,65 @@ test('exits on unconsumed touched pipe and throwing disconnect, bounds slow-cons
   expect(res.spoof).toBe('EINVAL');
   expect(res.spoofAfter).toBe('2:1');
 });
+
+test('runs chained setImmediate without 4ms clamp while preserving microtask order, clear/unref, refTimerCount, and nextTick recovery', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/check.mjs': `
+          const trace = [];
+          const t0 = performance.now();
+          let n = 0;
+          const step = () => {
+            if (++n < 200) { setImmediate(step); return; }
+            const immMs = performance.now() - t0;
+
+            // Sibling immediates must interleave microtasks, and clearImmediate must skip canceled work.
+            setImmediate(() => {
+              trace.push('i1');
+              Promise.resolve().then(() => trace.push('m1'));
+            });
+            const canceled = setImmediate(() => trace.push('bad'));
+            setImmediate(() => {
+              trace.push('i2');
+              // Verify ref/unref/clear keeps refTimerCount balanced so the process exits cleanly.
+              const t = setTimeout(() => trace.push('late-timer'), 5000);
+              t.unref();
+              t.ref();
+              clearTimeout(t);
+              setImmediate(() => {}).unref();
+
+              // Verify batched nextTick drains remaining ticks after a handled throw.
+              const errors = [];
+              process.once('uncaughtException', (err) => errors.push(err.message));
+              process.nextTick(() => { trace.push('nt1'); throw new Error('tick-boom'); });
+              process.nextTick((v) => {
+                trace.push('nt2:' + v);
+                console.log(JSON.stringify({ immMs, trace, errors }));
+              }, 42);
+            });
+            clearImmediate(canceled);
+          };
+          setImmediate(step);
+        `,
+      });
+      const proc = await container.spawn('node', ['/check.mjs']);
+      const exitCode = await proc.exit;
+      return { exitCode, stdout: proc.stdoutText.trim(), stderr: proc.stderrText };
+    } finally {
+      await container.teardown();
+    }
+  });
+
+  expect(res.exitCode, res.stderr).toBe(0);
+  const parsed = JSON.parse(res.stdout) as { immMs: number; trace: string[]; errors: string[] };
+  expect(parsed.immMs).toBeLessThan(500);
+  expect(parsed.trace).toEqual(['i1', 'm1', 'i2', 'nt1', 'nt2:42']);
+  expect(parsed.errors).toEqual(['tick-boom']);
+});

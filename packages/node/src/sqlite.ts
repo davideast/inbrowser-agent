@@ -660,8 +660,12 @@ function formatSqlDouble(value: number): string {
   return `${sign}${digits.slice(0, intDigitsCount)}.${digits.slice(intDigitsCount)}`;
 }
 
-function formatSqlLiteral(value: null | number | bigint | string | Uint8Array): string {
+type BoundSqlValue = null | boolean | number | bigint | string | Uint8Array;
+const EMPTY_SQL_BLOB = new Uint8Array(0);
+
+function formatSqlLiteral(value: BoundSqlValue): string {
   if (value === null) return 'NULL';
+  if (typeof value === 'boolean') return value ? '1' : '0';
   if (typeof value === 'bigint') return value.toString();
   if (typeof value === 'number') return formatSqlDouble(value);
   if (typeof value === 'string') {
@@ -809,25 +813,92 @@ class SqliteWasmRuntime {
   private wrapForTrapRecovery(raw: RawSqliteWasmExports): RawSqliteWasmExports {
     const out: Record<string, unknown> = { memory: raw.memory, table: raw.table };
     const entries = Object.entries(raw) as Array<[string, unknown]>;
+    const onPoisoned = (key: string, isCleanup: boolean): unknown => {
+      if (isCleanup) return key === 'free' ? undefined : SQLITE_OK;
+      throw fault('EIO', 'SQLite WebAssembly runtime trapped and was discarded', {
+        kind: 'channel',
+      });
+    };
+    const onCatch = (err: unknown): never => {
+      if (err instanceof WebAssembly.RuntimeError) this.poison();
+      throw err;
+    };
     for (const [key, val] of entries) {
       if (typeof val !== 'function') continue;
       const isCleanup = CLEANUP_WASM_METHODS.has(key);
-      out[key] = (...args: unknown[]): unknown => {
-        if (this.poisoned) {
-          if (isCleanup) return key === 'free' ? undefined : SQLITE_OK;
-          throw fault('EIO', 'SQLite WebAssembly runtime trapped and was discarded', {
-            kind: 'channel',
-          });
-        }
-        try {
-          return Reflect.apply(val, undefined, args);
-        } catch (err) {
-          if (err instanceof WebAssembly.RuntimeError) {
-            this.poison();
-          }
-          throw err;
-        }
-      };
+      const fn = val as (...args: unknown[]) => unknown;
+      switch (fn.length) {
+        case 0:
+          out[key] = (): unknown => {
+            if (this.poisoned) return onPoisoned(key, isCleanup);
+            try {
+              return fn();
+            } catch (err) {
+              return onCatch(err);
+            }
+          };
+          break;
+        case 1:
+          out[key] = (a: unknown): unknown => {
+            if (this.poisoned) return onPoisoned(key, isCleanup);
+            try {
+              return fn(a);
+            } catch (err) {
+              return onCatch(err);
+            }
+          };
+          break;
+        case 2:
+          out[key] = (a: unknown, b: unknown): unknown => {
+            if (this.poisoned) return onPoisoned(key, isCleanup);
+            try {
+              return fn(a, b);
+            } catch (err) {
+              return onCatch(err);
+            }
+          };
+          break;
+        case 3:
+          out[key] = (a: unknown, b: unknown, c: unknown): unknown => {
+            if (this.poisoned) return onPoisoned(key, isCleanup);
+            try {
+              return fn(a, b, c);
+            } catch (err) {
+              return onCatch(err);
+            }
+          };
+          break;
+        case 4:
+          out[key] = (a: unknown, b: unknown, c: unknown, d: unknown): unknown => {
+            if (this.poisoned) return onPoisoned(key, isCleanup);
+            try {
+              return fn(a, b, c, d);
+            } catch (err) {
+              return onCatch(err);
+            }
+          };
+          break;
+        case 5:
+          out[key] = (a: unknown, b: unknown, c: unknown, d: unknown, e: unknown): unknown => {
+            if (this.poisoned) return onPoisoned(key, isCleanup);
+            try {
+              return fn(a, b, c, d, e);
+            } catch (err) {
+              return onCatch(err);
+            }
+          };
+          break;
+        default:
+          out[key] = (...args: unknown[]): unknown => {
+            if (this.poisoned) return onPoisoned(key, isCleanup);
+            try {
+              return Reflect.apply(fn, undefined, args);
+            } catch (err) {
+              return onCatch(err);
+            }
+          };
+          break;
+      }
     }
     return out as unknown as RawSqliteWasmExports;
   }
@@ -1991,7 +2062,7 @@ export function createSqliteModule(deps: SqliteDeps) {
     stmtPtr: number;
     sourceSQL: string;
     parsedParams: ParsedSqlParameters;
-    boundLiterals: Array<string | null>;
+    boundValues: BoundSqlValue[];
     allowBareNamed: boolean;
     allowUnknownNamed: boolean;
     readBigInts: boolean;
@@ -2104,11 +2175,11 @@ export function createSqliteModule(deps: SqliteDeps) {
     st.iterEpoch += 1;
     resetStmt(st);
     rt.wasm.sqlite3_clear_bindings(st.stmtPtr);
-    st.boundLiterals = new Array<string | null>(st.parsedParams.maxIndex + 1).fill(null);
+    st.boundValues.fill(null);
 
     const bindBytes = (paramIdx: number, bytes: Uint8Array): number => {
       if (paramIdx <= st.parsedParams.maxIndex) {
-        st.boundLiterals[paramIdx] = formatSqlLiteral(bytes);
+        st.boundValues[paramIdx] = bytes.byteLength === 0 ? EMPTY_SQL_BLOB : bytes.slice();
       }
       const ptr = rt.allocBytes(bytes);
       try {
@@ -2137,14 +2208,13 @@ export function createSqliteModule(deps: SqliteDeps) {
       ensureLive();
       let rc: number;
       if (value === null) {
-        if (paramIdx <= st.parsedParams.maxIndex) st.boundLiterals[paramIdx] = 'NULL';
+        if (paramIdx <= st.parsedParams.maxIndex) st.boundValues[paramIdx] = null;
         rc = rt.wasm.sqlite3_bind_null(st.stmtPtr, paramIdx);
       } else if (typeof value === 'boolean') {
-        if (paramIdx <= st.parsedParams.maxIndex) st.boundLiterals[paramIdx] = value ? '1' : '0';
+        if (paramIdx <= st.parsedParams.maxIndex) st.boundValues[paramIdx] = value;
         rc = rt.wasm.sqlite3_bind_int(st.stmtPtr, paramIdx, value ? 1 : 0);
       } else if (typeof value === 'number') {
-        if (paramIdx <= st.parsedParams.maxIndex)
-          st.boundLiterals[paramIdx] = formatSqlLiteral(value);
+        if (paramIdx <= st.parsedParams.maxIndex) st.boundValues[paramIdx] = value;
         rc = Number.isNaN(value)
           ? rt.wasm.sqlite3_bind_null(st.stmtPtr, paramIdx)
           : rt.wasm.sqlite3_bind_double(st.stmtPtr, paramIdx, value);
@@ -2152,12 +2222,10 @@ export function createSqliteModule(deps: SqliteDeps) {
         if (value < INT64_MIN || value > INT64_MAX) {
           throw sqliteTypeError('ERR_INVALID_ARG_VALUE', 'BigInt value is too large to bind.');
         }
-        if (paramIdx <= st.parsedParams.maxIndex)
-          st.boundLiterals[paramIdx] = formatSqlLiteral(value);
+        if (paramIdx <= st.parsedParams.maxIndex) st.boundValues[paramIdx] = value;
         rc = rt.wasm.sqlite3_bind_int64(st.stmtPtr, paramIdx, value);
       } else if (typeof value === 'string') {
-        if (paramIdx <= st.parsedParams.maxIndex)
-          st.boundLiterals[paramIdx] = formatSqlLiteral(value);
+        if (paramIdx <= st.parsedParams.maxIndex) st.boundValues[paramIdx] = value;
         const { ptr, byteLength } = rt.allocCString(value);
         try {
           rc = rt.wasm.sqlite3_bind_text(st.stmtPtr, paramIdx, ptr, byteLength, SQLITE_TRANSIENT);
@@ -2372,7 +2440,7 @@ export function createSqliteModule(deps: SqliteDeps) {
       stmtPtr: stmtPtr ?? 0,
       sourceSQL: sqlText,
       parsedParams,
-      boundLiterals: new Array<string | null>(parsedParams.maxIndex + 1).fill(null),
+      boundValues: new Array<BoundSqlValue>(parsedParams.maxIndex + 1).fill(null),
       allowBareNamed: defaults?.allowBareNamed ?? true,
       allowUnknownNamed: defaults?.allowUnknownNamed ?? false,
       readBigInts: defaults?.readBigInts ?? false,
@@ -2412,7 +2480,7 @@ export function createSqliteModule(deps: SqliteDeps) {
           let cursor = 0;
           for (const occ of occurrences) {
             out += st.sourceSQL.slice(cursor, occ.start);
-            out += st.boundLiterals[occ.index] ?? 'NULL';
+            out += formatSqlLiteral(st.boundValues[occ.index] ?? null);
             cursor = occ.end;
           }
           out += st.sourceSQL.slice(cursor);
