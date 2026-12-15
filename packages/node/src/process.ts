@@ -57,10 +57,11 @@ import { type PrepareSyncChild, installSyncWaitHelper } from './child-process';
 import { installSubtleCryptoKeyCapture } from './crypto-keys';
 import { parseEnv } from './env-file';
 import {
+  cliEvalFlags,
   hasExecArgvFlag,
   nodeOptionsRejectionMode,
   parseExecArgv,
-  splitNodeArgv,
+  splitNodeCliArgv,
   stripTestRunnerFlag,
   warningFlags,
 } from './exec-argv';
@@ -94,6 +95,7 @@ import { createWarnings, invalidArgType } from './process-warning';
 import { ShellError, parseShell, shellEntry } from './shell';
 import { runShell } from './shell-runner';
 import { createStdin } from './stdin';
+import { stripTypeScriptTypes } from './strip-types';
 import { type TerminalDimensions, terminalDimensions } from './terminal';
 import { closeAllThreadPortsOnExit, installPortLiveness } from './thread-port';
 import { installUncaughtOffer } from './uncaught-hook';
@@ -660,11 +662,11 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       !boot.thread &&
       Array.isArray(boot.argv) &&
       typeof boot.argv[0] === 'string' &&
-      boot.argv[0].startsWith('--') &&
+      boot.argv[0].startsWith('-') &&
       (boot.execArgv === undefined || Array.isArray(boot.execArgv))
     ) {
       const baseExecArgv = Array.isArray(boot.execArgv) ? boot.execArgv : [];
-      const split = splitNodeArgv(boot.argv);
+      const split = splitNodeCliArgv(boot.argv);
       initialNodeArgv = split.argv;
       try {
         startup = parseExecArgv([...baseExecArgv, ...split.execArgv]);
@@ -1125,6 +1127,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   };
   // Node sets each of these only when its flag is given; guests may assign them.
   const warningFlag = warningFlags(startup.argv);
+  let cliEval = cliEvalFlags(startup.argv);
+  const disabledWarnings = new Set(cliEval.disableWarnings);
   if (warningFlag.noDeprecation) Object.assign(process, { noDeprecation: true });
   if (warningFlag.throwDeprecation) Object.assign(process, { throwDeprecation: true });
   if (warningFlag.traceDeprecation) Object.assign(process, { traceDeprecation: true });
@@ -1133,6 +1137,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const warnings = createWarnings({
     process,
     print: !warningFlag.noWarnings && process.env.NODE_NO_WARNINGS !== '1',
+    disabledWarnings,
     diagnostic: (text: string) => {
       const se: unknown = Reflect.get(process, 'stderr');
       const wr: unknown = record(se) ? se.write : undefined;
@@ -2574,8 +2579,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return;
     }
     let argv = program?.[0] ? shellEntry(program[0], cwd, process.env, fs) : initialNodeArgv;
-    if (program?.[0] && argv[0]?.startsWith('--')) {
-      const split = splitNodeArgv(argv);
+    if (program?.[0] && argv[0]?.startsWith('-')) {
+      const split = splitNodeCliArgv(argv);
       try {
         startup = parseExecArgv([...startup.argv, ...split.execArgv]);
       } catch (error) {
@@ -2587,6 +2592,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
       argv = split.argv;
       process.execArgv = [...startup.argv];
+      cliEval = cliEvalFlags(startup.argv);
+      disabledWarnings.clear();
+      for (const item of cliEval.disableWarnings) disabledWarnings.add(item);
       const refreshed = warningFlags(startup.argv);
       if (refreshed.noDeprecation) Object.assign(process, { noDeprecation: true });
       if (refreshed.throwDeprecation) Object.assign(process, { throwDeprecation: true });
@@ -2597,8 +2605,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
     }
     const testRunnerMode = !boot.thread && hasExecArgvFlag(startup.argv, '--test');
+    const rawEvalSource = testRunnerMode
+      ? '// child_process\n'
+      : record(boot.thread)
+        ? typeof boot.thread.evalSource === 'string'
+          ? boot.thread.evalSource
+          : undefined
+        : cliEval.source;
     const entry = argv[0];
-    if (!testRunnerMode && typeof entry !== 'string')
+    if (!testRunnerMode && rawEvalSource === undefined && typeof entry !== 'string')
       throw fault('EINVAL', 'Missing process entry');
     if (boot.command === 'sh') process.argv = ['/bin/node', ...argv];
     // Node validates NODE_OPTIONS even when a command-line flag takes precedence.
@@ -2610,19 +2625,37 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return;
     }
     rejectionMode = startup.unhandledRejections ?? environment.mode ?? rejectionMode;
-    const evalSource = testRunnerMode
-      ? '// child_process\n'
-      : record(boot.thread) && typeof boot.thread.evalSource === 'string'
-        ? boot.thread.evalSource
-        : undefined;
-    const evalIsEsm =
-      evalSource !== undefined &&
-      !testRunnerMode &&
-      (bootThreadRec?.dataUrl === true || detectModuleSyntax(evalSource, '[eval1]'));
+    let evalSource = rawEvalSource;
+    let evalIsEsm = false;
+    if (evalSource !== undefined && !testRunnerMode) {
+      if (bootThreadRec?.dataUrl === true) {
+        evalIsEsm = true;
+      } else if (cliEval.inputType === 'module') {
+        evalIsEsm = true;
+      } else if (cliEval.inputType === 'commonjs') {
+        evalIsEsm = false;
+      } else if (cliEval.inputType === 'module-typescript') {
+        evalIsEsm = true;
+        if (cliEval.stripTypes) evalSource = stripTypeScriptTypes(evalSource, { mode: 'strip' });
+      } else if (cliEval.inputType === 'commonjs-typescript') {
+        evalIsEsm = false;
+        if (cliEval.stripTypes) evalSource = stripTypeScriptTypes(evalSource, { mode: 'strip' });
+      } else {
+        if (cliEval.stripTypes) {
+          try {
+            evalSource = stripTypeScriptTypes(evalSource, { mode: 'strip' });
+          } catch {
+            // Let loader/engine surface syntax diagnostics verbatim.
+          }
+        }
+        evalIsEsm = detectModuleSyntax(evalSource, '[eval1]');
+      }
+    }
+    const evalPrint = !bootThreadRec && !testRunnerMode && cliEval.print;
     const resolvedEntry = testRunnerMode
       ? path.resolve(cwd, '[test-runner].cjs')
       : evalSource !== undefined
-        ? path.resolve(cwd, evalIsEsm ? '[eval1]' : '[worker eval]')
+        ? path.resolve(cwd, evalIsEsm ? '[eval1]' : bootThreadRec ? '[worker eval]' : '[eval]')
         : path.resolve(cwd, entry);
     const wasmEntry = evalSource === undefined && isWasmBinary(fs, resolvedEntry);
     const syncHelperReady = !wasmEntry
@@ -2945,7 +2978,26 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           cjsFailed = true;
           uncaught(error, 'uncaughtException');
         },
-        evalSource !== undefined ? { isEval: true, forceEsm: evalIsEsm } : undefined,
+        evalSource !== undefined
+          ? {
+              isEval: true,
+              forceEsm: evalIsEsm,
+              ...(evalPrint
+                ? {
+                    evalPrint: true,
+                    onEvalPrint: (value: unknown) => {
+                      const util = getUtilBuiltins().util;
+                      const inspectFn = util?.inspect;
+                      const text =
+                        typeof inspectFn === 'function'
+                          ? String(inspectFn(value, { colors: terminalFds[1] === true }))
+                          : String(value);
+                      output('stdout', `${text}\n`);
+                    },
+                  }
+                : {}),
+            }
+          : undefined,
       );
       if (testRunnerMode && !cjsFailed) {
         const modBuiltin = loaderBuiltins.module;

@@ -4,6 +4,11 @@ import { preserveFunctionNames } from '../node-internal/util';
 
 let cachedDiagnosticsChannel: typeof diagnosticsChannelType | undefined;
 
+/** Returns the initialized `node:diagnostics_channel` module if already loaded in this realm. */
+export function getLoadedDiagnosticsChannel(): typeof diagnosticsChannelType | undefined {
+  return cachedDiagnosticsChannel;
+}
+
 export function createDiagnosticsChannelBuiltin(process: { env: Record<string, unknown> }) {
   setGuestProcess(process);
   if (!cachedDiagnosticsChannel) {

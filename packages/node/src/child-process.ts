@@ -4,6 +4,7 @@ import path from 'path-browserify';
 import { Readable, Writable } from 'readable-stream/lib/stream.js';
 import * as util from 'util/';
 import { isBuiltin } from './builtin-modules';
+import { getLoadedDiagnosticsChannel } from './builtins/diagnostics-channel';
 import { type StdioSlot, forkStdio, markHandleStream, normalizeStdio } from './child-stdio';
 import { captured } from './context-hook';
 import { parseExecArgv } from './exec-argv';
@@ -1114,6 +1115,21 @@ export function createChildProcess(
       stdin,
       connected: false,
     });
+    const dc = getLoadedDiagnosticsChannel();
+    const spawnTrace = dc?.tracingChannel('child_process.spawn');
+    const hasSpawnTrace = Boolean(spawnTrace?.hasSubscribers);
+    if (hasSpawnTrace && spawnTrace) {
+      spawnTrace.start.publish({
+        process: child,
+        options: {
+          file: spec.originalFile,
+          args: [spec.originalFile, ...spec.effectiveArgs],
+          cwd: spec.cwd,
+          stdio: prepared.bindings,
+          envPairs: Object.entries(spec.env).map(([k, v]) => `${k}=${v}`),
+        },
+      });
+    }
     const isTouched = (name: 'stdout' | 'stderr', stream: Readable): boolean => {
       if (outInfo[name].touched) return true;
       if (stream.readableFlowing !== null || stream.listenerCount('readable') > 0) {
@@ -1382,6 +1398,9 @@ export function createChildProcess(
         spec.originalFile,
         spec.spawnargs,
       );
+      if (hasSpawnTrace && spawnTrace) {
+        spawnTrace.error.publish({ process: child, error: err });
+      }
       hostQueueMicrotask(
         captured(() => {
           stdin?.destroy();
@@ -1512,7 +1531,13 @@ export function createChildProcess(
         },
         [channel.port2, ...(ipcPorts ? [ipcPorts.port2] : [])],
       );
+      if (hasSpawnTrace && spawnTrace) {
+        spawnTrace.end.publish({ process: child });
+      }
     } catch (error) {
+      if (hasSpawnTrace && spawnTrace) {
+        spawnTrace.error.publish({ process: child, error });
+      }
       dispose();
       channel.port2.close();
       ipcPorts?.port2.close();

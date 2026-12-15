@@ -1,6 +1,30 @@
 import { fault } from './protocol';
 import { resourceLimits } from './resource-policy';
 
+export type InputType = 'commonjs' | 'module' | 'commonjs-typescript' | 'module-typescript';
+const INPUT_TYPES = new Set<InputType>([
+  'commonjs',
+  'module',
+  'commonjs-typescript',
+  'module-typescript',
+]);
+
+const EVAL_SPACE_FLAGS = new Set(['-e', '--eval', '-p', '--print', '-pe', '-ep']);
+const EVAL_PRINT_FLAGS = new Set(['-p', '--print', '-pe', '-ep']);
+const SPACE_VALUE_FLAGS = new Set([
+  '--require',
+  '-r',
+  '--conditions',
+  '-C',
+  '--input-type',
+  '--disable-warning',
+  ...EVAL_SPACE_FLAGS,
+]);
+const BOOL_CLI_FLAGS = new Set([
+  '--experimental-strip-types',
+  '--no-experimental-strip-types',
+  '--pending-deprecation',
+]);
 const REJECTION_MODES = ['throw', 'strict', 'warn', 'none', 'warn-with-error-code'] as const;
 export type UnhandledRejectionsMode = (typeof REJECTION_MODES)[number];
 const REJECTION_FLAG = '--unhandled-rejections';
@@ -67,13 +91,25 @@ function testValueFlag(
   return { flag: name, value, last: index };
 }
 
+function equalsValueFlag(
+  tokens: readonly string[],
+  index: number,
+  name: string,
+): { flag: string; value: string; last: number } | { problem: string } | undefined {
+  const token = tokens[index];
+  if (token === name) {
+    const value = tokens[index + 1];
+    if (value === undefined) return { problem: `Missing argument for ${name}` };
+    return { flag: name, value, last: index + 1 };
+  }
+  const prefix = `${name}=`;
+  if (!token.startsWith(prefix)) return undefined;
+  const value = token.slice(prefix.length);
+  return value ? { flag: name, value, last: index } : { problem: `${name}= requires an argument` };
+}
+
 function takesSpaceArg(flag: string): boolean {
-  return (
-    flag === '--require' ||
-    flag === '--conditions' ||
-    flag === REJECTION_FLAG ||
-    TEST_VALUE_FLAGS.has(flag)
-  );
+  return SPACE_VALUE_FLAGS.has(flag) || flag === REJECTION_FLAG || TEST_VALUE_FLAGS.has(flag);
 }
 
 /** Node validates the last value given, so an earlier unknown one is harmless. */
@@ -152,6 +188,7 @@ export function parseExecArgv(value: unknown = []) {
     bytes += new TextEncoder().encode(arg).byteLength;
     if (bytes > resourceLimits().child.execArgvBytes)
       throw fault('E2BIG', 'Startup arguments exceed limit');
+    if (arg === '--') break;
     argv.push(arg);
   }
   const preloads: string[] = [];
@@ -180,52 +217,92 @@ export function parseExecArgv(value: unknown = []) {
       index = testOpt.last;
       continue;
     }
-    if (Object.hasOwn(WARNING_FLAGS, flag) || TEST_BOOL_FLAGS.has(flag)) continue;
+    if (Object.hasOwn(WARNING_FLAGS, flag) || TEST_BOOL_FLAGS.has(flag) || BOOL_CLI_FLAGS.has(flag))
+      continue;
     if (flag === '--experimental-import-meta-resolve') importMetaResolve = true;
-    else if (flag === '--require' || flag === '--conditions') {
+    else if (EVAL_SPACE_FLAGS.has(flag)) {
+      if (index + 1 >= argv.length) throw fault('EINVAL', `Missing argument for ${flag}`);
+      index++;
+    } else if (flag.startsWith('--eval=') || flag.startsWith('--print=')) {
+      // Inline eval/print expression (may be empty).
+    } else if (flag === '-r' || flag === '--require' || flag === '-C' || flag === '--conditions') {
       const argument = argv[++index];
       if (!argument) throw fault('EINVAL', `Missing argument for ${flag}`);
-      (flag === '--require' ? preloads : conditions).push(argument);
-    } else throw fault('ENOSYS', `Unsupported startup option ${flag}`);
+      (flag === '-r' || flag === '--require' ? preloads : conditions).push(argument);
+    } else if (flag.startsWith('--require=')) {
+      const argument = flag.slice('--require='.length);
+      if (!argument) throw fault('EINVAL', `Missing argument for --require`);
+      preloads.push(argument);
+    } else if (flag.startsWith('--conditions=')) {
+      const argument = flag.slice('--conditions='.length);
+      if (!argument) throw fault('EINVAL', `Missing argument for --conditions`);
+      conditions.push(argument);
+    } else {
+      const inputOpt = equalsValueFlag(argv, index, '--input-type');
+      if (inputOpt) {
+        if ('problem' in inputOpt) throw fault('EINVAL', inputOpt.problem);
+        if (!INPUT_TYPES.has(inputOpt.value as InputType))
+          throw fault('EINVAL', `invalid value for --input-type`);
+        index = inputOpt.last;
+        continue;
+      }
+      const warnOpt = equalsValueFlag(argv, index, '--disable-warning');
+      if (warnOpt) {
+        if ('problem' in warnOpt) throw fault('EINVAL', warnOpt.problem);
+        index = warnOpt.last;
+        continue;
+      }
+      throw fault('ENOSYS', `Unsupported startup option ${flag}`);
+    }
   }
   const unhandledRejections = rejections === undefined ? undefined : rejectionMode(rejections);
   if (typeof unhandledRejections === 'object') throw fault('EINVAL', unhandledRejections.problem);
   return { argv, preloads, conditions, importMetaResolve, unhandledRejections };
 }
 
-function isKnownFlagToken(token: string): boolean {
+function isKnownFlagToken(token: string, allowShort = false): boolean {
   if (
     token === REJECTION_FLAG ||
     token.startsWith(`${REJECTION_FLAG}=`) ||
     token === '--require' ||
+    token.startsWith('--require=') ||
     token === '--conditions' ||
+    token.startsWith('--conditions=') ||
+    token === '--eval' ||
+    token.startsWith('--eval=') ||
+    token === '--print' ||
+    token.startsWith('--print=') ||
+    token === '--input-type' ||
+    token.startsWith('--input-type=') ||
+    token === '--disable-warning' ||
+    token.startsWith('--disable-warning=') ||
     token === '--experimental-import-meta-resolve' ||
+    BOOL_CLI_FLAGS.has(token) ||
     Object.hasOwn(WARNING_FLAGS, token) ||
     TEST_BOOL_FLAGS.has(token) ||
     TEST_VALUE_FLAGS.has(token)
   ) {
     return true;
   }
+  if (allowShort && SPACE_VALUE_FLAGS.has(token)) return true;
   const eq = token.indexOf('=');
   return eq > 0 && TEST_VALUE_FLAGS.has(token.slice(0, eq));
 }
 
-/**
- * Splits leading supported `--*` node flags off a node-style argv list. A bare
- * `--` ends flag scanning. Unknown flags are left in argv to preserve legacy
- * single-entry handling for unimplemented startup options.
- */
-export function splitNodeArgv(argv: readonly string[]): { execArgv: string[]; argv: string[] } {
+function splitArgvInternal(
+  argv: readonly string[],
+  allowShort: boolean,
+): { execArgv: string[]; argv: string[] } {
   const execArgv: string[] = [];
   let index = 0;
   while (index < argv.length) {
     const token = argv[index];
-    if (typeof token !== 'string' || !token.startsWith('--')) break;
+    if (typeof token !== 'string' || !token.startsWith(allowShort ? '-' : '--')) break;
     if (token === '--') {
       index++;
       break;
     }
-    if (!isKnownFlagToken(token)) break;
+    if (!isKnownFlagToken(token, allowShort)) break;
     execArgv.push(token);
     if (takesSpaceArg(token) && index + 1 < argv.length) {
       const next = argv[index + 1];
@@ -238,6 +315,74 @@ export function splitNodeArgv(argv: readonly string[]): { execArgv: string[]; ar
     index++;
   }
   return { execArgv, argv: argv.slice(index) };
+}
+
+/**
+ * Splits leading supported `--*` node flags off a node-style argv list. A bare
+ * `--` ends flag scanning. Unknown flags are left in argv to preserve legacy
+ * single-entry handling for unimplemented startup options.
+ */
+export function splitNodeArgv(argv: readonly string[]): { execArgv: string[]; argv: string[] } {
+  return splitArgvInternal(argv, false);
+}
+
+/**
+ * Splits leading supported Node CLI flags (including short flags such as `-e`,
+ * `-p`, `-r`, `-C`, and `--*`) off a command argv list.
+ */
+export function splitNodeCliArgv(argv: readonly string[]): { execArgv: string[]; argv: string[] } {
+  return splitArgvInternal(argv, true);
+}
+
+export interface CliEvalFlags {
+  source: string | undefined;
+  print: boolean;
+  inputType: InputType | undefined;
+  stripTypes: boolean;
+  disableWarnings: string[];
+  pendingDeprecation: boolean;
+}
+
+/** Extracts `-e`/`-p`, `--input-type`, `--disable-warning`, strip-types, and deprecation options. */
+export function cliEvalFlags(argv: readonly string[]): CliEvalFlags {
+  let source: string | undefined;
+  let print = false;
+  let inputType: InputType | undefined;
+  let stripTypes = true;
+  let pendingDeprecation = false;
+  const disableWarnings: string[] = [];
+  for (let index = 0; index < argv.length; index++) {
+    const token = argv[index];
+    if (EVAL_SPACE_FLAGS.has(token)) {
+      if (index + 1 < argv.length) {
+        source = argv[++index];
+        print = EVAL_PRINT_FLAGS.has(token);
+      }
+    } else if (token.startsWith('--eval=')) {
+      source = token.slice('--eval='.length);
+      print = false;
+    } else if (token.startsWith('--print=')) {
+      source = token.slice('--print='.length);
+      print = true;
+    } else if (token === '--input-type' && index + 1 < argv.length) {
+      inputType = argv[++index] as InputType;
+    } else if (token.startsWith('--input-type=')) {
+      inputType = token.slice('--input-type='.length) as InputType;
+    } else if (token === '--disable-warning' && index + 1 < argv.length) {
+      disableWarnings.push(argv[++index]);
+    } else if (token.startsWith('--disable-warning=')) {
+      disableWarnings.push(token.slice('--disable-warning='.length));
+    } else if (token === '--experimental-strip-types') {
+      stripTypes = true;
+    } else if (token === '--no-experimental-strip-types') {
+      stripTypes = false;
+    } else if (token === '--pending-deprecation') {
+      pendingDeprecation = true;
+    } else if (takesSpaceArg(token)) {
+      index++;
+    }
+  }
+  return { source, print, inputType, stripTypes, disableWarnings, pendingDeprecation };
 }
 
 /** Drops `--test` from inherited execArgv without misreading value arguments. */

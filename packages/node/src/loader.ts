@@ -4,6 +4,7 @@ import { init as initCjs, parse as parseCjs } from 'cjs-module-lexer';
 import { parse } from 'es-module-lexer/js';
 import path from 'path-browserify';
 import { builtinModules, isBuiltin } from './builtin-modules';
+import { getLoadedDiagnosticsChannel } from './builtins/diagnostics-channel';
 import { createModuleExtras } from './builtins/module-extras';
 import type { parseExecArgv } from './exec-argv';
 import { fileURLToPath, pathToFileURL } from './file-url';
@@ -1087,6 +1088,9 @@ export function createLoader(
   let mainModule: Module | undefined;
   let mainEsmFallback: ((target: string) => void) | undefined;
   let forceCjsTarget: string | undefined;
+  let forceEvalPrintTarget: string | undefined;
+  let evalPrintHasValue = false;
+  let evalPrintValue: unknown;
 
   function setProcessMain(mod: Module | undefined): void {
     mainModule = mod;
@@ -1501,6 +1505,16 @@ export function createLoader(
     }
     throw moduleNotFound(request);
   }
+  function traceRequire<T>(parentFilename: string | null | undefined, id: string, fn: () => T): T {
+    const dc = getLoadedDiagnosticsChannel();
+    const tc = dc?.tracingChannel('module.require');
+    if (!tc || !tc.hasSubscribers) return fn();
+    return tc.traceSync(fn, {
+      parentFilename: parentFilename ?? undefined,
+      id,
+    });
+  }
+
   function makeRequire(filename: string, owner?: Module) {
     const getParentTarget = () => owner ?? { filename };
     const reqPaths = {
@@ -1520,7 +1534,8 @@ export function createLoader(
       (id: unknown) => {
         if (typeof id !== 'string') throw invalidArgType('id', 'string', id);
         if (id === '') throw invalidArgValue('id', id, 'must be a non-empty string');
-        return owner ? owner.require(id) : load(id, filename);
+        if (owner) return owner.require(id);
+        return traceRequire(filename, id, () => load(id, filename));
       },
       {
         resolve: reqResolve,
@@ -1587,7 +1602,7 @@ export function createLoader(
       if (id === '') throw invalidArgValue('id', id, 'must be a non-empty string');
       if (typeof this.filename !== 'string' && !Array.isArray(this.paths))
         throw fault('ENOSYS', 'Module require needs an assigned filename');
-      return Module._load(id, this, false);
+      return traceRequire(this.filename, id, () => Module._load(id, this, false));
     }
 
     _compile(content: unknown, filename: unknown) {
@@ -1636,15 +1651,31 @@ export function createLoader(
         }
       }
       const require = makeRequire(filename, this);
+      const isPrintEval = forceEvalPrintTarget === filename;
+      if (isPrintEval) forceEvalPrintTarget = undefined;
       const fn = new NativeFunction(
         'exports',
         'require',
         'module',
         '__filename',
         '__dirname',
-        source + '\n//# sourceURL=' + label,
+        isPrintEval
+          ? 'return eval(' + JSON.stringify(source + '\n//# sourceURL=' + label) + ')'
+          : source + '\n//# sourceURL=' + label,
       );
-      return fn.call(this.exports, this.exports, require, this, filename, path.dirname(filename));
+      const result: unknown = fn.call(
+        this.exports,
+        this.exports,
+        require,
+        this,
+        filename,
+        path.dirname(filename),
+      );
+      if (isPrintEval) {
+        evalPrintValue = result;
+        evalPrintHasValue = true;
+      }
+      return result;
     }
 
     static _nodeModulePaths(from: unknown) {
@@ -2465,10 +2496,19 @@ export function createLoader(
   }
   async function importModule(parent: string, id: unknown, options?: unknown): Promise<unknown> {
     const specifier = typeof id === 'string' ? id : `${id as string}`;
-    const importAttributes = parseDynamicImportOptions(options);
-    ensureBridge();
-    const resolved = applyEsmMock(resolveImportEntry(specifier, parent, true, importAttributes));
-    return importModuleResolved(resolved);
+    const runImport = async (): Promise<unknown> => {
+      const importAttributes = parseDynamicImportOptions(options);
+      ensureBridge();
+      const resolved = applyEsmMock(resolveImportEntry(specifier, parent, true, importAttributes));
+      return importModuleResolved(resolved);
+    };
+    const dc = getLoadedDiagnosticsChannel();
+    const tc = dc?.tracingChannel('module.import');
+    if (!tc || !tc.hasSubscribers) return runImport();
+    return tc.tracePromise(runImport, {
+      parentURL: toParentURL(parent),
+      url: specifier,
+    });
   }
   const evaluationAttrs = new WeakMap<Promise<unknown>, ImportAttributes>();
   function sameAttrs(a: ImportAttributes, b: ImportAttributes): boolean {
@@ -2592,7 +2632,12 @@ export function createLoader(
     filename: string,
     cwd: string,
     failed: (error: unknown) => void,
-    runOptions?: { isEval?: boolean; forceEsm?: boolean },
+    runOptions?: {
+      isEval?: boolean;
+      forceEsm?: boolean;
+      evalPrint?: boolean;
+      onEvalPrint?: (value: unknown) => void;
+    },
   ): Promise<void> {
     // This realm belongs to one guest process. Native ESM resolves globals in
     // that realm, as does CJS through its ordinary five-argument wrapper.
@@ -2646,11 +2691,24 @@ export function createLoader(
       if (isEval && forceEsm) {
         esmTarget = filename;
       } else if (isEval) {
-        forceCjsTarget = path.isAbsolute(filename) ? filename : path.resolve(cwd, filename);
+        const evalTarget = path.isAbsolute(filename) ? filename : path.resolve(cwd, filename);
+        forceCjsTarget = evalTarget;
+        if (runOptions?.evalPrint) {
+          forceEvalPrintTarget = evalTarget;
+          evalPrintHasValue = false;
+          evalPrintValue = undefined;
+        }
         try {
           load(filename, '/entry.cjs');
         } finally {
           forceCjsTarget = undefined;
+          forceEvalPrintTarget = undefined;
+        }
+        if (runOptions?.evalPrint && evalPrintHasValue) {
+          const val = evalPrintValue;
+          evalPrintHasValue = false;
+          evalPrintValue = undefined;
+          runOptions.onEvalPrint?.(val);
         }
         return;
       } else {

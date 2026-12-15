@@ -229,8 +229,7 @@ export function shellEntry(
   };
   const target = find(executable);
   if (target.virtual) {
-    if (!command[0] || (command[0].startsWith('-') && !command[0].startsWith('--')))
-      throw new ShellError(2, 'ENOSYS', 'Node shell commands require an entry file');
+    if (!command[0]) throw new ShellError(2, 'ENOSYS', 'Node shell commands require an entry file');
     return command;
   }
   if (isWasmBinary(fs, target.filename)) return [target.filename, ...command];
