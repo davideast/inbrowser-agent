@@ -1,8 +1,8 @@
 // Browser-safe `async_hooks` bridge for upstream Node `lib/events.js`
 // (`lazyEventEmitterAsyncResource`). Exports a live ESM binding for
-// `AsyncResource` that resolves to the guest's real `AsyncResource` class in
-// experimental `asyncContext` mode and rejects construction with `ENOSYS` in
-// default mode.
+// `AsyncResource` that resolves to the guest's `AsyncResource` class
+// (passthrough in default mode, context-tracking in experimental `asyncContext`
+// mode) and falls back to `ENOSYS` only if `async_hooks` is unavailable.
 // Retained/adapted under the Node.js MIT license (vendor/node-v22.18.0/LICENSE).
 
 import { type GuestProcessLike, activeProcess, onGuestProcessChange } from './process-ref';

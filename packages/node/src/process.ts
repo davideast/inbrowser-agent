@@ -3,7 +3,7 @@ import { EventEmitter } from 'events';
 import path from 'path-browserify';
 import browserProcess from 'process/browser';
 import { createAsyncContext } from './async-context';
-import { AsyncLocalStorage } from './async-local-storage';
+import { AsyncLocalStorage, AsyncResource } from './async-local-storage';
 import { getGuestBuffer, installBufferOutputEncodings } from './buffer-encoding';
 import { GuestConsole, writeConsoleAssertion } from './console';
 import { createContextCompiler } from './context-compiler';
@@ -2221,6 +2221,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   })();
   const asyncHooksBuiltin = asyncContext?.hooks ?? {
     AsyncLocalStorage,
+    AsyncResource,
     createHook: () => {
       throw fault(
         'ENOSYS',
