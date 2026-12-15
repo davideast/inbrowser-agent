@@ -924,26 +924,38 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     stdin: input.stream,
     stdout: outputStream('stdout'),
     stderr: outputStream('stderr'),
-    nextTick: (fn: (...args: unknown[]) => void, ...args: unknown[]) => {
+    nextTick: function nextTick(fn: (...args: unknown[]) => void): void {
       if (typeof fn !== 'function') throw invalidArgType('callback', 'of type function', fn);
       // Node drops ticks scheduled once `exit` has been emitted.
       if (process._exiting) return;
       // Node's tick is a TickObject resource, announced when it is scheduled.
       const invoke = asyncContext ? asyncContext.once(fn, 'TickObject') : fn;
-      const dom = captureDomain();
-      const run = () => {
-        if (exitPosted) return;
-        try {
-          if (dom) dom.enter();
-          invoke(...args);
-          if (dom) dom.exit();
-        } catch (error) {
-          uncaught(error, 'uncaughtException');
-        }
-      };
-      if (nextTickBuffer !== null) nextTickBuffer.push(run);
-      else hostQueueMicrotask(run);
-    },
+      const dom = (process as { domain?: unknown }).domain != null ? captureDomain() : undefined;
+      let args: unknown[] | undefined;
+      if (arguments.length > 1) {
+        args = new Array<unknown>(arguments.length - 1);
+        for (let i = 1; i < arguments.length; i++) args[i - 1] = arguments[i];
+      }
+      if (nextTickBuffer !== null) {
+        nextTickBuffer.push(() => {
+          if (exitPosted) return;
+          try {
+            if (dom) dom.enter();
+            if (args === undefined) invoke();
+            else invoke(...args);
+            if (dom) dom.exit();
+          } catch (error) {
+            uncaught(error, 'uncaughtException');
+          }
+        });
+        return;
+      }
+      nextTickQueue.push({ invoke, dom, args });
+      if (!nextTickScheduled) {
+        nextTickScheduled = true;
+        hostQueueMicrotask(drainNextTicks);
+      }
+    } as (fn: (...args: unknown[]) => void, ...args: unknown[]) => void,
     // True from the moment `exit` is emitted, as in Node.
     _exiting: false,
     exit: (...args: [code?: number]): never => lifecycle.exit(args),
@@ -989,10 +1001,46 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return dom as unknown as CapturedDomain;
     return undefined;
   };
+  interface NextTickEntry {
+    invoke: (...args: unknown[]) => void;
+    dom: CapturedDomain | undefined;
+    args: unknown[] | undefined;
+  }
+  const nextTickQueue: NextTickEntry[] = [];
+  let nextTickHead = 0;
+  let nextTickScheduled = false;
+  const drainNextTicks = () => {
+    nextTickScheduled = false;
+    while (nextTickHead < nextTickQueue.length && !exitPosted) {
+      const entry = nextTickQueue[nextTickHead++]!;
+      if (nextTickHead === nextTickQueue.length) {
+        nextTickQueue.length = 0;
+        nextTickHead = 0;
+      }
+      try {
+        const cb = entry.invoke;
+        if (entry.dom) entry.dom.enter();
+        if (entry.args === undefined) cb();
+        else cb(...entry.args);
+        if (entry.dom) entry.dom.exit();
+      } catch (error) {
+        if (nextTickHead < nextTickQueue.length && !nextTickScheduled && !exitPosted) {
+          nextTickScheduled = true;
+          hostQueueMicrotask(drainNextTicks);
+        }
+        uncaught(error, 'uncaughtException');
+      }
+    }
+    if (nextTickHead >= nextTickQueue.length) {
+      nextTickQueue.length = 0;
+      nextTickHead = 0;
+    }
+  };
   let nextTickBuffer: Array<() => void> | null = null;
   let active = 0;
   let evaluating = true;
   let refImmediateCount = 0;
+  let refTimerCount = 0;
   let hasOutstandingImmediates = false;
   let wakeParkedImmediates = () => {};
   let finishParkedImmediates = () => {};
@@ -1000,10 +1048,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const parkedUnrefTimers = new Map<number, GuestTimeout>();
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   const isAlive = () =>
-    active > 0 ||
-    refImmediateCount > 0 ||
-    hasOutstandingImmediates ||
-    Array.from(timers.values()).some((timer) => timer.hasRef());
+    active > 0 || refImmediateCount > 0 || hasOutstandingImmediates || refTimerCount > 0;
   const cancelIdleTimer = () => {
     if (idleTimer === undefined) return;
     hostClearTimeout(idleTimer);
@@ -1330,6 +1375,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   // `_destroyed` fields are exposed since upstream code and tests poke at them.
   class GuestTimeout {
     #referenced = true;
+    #countedRef = false;
     #timer: ReturnType<typeof setTimeout> | undefined;
     #id = nextTimeoutId++;
     #domain: CapturedDomain | undefined = captureDomain();
@@ -1353,6 +1399,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       this.#arm(delay);
     }
 
+    #syncRefCount() {
+      const want = this.#timer !== undefined && this.#referenced;
+      if (want === this.#countedRef) return;
+      this.#countedRef = want;
+      refTimerCount += want ? 1 : -1;
+    }
+
     #arm(delay: number) {
       this._destroyed = false;
       this.#resource ??= asyncContext?.resource('Timeout', this);
@@ -1360,6 +1413,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       const ms = Number.isFinite(delay) && delay >= 0 ? Math.min(2147483647, Math.trunc(delay)) : 0;
       this.#timer = hostSetTimeout(() => this.#fire(), ms);
       timers.set(this.#id, this);
+      this.#syncRefCount();
       if (this.#referenced) scheduleAliveCheck();
     }
 
@@ -1454,6 +1508,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       hostClearTimeout(this.#timer);
       this.#timer = undefined;
       timers.delete(this.#id);
+      this.#syncRefCount();
     }
 
     resumeParked() {
@@ -1473,6 +1528,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           if (parkedUnrefTimers.delete(this.#id)) {
             this.#arm(0);
           } else if (this.#timer !== undefined) {
+            this.#syncRefCount();
             scheduleAliveCheck();
           }
         }
@@ -1484,6 +1540,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       if (!(#id in this)) return this;
       if (this.#referenced) {
         this.#referenced = false;
+        this.#syncRefCount();
         if (!this._destroyed) idle();
       }
       return this;
@@ -1591,49 +1648,117 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     return new GuestTimeout(fn, coerceTimeoutDelay(delay), args, true);
   };
 
-  type ImmBatch = { items: GuestImmediate[]; allowed: boolean };
-  const pendingImmediates: GuestImmediate[] = [];
+  type ImmBatch = { items: GuestImmediate[]; head: number; allowed: boolean };
+  const batchRemaining = (b: ImmBatch): number => b.items.length - b.head;
+  let pendingImmediates: GuestImmediate[] = [];
   const parkedImmediates: GuestImmediate[] = [];
   const sealedBatches: ImmBatch[] = [];
+  let sealedHead = 0;
   let activeBatch: ImmBatch | null = null;
-  const immKicks: Array<ReturnType<typeof setTimeout>> = [];
+  // Use a lazy captured MessageChannel for setImmediate macrotask turns so chained
+  // immediates avoid Chromium's 4 ms nested setTimeout(0) clamp while keeping
+  // microtask interleaving between turns.
+  let immChannel: MessageChannel | null = null;
+  let immPendingKicks = 0;
+  let immPosted = false;
+  let immFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  const ensureImmChannel = (): MessageChannel | null => {
+    if (immChannel !== null) return immChannel;
+    if (typeof NativeMessageChannel !== 'function') return null;
+    const ch = new NativeMessageChannel();
+    ch.port1.onmessage = () => {
+      immPosted = false;
+      dispatchImmKick();
+    };
+    immChannel = ch;
+    return ch;
+  };
+  const scheduleImmDelivery = () => {
+    if (immPosted || immPendingKicks <= 0 || exitPosted || lifecycle.finishing()) return;
+    const ch = ensureImmChannel();
+    if (ch) {
+      immPosted = true;
+      ch.port2.postMessage(undefined);
+    } else {
+      immPosted = true;
+      immFallbackTimer = hostSetTimeout(() => {
+        immFallbackTimer = undefined;
+        immPosted = false;
+        dispatchImmKick();
+      }, 0);
+    }
+  };
   const dropKick = () => {
-    const k = immKicks.pop();
-    if (k !== undefined) hostClearTimeout(k);
+    if (immPendingKicks > 0) immPendingKicks--;
+  };
+  const closeImmChannel = () => {
+    immPendingKicks = 0;
+    immPosted = false;
+    if (immFallbackTimer !== undefined) {
+      hostClearTimeout(immFallbackTimer);
+      immFallbackTimer = undefined;
+    }
+    if (immChannel) {
+      immChannel.port1.onmessage = null;
+      immChannel.port1.close();
+      immChannel.port2.close();
+      immChannel = null;
+    }
   };
   const syncOutstanding = () => {
-    hasOutstandingImmediates =
-      (activeBatch !== null && activeBatch.items.length > 0) ||
-      sealedBatches.some((b) => b.items.length > 0);
+    if (activeBatch !== null && batchRemaining(activeBatch) > 0) {
+      hasOutstandingImmediates = true;
+      return;
+    }
+    for (let i = sealedHead; i < sealedBatches.length; i++) {
+      if (batchRemaining(sealedBatches[i]!) > 0) {
+        hasOutstandingImmediates = true;
+        return;
+      }
+    }
+    hasOutstandingImmediates = false;
   };
   sealAllowedImmediates = () => {
     if (pendingImmediates.length === 0) return;
     sealedBatches.push({
-      items: pendingImmediates.splice(0, pendingImmediates.length),
+      items: pendingImmediates,
+      head: 0,
       allowed: true,
     });
+    pendingImmediates = [];
     hasOutstandingImmediates = true;
   };
   const ensureBatch = (): ImmBatch | null => {
-    if (activeBatch && activeBatch.items.length > 0) return activeBatch;
+    if (activeBatch && batchRemaining(activeBatch) > 0) return activeBatch;
     activeBatch = null;
-    while (sealedBatches.length > 0 && sealedBatches[0]!.items.length === 0) sealedBatches.shift();
-    if (sealedBatches.length > 0) {
-      activeBatch = sealedBatches.shift()!;
+    while (sealedHead < sealedBatches.length && batchRemaining(sealedBatches[sealedHead]!) === 0) {
+      sealedHead++;
+    }
+    if (sealedHead < sealedBatches.length) {
+      activeBatch = sealedBatches[sealedHead++]!;
+      if (sealedHead === sealedBatches.length) {
+        sealedBatches.length = 0;
+        sealedHead = 0;
+      }
       hasOutstandingImmediates = true;
       return activeBatch;
+    }
+    if (sealedBatches.length > 0) {
+      sealedBatches.length = 0;
+      sealedHead = 0;
     }
     hasOutstandingImmediates = false;
     if (pendingImmediates.length === 0) return null;
     const allowed = isAlive();
-    const items = pendingImmediates.splice(0, pendingImmediates.length);
+    const items = pendingImmediates;
+    pendingImmediates = [];
     if (!allowed) {
       for (const im of items) parkedImmediates.push(im);
-      while (immKicks.length > 0) dropKick();
+      immPendingKicks = 0;
       idle();
       return null;
     }
-    activeBatch = { items, allowed: true };
+    activeBatch = { items, head: 0, allowed: true };
     hasOutstandingImmediates = true;
     return activeBatch;
   };
@@ -1648,8 +1773,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }
   };
   const runOneImmediate = (batch: ImmBatch): boolean => {
-    const imm = batch.items.shift()!;
-    if (batch.items.length === 0) {
+    const imm = batch.items[batch.head++]!;
+    if (batch.head >= batch.items.length) {
+      batch.items.length = 0;
+      batch.head = 0;
       activeBatch = null;
       syncOutstanding();
     }
@@ -1658,9 +1785,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     return GuestImmediate.run(imm);
   };
   const onImmTick = () => {
-    immKicks.shift();
     if (exitPosted || lifecycle.finishing()) {
       hasOutstandingImmediates = false;
+      closeImmChannel();
       return;
     }
     const batch = ensureBatch();
@@ -1673,7 +1800,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     nextTickBuffer = tickBuf;
     try {
       let ok = runOneImmediate(batch);
-      while (!ok && !exitPosted && activeBatch === batch && batch.items.length > 0) {
+      while (!ok && !exitPosted && activeBatch === batch && batchRemaining(batch) > 0) {
         dropKick();
         ok = runOneImmediate(batch);
       }
@@ -1687,36 +1814,74 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       idle();
     }
   };
+  const dispatchImmKick = () => {
+    if (immPendingKicks <= 0) return;
+    immPendingKicks--;
+    onImmTick();
+    scheduleImmDelivery();
+  };
   const addKick = () => {
-    immKicks.push(hostSetTimeout(onImmTick, 0));
+    immPendingKicks++;
+    scheduleImmDelivery();
   };
   wakeParkedImmediates = () => {
     if (parkedImmediates.length === 0) return;
     const woke = parkedImmediates.splice(0, parkedImmediates.length);
     // Woken parked immediates were enqueued before any newly pending unbatched ones.
-    pendingImmediates.unshift(...woke);
-    for (let i = 0; i < woke.length; i++) addKick();
+    if (pendingImmediates.length === 0) {
+      pendingImmediates = woke;
+    } else {
+      for (let i = 0; i < pendingImmediates.length; i++) woke.push(pendingImmediates[i]!);
+      pendingImmediates = woke;
+    }
+    immPendingKicks += woke.length;
+    scheduleImmDelivery();
   };
   finishParkedImmediates = () => {
-    while (immKicks.length > 0) dropKick();
-    for (const list of [
-      pendingImmediates,
-      parkedImmediates,
-      activeBatch?.items ?? [],
-      ...sealedBatches.map((b) => b.items),
-    ]) {
-      for (const im of list) GuestImmediate.drop(im);
-      list.length = 0;
+    closeImmChannel();
+    for (const im of pendingImmediates) GuestImmediate.drop(im);
+    pendingImmediates.length = 0;
+    for (const im of parkedImmediates) GuestImmediate.drop(im);
+    parkedImmediates.length = 0;
+    if (activeBatch) {
+      for (let i = activeBatch.head; i < activeBatch.items.length; i++) {
+        GuestImmediate.drop(activeBatch.items[i]!);
+      }
+      activeBatch.items.length = 0;
+      activeBatch.head = 0;
+      activeBatch = null;
+    }
+    for (let b = sealedHead; b < sealedBatches.length; b++) {
+      const batch = sealedBatches[b]!;
+      for (let i = batch.head; i < batch.items.length; i++) {
+        GuestImmediate.drop(batch.items[i]!);
+      }
+      batch.items.length = 0;
+      batch.head = 0;
     }
     sealedBatches.length = 0;
-    activeBatch = null;
+    sealedHead = 0;
     hasOutstandingImmediates = false;
     refImmediateCount = 0;
   };
-  const removeFrom = (arr: GuestImmediate[], im: GuestImmediate): boolean => {
-    const idx = arr.indexOf(im);
+  const removeFrom = (arr: GuestImmediate[], im: GuestImmediate, from = 0): boolean => {
+    const idx = arr.indexOf(im, from);
     if (idx === -1) return false;
     arr.splice(idx, 1);
+    return true;
+  };
+  const removeFromBatch = (batch: ImmBatch, im: GuestImmediate): boolean => {
+    const idx = batch.items.indexOf(im, batch.head);
+    if (idx === -1) return false;
+    if (idx === batch.head) {
+      batch.head++;
+      if (batch.head >= batch.items.length) {
+        batch.items.length = 0;
+        batch.head = 0;
+      }
+    } else {
+      batch.items.splice(idx, 1);
+    }
     return true;
   };
 
@@ -1781,14 +1946,25 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       this._onImmediate = undefined;
       this._argv = undefined;
       if (removeFrom(pendingImmediates, this)) dropKick();
-      else if (activeBatch && removeFrom(activeBatch.items, this)) {
+      else if (activeBatch && removeFromBatch(activeBatch, this)) {
         dropKick();
-        if (activeBatch.items.length === 0) activeBatch = null;
+        if (batchRemaining(activeBatch) === 0) activeBatch = null;
         syncOutstanding();
-      } else if (sealedBatches.some((b) => removeFrom(b.items, this))) {
-        dropKick();
-        syncOutstanding();
-      } else removeFrom(parkedImmediates, this);
+      } else {
+        let removedSealed = false;
+        for (let i = sealedHead; i < sealedBatches.length; i++) {
+          if (removeFromBatch(sealedBatches[i]!, this)) {
+            removedSealed = true;
+            break;
+          }
+        }
+        if (removedSealed) {
+          dropKick();
+          syncOutstanding();
+        } else {
+          removeFrom(parkedImmediates, this);
+        }
+      }
       if (wasRef || !hasOutstandingImmediates) idle();
     }
 

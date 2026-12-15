@@ -364,17 +364,22 @@ export function getProxyDetails(value: unknown, fullProxy = true): [null, null] 
   return undefined;
 }
 
-const typedArrayLengthGet = Object.getOwnPropertyDescriptor(
-  Object.getPrototypeOf(Uint8Array.prototype) as object,
-  'length',
-)?.get;
+const ATTR_MASK = ONLY_WRITABLE | ONLY_ENUMERABLE | ONLY_CONFIGURABLE;
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const typedArrayTagGet = Object.getOwnPropertyDescriptor(typedArrayProto, Symbol.toStringTag)?.get;
+const typedArrayLengthGet = Object.getOwnPropertyDescriptor(typedArrayProto, 'length')?.get;
 
 function getOwnNonIndexProperties(obj: object, filter: number): PropertyKey[] {
   const result: PropertyKey[] = [];
+  const needsDesc = (filter & ATTR_MASK) !== 0;
   if ((filter & SKIP_STRINGS) === 0) {
     const names = Object.getOwnPropertyNames(obj);
     let startIdx = 0;
-    if (typedArrayLengthGet && ArrayBuffer.isView(obj) && !(obj instanceof DataView)) {
+    if (
+      typedArrayLengthGet &&
+      ArrayBuffer.isView(obj) &&
+      (typedArrayTagGet ? typeof Reflect.apply(typedArrayTagGet, obj, []) === 'string' : true)
+    ) {
       try {
         const len = Reflect.apply(typedArrayLengthGet, obj, []) as number;
         if (typeof len === 'number' && len <= names.length && len <= MAX_ARRAY_INDEX + 1) {
@@ -387,7 +392,7 @@ function getOwnNonIndexProperties(obj: object, filter: number): PropertyKey[] {
     for (let ni = startIdx; ni < names.length; ni++) {
       const key = names[ni];
       if (isArrayIndexKey(key)) continue;
-      if (filter !== ALL_PROPERTIES) {
+      if (needsDesc) {
         const desc = Object.getOwnPropertyDescriptor(obj, key);
         if (!desc) continue;
         if ((filter & ONLY_ENUMERABLE) !== 0 && !desc.enumerable) continue;
@@ -399,7 +404,7 @@ function getOwnNonIndexProperties(obj: object, filter: number): PropertyKey[] {
   }
   if ((filter & SKIP_SYMBOLS) === 0) {
     for (const sym of Object.getOwnPropertySymbols(obj)) {
-      if (filter !== ALL_PROPERTIES) {
+      if (needsDesc) {
         const desc = Object.getOwnPropertyDescriptor(obj, sym);
         if (!desc) continue;
         if ((filter & ONLY_ENUMERABLE) !== 0 && !desc.enumerable) continue;

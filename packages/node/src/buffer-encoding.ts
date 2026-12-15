@@ -8,6 +8,8 @@ import {
   isSharedArrayBuffer,
   isTypedArray,
   isUint8Array,
+  isUnshadowedUint8,
+  setFastBufferProto,
   unsharedBytes,
   viewAsUint8,
 } from './buffer-checks';
@@ -26,6 +28,7 @@ const customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 const nativeTextDecode = TextDecoder.prototype.decode;
+const nativeUint8Subarray = Uint8Array.prototype.subarray;
 const utf8Encoder = new TextEncoder();
 const nativeBtoa = typeof globalThis.btoa === 'function' ? globalThis.btoa.bind(globalThis) : null;
 
@@ -174,12 +177,14 @@ function parseArrayIndex(value: unknown, defaultValue: number): number {
 }
 
 function parseSlice(buf: unknown, start: unknown, end: unknown): Uint8Array {
-  const bytes = requireBufferBytes(buf);
+  const bytes = isUnshadowedUint8(buf) ? buf : requireBufferBytes(buf);
+  const byteLen = bytes.byteLength;
   const s = parseArrayIndex(start, 0);
-  const e = parseArrayIndex(end, bytes.byteLength);
+  const e = parseArrayIndex(end, byteLen);
   if (e <= s) return new Uint8Array(0);
-  if (e > bytes.byteLength) throw indexOutOfRange();
-  return bytes.subarray(s, e);
+  if (e > byteLen) throw indexOutOfRange();
+  if (s === 0 && e === byteLen) return bytes;
+  return nativeUint8Subarray.call(bytes, s, e);
 }
 
 interface ParsedWrite {
@@ -441,14 +446,29 @@ function sliceByEncoding(
 
 function utf8WriteRaw(bytes: Uint8Array, str: string, offset: number, length: number): number {
   if (length <= 0 || str.length === 0) return 0;
-  if (!isSharedArrayBuffer(bytes.buffer)) {
-    return utf8Encoder.encodeInto(str, bytes.subarray(offset, offset + length)).written;
+  const limit = Math.min(str.length, length);
+  let i = 0;
+  for (; i < limit; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0x80) break;
+    bytes[offset + i] = c;
   }
-  const scratchLen = Math.min(length, str.length * 3);
+  if (i === limit) return i;
+  const tail = i === 0 ? str : str.slice(i);
+  const remOff = offset + i;
+  const remLen = length - i;
+  if (!isSharedArrayBuffer(bytes.buffer)) {
+    const target =
+      remOff === 0 && remLen === bytes.byteLength
+        ? bytes
+        : nativeUint8Subarray.call(bytes, remOff, remOff + remLen);
+    return i + utf8Encoder.encodeInto(tail, target).written;
+  }
+  const scratchLen = Math.min(remLen, tail.length * 3);
   const scratch = new Uint8Array(scratchLen);
-  const written = utf8Encoder.encodeInto(str, scratch).written;
-  bytes.set(scratch.subarray(0, written), offset);
-  return written;
+  const written = utf8Encoder.encodeInto(tail, scratch).written;
+  bytes.set(nativeUint8Subarray.call(scratch, 0, written), remOff);
+  return i + written;
 }
 
 function oneByteWriteRaw(bytes: Uint8Array, str: string, offset: number, length: number): number {
@@ -1491,6 +1511,7 @@ function assignMethods(target: object, props: Record<PropertyKey, unknown>): voi
 }
 
 function patchPrototype(proto: object, isBufferFn: (value: unknown) => boolean): void {
+  setFastBufferProto(proto);
   const toStringFn = function (
     this: unknown,
     encoding?: unknown,
@@ -1501,9 +1522,11 @@ function patchPrototype(proto: object, isBufferFn: (value: unknown) => boolean):
       if (this === null || this === undefined) {
         throw new TypeError(`Cannot read properties of ${String(this)} (reading 'length')`);
       }
+      if (isUnshadowedUint8(this)) return utf8SliceBytes(this);
       return sliceByEncoding(this, 0, Reflect.get(Object(this), 'length'), 'utf8');
     }
-    const bufferLength = getTypedArrayLength(this);
+    const fast = isUnshadowedUint8(this);
+    const bufferLength = fast ? this.byteLength : getTypedArrayLength(this);
     let from: number;
     if ((start as number) <= 0) {
       from = 0;
@@ -1519,7 +1542,14 @@ function patchPrototype(proto: object, isBufferFn: (value: unknown) => boolean):
       to = Math.trunc(end as number) || 0;
     }
     if (to <= from) return '';
-    if (encoding === undefined) return sliceByEncoding(this, from, to, 'utf8');
+    if (encoding === undefined || encoding === 'utf8' || encoding === 'utf-8') {
+      if (fast) {
+        return utf8SliceBytes(
+          from === 0 && to === bufferLength ? this : nativeUint8Subarray.call(this, from, to),
+        );
+      }
+      return sliceByEncoding(this, from, to, 'utf8');
+    }
     const enc = getEncoding(encoding);
     if (enc === undefined) throw new codes.ERR_UNKNOWN_ENCODING(encoding);
     return sliceByEncoding(this, from, to, enc);
@@ -1684,8 +1714,12 @@ function patchPrototype(proto: object, isBufferFn: (value: unknown) => boolean):
       length?: unknown,
       encoding?: unknown,
     ): number {
-      const bufferLength = getTypedArrayLength(this);
-      if (offset === undefined) return writeByEncoding(this, str, 0, bufferLength, 'utf8');
+      const fast = isUnshadowedUint8(this);
+      const bufferLength = fast ? this.byteLength : getTypedArrayLength(this);
+      if (offset === undefined) {
+        if (fast && typeof str === 'string') return utf8WriteRaw(this, str, 0, bufferLength);
+        return writeByEncoding(this, str, 0, bufferLength, 'utf8');
+      }
       let off: number;
       let len: number;
       let enc = encoding;
@@ -1706,7 +1740,10 @@ function patchPrototype(proto: object, isBufferFn: (value: unknown) => boolean):
           if (len > remaining) len = remaining;
         }
       }
-      if (!enc || enc === 'utf8') return writeByEncoding(this, str, off, len, 'utf8');
+      if (!enc || enc === 'utf8' || enc === 'utf-8') {
+        if (fast && typeof str === 'string') return utf8WriteRaw(this, str, off, len);
+        return writeByEncoding(this, str, off, len, 'utf8');
+      }
       if (enc === 'ascii') return writeByEncoding(this, str, off, len, 'ascii');
       const resolved = getEncoding(enc);
       if (resolved === undefined) throw new codes.ERR_UNKNOWN_ENCODING(enc);

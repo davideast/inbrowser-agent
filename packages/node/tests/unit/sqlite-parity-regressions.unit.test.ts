@@ -310,6 +310,13 @@ describe('sqlite and wasm cstring v24 parity regressions', () => {
     expect(bs.get(true, false)).toEqual({ t: 'integer', v: 0 });
     expect(bs.expandedSQL).toBe('SELECT typeof(1) AS t, 0 AS v');
 
+    // Lazy expandedSQL must snapshot bound blobs against post-bind caller mutation.
+    const blob = new Uint8Array([0xab, 0xcd]);
+    const bstmt = db.prepare('SELECT ? AS b');
+    bstmt.get(blob);
+    blob[0] = 0x00;
+    expect(bstmt.expandedSQL).toBe("SELECT x'abcd' AS b");
+
     const ab = new ArrayBuffer(4);
     const u = new Uint8Array(ab);
     structuredClone(ab, { transfer: [ab] });
