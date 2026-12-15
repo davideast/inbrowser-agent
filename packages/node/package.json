@@ -42,6 +42,7 @@
     "conformance:census": "node conformance/scripts/capture-census.mjs",
     "conformance:diff": "node conformance/scripts/run-diff.mjs",
     "conformance:upstream": "node conformance/upstream/run-upstream.mjs",
+    "conformance:upstream:v2": "node conformance/upstream/run-upstream.mjs --suite conformance/upstream/suite-v2.json --baseline conformance/upstream/baseline-v2.json",
     "conformance:compat": "node conformance/compat/run-compat.mjs",
     "bench:install": "node benchmarks/bench-install.mjs",
     "bench:runtime": "node benchmarks/bench-runtime.mjs",
