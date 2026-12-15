@@ -443,7 +443,7 @@ Pre-1.0. Versions are coordinated manually:
 | `@inbrowser/relay` | 0.5.0 |
 | `@inbrowser/workspace` | 0.5.1 |
 | `@inbrowser/sandbox` | 0.5.0 |
-| `@inbrowser/node` | 0.8.0 |
+| `@inbrowser/node` | 0.8.1 |
 | `@inbrowser/driver` | 0.6.1 |
 | `@inbrowser/agent` | 0.5.0 |
 
