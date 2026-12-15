@@ -652,3 +652,136 @@ test('supports AbortSignal cancellation and validation across spawn, fork, exec,
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toBe('ABORT_OK');
 });
+
+test('process exposes prototype, uptime, ppid, _rawDebug, env.hasOwnProperty, kill/_kill, reallyExit, and numeric spawn args', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/child-info.cjs': `
+          if (process.argv[2] === 'rawdebug') {
+            process.nextTick = () => { throw new Error('tick-blocked'); };
+            process.stderr.write = () => { throw new Error('stderr-write-blocked'); };
+            process._rawDebug('raw %s %d', 'ok', 7);
+          } else if (process.argv[2] === 'really-exit') {
+            process.reallyExit = () => { console.log('really-exited'); };
+            process.exit();
+          } else if (process.argv[2] === 'self-sigint') {
+            process.on('SIGINT', () => {
+              process.removeAllListeners('SIGINT');
+              process.kill(process.pid, 'SIGINT');
+            });
+            process.stdin.resume();
+            process.kill(process.pid, 'SIGINT');
+          } else if (process.argv[2] === 'stay') {
+            process.stdout.write('READY\\n');
+            setInterval(() => {}, 1000);
+          } else {
+            console.log(JSON.stringify({
+              ppid: process.ppid,
+              argvTail: process.argv.slice(2),
+              hasOwnEnv: process.env.hasOwnProperty,
+              hasOwnFlag: Object.hasOwn(process.env, 'hasOwnProperty'),
+            }));
+          }
+        `,
+        '/check.mjs': `
+          import assert from 'node:assert/strict';
+          import EventEmitter from 'node:events';
+          import { spawn, spawnSync } from 'node:child_process';
+          import { Worker } from 'node:worker_threads';
+
+          // Prototype, constructor, and non-deletable exitCode error string
+          const proto = Object.getPrototypeOf(process);
+          assert.ok(process instanceof process.constructor);
+          assert.ok(proto instanceof EventEmitter);
+          const ctorDesc = Object.getOwnPropertyDescriptor(proto, 'constructor');
+          assert.strictEqual(ctorDesc?.value, process.constructor);
+          assert.strictEqual(ctorDesc?.writable, true);
+          assert.strictEqual(ctorDesc?.enumerable, false);
+          assert.strictEqual(ctorDesc?.configurable, true);
+          assert.throws(() => { delete process.exitCode; }, /Cannot delete property 'exitCode' of #<process>/);
+
+          // Uptime progression
+          const t0 = process.uptime();
+          assert.ok(typeof t0 === 'number' && t0 >= 0 && t0 <= 15);
+          await new Promise((r) => setTimeout(r, 20));
+          assert.ok(process.uptime() > t0);
+
+          // env.hasOwnProperty fallback + child propagation + numeric spawnSync args
+          assert.strictEqual(process.env.hasOwnProperty, Object.prototype.hasOwnProperty);
+          assert.strictEqual(Object.hasOwn(process.env, 'hasOwnProperty'), false);
+          process.env.hasOwnProperty = 'custom-val';
+          const syncOut = spawnSync(process.execPath, ['/child-info.cjs', 42, undefined]);
+          assert.strictEqual(syncOut.status, 0);
+          assert.deepStrictEqual(JSON.parse(syncOut.stdout.toString().trim()), {
+            ppid: process.pid,
+            argvTail: ['42', 'undefined'],
+            hasOwnEnv: 'custom-val',
+            hasOwnFlag: true,
+          });
+          delete process.env.hasOwnProperty;
+
+          // Worker thread shares process.pid and process.ppid
+          const workerInfo = await new Promise((resolve, reject) => {
+            const w = new Worker("require('worker_threads').parentPort.postMessage({ pid: process.pid, ppid: process.ppid });", { eval: true });
+            w.once('message', resolve);
+            w.once('error', reject);
+          });
+          assert.deepStrictEqual(workerInfo, { pid: process.pid, ppid: process.ppid });
+
+          // _rawDebug and reallyExit
+          const rawOut = spawnSync(process.execPath, ['/child-info.cjs', 'rawdebug']);
+          assert.strictEqual(rawOut.status, 0);
+          assert.strictEqual(rawOut.stderr.toString(), 'raw ok 7\\n');
+
+          const reallyOut = spawnSync(process.execPath, ['/child-info.cjs', 'really-exit']);
+          assert.strictEqual(reallyOut.status, 0);
+          assert.strictEqual(reallyOut.stdout.toString().trim(), 'really-exited');
+
+          // process.kill + process._kill + self SIGINT + child SIGKILL/0
+          assert.throws(() => process.kill('SIGTERM'), { code: 'ERR_INVALID_ARG_TYPE', name: 'TypeError' });
+          assert.throws(() => process.kill(0, 'NOPE'), { code: 'ERR_UNKNOWN_SIGNAL', name: 'TypeError' });
+          assert.throws(() => process.kill(0, 987), { code: 'EINVAL', message: 'kill EINVAL' });
+
+          const origKill = process._kill;
+          let seen = null;
+          process._kill = (pid, sig) => { seen = [pid, sig]; process._kill = origKill; };
+          assert.strictEqual(process.kill('0', 'SIGHUP'), true);
+          assert.deepStrictEqual(seen, [0, 1]);
+
+          const selfSig = spawn(process.execPath, ['/child-info.cjs', 'self-sigint']);
+          const selfSigExit = await new Promise((resolve) => selfSig.once('exit', (code, signal) => resolve({ code, signal })));
+          assert.deepStrictEqual(selfSigExit, { code: null, signal: 'SIGINT' });
+
+          const stay = spawn(process.execPath, ['/child-info.cjs', 'stay']);
+          await new Promise((resolve) => stay.stdout.once('data', resolve));
+          assert.strictEqual(process.kill(stay.pid, 0), true);
+          assert.strictEqual(process.kill(stay.pid, 'SIGKILL'), true);
+          const stayExit = await new Promise((resolve) => stay.once('exit', (code, signal) => resolve({ code, signal })));
+          assert.deepStrictEqual(stayExit, { code: null, signal: 'SIGKILL' });
+          assert.throws(() => process.kill(stay.pid, 0), { code: 'ESRCH' });
+
+          console.log('PROCESS_PARITY_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/check.mjs']);
+      return {
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.stderr).toBe('');
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toBe('PROCESS_PARITY_OK');
+});

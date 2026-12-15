@@ -24,6 +24,8 @@ export interface LifecycleHost {
   mode(): RejectionMode;
   /** Reports the status to the host. No guest frame runs after it. */
   terminate(code: number): never;
+  /** Optional `process.reallyExit` dispatcher override checked at exit time. */
+  reallyExit?(code: number): never;
   /** Prints a fatal error: stderr for a process, the error channel for a thread. */
   report(error: unknown): void;
   /** Writes a diagnostic to stderr; a closed stderr is not an error. */
@@ -265,6 +267,7 @@ export function createLifecycle(host: LifecycleHost) {
       // the caller of process.exit(), as in Node.
       process.emit('exit', exitCode || 0);
     }
+    if (host.reallyExit) return host.reallyExit(exitCode || 0);
     return host.terminate(exitCode || 0);
   }
 

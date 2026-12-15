@@ -584,3 +584,98 @@ test('repl useGlobal crypto, multiline/editor/load recovery, TLA/strict bindings
   expect(result.code).toBe(0);
   expect(result.stdout).toBe('REPL_OK');
 });
+
+test('REPLServer supports setPrompt, complete/completer, computed props, optional chains, editor mode, and side-effect safety', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/repl-complete.cjs': `
+          const assert = require('node:assert/strict');
+          const { PassThrough } = require('node:stream');
+          const repl = require('node:repl');
+
+          const input = new PassThrough();
+          const output = new PassThrough();
+          let out = '';
+          output.on('data', (chunk) => { out += String(chunk); });
+
+          const r = repl.start({ prompt: 'foo.. ', input, output, terminal: false, useColors: false });
+          r.context.r = r;
+
+          const callComplete = (line, useMethod = true) => new Promise((resolve, reject) => {
+            const cb = (err, data) => (err ? reject(err) : resolve(data));
+            if (useMethod) r.complete(line, cb);
+            else r.completer(line, cb);
+          });
+
+          (async () => {
+            input.write('r.setPrompt("bar.. ");\\n');
+            input.write('1 + 1\\n');
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            assert.ok(out.includes('bar.. 2\\nbar.. '));
+
+            assert.deepStrictEqual(await callComplete('.b'), [['break'], 'b']);
+            assert.deepStrictEqual(await callComplete('require("node:f'), [['node:fs', 'node:fs/promises'], 'node:f']);
+            assert.deepStrictEqual(await callComplete('console?.lo'), [['console?.log'], 'console?.lo']);
+
+            input.write([
+              'const keyVar = "one";',
+              'const obj = { one: 1, "inner obj": { three: 3 }, barBar: 1, BARbuz: 2, barBLA: 3 };',
+              'const proto = Object.assign(Object.create(null), { a: 1, b: 2 });',
+              'const shadowed = Object.assign(Object.create(proto), { a: 3, c: 4 });',
+              'globalThis.sideEffects = 0;',
+              'const getterObj = { get bad() { globalThis.sideEffects += 1; return { x: 1 }; }, good: { ok: 1 } };',
+              'const evilProxy = new Proxy({}, { ownKeys() { throw new Error("boom"); }, get() { throw new Error("boom"); } });',
+              'const bigU8 = new Uint8Array(1000001); bigU8.biu = 1;',
+              'function bump() { globalThis.sideEffects += 1; return { k: 1 }; }',
+              '',
+            ].join('\\n'));
+            await new Promise((resolve) => setTimeout(resolve, 40));
+
+            assert.deepStrictEqual(await callComplete('obj["one"].toFi'), [['obj["one"].toFixed'], 'obj["one"].toFi']);
+            assert.deepStrictEqual(await callComplete('obj[\`one\`].toFi'), [['obj[\`one\`].toFixed'], 'obj[\`one\`].toFi']);
+            assert.deepStrictEqual(await callComplete('obj[keyVar].toFi'), [['obj[keyVar].toFixed'], 'obj[keyVar].toFi']);
+            assert.deepStrictEqual(await callComplete("obj['inner obj'].th"), [["obj['inner obj'].three"], "obj['inner obj'].th"]);
+            assert.deepStrictEqual(await callComplete("obj['o' + 'ne'].toFi"), [["obj['o' + 'ne'].toFixed"], "obj['o' + 'ne'].toFi"]);
+            assert.deepStrictEqual(await callComplete('obj.b'), [['obj.BARbuz', 'obj.barBLA', 'obj.barBar'], 'obj.b']);
+            assert.deepStrictEqual(await callComplete('shadowed.'), [['shadowed.b', '', 'shadowed.a', 'shadowed.c'], 'shadowed.']);
+            assert.ok((await callComplete('[].a'))[0].includes('[].at'));
+            assert.deepStrictEqual(await callComplete('1..toFi'), [['1..toFixed'], '1..toFi']);
+            assert.deepStrictEqual((await callComplete('{}.a'))[0], []);
+
+            assert.deepStrictEqual(await callComplete('getterObj.bad.'), [[], 'getterObj.bad.']);
+            assert.deepStrictEqual(await callComplete('getterObj["bad"].'), [[], 'getterObj["bad"].']);
+            assert.ok((await callComplete('getterObj.good.'))[0].includes('getterObj.good.ok'));
+            assert.deepStrictEqual(await callComplete('evilProxy.'), [[], 'evilProxy.']);
+            assert.deepStrictEqual((await callComplete('bump().'))[0], []);
+            assert.strictEqual(r.context.sideEffects, 0);
+
+            const [bigHits] = await callComplete('bigU8.');
+            assert.ok(bigHits.includes('bigU8.biu'));
+            assert.ok(!bigHits.includes('bigU8.0'));
+
+            r.editorMode = true;
+            assert.deepStrictEqual(await callComplete('Uin', false), [['Uint'], 'Uin']);
+            assert.deepStrictEqual(await callComplete('var log = console.lo'), [['console.log'], 'console.lo']);
+
+            r.close();
+            console.log('REPL_PARITY_OK');
+          })().catch((err) => { console.error(err && err.stack || err); process.exitCode = 1; });
+        `,
+      });
+      const proc = await container.spawn('node', ['/repl-complete.cjs']);
+      return { code: await proc.exit, stdout: proc.stdoutText.trim(), stderr: proc.stderrText };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.stderr).toBe('');
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe('REPL_PARITY_OK');
+});

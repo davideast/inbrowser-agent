@@ -74,6 +74,7 @@ import { type FileStat, fileStat } from './file-stat';
 import { type HttpHeaderPolicy, validateHttpHeaderPolicy } from './http-header-policy';
 import { installLocked } from './install';
 import { answerPageHeap } from './page-memory';
+import { answerProcessKill } from './process-kill';
 import { SocketRelay } from './socket-relay';
 export type { FileStat } from './file-stat';
 import { type FilesystemChange, filesystemWatch } from './filesystem-watch';
@@ -594,6 +595,7 @@ export class BrowserContainer {
       modules: Map<string, string>;
       moduleBytes: number;
       parent?: number;
+      ppid: number;
       bridge?: MessagePort;
       threadScope?: string;
       threadId?: number;
@@ -2239,6 +2241,11 @@ export class BrowserContainer {
         actual: activeProcesses + 1,
       });
     const pid = this.nextPid++;
+    const ppid = thread
+      ? parent !== undefined
+        ? (this.processes.get(parent)?.ppid ?? 0)
+        : 0
+      : (parent ?? 0);
     const inheritedTerminal =
       parent === undefined || thread ? undefined : this.processes.get(parent)?.terminal;
     const terminal = options.terminal
@@ -2473,6 +2480,7 @@ export class BrowserContainer {
           modules: new Map<string, string>(),
           moduleBytes: 0,
           parent,
+          ppid,
           bridge,
           flow,
           onBridgeClosed: () => {
@@ -2510,6 +2518,18 @@ export class BrowserContainer {
           }
           if (message.type === 'page-memory' && message.version === VERSION) {
             answerPageHeap(message.shared);
+            return;
+          }
+          if (message.type === 'process-kill' && message.version === VERSION) {
+            answerProcessKill(
+              message.targetPid,
+              message.signal,
+              message.shared,
+              this.processes,
+              (targetPid) => {
+                void this.finish(targetPid, 137, 'SIGKILL');
+              },
+            );
             return;
           }
           if (message.type === 'signal-ack' && message.version === VERSION) {
@@ -2844,6 +2864,7 @@ export class BrowserContainer {
               command,
               stdinPipe,
               pid,
+              ppid,
               ipcPort,
               ipcSerialization,
               thread: bootThread,
