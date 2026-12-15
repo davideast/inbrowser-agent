@@ -149,6 +149,7 @@ export function isFileHandle(value: unknown): value is FileHandleLike {
 export interface OpenExtras {
   createReadStream?: (options: Record<string, unknown>) => unknown;
   createWriteStream?: (options: Record<string, unknown>) => unknown;
+  emitWarning?: (message: string, type?: string, code?: string) => void;
 }
 
 /** Promise FileHandle around the process's unified kernel descriptor table. */
@@ -163,6 +164,10 @@ export function createOpen(
   class FileHandle extends EventEmitter {
     [kIsFileHandle] = true as const;
     #fd: number;
+    #closing = false;
+    #readableStreamLocked = false;
+    #readableController: ReadableByteStreamController | undefined;
+    #readableClosing = false;
     constructor(fd: number) {
       super();
       this.#fd = fd;
@@ -415,14 +420,105 @@ export function createOpen(
     async close() {
       worked();
       if (this.#fd === -1) return;
+      this.#closing = true;
       const fd = this.#fd;
       // Invalidate before closing so a recycled descriptor cannot revive this handle.
       this.#fd = -1;
+      const controller = this.#readableController;
+      if (controller && !this.#readableClosing) {
+        this.#readableClosing = true;
+        try {
+          controller.close();
+          controller.byobRequest?.respond(0);
+        } catch {
+          // Stream may already be closed or errored.
+        }
+      }
       try {
         fs.closeSync(fd);
       } finally {
         this.emit('close');
       }
+    }
+
+    readableWebStream(options: unknown = {}) {
+      if (options !== undefined && options !== null) {
+        if (Array.isArray(options) || typeof options !== 'object') {
+          throw invalidArgType('options', 'of type object', options);
+        }
+      }
+      const opts = (options ?? {}) as Record<string, unknown>;
+      const autoClose = opts.autoClose === undefined ? true : opts.autoClose;
+      validateBoolean(autoClose, 'options.autoClose');
+      if (opts.type !== undefined && opts.type !== 'bytes') {
+        extras?.emitWarning?.(
+          'A non-"bytes" options.type has no effect. A byte-oriented steam is always created.',
+          'ExperimentalWarning',
+        );
+      }
+      if (this.#fd === -1 || this.#closing || this.#readableStreamLocked) {
+        throw Object.assign(
+          new Error('The FileHandle is closed, closing, or already locked to a ReadableStream'),
+          { code: 'ERR_INVALID_STATE' },
+        );
+      }
+      this.#readableStreamLocked = true;
+      const closeStream = (controller: ReadableByteStreamController) => {
+        if (this.#readableClosing) return;
+        this.#readableClosing = true;
+        try {
+          controller.close();
+          controller.byobRequest?.respond(0);
+        } catch {
+          // Already closed.
+        }
+      };
+      return new ReadableStream({
+        type: 'bytes',
+        autoAllocateChunkSize: 16384,
+        start: (controller) => {
+          this.#readableController = controller;
+          if (this.#fd === -1 || this.#closing) closeStream(controller);
+        },
+        pull: (controller) => {
+          worked();
+          if (this.#fd === -1 || this.#closing) {
+            closeStream(controller);
+            return;
+          }
+          const byob = controller.byobRequest;
+          const view = byob?.view
+            ? new Uint8Array(
+                byob.view.buffer,
+                byob.view.byteOffset,
+                Math.min(byob.view.byteLength, 16384),
+              )
+            : new Uint8Array(16384);
+          let bytesRead: unknown;
+          try {
+            bytesRead = fs.readSync(this.#fd, view, 0, view.byteLength, null);
+          } catch (err) {
+            controller.error(err);
+            if (autoClose) void this.close();
+            return;
+          }
+          const count = typeof bytesRead === 'number' ? bytesRead : 0;
+          if (count === 0) {
+            closeStream(controller);
+            if (autoClose) void this.close();
+            return;
+          }
+          if (byob) {
+            byob.respond(count);
+          } else {
+            controller.enqueue(view.subarray(0, count));
+          }
+        },
+        cancel: async () => {
+          this.#readableClosing = true;
+          if (autoClose) await this.close();
+        },
+      });
     }
 
     createReadStream(options: unknown = undefined) {

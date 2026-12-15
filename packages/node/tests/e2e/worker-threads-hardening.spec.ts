@@ -582,6 +582,31 @@ test('global channels, marks/structuredClone, scoped BC and locks, environmentDa
           fbMsg.a.close();
           fbMsg.b.close();
 
+          // Uncaught handler throw in worker exits 1, MessagePort inspect shows active state,
+          // and duplicate ArrayBuffer in transferList reports DataCloneError.
+          const throwInUncaught = new Worker(
+            "process.on('uncaughtException', () => { throw new Error('inner'); }); throw new Error('outer');",
+            { eval: true },
+          );
+          const [tiuErr, tiuCode] = await Promise.all([
+            new Promise((r) => throwInUncaught.once('error', r)),
+            new Promise((r) => throwInUncaught.once('exit', r)),
+          ]);
+          assert.equal(tiuErr.message, 'inner');
+          assert.equal(tiuCode, 1);
+
+          const utilMod = await import('node:util');
+          const inspCh = new MessageChannel();
+          assert.ok(utilMod.inspect(inspCh.port1).includes('active: true'));
+          const dupAb = new ArrayBuffer(8);
+          assert.throws(() => inspCh.port1.postMessage(dupAb, [dupAb, dupAb]), {
+            name: 'DataCloneError',
+            message: 'Transfer list contains duplicate ArrayBuffer',
+          });
+          inspCh.port1.close();
+          await new Promise((r) => setTimeout(r, 20));
+          assert.ok(utilMod.inspect(inspCh.port1).includes('active: false'));
+
           console.log('ALL_OK_2');
         `,
       });

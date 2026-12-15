@@ -150,6 +150,7 @@ export function createFsBuiltins({
     {
       createReadStream: (options) => new ReadStream(undefined, options),
       createWriteStream: (options) => new WriteStream(null, options),
+      emitWarning,
     },
   );
 

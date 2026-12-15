@@ -404,7 +404,13 @@ export function prepareThreadTransfer(
       throw new DOMException('Found invalid value in transferList.', 'DataCloneError');
     }
     if (seen.has(item)) {
-      throw new DOMException('Transfer list contains duplicate entry.', 'DataCloneError');
+      const what =
+        isThreadPort(item) || isNativeMessagePort(item)
+          ? 'MessagePort'
+          : item instanceof ArrayBuffer
+            ? 'ArrayBuffer'
+            : 'entry.';
+      throw new DOMException(`Transfer list contains duplicate ${what}`, 'DataCloneError');
     }
     seen.add(item);
     if (item instanceof ArrayBuffer) {
@@ -426,17 +432,17 @@ export function prepareThreadTransfer(
         throw new DOMException('Cannot transfer object of unsupported type.', 'DataCloneError');
       }
       if (sourcePort && control.isSamePort(sourcePort)) {
-        throw new DOMException('Transfer list contains source port.', 'DataCloneError');
+        throw new DOMException('Transfer list contains source port', 'DataCloneError');
       }
       if (control.isDetachedOrClosed()) {
         throw new DOMException(
-          'MessagePort in transfer list is already detached.',
+          'MessagePort in transfer list is already detached',
           'DataCloneError',
         );
       }
     } else if (isNativeMessagePort(item)) {
       if (sourcePort && item === sourcePort) {
-        throw new DOMException('Transfer list contains source port.', 'DataCloneError');
+        throw new DOMException('Transfer list contains source port', 'DataCloneError');
       }
     } else {
       throw new DOMException('Found invalid value in transferList.', 'DataCloneError');
@@ -453,7 +459,7 @@ export function prepareThreadTransfer(
         );
       }
     } else if (isThreadPort(item) && threadPortControls.get(item)?.isDetachedOrClosed()) {
-      throw new DOMException('MessagePort in transfer list is already detached.', 'DataCloneError');
+      throw new DOMException('MessagePort in transfer list is already detached', 'DataCloneError');
     }
   }
   const measured = measureThreadValue(snapshot, seen, list);
@@ -1745,6 +1751,19 @@ export function createThreadPort(
         }
       },
     },
+    [Symbol.for('nodejs.util.inspect.custom')]: {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value(
+        _depth: number,
+        opts: Record<string, unknown>,
+        inspect: (val: unknown, options?: unknown) => string,
+      ) {
+        const summary = { active: !closed && !detached, refed };
+        return `MessagePort ${inspect(summary, opts)}`;
+      },
+    },
   });
 
   const stripForDetach = () => {
@@ -1780,7 +1799,7 @@ export function createThreadPort(
     detachForTransfer(ctx) {
       if (closed || detached) {
         throw new DOMException(
-          'MessagePort in transfer list is already detached.',
+          'MessagePort in transfer list is already detached',
           'DataCloneError',
         );
       }
@@ -1883,7 +1902,7 @@ export function createThreadPort(
     relocateLocal(nextRetain, nextRelease, emitClose = true) {
       if (closed || detached) {
         throw new DOMException(
-          'MessagePort in transfer list is already detached.',
+          'MessagePort in transfer list is already detached',
           'DataCloneError',
         );
       }
@@ -2077,7 +2096,13 @@ registerStructuredClonePortHandler((value, transfer, delegate) => {
       throw new DOMException('Found invalid value in transferList.', 'DataCloneError');
     }
     if (seen.has(item)) {
-      throw new DOMException('Transfer list contains duplicate entry.', 'DataCloneError');
+      const what =
+        isThreadPort(item) || isNativeMessagePort(item)
+          ? 'MessagePort'
+          : item instanceof ArrayBuffer
+            ? 'ArrayBuffer'
+            : 'entry.';
+      throw new DOMException(`Transfer list contains duplicate ${what}`, 'DataCloneError');
     }
     seen.add(item);
     if (isThreadPort(item)) {
@@ -2087,7 +2112,7 @@ registerStructuredClonePortHandler((value, transfer, delegate) => {
       }
       if (ctrl.isDetachedOrClosed()) {
         throw new DOMException(
-          'MessagePort in transfer list is already detached.',
+          'MessagePort in transfer list is already detached',
           'DataCloneError',
         );
       }

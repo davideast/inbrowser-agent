@@ -83,6 +83,7 @@ interface NativePerfMethods {
   getEntriesByType: (...args: unknown[]) => PerformanceEntry[];
   getEntriesByName: (...args: unknown[]) => PerformanceEntry[];
   clearResourceTimings: (...args: unknown[]) => void;
+  toJSON?: () => unknown;
 }
 
 const nativePerfCache = new WeakMap<Performance, NativePerfMethods>();
@@ -106,6 +107,9 @@ function getNativePerf(timeline: Performance): NativePerfMethods {
     getEntriesByType: pick('getEntriesByType') as NativePerfMethods['getEntriesByType'],
     getEntriesByName: pick('getEntriesByName') as NativePerfMethods['getEntriesByName'],
     clearResourceTimings: pick('clearResourceTimings') as NativePerfMethods['clearResourceTimings'],
+    ...(typeof (proto?.toJSON ?? host.toJSON) === 'function'
+      ? { toJSON: pick('toJSON') as () => unknown }
+      : {}),
   };
   nativePerfCache.set(timeline, bag);
   return bag;
@@ -847,7 +851,46 @@ export function createPerfHooks(
       return entry;
     },
     measure(this: unknown, ...args: unknown[]) {
-      const entry = Reflect.apply(native.measure, this, args) as PerformanceEntry;
+      const normalized = [...args];
+      const resolveMilestone = (val: unknown): unknown => {
+        if (typeof val !== 'string') return val;
+        if (
+          val === 'nodeStart' ||
+          val === 'v8Start' ||
+          val === 'environment' ||
+          val === 'loopStart' ||
+          val === 'bootstrapComplete' ||
+          val === 'loopExit' ||
+          val === 'idleTime'
+        ) {
+          if (Reflect.apply(native.getEntriesByName, timeline, [val, 'mark']).length === 0) {
+            return Reflect.get(nodeTiming, val);
+          }
+        }
+        return val;
+      };
+      if (record(normalized[1]) && !Array.isArray(normalized[1])) {
+        const opts: Record<string, unknown> = { ...normalized[1] };
+        if (opts.start === undefined && opts.end === undefined && opts.duration === undefined) {
+          opts.start = 0;
+        }
+        if (opts.start !== undefined) opts.start = resolveMilestone(opts.start);
+        if (opts.end !== undefined) opts.end = resolveMilestone(opts.end);
+        normalized[1] = opts;
+      } else {
+        const startVal = normalized[1] !== undefined ? resolveMilestone(normalized[1]) : undefined;
+        const endVal = normalized[2] !== undefined ? resolveMilestone(normalized[2]) : undefined;
+        if (typeof startVal === 'number' || typeof endVal === 'number') {
+          const opts: Record<string, unknown> = {};
+          if (startVal !== undefined) opts.start = startVal;
+          if (endVal !== undefined) opts.end = endVal;
+          normalized.splice(1, 2, opts);
+        } else {
+          if (startVal !== undefined) normalized[1] = startVal;
+          if (endVal !== undefined) normalized[2] = endVal;
+        }
+      }
+      const entry = Reflect.apply(native.measure, this, normalized) as PerformanceEntry;
       enqueue(entry);
       return entry;
     },
@@ -919,6 +962,11 @@ export function createPerfHooks(
           'maxSize is a Symbol and cannot be converted to a number.',
         );
       resourceBufferLimit = Number(maxSize) >>> 0;
+    },
+    toJSON(this: unknown) {
+      requireTimeline(this);
+      const base = native.toJSON ? Reflect.apply(native.toJSON, this, []) : {};
+      return Object.assign(record(base) ? { ...base } : {}, { nodeTiming });
     },
   };
   for (const [name, fn] of Object.entries(timelineOverrides)) {
@@ -1093,6 +1141,15 @@ export function createPerfHooks(
       enumerable: true,
       configurable: true,
       get: () => ({ loopCount: loopTurns, events: loopTurns, eventsWaiting: 0 }),
+    },
+    uvMetricsInfoBigInt: {
+      enumerable: false,
+      configurable: true,
+      get: () => ({
+        loopCount: BigInt(loopTurns),
+        events: BigInt(loopTurns),
+        eventsWaiting: 0n,
+      }),
     },
   });
 
@@ -1272,6 +1329,10 @@ export function createPerfHooks(
         this.#timer = undefined;
       }
       return true;
+    }
+
+    [Symbol.dispose](): void {
+      this.disable();
     }
   }
 
@@ -1504,6 +1565,36 @@ export function createPerfHooks(
       writable: false,
       value: tag,
     });
+  }
+
+  if (
+    typeof globalThis.PerformanceEntry?.prototype === 'object' &&
+    globalThis.PerformanceEntry.prototype !== null
+  ) {
+    Object.defineProperty(
+      globalThis.PerformanceEntry.prototype,
+      Symbol.for('nodejs.util.inspect.custom'),
+      {
+        configurable: true,
+        writable: true,
+        value(
+          this: PerformanceEntry & { detail?: unknown },
+          _depth: number,
+          opts: Record<string, unknown>,
+          inspect: (val: unknown, options?: unknown) => string,
+        ) {
+          const tag = this.constructor?.name || 'PerformanceEntry';
+          const summary: Record<string, unknown> = {
+            name: this.name,
+            entryType: this.entryType,
+            startTime: this.startTime,
+            duration: this.duration,
+          };
+          if ('detail' in this) summary.detail = this.detail;
+          return `${tag} ${inspect(summary, opts)}`;
+        },
+      },
+    );
   }
 
   Object.defineProperty(IntervalHistogram, 'name', {
