@@ -3,6 +3,7 @@ import { EventEmitter } from 'events';
 import path from 'path-browserify';
 import { Readable, Writable } from 'readable-stream/lib/stream.js';
 import * as util from 'util/';
+import { validateAbortSignal } from './arg-errors';
 import { isBuiltin } from './builtin-modules';
 import { getLoadedDiagnosticsChannel } from './builtins/diagnostics-channel';
 import { type StdioSlot, forkStdio, markHandleStream, normalizeStdio } from './child-stdio';
@@ -12,6 +13,7 @@ import { fileURLToPath } from './file-url';
 import type { createFs } from './fs';
 import { attachIpc } from './ipc';
 import {
+  abortError,
   invalidArgType,
   invalidArgValue,
   nodeError,
@@ -458,6 +460,7 @@ export interface NormalizedSpawnSpec {
   stdio: unknown;
   timeout: number;
   killSignal: SupportedSignal;
+  signal?: AbortSignal;
 }
 
 export function normalizeSpawnSpec(
@@ -510,9 +513,10 @@ export function normalizeSpawnSpec(
       throw fault('ENOSYS', 'Unsupported child spawn option');
     }
   }
-  if (opts.detached === true || opts.uid != null || opts.gid != null || opts.signal != null) {
+  if (opts.detached === true || opts.uid != null || opts.gid != null) {
     throw fault('ENOSYS', 'Unsupported child spawn option');
   }
+  const signal = validateAbortSignal(opts.signal, 'options.signal');
   if (opts.detached !== undefined && typeof opts.detached !== 'boolean') {
     throw invalidArgType('options.detached', 'boolean', opts.detached);
   }
@@ -599,6 +603,7 @@ export function normalizeSpawnSpec(
       stdio: opts.stdio,
       timeout,
       killSignal,
+      ...(signal !== undefined ? { signal } : {}),
     },
     rawOptions: opts,
   };
@@ -1269,9 +1274,12 @@ export function createChildProcess(
     syncReferences();
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     let ipcExitTimer: ReturnType<typeof setTimeout> | undefined;
+    let removeAbortListener: (() => void) | undefined;
     const dispose = () => {
       settled = true;
       exitPending = false;
+      removeAbortListener?.();
+      removeAbortListener = undefined;
       if (timeoutHandle !== undefined) {
         hostClearTimeout(timeoutHandle);
         timeoutHandle = undefined;
@@ -1386,6 +1394,30 @@ export function createChildProcess(
       }
       complete();
     };
+
+    const makeChildAbortError = (abortSignal: AbortSignal) =>
+      abortError('The operation was aborted', { cause: abortSignal.reason });
+
+    if (spec.signal?.aborted) {
+      const abortSignal = spec.signal;
+      channel.port2.close();
+      ipcPorts?.port2.close();
+      prepared.release();
+      const err = makeChildAbortError(abortSignal);
+      hostQueueMicrotask(
+        captured(() => {
+          if (settled) return;
+          stdin?.destroy();
+          child.killed = true;
+          try {
+            child.emit('error', err);
+          } finally {
+            finish(0, undefined, spec.killSignal);
+          }
+        }),
+      );
+      return child;
+    }
 
     if (!resolved.ok) {
       channel.port2.close();
@@ -1548,6 +1580,24 @@ export function createChildProcess(
       syncReferences();
       throw error;
     }
+    if (spec.signal) {
+      const abortSignal = spec.signal;
+      let abortEmitted = false;
+      const onAbort = captured(() => {
+        if (settled || exitPending || abortEmitted) return;
+        abortEmitted = true;
+        const err = makeChildAbortError(abortSignal);
+        try {
+          child.kill(spec.killSignal);
+        } catch {
+          // Channel may already be closing.
+        }
+        child.emit('error', err);
+      });
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      removeAbortListener = () => abortSignal.removeEventListener('abort', onAbort);
+    }
+
     if (spec.timeout > 0) {
       timeoutHandle = hostSetTimeout(
         captured(() => {
@@ -1657,6 +1707,7 @@ export function createChildProcess(
       uid: opts.uid,
       detached: opts.detached,
       signal: opts.signal,
+      killSignal,
       shell: opts.shell,
       argv0: opts.argv0,
       windowsHide: Boolean(opts.windowsHide),
@@ -2345,7 +2396,18 @@ export function createChildProcess(
         throw fault('EINVAL', 'Invalid fork arguments');
       if (
         Object.keys(options).some(
-          (key) => !['cwd', 'env', 'silent', 'stdio', 'serialization', 'execArgv'].includes(key),
+          (key) =>
+            ![
+              'cwd',
+              'env',
+              'silent',
+              'stdio',
+              'serialization',
+              'execArgv',
+              'signal',
+              'killSignal',
+              'timeout',
+            ].includes(key),
         )
       )
         throw fault('ENOSYS', 'Unsupported fork option');
@@ -2362,7 +2424,14 @@ export function createChildProcess(
       return spawnInternal(
         'node',
         [modulePath, ...args],
-        { cwd: options.cwd, env: options.env, stdio },
+        {
+          cwd: options.cwd,
+          env: options.env,
+          stdio,
+          ...(options.signal !== undefined ? { signal: options.signal } : {}),
+          ...(options.killSignal !== undefined ? { killSignal: options.killSignal } : {}),
+          ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+        },
         options.serialization ?? 'json',
         execArgv,
       );

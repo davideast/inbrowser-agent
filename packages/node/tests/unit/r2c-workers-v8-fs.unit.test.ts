@@ -340,6 +340,8 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
         const postMessageToThread = child.wt.postMessageToThread as (
           threadId: unknown,
           value: unknown,
+          transferList?: unknown,
+          timeout?: unknown,
         ) => Promise<void>;
 
         expect(() => receiveMessageOnPort({})).toThrow(TypeError);
@@ -378,9 +380,24 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
         await expect(postMessageToThread('bad', {})).rejects.toMatchObject({
           code: 'ERR_INVALID_ARG_TYPE',
         });
-        await expect(postMessageToThread(9999, { ping: true })).rejects.toMatchObject({
+        await expect(postMessageToThread(child.wt.threadId, {})).rejects.toMatchObject({
+          code: 'ERR_WORKER_MESSAGING_SAME_THREAD',
+        });
+        await expect(postMessageToThread(Date.now(), { ping: true })).rejects.toMatchObject({
           code: 'ERR_WORKER_MESSAGING_FAILED',
         });
+        await expect(postMessageToThread(9999, { ping: true }, -1)).rejects.toMatchObject({
+          code: 'ERR_OUT_OF_RANGE',
+        });
+        const closedCh = new MC();
+        closedCh.port2.close();
+        expect(() => moveMessagePortToContext(closedCh.port2, {})).toThrowError(
+          expect.objectContaining({
+            code: 'ERR_CLOSED_MESSAGE_PORT',
+            message: 'Cannot send data on closed MessagePort',
+          }),
+        );
+        closedCh.port1.close();
       } finally {
         movedPort?.close();
         mc.port1.close();

@@ -1,3 +1,4 @@
+import { inspect } from 'util/';
 import { captured } from './context-hook';
 import { nodeError } from './node-errors';
 import { record } from './protocol';
@@ -6,6 +7,7 @@ const untransferables = new WeakSet<object>();
 const uncloneables = new WeakSet<object>();
 const refedNativePorts = new WeakSet<MessagePort>();
 const threadPortReceivers = new WeakMap<object, () => { message: unknown } | undefined>();
+const threadPortClosedChecks = new WeakMap<object, () => boolean>();
 
 let anyUntransferable = false;
 let anyUncloneable = false;
@@ -175,6 +177,141 @@ export function registerThreadPortReceiver(
   threadPortReceivers.set(portApi, receiver);
 }
 
+export function registerThreadPortClosedCheck(portApi: object, isClosed: () => boolean): void {
+  threadPortClosedChecks.set(portApi, isClosed);
+}
+
+let messageEventWrapped = false;
+
+function formatEventValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    typeof value === 'bigint' ||
+    typeof value === 'symbol'
+  ) {
+    return String(value);
+  }
+  return inspect(value);
+}
+
+function isValidEventSource(value: unknown): boolean {
+  if (isThreadPort(value) || isNativeMessagePort(value)) return true;
+  if (typeof Window === 'function' && value instanceof Window) return true;
+  if (typeof ServiceWorker === 'function' && value instanceof ServiceWorker) return true;
+  return false;
+}
+
+export function installGlobalMessageEvent(): void {
+  if (messageEventWrapped) return;
+  const NativeMessageEvent = globalThis.MessageEvent;
+  if (typeof NativeMessageEvent !== 'function') return;
+  messageEventWrapped = true;
+
+  class NodeMessageEvent<T = unknown> extends NativeMessageEvent<T> {
+    constructor(type: string, eventInitDict?: unknown) {
+      if (arguments.length === 0) {
+        super(...(arguments as unknown as [string]));
+        return;
+      }
+      if (eventInitDict === undefined || eventInitDict === null) {
+        super(type);
+        return;
+      }
+      if (typeof eventInitDict !== 'object') {
+        super(type, eventInitDict as MessageEventInit<T>);
+        return;
+      }
+      const dict = eventInitDict as Record<string, unknown>;
+      let hasCustomSource = false;
+      let rawSource: unknown = null;
+      if ('source' in dict && dict.source !== undefined && dict.source !== null) {
+        if (!isValidEventSource(dict.source)) {
+          throw new TypeError(
+            `MessageEvent constructor: Expected eventInitDict.source ("${formatEventValue(dict.source)}") to be an instance of MessagePort.`,
+          );
+        }
+        rawSource = dict.source;
+        if (isThreadPort(rawSource)) {
+          hasCustomSource = true;
+        }
+      }
+
+      let hasCustomPorts = false;
+      let normalizedPorts: unknown[] = [];
+      if ('ports' in dict && dict.ports !== undefined) {
+        const rawPorts = dict.ports;
+        if (
+          rawPorts === null ||
+          typeof rawPorts !== 'object' ||
+          typeof Reflect.get(rawPorts, Symbol.iterator) !== 'function'
+        ) {
+          throw new TypeError(
+            `MessageEvent constructor: eventInitDict.ports (${formatEventValue(rawPorts)}) is not iterable.`,
+          );
+        }
+        normalizedPorts = Array.from(rawPorts as Iterable<unknown>);
+        for (let i = 0; i < normalizedPorts.length; i++) {
+          const item = normalizedPorts[i];
+          if (!isThreadPort(item) && !isNativeMessagePort(item)) {
+            throw new TypeError(
+              `MessageEvent constructor: Expected eventInitDict.ports[${i}] ("${formatEventValue(item)}") to be an instance of MessagePort.`,
+            );
+          }
+          if (isThreadPort(item)) {
+            hasCustomPorts = true;
+          }
+        }
+      }
+
+      const nativeInit: MessageEventInit<T> = {};
+      if ('data' in dict) nativeInit.data = dict.data as T;
+      if ('origin' in dict && dict.origin !== undefined) nativeInit.origin = String(dict.origin);
+      if ('lastEventId' in dict && dict.lastEventId !== undefined)
+        nativeInit.lastEventId = String(dict.lastEventId);
+      if ('bubbles' in dict) nativeInit.bubbles = Boolean(dict.bubbles);
+      if ('cancelable' in dict) nativeInit.cancelable = Boolean(dict.cancelable);
+      if ('composed' in dict) nativeInit.composed = Boolean(dict.composed);
+      if (!hasCustomSource && rawSource !== null) {
+        nativeInit.source = rawSource as MessageEventSource;
+      }
+      if (!hasCustomPorts && normalizedPorts.length > 0) {
+        nativeInit.ports = normalizedPorts as MessagePort[];
+      }
+
+      super(type, nativeInit);
+
+      if (hasCustomSource) {
+        Object.defineProperty(this, 'source', {
+          configurable: true,
+          enumerable: true,
+          get: () => rawSource,
+        });
+      }
+      if (hasCustomPorts) {
+        const frozenPorts = Object.freeze([...normalizedPorts]);
+        Object.defineProperty(this, 'ports', {
+          configurable: true,
+          enumerable: true,
+          get: () => frozenPorts,
+        });
+      }
+    }
+  }
+  Object.defineProperty(NodeMessageEvent, 'name', {
+    configurable: true,
+    value: 'MessageEvent',
+  });
+  Object.defineProperty(globalThis, 'MessageEvent', {
+    configurable: true,
+    writable: true,
+    value: NodeMessageEvent,
+  });
+}
+
 export function ensureChannelPrototypes(): void {
   if (NativeBroadcastChannel) {
     const bcProto = NativeBroadcastChannel.prototype;
@@ -331,11 +468,18 @@ export function moveMessagePortToContext<T>(
       'The "port" argument must be an instance of MessagePort.',
     );
   }
+  if (typeof contextifiedSandbox !== 'object' || contextifiedSandbox === null) {
+    throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', 'Invalid context argument');
+  }
   if (
-    typeof contextifiedSandbox !== 'object' ||
-    contextifiedSandbox === null ||
-    (isVmContext && !isVmContext(contextifiedSandbox))
+    isThread &&
+    typeof port === 'object' &&
+    port !== null &&
+    threadPortClosedChecks.get(port)?.()
   ) {
+    throw nodeError(Error, 'ERR_CLOSED_MESSAGE_PORT', 'Cannot send data on closed MessagePort');
+  }
+  if (isVmContext && !isVmContext(contextifiedSandbox)) {
     throw nodeError(TypeError, 'ERR_INVALID_ARG_TYPE', 'Invalid context argument');
   }
   if (isThread && threadPortMover && typeof port === 'object' && port !== null) {

@@ -503,6 +503,74 @@ console.log('COMPAT_OK');
     },
   },
   {
+    id: 'vite6',
+    tier: 'core',
+    dependencies: {
+      vite: '6.4.6',
+    },
+    overrides: {
+      rollup: 'npm:@rollup/wasm-node@4.71.1',
+      esbuild: 'npm:esbuild-wasm@0.25.12',
+    },
+    type: 'module',
+    entry: 'index.mjs',
+    timeoutMs: 90000,
+    files: {
+      'index.html': '<!doctype html><script type="module" src="/main.js"></script>\n',
+      'main.js': 'import { x } from "./dep.js"; console.log("vite-ok", x);\n',
+      'dep.js': 'export const x = 42;\n',
+      'index.mjs': `
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { build } from 'vite';
+await build({ root: '/app', logLevel: 'silent' });
+assert.equal(fs.existsSync('/app/dist/index.html'), true);
+console.log('COMPAT_OK');
+`,
+    },
+  },
+  {
+    id: 'vitest3',
+    tier: 'core',
+    dependencies: {
+      vitest: '3.2.7',
+      vite: '6.4.6',
+    },
+    overrides: {
+      rollup: 'npm:@rollup/wasm-node@4.71.1',
+      esbuild: 'npm:esbuild-wasm@0.25.12',
+    },
+    type: 'module',
+    entry: 'index.mjs',
+    timeoutMs: 90000,
+    files: {
+      'sum.test.mjs': `
+import { expect, test } from 'vitest';
+test('adds', () => { expect(1 + 2).toBe(3); });
+`,
+      'index.mjs': `
+import assert from 'node:assert/strict';
+import { startVitest } from 'vitest/node';
+const ctx = await startVitest('test', [], {
+  root: '/app',
+  run: true,
+  watch: false,
+  pool: 'threads',
+  reporters: ['default'],
+});
+try {
+  const files = ctx.state.getFiles();
+  assert.equal(files.length, 1);
+  assert.equal(files[0].result?.state, 'pass');
+  assert.deepEqual(ctx.state.getUnhandledErrors(), []);
+} finally {
+  await ctx?.close();
+}
+console.log('COMPAT_OK');
+`,
+    },
+  },
+  {
     id: 'vite',
     tier: 'stretch',
     // Stretch boundary probe: Vite 8 depends on native rolldown/lightningcss binaries.

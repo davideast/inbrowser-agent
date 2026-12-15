@@ -631,3 +631,103 @@ test('global channels, marks/structuredClone, scoped BC and locks, environmentDa
   expect(result.main.exit).toBe(0);
   expect(result.main.out).toBe('ALL_OK_2');
 });
+
+test('MessageEvent accepts ThreadPorts, moveMessagePortToContext checks closed ports, close drains queued messages, and events.once handles minimal emitters', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/check.mjs': `
+          import assert from 'node:assert/strict';
+          import { once } from 'node:events';
+          import {
+            MessageChannel,
+            moveMessagePortToContext,
+            postMessageToThread,
+            threadId,
+          } from 'node:worker_threads';
+
+          const { port1: dummyPort, port2: dummyPeer } = new MessageChannel();
+          const errEv = new MessageEvent('messageerror', { lastEventId: 'foo', source: dummyPort });
+          assert.strictEqual(errEv.source, dummyPort);
+          assert.deepStrictEqual(errEv.ports, []);
+          const msgEv = new MessageEvent('message', { origin: 1, lastEventId: 0, ports: [dummyPort], source: null });
+          assert.strictEqual(msgEv.origin, '1');
+          assert.strictEqual(msgEv.lastEventId, '0');
+          assert.strictEqual(msgEv.source, null);
+          assert.deepStrictEqual(msgEv.ports, [dummyPort]);
+          assert.ok(msgEv instanceof Event);
+
+          assert.throws(() => new MessageEvent('message', { source: {} }), {
+            name: 'TypeError',
+            message: /Expected eventInitDict\\.source/,
+          });
+          assert.throws(() => new MessageEvent('message', { ports: 0 }), {
+            name: 'TypeError',
+            message: /is not iterable/,
+          });
+          assert.throws(() => new MessageEvent('message', { ports: [{}] }), {
+            name: 'TypeError',
+            message: /Expected eventInitDict\\.ports/,
+          });
+
+          dummyPeer.close();
+          assert.throws(() => moveMessagePortToContext(dummyPeer, {}), {
+            code: 'ERR_CLOSED_MESSAGE_PORT',
+            message: 'Cannot send data on closed MessagePort',
+          });
+          assert.throws(() => moveMessagePortToContext(dummyPort, {}), {
+            code: 'ERR_INVALID_ARG_TYPE',
+          });
+          dummyPort.close();
+
+          const { port1, port2 } = new MessageChannel();
+          const delivered = [];
+          await new Promise((resolve) => {
+            port1.on('message', (v) => {
+              delivered.push(v);
+              port1.close();
+              if (delivered.length === 2) resolve();
+            });
+            port2.postMessage('foo');
+            port2.postMessage('bar');
+          });
+          assert.deepStrictEqual(delivered, ['foo', 'bar']);
+          port2.close();
+
+          await assert.rejects(() => postMessageToThread(threadId), {
+            code: 'ERR_WORKER_MESSAGING_SAME_THREAD',
+          });
+          await assert.rejects(() => postMessageToThread(Date.now()), {
+            code: 'ERR_WORKER_MESSAGING_FAILED',
+          });
+
+          // Minimal emitter exposing on/once/emit without removeListener (like tinypool ThreadWorker).
+          const handlers = new Map();
+          const minimal = {
+            on(ev, fn) { handlers.set(ev, fn); },
+            once(ev, fn) { handlers.set(ev, fn); },
+            emit(ev, val) { handlers.get(ev)?.(val); },
+          };
+          const pOnce = once(minimal, 'done');
+          minimal.emit('error', new Error('minimal-boom'));
+          await assert.rejects(pOnce, { message: 'minimal-boom' });
+
+          console.log('WT_PARITY_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/check.mjs']);
+      return { exit: await proc.exit, out: proc.stdoutText.trim(), err: proc.stderrText.trim() };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.err).toBe('');
+  expect(result.exit).toBe(0);
+  expect(result.out).toBe('WT_PARITY_OK');
+});

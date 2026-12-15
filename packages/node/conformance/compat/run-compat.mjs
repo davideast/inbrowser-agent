@@ -80,6 +80,7 @@ function ensureLockfile(workload, cacheDir) {
     private: true,
     ...(workload.type ? { type: workload.type } : {}),
     dependencies: workload.dependencies,
+    ...(workload.overrides ? { overrides: workload.overrides } : {}),
   };
   const manifestText = `${JSON.stringify(manifest, null, 2)}\n`;
   const key = createHash('sha256').update(manifestText).digest('hex').slice(0, 16);

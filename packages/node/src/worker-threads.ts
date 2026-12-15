@@ -6,7 +6,7 @@ import { getLoadedDiagnosticsChannel } from './builtins/diagnostics-channel';
 import { captured } from './context-hook';
 import { parseExecArgv } from './exec-argv';
 import { fileURLToPath } from './file-url';
-import { determineSpecificType, invalidArgType, nodeError } from './node-errors';
+import { determineSpecificType, invalidArgType, nodeError, validateInteger } from './node-errors';
 import { VERSION, fault, record } from './protocol';
 import { resourceLimits as runtimePolicyLimits } from './resource-policy';
 import { CLONE_ERROR_CTORS, isCloneableError } from './thread-clone';
@@ -23,6 +23,7 @@ import {
   NativeMessageChannel,
   createScopedBroadcastChannel,
   ensureChannelPrototypes,
+  installGlobalMessageEvent,
   installStructuredCloneMarks,
   isMarkedAsUntransferable,
   isNativeMessagePort,
@@ -613,8 +614,8 @@ export function createWorkerThreads(
   async function postMessageToThread(
     threadId: unknown,
     _value: unknown,
-    _transferList?: unknown,
-    _timeout?: unknown,
+    transferList?: unknown,
+    timeout?: unknown,
   ): Promise<void> {
     if (typeof threadId !== 'number') {
       throw nodeError(
@@ -623,8 +624,23 @@ export function createWorkerThreads(
         'The "threadId" argument must be of type number.',
       );
     }
-    if (!Number.isInteger(threadId) || threadId < 0 || threadId > 0xffffffff) {
+    if (!Number.isSafeInteger(threadId) || threadId < 0) {
       throw nodeError(RangeError, 'ERR_OUT_OF_RANGE', 'The value of "threadId" is out of range.');
+    }
+    let resolvedTimeout = timeout;
+    if (typeof transferList === 'number' && resolvedTimeout === undefined) {
+      resolvedTimeout = transferList;
+    }
+    if (resolvedTimeout !== undefined) {
+      validateInteger(resolvedTimeout, 'timeout', 0);
+    }
+    const selfThreadId = context?.id ?? 0;
+    if (threadId === selfThreadId) {
+      throw nodeError(
+        Error,
+        'ERR_WORKER_MESSAGING_SAME_THREAD',
+        'Cannot post message to the same thread',
+      );
     }
     throw nodeError(
       Error,
@@ -1430,6 +1446,7 @@ export function createWorkerThreads(
         });
       }
       installStructuredCloneMarks();
+      installGlobalMessageEvent();
     },
   };
 }
