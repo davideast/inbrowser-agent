@@ -281,7 +281,7 @@
     },
     "packages/node": {
       "name": "@inbrowser/node",
-      "version": "0.8.0",
+      "version": "0.9.0",
       "devDependencies": {
         "@oneidentity/zstd-js": "1.0.3",
         "@playwright/test": "1.58.2",
