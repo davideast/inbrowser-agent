@@ -2,6 +2,7 @@ import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import path from 'path-browserify';
 import { Readable } from 'readable-stream/lib/stream.js';
+import { getLoadedDiagnosticsChannel } from './builtins/diagnostics-channel';
 import { captured } from './context-hook';
 import { parseExecArgv } from './exec-argv';
 import { fileURLToPath } from './file-url';
@@ -1269,6 +1270,11 @@ export function createWorkerThreads(
           },
           [control.port2, messages.port2, ...nativeTransfer],
         );
+        const dc = getLoadedDiagnosticsChannel();
+        if (dc) {
+          const ch = dc.channel('worker_threads');
+          if (ch.hasSubscribers) ch.publish({ worker: this });
+        }
       } catch (error) {
         spawnFailed = true;
         markThreadDead(assignedTid);

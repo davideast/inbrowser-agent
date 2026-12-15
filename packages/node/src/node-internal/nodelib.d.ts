@@ -246,6 +246,28 @@ declare module 'internal/nodelib/diagnostics_channel' {
       ...args: unknown[]
     ): unknown;
   }
+  interface TracingChannelInstance {
+    readonly hasSubscribers: boolean;
+    readonly start: ChannelInstance;
+    readonly end: ChannelInstance;
+    readonly asyncStart: ChannelInstance;
+    readonly asyncEnd: ChannelInstance;
+    readonly error: ChannelInstance;
+    subscribe(subscribers: Record<string, unknown>): void;
+    unsubscribe(subscribers: Record<string, unknown>): boolean;
+    traceSync<T>(
+      fn: (...args: unknown[]) => T,
+      context?: Record<string, unknown>,
+      thisArg?: unknown,
+      ...args: unknown[]
+    ): T;
+    tracePromise<T>(
+      fn: (...args: unknown[]) => Promise<T>,
+      context?: Record<string, unknown>,
+      thisArg?: unknown,
+      ...args: unknown[]
+    ): Promise<T>;
+  }
   interface DiagnosticsChannelModule {
     Channel: new (name: string | symbol) => ChannelInstance;
     channel(name: string | symbol): ChannelInstance;
@@ -258,7 +280,7 @@ declare module 'internal/nodelib/diagnostics_channel' {
       name: string | symbol,
       subscription: (message: unknown, name: string | symbol) => void,
     ): boolean;
-    tracingChannel(nameOrChannels: unknown): unknown;
+    tracingChannel(nameOrChannels: unknown): TracingChannelInstance;
   }
   const diagnosticsChannel: DiagnosticsChannelModule;
   export = diagnosticsChannel;

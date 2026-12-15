@@ -635,3 +635,137 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
   expect(result.cache.stdout).toBe('CACHE_OK');
   expect(result.extras.stdout).toBe('EXTRAS_OK');
 });
+
+test('child node -e/-p CLI flags and diagnostics_channel module/child/worker hooks', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/driver.cjs': `
+          const assert = require('node:assert');
+          const { spawn } = require('node:child_process');
+          const dc = require('node:diagnostics_channel');
+          const { Worker } = require('node:worker_threads');
+
+          function runNode(args) {
+            return new Promise((resolve, reject) => {
+              const child = spawn(process.execPath, args);
+              let stdout = '';
+              let stderr = '';
+              child.stdout.setEncoding('utf8');
+              child.stderr.setEncoding('utf8');
+              child.stdout.on('data', (d) => { stdout += d; });
+              child.stderr.on('data', (d) => { stderr += d; });
+              child.on('error', reject);
+              child.on('close', (code) => resolve({ code, stdout: stdout.trim(), stderr: stderr.trim() }));
+            });
+          }
+
+          (async () => {
+            const evalRes = await runNode([
+              '--disable-warning=ExperimentalWarning',
+              '-e',
+              'process.emitWarning("hi", "ExperimentalWarning"); console.log(JSON.stringify({ argv: process.argv.slice(1), execArgv: process.execArgv }));',
+              'arg1',
+            ]);
+            assert.strictEqual(evalRes.code, 0);
+            assert.strictEqual(evalRes.stderr, '');
+            assert.deepStrictEqual(JSON.parse(evalRes.stdout), {
+              argv: ['arg1'],
+              execArgv: ['--disable-warning=ExperimentalWarning', '-e', 'process.emitWarning("hi", "ExperimentalWarning"); console.log(JSON.stringify({ argv: process.argv.slice(1), execArgv: process.execArgv }));'],
+            });
+
+            const printRes = await runNode(['-p', 'const x: number = 40; x + 2']);
+            assert.strictEqual(printRes.code, 0);
+            assert.strictEqual(printRes.stdout, '42');
+
+            const esmEvalRes = await runNode([
+              '--input-type=module',
+              '-e',
+              'import path from "node:path"; console.log(path.posix.join("a", "b"));',
+            ]);
+            assert.strictEqual(esmEvalRes.code, 0);
+            assert.strictEqual(esmEvalRes.stdout, 'a/b');
+
+            const reqEvents = [];
+            const reqTrace = dc.tracingChannel('module.require');
+            const reqSubs = {
+              start: (e) => reqEvents.push(['start', e.id]),
+              end: (e) => reqEvents.push(['end', e.id, typeof e.result?.join]),
+            };
+            reqTrace.subscribe(reqSubs);
+            require('node:path');
+            reqTrace.unsubscribe(reqSubs);
+            assert.deepStrictEqual(reqEvents, [
+              ['start', 'node:path'],
+              ['end', 'node:path', 'function'],
+            ]);
+
+            const impEvents = [];
+            const impTrace = dc.tracingChannel('module.import');
+            const impSubs = {
+              start: (e) => impEvents.push(['start', e.url]),
+              asyncStart: (e) => impEvents.push(['asyncStart', e.url]),
+              asyncEnd: (e) => impEvents.push(['asyncEnd', e.url]),
+            };
+            impTrace.subscribe(impSubs);
+            await import('node:path');
+            impTrace.unsubscribe(impSubs);
+            assert.deepStrictEqual(impEvents, [
+              ['start', 'node:path'],
+              ['asyncStart', 'node:path'],
+              ['asyncEnd', 'node:path'],
+            ]);
+
+            let seenSpawn = false;
+            const spawnTrace = dc.tracingChannel('child_process.spawn');
+            const spawnSubs = {
+              start: ({ options }) => {
+                if (options.file === process.execPath) seenSpawn = true;
+              },
+            };
+            spawnTrace.subscribe(spawnSubs);
+            const r2 = await runNode(['-e', 'process.exit(0)']);
+            spawnTrace.unsubscribe(spawnSubs);
+            assert.strictEqual(r2.code, 0);
+            assert.strictEqual(seenSpawn, true);
+
+            let seenWorker = false;
+            const onWorker = ({ worker }) => {
+              if (worker instanceof Worker) seenWorker = true;
+            };
+            dc.subscribe('worker_threads', onWorker);
+            await new Promise((resolve, reject) => {
+              const w = new Worker('const { parentPort } = require("worker_threads"); const v: string = "ok"; parentPort.postMessage(v);', { eval: true });
+              w.once('message', (m) => {
+                assert.strictEqual(m, 'ok');
+                resolve();
+              });
+              w.once('error', reject);
+            });
+            dc.unsubscribe('worker_threads', onWorker);
+            assert.strictEqual(seenWorker, true);
+
+            console.log('PR1_OK');
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+        `,
+      });
+      const proc = await container.spawn('node', ['/driver.cjs']);
+      const code = await proc.exit;
+      return { code, stdout: proc.stdoutText.trim(), stderr: proc.stderrText.trim() };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.stderr).toBe('');
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe('PR1_OK');
+});

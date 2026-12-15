@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { nodeOptionsRejectionMode, parseExecArgv, warningFlags } from '../../src/exec-argv';
+import {
+  cliEvalFlags,
+  nodeOptionsRejectionMode,
+  parseExecArgv,
+  splitNodeCliArgv,
+  warningFlags,
+} from '../../src/exec-argv';
 
 describe('parseExecArgv', () => {
   it('defaults to an empty, inert result', () => {
@@ -191,5 +197,63 @@ describe('warningFlags', () => {
     const argv = ['--require', '--no-warnings', '--conditions', '--no-deprecation'];
     expect(parseExecArgv(argv).preloads).toEqual(['--no-warnings']);
     expect(Object.values(warningFlags(argv))).toEqual([false, false, false, false, false]);
+  });
+});
+
+describe('splitNodeCliArgv and cliEvalFlags', () => {
+  it('splits short and long CLI eval/preload/input-type flags cleanly', () => {
+    expect(
+      splitNodeCliArgv([
+        '--input-type=module-typescript',
+        '--disable-warning=ExperimentalWarning',
+        '-e',
+        'console.log(1)',
+        'arg1',
+      ]),
+    ).toEqual({
+      execArgv: [
+        '--input-type=module-typescript',
+        '--disable-warning=ExperimentalWarning',
+        '-e',
+        'console.log(1)',
+      ],
+      argv: ['arg1'],
+    });
+    expect(splitNodeCliArgv(['-p', '1 + 2'])).toEqual({
+      execArgv: ['-p', '1 + 2'],
+      argv: [],
+    });
+    expect(splitNodeCliArgv(['--pending-deprecation', '--', 'script.js'])).toEqual({
+      execArgv: ['--pending-deprecation'],
+      argv: ['script.js'],
+    });
+  });
+
+  it('extracts eval, print, inputType, stripTypes, and warning suppression options', () => {
+    expect(
+      cliEvalFlags([
+        '--input-type',
+        'commonjs-typescript',
+        '--disable-warning',
+        'ExperimentalWarning',
+        '--no-experimental-strip-types',
+        '--pending-deprecation',
+        '-p',
+        '2 + 3',
+      ]),
+    ).toEqual({
+      source: '2 + 3',
+      print: true,
+      inputType: 'commonjs-typescript',
+      stripTypes: false,
+      disableWarnings: ['ExperimentalWarning'],
+      pendingDeprecation: true,
+    });
+    expect(parseExecArgv(['--pending-deprecation', '--']).argv).toEqual(['--pending-deprecation']);
+    expect(() => parseExecArgv(['--input-type=bogus'])).toThrow(/invalid value for --input-type/);
+    expect(() => parseExecArgv(['--disable-warning='])).toThrow(
+      /--disable-warning= requires an argument/,
+    );
+    expect(() => parseExecArgv(['-e'])).toThrow(/Missing argument for -e/);
   });
 });

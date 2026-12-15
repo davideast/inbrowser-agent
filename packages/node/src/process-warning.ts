@@ -21,6 +21,8 @@ export interface WarningHost {
   process: WarningProcess;
   /** False under `--no-warnings` or NODE_NO_WARNINGS=1: warnings are emitted, not printed. */
   print: boolean;
+  /** Types or codes suppressed by `--disable-warning=...`. */
+  disabledWarnings?: ReadonlySet<string>;
   /** Writes to the process's stderr binding; a closed stderr is not an error. */
   diagnostic(text: string): void;
 }
@@ -63,13 +65,20 @@ export function createWarnings(host: WarningHost) {
 
   function onWarning(warning: unknown): void {
     if (!(warning instanceof Error)) return;
+    const code: unknown = Reflect.get(warning, 'code');
+    if (
+      host.disabledWarnings &&
+      (host.disabledWarnings.has(warning.name) ||
+        (typeof code === 'string' && host.disabledWarnings.has(code)))
+    ) {
+      return;
+    }
     const deprecation = warning.name === 'DeprecationWarning';
     if (deprecation && process.noDeprecation) return;
     const trace = Boolean(
       process.traceProcessWarnings || (deprecation && process.traceDeprecation),
     );
     let text = `(node:${process.pid}) `;
-    const code: unknown = Reflect.get(warning, 'code');
     if (code) text += `[${String(code)}] `;
     if (trace && warning.stack) text += warning.stack;
     else
