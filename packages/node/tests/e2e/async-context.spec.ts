@@ -404,3 +404,68 @@ test('fails fast in init when contextCompilerWasmURL is not the paired esbuild b
   expect(result.stderr).toContain(`esbuild-wasm@${result.version}`);
   expect(result.stderr).not.toContain('timed out');
 });
+
+test('exposes passthrough AsyncResource and EventEmitterAsyncResource in default mode while rejecting ALS activation and createHook with ENOSYS', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/check.mjs': `
+          import { AsyncLocalStorage, AsyncResource, createHook } from 'node:async_hooks';
+          import { EventEmitterAsyncResource } from 'node:events';
+
+          class CustomRes extends AsyncResource {
+            constructor() { super('CustomRes'); }
+          }
+          const res = new CustomRes();
+          const scoped = res.runInAsyncScope(function (x) { return this.base + x; }, { base: 10 }, 5);
+          const bound = AsyncResource.bind((a, b) => a * b, 'Mul');
+          const ee = new EventEmitterAsyncResource({ name: 'DemoEE' });
+          let seen = null;
+          ee.on('ping', (v) => { seen = v; });
+          ee.emit('ping', 'pong');
+          ee.emitDestroy();
+
+          const als = new AsyncLocalStorage({ defaultValue: 7, name: 'def' });
+          const catchCode = (fn) => {
+            try { fn(); return null; } catch (e) { return e?.code ?? e?.name ?? 'ERR'; }
+          };
+          console.log(JSON.stringify({
+            scoped,
+            bound: bound(3, 4),
+            seen,
+            eeIdOk: typeof ee.asyncId === 'number' && ee.asyncId >= 2,
+            alsDefault: als.getStore(),
+            alsRun: catchCode(() => als.run(1, () => {})),
+            alsBind: catchCode(() => AsyncLocalStorage.bind(() => {})),
+            alsSnapshot: catchCode(() => AsyncLocalStorage.snapshot()),
+            createHook: catchCode(() => createHook({})),
+          }));
+        `,
+      });
+      const proc = await container.spawn('node', ['/check.mjs']);
+      const exitCode = await proc.exit;
+      return { exitCode, stdout: proc.stdoutText.trim(), stderr: proc.stderrText };
+    } finally {
+      await container.teardown();
+    }
+  });
+
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    scoped: 15,
+    bound: 12,
+    seen: 'pong',
+    eeIdOk: true,
+    alsDefault: 7,
+    alsRun: 'ENOSYS',
+    alsBind: 'ENOSYS',
+    alsSnapshot: 'ENOSYS',
+    createHook: 'ENOSYS',
+  });
+});

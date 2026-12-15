@@ -91,3 +91,102 @@ export class AsyncLocalStorage {
     return unsupported();
   }
 }
+
+let nextDefaultAsyncId = 2;
+
+// Default-mode passthrough AsyncResource. Because AsyncLocalStorage activation
+// and createHook reject ENOSYS when asyncContext is off, no store or hook can
+// ever be active, so invoking callbacks directly preserves exact semantics
+// without silently dropping context.
+export class AsyncResource {
+  #asyncId: number;
+  #triggerAsyncId: number;
+
+  constructor(type: unknown, options: unknown = {}) {
+    if (typeof type !== 'string') {
+      throw Object.assign(
+        new TypeError(
+          `The "type" argument must be of type string. Received ${receivedOptions(type)}`,
+        ),
+        { code: 'ERR_INVALID_ARG_TYPE' },
+      );
+    }
+    // Property access on null throws the engine's TypeError, matching Node.
+    const supplied =
+      typeof options === 'number'
+        ? options
+        : (options as { triggerAsyncId?: unknown }).triggerAsyncId;
+    const trigger = supplied === undefined ? 1 : supplied;
+    if (typeof trigger !== 'number' || !Number.isSafeInteger(trigger) || trigger < -1) {
+      throw Object.assign(new RangeError(`Invalid triggerAsyncId value: ${String(trigger)}`), {
+        code: 'ERR_INVALID_ASYNC_ID',
+      });
+    }
+    this.#asyncId = nextDefaultAsyncId++;
+    this.#triggerAsyncId = trigger;
+  }
+
+  runInAsyncScope(fn: unknown, receiver?: unknown, ...args: unknown[]): unknown {
+    // Private-field read rejects detached invalid `this`, matching async-context.ts.
+    void this.#asyncId;
+    return Reflect.apply(fn as (...a: unknown[]) => unknown, receiver, args);
+  }
+
+  bind(fn: unknown, receiver?: unknown): (...args: unknown[]) => unknown {
+    if (typeof fn !== 'function') {
+      throw Object.assign(
+        new TypeError(
+          `The "fn" argument must be of type function. Received ${receivedOptions(fn)}`,
+        ),
+        { code: 'ERR_INVALID_ARG_TYPE' },
+      );
+    }
+    const holder: { owner: unknown } = { owner: this };
+    const forward = (target: unknown, args: unknown[]) => this.runInAsyncScope(fn, target, ...args);
+    const bound =
+      receiver === undefined
+        ? function (this: unknown, ...args: unknown[]) {
+            return forward(this, args);
+          }
+        : this.runInAsyncScope.bind(this, fn, receiver);
+    Object.defineProperties(bound, {
+      name: {
+        configurable: true,
+        value: receiver === undefined ? 'bound' : 'bound runInAsyncScope',
+      },
+      length: { configurable: true, enumerable: false, writable: false, value: fn.length },
+      // Deprecated in Node (DEP0172) but still an own enumerable accessor.
+      asyncResource: {
+        configurable: true,
+        enumerable: true,
+        get: () => holder.owner,
+        set(value: unknown) {
+          holder.owner = value;
+        },
+      },
+    });
+    return bound;
+  }
+
+  static bind(fn: unknown, type?: unknown, receiver?: unknown): (...args: unknown[]) => unknown {
+    // Node reads `fn.name` before validating `fn`, so null and undefined throw
+    // the engine's TypeError and other non-functions throw ERR_INVALID_ARG_TYPE.
+    type = type || (fn as { name?: unknown }).name;
+    return new AsyncResource(type || 'bound-anonymous-fn').bind(fn, receiver);
+  }
+
+  asyncId(): number {
+    return this.#asyncId;
+  }
+
+  triggerAsyncId(): number {
+    return this.#triggerAsyncId;
+  }
+
+  emitDestroy(): this {
+    void this.#asyncId;
+    return this;
+  }
+}
+
+Object.defineProperty(AsyncResource, 'name', { configurable: true, value: 'AsyncResource' });
