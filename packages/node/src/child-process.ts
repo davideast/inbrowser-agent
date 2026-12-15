@@ -490,11 +490,12 @@ export function normalizeSpawnSpec(
   const stringArgs: string[] = [];
   for (let i = 0; i < rawArgs.length; i++) {
     const item = rawArgs[i];
-    if (typeof item !== 'string') {
-      throw fault('EINVAL', 'Invalid child spawn arguments');
+    if (typeof item === 'symbol') {
+      throw new TypeError('Cannot convert a Symbol value to a string');
     }
-    validateNullFreeString(item, `args[${i}]`);
-    stringArgs.push(item);
+    const str = String(item);
+    validateNullFreeString(str, `args[${i}]`);
+    stringArgs.push(str);
   }
 
   let opts: Record<string, unknown>;

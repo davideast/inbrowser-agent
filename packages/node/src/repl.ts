@@ -5,6 +5,7 @@ import { inspect as fallbackInspect } from 'util/';
 import { builtinModules as fallbackBuiltinModules } from './builtin-modules';
 import type { DomainInstance, DomainModule } from './domain';
 import { invalidArgType, nodeError } from './node-errors';
+import { completeReplLine } from './repl-complete';
 
 export const REPL_MODE_SLOPPY = Symbol('repl-sloppy');
 export const REPL_MODE_STRICT = Symbol('repl-strict');
@@ -62,6 +63,8 @@ export interface ReplServerInstance extends EventEmitter {
   close: () => void;
   write: (data: string, key?: Record<string, unknown>) => void;
   clearBufferedCommand: () => void;
+  complete: (line: string, callback: (err: unknown, result?: [string[], string]) => void) => void;
+  completer?: (line: string, callback: (err: unknown, result?: [string[], string]) => void) => void;
   defineCommand: (
     keyword: string,
     cmd: ReplCommand | ((this: ReplServerInstance, text: string) => void),
@@ -680,6 +683,14 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     new (...args: unknown[]): EventEmitter;
     prototype: Record<string, unknown>;
   };
+  const baseSetPrompt = Reflect.get(ReadlineInterface.prototype, 'setPrompt');
+  const setReadlinePrompt = (repl: ReplServerInstance, prompt: string): void => {
+    if (typeof baseSetPrompt === 'function') {
+      Reflect.apply(baseSetPrompt, repl, [prompt]);
+    } else {
+      repl.setPrompt(prompt);
+    }
+  };
 
   if (!isObjectOrFunction(deps.vm)) {
     throw new TypeError('repl requires vm module');
@@ -794,7 +805,13 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     const initialPrompt = typeof resolvedPrompt === 'string' ? resolvedPrompt : '> ';
 
     const defaultCompleter = (line: string, cb?: (err: null, res: [string[], string]) => void) => {
-      const tuple: [string[], string] = [[], line];
+      const tuple = completeReplLine(line, {
+        context: self.context,
+        vmGlobal: self.useGlobal ? undefined : Reflect.get(self.context, 'global'),
+        commands: self.commands,
+        builtinModules: builtinLibs,
+        editorMode: self.editorMode,
+      });
       if (typeof cb === 'function') {
         cb(null, tuple);
         return undefined;
@@ -1165,6 +1182,28 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     this[kBufferedCommandSymbol] = '';
   };
 
+  REPLServer.prototype.complete = function complete(
+    this: ReplServerInstance,
+    line: string,
+    callback: (err: unknown, result?: [string[], string]) => void,
+  ): void {
+    if (typeof this.completer === 'function') {
+      Reflect.apply(this.completer, this, [line, callback]);
+      return;
+    }
+    callback(null, [[], line]);
+  };
+
+  REPLServer.prototype.setPrompt = function setPrompt(
+    this: ReplServerInstance,
+    prompt: string,
+  ): void {
+    this._initialPrompt = prompt;
+    if (typeof baseSetPrompt === 'function') {
+      Reflect.apply(baseSetPrompt, this, [prompt]);
+    }
+  };
+
   REPLServer.prototype.displayPrompt = function displayPrompt(
     this: ReplServerInstance,
     preserveCursor?: boolean,
@@ -1173,7 +1212,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     if (this[kBufferedCommandSymbol].length > 0) {
       promptStr = '| ';
     }
-    this.setPrompt(promptStr);
+    setReadlinePrompt(this, promptStr);
     this.prompt(preserveCursor);
   };
 
@@ -1430,7 +1469,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
             const content = String(Reflect.apply(readSync, fsObj, [file, 'utf8']));
             let wroteOk = false;
             this.editorMode = true;
-            this.setPrompt('');
+            setReadlinePrompt(this, '');
             try {
               this.write(content);
               wroteOk = true;
@@ -1459,7 +1498,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
         help: 'Enter editor mode',
         action() {
           this.editorMode = true;
-          this.setPrompt('');
+          setReadlinePrompt(this, '');
           this.output.write('// Entering editor mode (Ctrl+D to finish, Ctrl+C to cancel)\n');
         },
       });

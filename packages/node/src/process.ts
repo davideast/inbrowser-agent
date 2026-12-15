@@ -77,6 +77,7 @@ import { validateNumber, validateObject } from './node-errors';
 import { installNullProtoCtorTracking } from './node-internal/internal-binding';
 import { setGuestProcess } from './node-internal/process-ref';
 import { installGuestWhatwg } from './node-internal/url';
+import { OS_SIGNALS, uvErrmapGet } from './node-internal/uv-errmap';
 import {
   acquireOutput,
   checkOutputPipe,
@@ -88,6 +89,8 @@ import {
 } from './output-pipe';
 import { requestPageHeap } from './page-memory';
 import { createFinalization } from './process-finalization';
+import { requestProcessKill } from './process-kill';
+import { parseKillPid, parseKillSignal } from './process-kill-args';
 import { type ExceptionOrigin, createLifecycle, printable } from './process-lifecycle';
 import { allowedFlags, buildConfig, installIdentity, release } from './process-metadata';
 import { createReport } from './process-report';
@@ -137,7 +140,9 @@ function createProcessEnvProxy(initial: unknown): Record<string, string | undefi
   return new Proxy(backing, {
     get(target, prop) {
       if (typeof prop === 'symbol') return undefined;
-      return Reflect.get(target, prop, target);
+      if (Object.hasOwn(target, prop)) return Reflect.get(target, prop, target);
+      if (Object.hasOwn(Object.prototype, prop)) return Reflect.get(Object.prototype, prop, target);
+      return undefined;
     },
     set(target, prop, value) {
       if (typeof prop === 'symbol')
@@ -229,6 +234,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     typeof boot.pid !== 'number' ||
     !Number.isSafeInteger(boot.pid) ||
     boot.pid < 1 ||
+    (boot.ppid !== undefined &&
+      (typeof boot.ppid !== 'number' || !Number.isSafeInteger(boot.ppid) || boot.ppid < 0)) ||
     (boot.thread !== undefined &&
       (!record(boot.thread) ||
         !(boot.thread.port instanceof MessagePort) ||
@@ -297,6 +304,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   // The host's resolved policy arrives with the boot message, before the guest
   // realm exists, so every bound in this Worker reads from it.
   installResourcePolicy(requireResourcePolicy(boot.resources));
+  const processStartTime = globalThis.performance.now();
   const limits = resourceLimits();
   const flow = new Int32Array(boot.flow);
   const outWindow = outputWindow(limits.child.outputObserverBytes, limits.child.outputBytes);
@@ -758,7 +766,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     const total = Math.round(gib * 1024 ** 3);
     return Math.min(total, Math.max(0, Math.trunc(total - heap.used)));
   };
-  const process = Object.assign(new EventEmitter(), {
+  const processHolder = { process: class extends EventEmitter {} };
+  const ProcessCtor = Reflect.get(processHolder, 'process') as typeof processHolder.process;
+  const process = Object.assign(new ProcessCtor(), {
     argv:
       bootThreadRec?.dataUrl === true
         ? ['/bin/node', ...initialNodeArgv.slice(1)]
@@ -771,6 +781,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       record(boot.thread) && typeof boot.thread.processId === 'number'
         ? boot.thread.processId
         : boot.pid,
+    ppid: typeof boot.ppid === 'number' ? boot.ppid : 0,
     platform: 'browser',
     // Runtime identity, like platform: a browser Worker is not a compiled Node
     // binary and Node's documented architecture list (process.md, process.arch)
@@ -1231,11 +1242,72 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
     },
   });
+  let pendingSelfSignals = 0;
+  const defaultReallyExit = (code?: unknown): never =>
+    terminate(
+      code === undefined
+        ? ((Reflect.get(process, 'exitCode') as number | undefined) ?? 0)
+        : Number(code) | 0,
+    );
+  const processKillImpl = (targetPid: unknown, sigNum: unknown): number => {
+    if (
+      typeof targetPid !== 'number' ||
+      !Number.isSafeInteger(targetPid) ||
+      typeof sigNum !== 'number' ||
+      !Number.isSafeInteger(sigNum) ||
+      sigNum < 0 ||
+      sigNum > 31
+    )
+      return -22;
+    const isSelf = targetPid === boot.pid && !boot.thread;
+    const needsSelfHold = isSelf && (sigNum === OS_SIGNALS.SIGINT || sigNum === OS_SIGNALS.SIGTERM);
+    if (needsSelfHold) {
+      retainHandle();
+      pendingSelfSignals++;
+    }
+    let res: number;
+    try {
+      res = requestProcessKill(targetPid, sigNum, limits.syscall.callTimeoutMs);
+    } catch (error) {
+      if (needsSelfHold) {
+        pendingSelfSignals--;
+        releaseHandle();
+      }
+      throw error;
+    }
+    if (needsSelfHold && res < 0) {
+      pendingSelfSignals--;
+      releaseHandle();
+    }
+    if (isSelf && sigNum === OS_SIGNALS.SIGKILL && res === 0) {
+      const parked = new Int32Array(new SharedArrayBuffer(4));
+      for (;;) Atomics.wait(parked, 0, 0);
+    }
+    return res;
+  };
   Object.assign(process, {
     emitWarning: warnings.emitWarning,
     finalization: createFinalization(process),
     release,
     config: buildConfig(),
+    uptime: () => Math.max(0, (globalThis.performance.now() - processStartTime) / 1000),
+    _rawDebug: (...args: unknown[]) => {
+      diagnostic(`${formatConsole(...args)}\n`);
+    },
+    reallyExit: defaultReallyExit,
+    _kill: processKillImpl,
+    kill: (rawPid: unknown, rawSignal?: unknown): true => {
+      const targetPid = parseKillPid(rawPid);
+      const sigNum = parseKillSignal(rawSignal);
+      const killFn: unknown = Reflect.get(process, '_kill');
+      if (typeof killFn !== 'function') throw fault('ENOSYS', 'process._kill is unavailable');
+      const result: unknown = Reflect.apply(killFn, process, [targetPid, sigNum]);
+      if (typeof result === 'number' && result < 0) {
+        const [code] = uvErrmapGet(result) ?? ['EINVAL'];
+        throw Object.assign(new Error(`kill ${code}`), { errno: result, code, syscall: 'kill' });
+      }
+      return true;
+    },
     // NODE_OPTIONS is read for this flag only (nodeOptionsRejectionMode).
     allowedNodeEnvironmentFlags: allowedFlags(['--unhandled-rejections']),
     // No Node internal binding or builtin module source is loaded in this runtime.
@@ -1309,6 +1381,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     process,
     mode: () => rejectionMode,
     terminate,
+    reallyExit: (code: number) => {
+      const fn: unknown = Reflect.get(process, 'reallyExit');
+      if (typeof fn === 'function' && fn !== defaultReallyExit) {
+        return Reflect.apply(fn, process, [code]) as never;
+      }
+      return terminate(code);
+    },
     report,
     diagnostic,
     unsettled: () => {
@@ -2266,6 +2345,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     ) {
       if (message.signal === 'SIGTERM') handledSigterm++;
       else handledSigint++;
+      if (message.id === undefined && pendingSelfSignals > 0) {
+        pendingSelfSignals--;
+        releaseHandle();
+      }
       if (process.listenerCount(message.signal) > 0) {
         try {
           process.emit(message.signal, message.signal, message.signal === 'SIGINT' ? 2 : 15);

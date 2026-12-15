@@ -220,6 +220,48 @@ export function installNullProtoCtorTracking(): void {
     Object.defineProperty(Object.prototype, '__proto__', { ...protoDesc, set: wrappedSet });
   }
   installCollectionIteratorTracking();
+  installGuestProxyTracking();
+}
+
+function installGuestProxyTracking(): void {
+  const NativeProxy = globalThis.Proxy;
+  if (typeof NativeProxy !== 'function') return;
+  const nativeRevocable = NativeProxy.revocable;
+  const nativeConstruct = Reflect.construct;
+  const trackedRevocable = {
+    revocable<T extends object>(
+      target: T,
+      handler: ProxyHandler<T>,
+    ): { proxy: T; revoke: () => void } {
+      const res = Reflect.apply(nativeRevocable, NativeProxy, [target, handler]) as {
+        proxy: T;
+        revoke: () => void;
+      };
+      guestProxies.add(res.proxy);
+      return res;
+    },
+  }.revocable;
+  const WrappedProxy = new NativeProxy(NativeProxy, {
+    construct(target, args, newTarget) {
+      const created: unknown = nativeConstruct(target, args, newTarget);
+      if ((typeof created === 'object' || typeof created === 'function') && created !== null) {
+        guestProxies.add(created);
+      }
+      return created as object;
+    },
+  });
+  Object.defineProperty(WrappedProxy, 'revocable', {
+    value: trackedRevocable,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, 'Proxy', {
+    value: WrappedProxy,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
 }
 
 const origMapEntries = Map.prototype.entries;
@@ -345,6 +387,16 @@ function installCollectionIteratorTracking(): void {
       configurable: true,
     });
   }
+}
+
+const guestProxies = new WeakSet<object>();
+
+export function isTrackedGuestProxy(value: unknown): boolean {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    guestProxies.has(value)
+  );
 }
 
 // Without an engine/V8 C++ hook, non-revoked proxies are opaque (showProxy and
