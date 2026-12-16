@@ -95,7 +95,7 @@ import { type ExceptionOrigin, createLifecycle, printable } from './process-life
 import { allowedFlags, buildConfig, installIdentity, release } from './process-metadata';
 import { createReport } from './process-report';
 import { createWarnings, invalidArgType } from './process-warning';
-import { ShellError, parseShell, shellEntry } from './shell';
+import { ShellError, expandShellWords, parseShell, runShellBuiltin, shellEntry } from './shell';
 import { runShell } from './shell-runner';
 import { createStdin } from './stdin';
 import { stripTypeScriptTypes } from './strip-types';
@@ -1381,6 +1381,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     process,
     mode: () => rejectionMode,
     terminate,
+    abort: () => terminate(134, 'SIGABRT'),
+    abortOnUncaught: () =>
+      hasExecArgvFlag(startup.argv, '--abort-on-uncaught-exception') ||
+      hasExecArgvFlag(startup.argv, '--abort_on_uncaught_exception'),
     reallyExit: (code: number) => {
       const fn: unknown = Reflect.get(process, 'reallyExit');
       if (typeof fn === 'function' && fn !== defaultReallyExit) {
@@ -2697,6 +2701,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
             fs,
             builtins.child_process.spawn,
             (text) => output('stderr', text),
+            (text) => output('stdout', text),
           ),
         diagnostic,
         () => self.postMessage({ type: 'terminal-prompt', version: VERSION }),
@@ -2706,6 +2711,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       return;
     }
     const program = boot.command === 'sh' ? parseShell(boot.argv) : undefined;
+    const singleExpanded =
+      program && program.length === 1 && !program[0]?.redirects.length
+        ? expandShellWords(program[0]!, process.env)
+        : undefined;
+    const singleBuiltin = singleExpanded ? runShellBuiltin(singleExpanded) : undefined;
+    if (singleBuiltin) {
+      if (singleBuiltin.stdout) output('stdout', singleBuiltin.stdout);
+      process.exitCode = singleBuiltin.status;
+      evaluating = false;
+      idle();
+      return;
+    }
     if (program && (program.length > 1 || program[0]?.redirects.length)) {
       process.exitCode = await runShell(
         program,
@@ -2714,12 +2731,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         fs,
         builtins.child_process.spawn,
         (text) => output('stderr', text),
+        (text) => output('stdout', text),
       );
       evaluating = false;
       idle();
       return;
     }
-    let argv = program?.[0] ? shellEntry(program[0], cwd, process.env, fs) : initialNodeArgv;
+    let argv = program?.[0]
+      ? shellEntry(program[0], cwd, process.env, fs, singleExpanded)
+      : initialNodeArgv;
     if (program?.[0] && argv[0]?.startsWith('-')) {
       const split = splitNodeCliArgv(argv);
       try {

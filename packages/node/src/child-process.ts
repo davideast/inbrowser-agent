@@ -18,8 +18,10 @@ import {
   invalidArgValue,
   nodeError,
   outOfRange,
+  validateInt32,
   validateObject,
 } from './node-errors';
+import { OS_SIGNALS } from './node-internal/uv-errmap';
 import { type OutputPipes, closeOutputPipe } from './output-pipe';
 import { type StdioBindings, VERSION, fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
@@ -121,7 +123,7 @@ export function installSyncWaitHelper(): void {
       !Number.isInteger(cfg.timeout) ||
       cfg.timeout < 0 ||
       typeof cfg.killSignal !== 'string' ||
-      !Object.hasOwn(CODE_FROM_SIGNAL, cfg.killSignal) ||
+      !Object.hasOwn(OS_SIGNALS, cfg.killSignal) ||
       typeof cfg.maxBuffer !== 'number' ||
       Number.isNaN(cfg.maxBuffer) ||
       cfg.maxBuffer < 0
@@ -217,6 +219,10 @@ export function installSyncWaitHelper(): void {
 
     const triggerKill = (kind: number) => {
       if (done || killedByLimit) return;
+      if (killSignal !== 'SIGTERM' && killSignal !== 'SIGINT' && killSignal !== 'SIGKILL') {
+        abortWithFault(fault('ENOSYS', `Unsupported killSignal: ${killSignal}`));
+        return;
+      }
       killedByLimit = true;
       errorKind = kind;
       recordedSignal = CODE_FROM_SIGNAL[killSignal] ?? 1;
@@ -360,11 +366,15 @@ export function installSyncWaitHelper(): void {
                 const remain = Math.max(0, Math.floor(maxBuffer) - capturedBytes);
                 capturedBytes += outBytes.byteLength;
                 if (capturedBytes > maxBuffer) {
-                  if (remain > 0)
-                    sendPacket(
-                      isOut ? SYNC_OP_PIPE_STDOUT : SYNC_OP_PIPE_STDERR,
-                      outBytes.subarray(0, Math.min(remain, outBytes.byteLength)),
-                    );
+                  if (cfg.limitIsOutputBytes === true) {
+                    if (remain > 0)
+                      sendPacket(
+                        isOut ? SYNC_OP_PIPE_STDOUT : SYNC_OP_PIPE_STDERR,
+                        outBytes.subarray(0, Math.min(remain, outBytes.byteLength)),
+                      );
+                  } else {
+                    sendPacket(isOut ? SYNC_OP_PIPE_STDOUT : SYNC_OP_PIPE_STDERR, outBytes);
+                  }
                   triggerKill(limitErrKind);
                 } else {
                   sendPacket(isOut ? SYNC_OP_PIPE_STDOUT : SYNC_OP_PIPE_STDERR, outBytes);
@@ -391,9 +401,67 @@ export function installSyncWaitHelper(): void {
 }
 
 export type SupportedSignal = 'SIGTERM' | 'SIGINT' | 'SIGKILL';
-type ExitSignal = SupportedSignal | 'SIGPIPE' | 'SIGABRT' | null;
+type ExitSignal = SupportedSignal | 'SIGPIPE' | 'SIGABRT' | (string & {}) | null;
 
-export class ChildProcess extends EventEmitter {}
+function validateChildProcessSpawnOptions(options: unknown): {
+  file: string;
+  args: unknown[];
+  cwd: unknown;
+  envPairs: string[];
+  stdio: unknown;
+  detached: unknown;
+  uid: unknown;
+  gid: unknown;
+} {
+  validateObject(options, 'options');
+  const raw = options as Record<string, unknown>;
+  if (
+    Array.isArray(raw.stdio) &&
+    raw.stdio.includes('ipc') &&
+    raw.envPairs !== undefined &&
+    !Array.isArray(raw.envPairs)
+  ) {
+    throw invalidArgType('options.envPairs', 'Array', raw.envPairs);
+  }
+  if (typeof raw.file !== 'string') {
+    throw invalidArgType('options.file', 'string', raw.file);
+  }
+  if (raw.args !== undefined && !Array.isArray(raw.args)) {
+    throw invalidArgType('options.args', 'Array', raw.args);
+  }
+  const envPairs = Array.isArray(raw.envPairs)
+    ? raw.envPairs.filter((entry): entry is string => typeof entry === 'string')
+    : [];
+  return {
+    file: raw.file,
+    args: raw.args === undefined ? [] : raw.args,
+    cwd: raw.cwd,
+    envPairs,
+    stdio: raw.stdio,
+    detached: raw.detached,
+    uid: raw.uid,
+    gid: raw.gid,
+  };
+}
+
+export class ChildProcess extends EventEmitter {
+  stdin: Writable | null | undefined = undefined;
+  stdout: Readable | null | undefined = undefined;
+  stderr: Readable | null | undefined = undefined;
+  stdio: Array<Writable | Readable | null | undefined> | undefined = undefined;
+  pid: number | undefined = undefined;
+  killed = false;
+  connected = false;
+  exitCode: number | null = null;
+  signalCode: ExitSignal = null;
+  spawnfile = '';
+  spawnargs: string[] = [];
+
+  spawn(options: unknown): this {
+    validateChildProcessSpawnOptions(options);
+    throw fault('ENOSYS', 'ChildProcess.prototype.spawn requires an active container runtime');
+  }
+}
 
 function validateNullFreeString(value: string, name: string): void {
   if (value.includes('\0')) {
@@ -416,21 +484,36 @@ export function validateMaxBuffer(maxBuffer: unknown): void {
   }
 }
 
-export function sanitizeKillSignal(killSignal: unknown): SupportedSignal {
+const SIGNAL_BY_NUMBER = (() => {
+  const reverse = new Map<number, string>();
+  for (const [name, code] of Object.entries(OS_SIGNALS)) {
+    if (name === 'SIGIOT') continue;
+    if (!reverse.has(code)) reverse.set(code, name);
+  }
+  return reverse;
+})();
+
+export function validateKillSignal(killSignal: unknown): string {
   if (killSignal == null) return 'SIGTERM';
   if (typeof killSignal === 'string') {
-    if (killSignal === 'SIGTERM' || killSignal === 'SIGINT' || killSignal === 'SIGKILL') {
-      return killSignal;
-    }
+    const upper = killSignal.toUpperCase();
+    if (Object.hasOwn(OS_SIGNALS, upper)) return upper;
     throw nodeError(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${killSignal}`);
   }
   if (typeof killSignal === 'number') {
-    if (killSignal === 15) return 'SIGTERM';
-    if (killSignal === 2) return 'SIGINT';
-    if (killSignal === 9) return 'SIGKILL';
-    return 'SIGTERM';
+    const name = Number.isInteger(killSignal) ? SIGNAL_BY_NUMBER.get(killSignal) : undefined;
+    if (name) return name;
+    throw nodeError(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${killSignal}`);
   }
   throw invalidArgType('options.killSignal', ['string', 'number'], killSignal);
+}
+
+export function sanitizeKillSignal(killSignal: unknown): SupportedSignal {
+  const normalized = validateKillSignal(killSignal);
+  if (normalized === 'SIGTERM' || normalized === 'SIGINT' || normalized === 'SIGKILL') {
+    return normalized;
+  }
+  throw fault('ENOSYS', `Unsupported killSignal: ${normalized}`);
 }
 
 const ALLOWED_SPAWN_OPTIONS = new Set([
@@ -459,7 +542,10 @@ export interface NormalizedSpawnSpec {
   env: Record<string, string>;
   stdio: unknown;
   timeout: number;
-  killSignal: SupportedSignal;
+  killSignal: string;
+  detached: boolean;
+  uid?: number;
+  gid?: number;
   signal?: AbortSignal;
 }
 
@@ -514,15 +600,18 @@ export function normalizeSpawnSpec(
       throw fault('ENOSYS', 'Unsupported child spawn option');
     }
   }
-  if (opts.detached === true || opts.uid != null || opts.gid != null) {
-    throw fault('ENOSYS', 'Unsupported child spawn option');
-  }
   const signal = validateAbortSignal(opts.signal, 'options.signal');
-  if (opts.detached !== undefined && typeof opts.detached !== 'boolean') {
+  if (opts.detached != null && typeof opts.detached !== 'boolean') {
     throw invalidArgType('options.detached', 'boolean', opts.detached);
   }
   if (opts.windowsHide != null && typeof opts.windowsHide !== 'boolean') {
-    throw fault('EINVAL', 'windowsHide must be a boolean');
+    throw invalidArgType('options.windowsHide', 'boolean', opts.windowsHide);
+  }
+  if (opts.uid != null) {
+    validateInt32(opts.uid, 'options.uid');
+  }
+  if (opts.gid != null) {
+    validateInt32(opts.gid, 'options.gid');
   }
   if (opts.windowsVerbatimArguments != null && typeof opts.windowsVerbatimArguments !== 'boolean') {
     throw invalidArgType(
@@ -541,7 +630,7 @@ export function normalizeSpawnSpec(
 
   validateTimeout(opts.timeout);
   const timeout = typeof opts.timeout === 'number' ? opts.timeout : 0;
-  const killSignal = sanitizeKillSignal(opts.killSignal);
+  const killSignal = validateKillSignal(opts.killSignal);
 
   const inherited = defaults();
   let cwd = inherited.cwd;
@@ -604,6 +693,9 @@ export function normalizeSpawnSpec(
       stdio: opts.stdio,
       timeout,
       killSignal,
+      detached: opts.detached === true,
+      ...(typeof opts.uid === 'number' ? { uid: opts.uid } : {}),
+      ...(typeof opts.gid === 'number' ? { gid: opts.gid } : {}),
       ...(signal !== undefined ? { signal } : {}),
     },
     rawOptions: opts,
@@ -697,7 +789,7 @@ export function resolveSpawnTarget(
 
 export function makeSpawnErrnoError(
   syscallPrefix: string,
-  code: 'ENOENT' | 'EACCES' | 'ETIMEDOUT' | 'ENOBUFS',
+  code: 'ENOENT' | 'EACCES' | 'EPERM' | 'EINVAL' | 'ETIMEDOUT' | 'ENOBUFS',
   errno: number,
   file: string,
   spawnargs: string[],
@@ -948,8 +1040,15 @@ export function createChildProcess(
     options: unknown = {},
     ipcSerialization: 'json' | 'advanced' = 'json',
     execArgv: string[] = [],
+    targetChild?: ChildProcess,
   ) => {
     const { spec } = normalizeSpawnSpec(command, args, options, defaults);
+    if (
+      (spec.uid !== undefined && spec.uid >= 0 && spec.uid !== 1000) ||
+      (spec.gid !== undefined && spec.gid >= 0 && spec.gid !== 1000)
+    ) {
+      throw makeSpawnErrnoError('spawn', 'EPERM', -1, spec.originalFile, spec.spawnargs);
+    }
     const resolved = resolveSpawnTarget(
       spec.effectiveFile,
       spec.effectiveArgs,
@@ -1105,7 +1204,7 @@ export function createChildProcess(
       exitCode: null,
       signalCode: null,
     };
-    const child = Object.assign(new ChildProcess(), {
+    const child = Object.assign(targetChild ?? new BoundChildProcess(), {
       ...initialState,
       killed: false,
       kill(signal: unknown = 'SIGTERM') {
@@ -1443,6 +1542,35 @@ export function createChildProcess(
       return child;
     }
 
+    if ((spec.uid !== undefined && spec.uid < 0) || (spec.gid !== undefined && spec.gid < 0)) {
+      channel.port2.close();
+      ipcPorts?.port2.close();
+      prepared.release();
+      const err = makeSpawnErrnoError('spawn', 'EINVAL', -22, spec.originalFile, spec.spawnargs);
+      if (hasSpawnTrace && spawnTrace) {
+        spawnTrace.error.publish({ process: child, error: err });
+      }
+      hostQueueMicrotask(
+        captured(() => {
+          stdin?.destroy();
+          finish(-22, err, null);
+        }),
+      );
+      return child;
+    }
+
+    if (spec.detached) {
+      dispose();
+      channel.port2.close();
+      ipcPorts?.port2.close();
+      stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finished = true;
+      syncReferences();
+      throw fault('ENOSYS', 'Unsupported child spawn option');
+    }
+
     channel.port1.onmessage = captured((event: MessageEvent<unknown>) => {
       const message = event.data;
       if (!record(message) || message.version !== VERSION || settled || exitPending) return;
@@ -1688,7 +1816,7 @@ export function createChildProcess(
 
     validateTimeout(opts.timeout);
     validateMaxBuffer(opts.maxBuffer);
-    const killSignal = sanitizeKillSignal(opts.killSignal);
+    const killSignal = validateKillSignal(opts.killSignal);
     const maxBuffer = Math.min(
       typeof opts.maxBuffer === 'number' ? opts.maxBuffer : MAX_BUFFER,
       resourceLimits().child.outputBytes,
@@ -1803,38 +1931,50 @@ export function createChildProcess(
       }, clampTimeout(timeout));
     }
 
+    const appendExecChunk = (
+      chunks: Array<string | Buffer>,
+      chunk: string | Uint8Array,
+      currentLen: number,
+      streamName: 'stdout' | 'stderr',
+    ): { nextLen: number; overflowError?: Error } => {
+      if (maxBuffer === Number.POSITIVE_INFINITY) {
+        chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
+        return { nextLen: currentLen };
+      }
+      const length =
+        typeof chunk === 'string'
+          ? Buffer.byteLength(chunk, strEncoding ?? 'utf8')
+          : chunk.byteLength;
+      const nextLen = currentLen + length;
+      if (nextLen > maxBuffer) {
+        const keep = Math.max(0, maxBuffer - currentLen);
+        if (typeof chunk === 'string') {
+          chunks.push(chunk.slice(0, keep));
+        } else {
+          chunks.push(Buffer.from(chunk.subarray(0, keep)));
+        }
+        return {
+          nextLen,
+          overflowError: nodeError(
+            RangeError,
+            'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+            `${streamName} maxBuffer length exceeded`,
+          ),
+        };
+      }
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
+      return { nextLen };
+    };
+
     if (child.stdout) {
       if (strEncoding) child.stdout.setEncoding(strEncoding);
       child.stdout.on('data', (chunk: string | Uint8Array) => {
         if (killed || exited) return;
-        if (maxBuffer === Number.POSITIVE_INFINITY) {
-          stdoutChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
-          return;
-        }
-        const length =
-          typeof chunk === 'string'
-            ? Buffer.byteLength(chunk, strEncoding ?? 'utf8')
-            : chunk.byteLength;
-        stdoutLen += length;
-        if (stdoutLen > maxBuffer) {
-          const keep = Math.max(0, maxBuffer - (stdoutLen - length));
-          if (typeof chunk === 'string') {
-            stdoutChunks.push(
-              Buffer.from(chunk, strEncoding ?? 'utf8')
-                .subarray(0, keep)
-                .toString(strEncoding ?? 'utf8'),
-            );
-          } else {
-            stdoutChunks.push(Buffer.from(chunk.subarray(0, keep)));
-          }
-          ex = nodeError(
-            RangeError,
-            'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
-            'stdout maxBuffer length exceeded',
-          );
+        const step = appendExecChunk(stdoutChunks, chunk, stdoutLen, 'stdout');
+        stdoutLen = step.nextLen;
+        if (step.overflowError) {
+          ex = step.overflowError;
           killChild();
-        } else {
-          stdoutChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
         }
       });
     }
@@ -1843,34 +1983,11 @@ export function createChildProcess(
       if (strEncoding) child.stderr.setEncoding(strEncoding);
       child.stderr.on('data', (chunk: string | Uint8Array) => {
         if (killed || exited) return;
-        if (maxBuffer === Number.POSITIVE_INFINITY) {
-          stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
-          return;
-        }
-        const length =
-          typeof chunk === 'string'
-            ? Buffer.byteLength(chunk, strEncoding ?? 'utf8')
-            : chunk.byteLength;
-        stderrLen += length;
-        if (stderrLen > maxBuffer) {
-          const keep = Math.max(0, maxBuffer - (stderrLen - length));
-          if (typeof chunk === 'string') {
-            stderrChunks.push(
-              Buffer.from(chunk, strEncoding ?? 'utf8')
-                .subarray(0, keep)
-                .toString(strEncoding ?? 'utf8'),
-            );
-          } else {
-            stderrChunks.push(Buffer.from(chunk.subarray(0, keep)));
-          }
-          ex = nodeError(
-            RangeError,
-            'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
-            'stderr maxBuffer length exceeded',
-          );
+        const step = appendExecChunk(stderrChunks, chunk, stderrLen, 'stderr');
+        stderrLen = step.nextLen;
+        if (step.overflowError) {
+          ex = step.overflowError;
           killChild();
-        } else {
-          stderrChunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk));
         }
       });
     }
@@ -2024,7 +2141,12 @@ export function createChildProcess(
     );
     const maxBufferRaw = rawOptions.maxBuffer === undefined ? MAX_BUFFER : rawOptions.maxBuffer;
     validateMaxBuffer(maxBufferRaw);
-    const userMaxBuffer = typeof maxBufferRaw === 'number' ? maxBufferRaw : MAX_BUFFER;
+    const userMaxBuffer =
+      typeof maxBufferRaw === 'number'
+        ? maxBufferRaw === 0
+          ? Number.POSITIVE_INFINITY
+          : maxBufferRaw
+        : MAX_BUFFER;
     const outputCap = resourceLimits().child.outputBytes;
     const limitIsOutputBytes = outputCap < userMaxBuffer;
     const maxBuffer = limitIsOutputBytes ? outputCap : userMaxBuffer;
@@ -2066,6 +2188,21 @@ export function createChildProcess(
       }
     }
 
+    if (
+      (spec.uid !== undefined && spec.uid >= 0 && spec.uid !== 1000) ||
+      (spec.gid !== undefined && spec.gid >= 0 && spec.gid !== 1000)
+    ) {
+      return {
+        error: makeSpawnErrnoError('spawnSync', 'EPERM', -1, spec.originalFile, spec.spawnargs),
+        status: null,
+        signal: null,
+        output: null,
+        pid: 0,
+        stdout: undefined,
+        stderr: undefined,
+      };
+    }
+
     const resolved = resolveSpawnTarget(
       spec.effectiveFile,
       spec.effectiveArgs,
@@ -2089,6 +2226,22 @@ export function createChildProcess(
         stdout: undefined,
         stderr: undefined,
       };
+    }
+
+    if ((spec.uid !== undefined && spec.uid < 0) || (spec.gid !== undefined && spec.gid < 0)) {
+      return {
+        error: makeSpawnErrnoError('spawnSync', 'EINVAL', -22, spec.originalFile, spec.spawnargs),
+        status: null,
+        signal: null,
+        output: null,
+        pid: 0,
+        stdout: undefined,
+        stderr: undefined,
+      };
+    }
+
+    if (spec.detached) {
+      throw fault('ENOSYS', 'Unsupported child spawn option');
     }
 
     if (inputTooLarge > 0 && slots[0] === 'pipe') {
@@ -2380,8 +2533,44 @@ export function createChildProcess(
     return ret.stdout;
   }
 
+  class BoundChildProcess extends ChildProcess {
+    override spawn(options: unknown): this {
+      const normalized = validateChildProcessSpawnOptions(options);
+      const env: Record<string, string> = {};
+      for (const entry of normalized.envPairs) {
+        const eq = entry.indexOf('=');
+        if (eq !== -1) env[entry.slice(0, eq)] = entry.slice(eq + 1);
+      }
+      const childArgs =
+        normalized.args.length > 0 &&
+        (normalized.args[0] === normalized.file ||
+          normalized.args[0] === path.posix.basename(normalized.file) ||
+          (normalized.file === '/bin/node' && normalized.args[0] === 'node'))
+          ? normalized.args.slice(1)
+          : normalized.args;
+      this.spawnfile = normalized.file;
+      this.spawnargs = normalized.args.map(String);
+      spawnInternal(
+        normalized.file,
+        childArgs,
+        {
+          cwd: normalized.cwd,
+          env,
+          stdio: normalized.stdio,
+          detached: normalized.detached,
+          uid: normalized.uid,
+          gid: normalized.gid,
+        },
+        'json',
+        [],
+        this,
+      );
+      return this;
+    }
+  }
+
   return {
-    ChildProcess,
+    ChildProcess: BoundChildProcess,
     spawn,
     spawnSync,
     execFile,
@@ -2393,8 +2582,13 @@ export function createChildProcess(
         options = args;
         args = [];
       }
-      if (typeof modulePath !== 'string' || !modulePath || !record(options) || !Array.isArray(args))
+      if (typeof modulePath !== 'string' || !modulePath) {
+        throw invalidArgValue('modulePath', modulePath, 'must be a non-empty string');
+      }
+      validateNullFreeString(modulePath, 'modulePath');
+      if (!record(options) || !Array.isArray(args)) {
         throw fault('EINVAL', 'Invalid fork arguments');
+      }
       if (
         Object.keys(options).some(
           (key) =>
@@ -2405,6 +2599,8 @@ export function createChildProcess(
               'stdio',
               'serialization',
               'execArgv',
+              'execPath',
+              'argv0',
               'signal',
               'killSignal',
               'timeout',
@@ -2418,17 +2614,51 @@ export function createChildProcess(
         options.serialization !== 'advanced'
       )
         throw fault('ENOSYS', 'Unsupported fork serialization');
+      let execCommand = 'node';
+      if (options.execPath !== undefined) {
+        if (typeof options.execPath !== 'string') {
+          throw invalidArgType('options.execPath', 'string', options.execPath);
+        }
+        validateNullFreeString(options.execPath, 'options.execPath');
+        execCommand = options.execPath;
+      }
+      if (options.argv0 !== undefined) {
+        if (typeof options.argv0 !== 'string') {
+          throw invalidArgType('options.argv0', 'string', options.argv0);
+        }
+        validateNullFreeString(options.argv0, 'options.argv0');
+      }
+      if (options.execArgv !== undefined) {
+        if (!Array.isArray(options.execArgv)) {
+          throw invalidArgType('options.execArgv', 'Array', options.execArgv);
+        }
+        for (let i = 0; i < options.execArgv.length; i++) {
+          const item = options.execArgv[i];
+          if (typeof item !== 'string') {
+            throw invalidArgType(`options.execArgv[${i}]`, 'string', item);
+          }
+          validateNullFreeString(item, `options.execArgv[${i}]`);
+        }
+      }
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (typeof arg === 'symbol') {
+          throw new TypeError('Cannot convert a Symbol value to a string');
+        }
+        validateNullFreeString(String(arg), `args[${i + 1}]`);
+      }
       const stdio = forkStdio(options.stdio, options.silent, util.inspect);
       const execArgv = parseExecArgv(
         options.execArgv === undefined ? defaults().execArgv : options.execArgv,
       ).argv;
       return spawnInternal(
-        'node',
+        execCommand,
         [modulePath, ...args],
         {
           cwd: options.cwd,
           env: options.env,
           stdio,
+          ...(options.argv0 !== undefined ? { argv0: options.argv0 } : {}),
           ...(options.signal !== undefined ? { signal: options.signal } : {}),
           ...(options.killSignal !== undefined ? { killSignal: options.killSignal } : {}),
           ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),

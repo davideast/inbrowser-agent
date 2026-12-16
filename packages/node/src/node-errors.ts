@@ -198,6 +198,18 @@ export function validateInteger(
   if (value < min || value > max) throw outOfRange(name, `>= ${min} && <= ${max}`, value);
 }
 
+/** Node's validateInt32(value, name). */
+export function validateInt32(value: unknown, name: string): void {
+  if (
+    typeof value !== 'number' ||
+    !Number.isInteger(value) ||
+    value < -2147483648 ||
+    value > 2147483647
+  ) {
+    throw invalidArgType(name, 'int32', value);
+  }
+}
+
 /** Node's AbortError (internal/errors): `code` is assigned before `name`. */
 export function abortError(message = 'The operation was aborted', ...options: [] | [object]) {
   const error = new Error(message, ...options);

@@ -785,3 +785,158 @@ test('process exposes prototype, uptime, ppid, _rawDebug, env.hasOwnProperty, ki
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toBe('PROCESS_PARITY_OK');
 });
+
+test('shell expansion, ulimit, --abort-on-uncaught-exception, maxBuffer, and child validation parity', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const { BrowserContainer } = (await import('/runtime' + '.js')) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/abort-child.cjs': `
+          process.on('exit', () => {
+            console.log('EXIT_HANDLER_RAN');
+          });
+          throw new Error('boom-abort');
+        `,
+        '/domain-abort.cjs': `
+          const domain = require('domain');
+          const d = domain.create();
+          d.run(() => {
+            throw new Error('domain-unhandled');
+          });
+        `,
+        '/domain-handled.cjs': `
+          const domain = require('domain');
+          const d = domain.create();
+          d.on('error', () => {
+            console.log('DOMAIN_CAUGHT');
+          });
+          d.run(() => {
+            throw new Error('domain-handled');
+          });
+        `,
+        '/ipc-echo.cjs': `
+          process.on('message', (msg) => {
+            if (msg === 'ping') process.exit(0);
+          });
+        `,
+        '/driver.mjs': `
+          import assert from 'node:assert/strict';
+          import cp from 'node:child_process';
+
+          // 1. Shell variable expansion + ulimit -c 0 + --abort-on-uncaught-exception -> exit 134, no exit listener
+          await new Promise((resolve) => {
+            cp.exec(
+              'ulimit -c 0 && "\${ESCAPED_0}" --abort-on-uncaught-exception "\${ESCAPED_1}" child',
+              { env: { ...process.env, ESCAPED_0: process.execPath, ESCAPED_1: '/abort-child.cjs' } },
+              (err, stdout, stderr) => {
+                assert.ok(err);
+                assert.strictEqual(err.code, 134);
+                assert.ok(!stdout.includes('EXIT_HANDLER_RAN'));
+                assert.match(stderr, /boom-abort/);
+                resolve();
+              },
+            );
+          });
+
+          // 2. Direct spawn with --abort_on_uncaught_exception -> null / SIGABRT
+          const directAbort = cp.spawn(process.execPath, ['--abort_on_uncaught_exception', '/domain-abort.cjs']);
+          const directExit = await new Promise((resolve) =>
+            directAbort.once('exit', (code, signal) => resolve({ code, signal })),
+          );
+          assert.deepStrictEqual(directExit, { code: null, signal: 'SIGABRT' });
+
+          // 3. Domain error handler catches under --abort-on-uncaught-exception cleanly
+          const domHandled = cp.spawnSync(process.execPath, ['--abort-on-uncaught-exception', '/domain-handled.cjs'], {
+            encoding: 'utf8',
+          });
+          assert.strictEqual(domHandled.status, 0);
+          assert.strictEqual(domHandled.stdout.trim(), 'DOMAIN_CAUGHT');
+
+          // 4. Sync maxBuffer delivers full overflowing chunk on ENOBUFS, and 0 disables limit
+          const syncOverflow = cp.spawnSync(process.execPath, ['-e', 'process.stdout.write("abcdefghij")'], {
+            maxBuffer: 4,
+            encoding: 'utf8',
+          });
+          assert.strictEqual(syncOverflow.error.code, 'ENOBUFS');
+          assert.strictEqual(syncOverflow.stdout, 'abcdefghij');
+
+          const syncZero = cp.spawnSync(process.execPath, ['-e', 'process.stdout.write("abcdefghij")'], {
+            maxBuffer: 0,
+            encoding: 'utf8',
+          });
+          assert.strictEqual(syncZero.error, undefined);
+          assert.strictEqual(syncZero.stdout, 'abcdefghij');
+
+          // 5. Async exec maxBuffer slices UTF-16 strings without broken surrogates
+          await new Promise((resolve) => {
+            cp.exec(
+              '"\${BIN}" -e "\${CODE}"',
+              {
+                maxBuffer: 4,
+                env: {
+                  ...process.env,
+                  BIN: process.execPath,
+                  CODE: "process.stdout.write('\\\\u4e2d\\\\u6587\\\\u6d4b\\\\u8bd5\\\\n')",
+                },
+              },
+              (err, stdout) => {
+                assert.strictEqual(err.code, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+                assert.strictEqual(stdout, '\\u4e2d\\u6587\\u6d4b\\u8bd5');
+                resolve();
+              },
+            );
+          });
+
+          // 6. spawnSync validation + uid EPERM + detached non-existent ENOENT
+          const missingDetached = cp.spawnSync('/no/such/cmd', [], { detached: true });
+          assert.strictEqual(missingDetached.error.code, 'ENOENT');
+          assert.throws(() => cp.spawn('echo', [], { uid: 0 }), /\\bEPERM\\b/);
+          assert.strictEqual(cp.spawnSync('echo', [], { uid: 0 }).error.code, 'EPERM');
+          assert.throws(() => cp.fork('bad\\0mod'), { code: 'ERR_INVALID_ARG_VALUE' });
+          assert.throws(() => cp.fork('/ipc-echo.cjs', [], { argv0: 'x\\0y' }), { code: 'ERR_INVALID_ARG_VALUE' });
+
+          // 7. IPC send handle/options TypeError parity + ChildProcess.prototype.spawn
+          const ipcChild = cp.fork('/ipc-echo.cjs');
+          assert.throws(() => ipcChild.send(1, {}), { code: 'ERR_INVALID_HANDLE_TYPE' });
+          assert.throws(() => ipcChild.send(1, null, 'bad'), { code: 'ERR_INVALID_ARG_TYPE' });
+          ipcChild.send('ping');
+          const ipcCode = await new Promise((resolve) => ipcChild.once('exit', resolve));
+          assert.strictEqual(ipcCode, 0);
+
+          const rawChild = new cp.ChildProcess();
+          assert.throws(
+            () => rawChild.spawn({ envPairs: null, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }),
+            { code: 'ERR_INVALID_ARG_TYPE' },
+          );
+          rawChild.spawn({ file: process.execPath, args: [process.execPath, '/domain-handled.cjs'], stdio: 'pipe' });
+          let rawOut = '';
+          rawChild.stdout.setEncoding('utf8');
+          rawChild.stdout.on('data', (c) => {
+            rawOut += c;
+          });
+          const rawCode = await new Promise((resolve) => rawChild.once('close', resolve));
+          assert.strictEqual(rawCode, 0);
+          assert.strictEqual(rawOut.trim(), 'DOMAIN_CAUGHT');
+
+          console.log('SHELL_CHILD_ABORT_PARITY_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/driver.mjs']);
+      return {
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.stderr).toBe('');
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toBe('SHELL_CHILD_ABORT_PARITY_OK');
+});

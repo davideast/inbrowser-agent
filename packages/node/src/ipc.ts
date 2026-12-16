@@ -1,6 +1,7 @@
 import type { EventEmitter } from 'events';
 import { captured } from './context-hook';
 import { decodeAdvanced, encodeAdvanced } from './ipc-codec';
+import { invalidArgType, nodeError } from './node-errors';
 import { VERSION, fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
 
@@ -299,9 +300,38 @@ export function attachIpc(
         sync();
       },
     },
-    send(message: unknown, callback?: unknown, ...extra: unknown[]) {
-      if ((callback !== undefined && typeof callback !== 'function') || extra.length)
-        throw fault('ENOSYS', 'IPC handle passing and send options are not supported');
+    send(
+      message: unknown,
+      sendHandleOrCallback?: unknown,
+      optionsOrCallback?: unknown,
+      maybeCallback?: unknown,
+    ) {
+      let sendHandle: unknown;
+      let options: unknown;
+      let rawCallback: unknown;
+      if (typeof sendHandleOrCallback === 'function') {
+        rawCallback = sendHandleOrCallback;
+      } else {
+        sendHandle = sendHandleOrCallback;
+        if (typeof optionsOrCallback === 'function') {
+          rawCallback = optionsOrCallback;
+        } else {
+          options = optionsOrCallback;
+          rawCallback = maybeCallback;
+        }
+      }
+      if (sendHandle !== undefined && sendHandle !== null) {
+        throw nodeError(TypeError, 'ERR_INVALID_HANDLE_TYPE', 'This handle type cannot be sent');
+      }
+      if (options !== undefined) {
+        if (typeof options !== 'object' || options === null) {
+          throw invalidArgType('options', 'object', options);
+        }
+        if (Object.keys(options).length > 0) {
+          throw fault('ENOSYS', 'IPC send options are not supported');
+        }
+      }
+      const callback = typeof rawCallback === 'function' ? rawCallback : undefined;
       // The callable check above is the invariant for this callback shape.
       const done = callback as ((error: Error | null) => void) | undefined;
       if (!connected) {

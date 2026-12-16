@@ -1,7 +1,15 @@
 import type { createChildProcess } from './child-process';
 import type { createFs } from './fs';
+import { OS_SIGNALS } from './node-internal/uv-errmap';
 import { record } from './protocol';
-import { type ShellCommand, ShellError, shellEntry } from './shell';
+import {
+  type ShellCommand,
+  ShellError,
+  expandShellWords,
+  resolveRedirectFilename,
+  runShellBuiltin,
+  shellEntry,
+} from './shell';
 
 export async function runShell(
   program: ShellCommand[],
@@ -10,6 +18,7 @@ export async function runShell(
   fs: ReturnType<typeof createFs>,
   spawn: ReturnType<typeof createChildProcess>['spawn'],
   stderr: (text: string) => void,
+  stdout?: (text: string) => void,
 ): Promise<number> {
   const diagnostic = (error: ShellError, write = stderr) => {
     try {
@@ -80,13 +89,7 @@ export async function runShell(
             markClosed();
             resolve(
               status ??
-                (signal === 'SIGINT'
-                  ? 130
-                  : signal === 'SIGKILL'
-                    ? 137
-                    : signal === 'SIGPIPE'
-                      ? 141
-                      : 143),
+                (signal && Object.hasOwn(OS_SIGNALS, signal) ? 128 + OS_SIGNALS[signal]! : 143),
             );
           });
         });
@@ -146,12 +149,15 @@ export async function runShell(
           }
         };
         let argv: string[];
+        let builtinResult: { status: number; stdout: string } | undefined;
         try {
+          const expanded = expandShellWords(command, env);
           for (const redirect of command.redirects) {
             if (!fs.openSync) throw new ShellError(1, 'EPROTO', 'Missing filesystem open');
             let fd: unknown;
             try {
-              fd = fs.openSync(redirect.filename, redirect.flags);
+              const target = resolveRedirectFilename(redirect, env);
+              fd = fs.openSync(target, redirect.flags);
             } catch (error) {
               if (!record(error) || typeof error.code !== 'string') throw error;
               throw new ShellError(1, error.code, String(error.message));
@@ -161,7 +167,25 @@ export async function runShell(
             opened.push(fd);
             stdio[redirect.fd] = fd;
           }
-          argv = shellEntry(command, cwd, env, fs);
+          builtinResult = runShellBuiltin(expanded);
+          if (builtinResult) {
+            if (builtinResult.stdout) {
+              if (typeof stdio[1] !== 'number') stdout?.(builtinResult.stdout);
+              else {
+                if (!fs.writeSync) throw new ShellError(1, 'EPROTO', 'Missing filesystem write');
+                fs.writeSync(stdio[1], builtinResult.stdout);
+              }
+            }
+            closeFiles();
+            children.push({
+              child: null,
+              exited: Promise.resolve(builtinResult.status),
+              closed: Promise.resolve(),
+              cleanup: closeFiles,
+            });
+            continue;
+          }
+          argv = shellEntry(command, cwd, env, fs, expanded);
         } catch (error) {
           try {
             if (!(error instanceof ShellError)) throw error;
