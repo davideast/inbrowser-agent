@@ -5,10 +5,54 @@ import {
   type WaitForOptions,
   createInvalidArgType,
   createInvalidArgValue,
+  createOutOfRange,
   isRecord,
 } from './types';
 
 const TIMEOUT_MAX = 2_147_483_647;
+const UNCOPIED_ASSERT_KEYS = new Set([
+  'AssertionError',
+  'CallTracker',
+  'strict',
+  'Assert',
+  'options',
+]);
+
+function validateMockFn(fn: unknown): Array<{ arguments: unknown[] }> {
+  if (typeof fn !== 'function' && !isRecord(fn)) {
+    throw createInvalidArgType('fn', 'mock function', fn);
+  }
+  const mockObj = Reflect.get(fn, 'mock');
+  if (!isRecord(mockObj) || !Array.isArray(mockObj.calls)) {
+    throw createInvalidArgType('fn', 'mock function', fn);
+  }
+  return mockObj.calls as Array<{ arguments: unknown[] }>;
+}
+
+function getAssertionErrorCtor(deps: TestRunnerBuiltinsDeps): new (opts: {
+  message?: string;
+  actual?: unknown;
+  expected?: unknown;
+  operator?: string;
+  stackStartFn?: (...args: unknown[]) => unknown;
+}) => Error {
+  const assertMod = deps.loadModule('node:assert');
+  const ctor =
+    isRecord(assertMod) || typeof assertMod === 'function'
+      ? Reflect.get(assertMod, 'AssertionError')
+      : undefined;
+  if (typeof ctor === 'function') {
+    return ctor as new (
+      opts: Record<string, unknown>,
+    ) => Error;
+  }
+  return class FallbackAssertionError extends Error {
+    readonly code = 'ERR_ASSERTION';
+    constructor(opts: { message?: string }) {
+      super(opts.message);
+    }
+  };
+}
 
 export interface ContextBackingNode {
   readonly name: string;
@@ -84,31 +128,171 @@ export class AssertRegistry {
   createContextAssert(ctx: TestContext, node: ContextBackingNode): Record<string, unknown> {
     const rawAssert = this.#deps.loadModule('node:assert/strict');
     const assertObj: Record<string, unknown> = {};
+    const AssertionErrorCtor = getAssertionErrorCtor(this.#deps);
 
     const wrapFn = (
       fn: (...args: unknown[]) => unknown,
       receiverMode: 'assert' | 'context',
     ): ((...args: unknown[]) => unknown) => {
-      return (...args: unknown[]): unknown => {
+      function contextAssertWrapper(...args: unknown[]): unknown {
         node.recordAssertion();
-        return fn.apply(receiverMode === 'context' ? ctx : assertObj, args);
-      };
+        try {
+          return fn.apply(receiverMode === 'context' ? ctx : assertObj, args);
+        } catch (err) {
+          if (
+            err instanceof Error &&
+            Reflect.get(err, 'code') === 'ERR_ASSERTION' &&
+            typeof Error.captureStackTrace === 'function'
+          ) {
+            Error.captureStackTrace(err, contextAssertWrapper);
+          }
+          throw err;
+        }
+      }
+      return contextAssertWrapper;
     };
 
     if (typeof rawAssert === 'function' || isRecord(rawAssert)) {
       for (const key of Reflect.ownKeys(rawAssert)) {
         if (key === 'length' || key === 'name' || key === 'prototype') continue;
+        if (typeof key !== 'string' || UNCOPIED_ASSERT_KEYS.has(key)) continue;
         const val = Reflect.get(rawAssert, key);
-        if (typeof key === 'string') {
-          if (typeof val === 'function') {
-            // Invariant: narrowed val to a callable function above.
-            assertObj[key] = wrapFn(val as (...args: unknown[]) => unknown, 'assert');
-          } else {
-            assertObj[key] = val;
-          }
+        if (typeof val === 'function') {
+          // Invariant: narrowed val to a callable function above.
+          assertObj[key] = wrapFn(val as (...args: unknown[]) => unknown, 'assert');
+        } else {
+          assertObj[key] = val;
         }
       }
     }
+
+    const deepStrictEqual =
+      (typeof rawAssert === 'function' || isRecord(rawAssert)) &&
+      typeof Reflect.get(rawAssert, 'deepStrictEqual') === 'function'
+        ? (Reflect.get(rawAssert, 'deepStrictEqual') as (a: unknown, b: unknown) => void)
+        : undefined;
+
+    const assertCallArgsMatched = (
+      callNum: number,
+      actualArgs: unknown[],
+      expectedArgs: unknown[],
+      stackStartFn: (...args: unknown[]) => unknown,
+    ): void => {
+      try {
+        if (deepStrictEqual) {
+          deepStrictEqual.call(rawAssert, actualArgs, expectedArgs);
+          return;
+        }
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        const sep = rawMsg.indexOf('\n\n');
+        const diff = sep >= 0 ? rawMsg.slice(sep + 2) : rawMsg;
+        throw new AssertionErrorCtor({
+          message: `Expected call ${callNum} of mock function to have been called with:\n${diff}`,
+          actual: actualArgs,
+          expected: expectedArgs,
+          operator: 'deepStrictEqual',
+          stackStartFn,
+        });
+      }
+      if (actualArgs.length !== expectedArgs.length) {
+        throw new AssertionErrorCtor({
+          message: `Expected call ${callNum} of mock function to have been called with expected arguments`,
+          actual: actualArgs,
+          expected: expectedArgs,
+          operator: 'deepStrictEqual',
+          stackStartFn,
+        });
+      }
+    };
+
+    assertObj.called = function called(fn: unknown): void {
+      node.recordAssertion();
+      const calls = validateMockFn(fn);
+      if (calls.length === 0) {
+        throw new AssertionErrorCtor({
+          message: 'Expected mock function to have been called',
+          actual: 0,
+          expected: 1,
+          operator: 'called',
+          stackStartFn: called,
+        });
+      }
+    };
+
+    assertObj.callCount = function callCount(fn: unknown, times: unknown): void {
+      node.recordAssertion();
+      const calls = validateMockFn(fn);
+      if (typeof times !== 'number') {
+        throw createInvalidArgType('times', 'number', times);
+      }
+      if (!Number.isInteger(times)) {
+        throw createOutOfRange('times', 'an integer', times);
+      }
+      if (times < 0 || times > Number.MAX_SAFE_INTEGER) {
+        throw createOutOfRange('times', '>= 0 && <= 9007199254740991', times);
+      }
+      if (calls.length !== times) {
+        throw new AssertionErrorCtor({
+          message: `Expected mock function to have been called ${times} times, but it was called ${calls.length} times`,
+          actual: calls.length,
+          expected: times,
+          operator: 'callCount',
+          stackStartFn: callCount,
+        });
+      }
+    };
+
+    assertObj.nthCalledWith = function nthCalledWith(
+      fn: unknown,
+      n: unknown,
+      ...expectedArgs: unknown[]
+    ): void {
+      node.recordAssertion();
+      const calls = validateMockFn(fn);
+      if (typeof n !== 'number') {
+        throw createInvalidArgType('n', 'number', n);
+      }
+      if (!Number.isInteger(n)) {
+        throw createOutOfRange('n', 'an integer', n);
+      }
+      if (n < 1 || n > Number.MAX_SAFE_INTEGER) {
+        throw createOutOfRange('n', '>= 1 && <= 9007199254740991', n);
+      }
+      if (calls.length < n) {
+        throw new AssertionErrorCtor({
+          message: `Expected mock function to have been called at least ${n} times, but it was called ${calls.length} times`,
+          actual: calls.length,
+          expected: n,
+          operator: 'nthCalledWith',
+          stackStartFn: nthCalledWith,
+        });
+      }
+      assertCallArgsMatched(n, calls[n - 1]!.arguments, expectedArgs, nthCalledWith);
+    };
+
+    assertObj.lastCalledWith = function lastCalledWith(
+      fn: unknown,
+      ...expectedArgs: unknown[]
+    ): void {
+      node.recordAssertion();
+      const calls = validateMockFn(fn);
+      if (calls.length === 0) {
+        throw new AssertionErrorCtor({
+          message: 'Expected mock function to have been called',
+          actual: 0,
+          expected: 1,
+          operator: 'lastCalledWith',
+          stackStartFn: lastCalledWith,
+        });
+      }
+      assertCallArgsMatched(
+        calls.length,
+        calls[calls.length - 1]!.arguments,
+        expectedArgs,
+        lastCalledWith,
+      );
+    };
 
     assertObj.snapshot = (
       value: unknown,
@@ -163,6 +347,18 @@ export class SuiteContext {
 
   get filePath(): string | undefined {
     return this.#node.filePath;
+  }
+
+  get passed(): boolean {
+    return this.#node.passed;
+  }
+
+  get attempt(): number {
+    return this.#node.attempt;
+  }
+
+  diagnostic(message: string): void {
+    this.#node.addDiagnostic(String(message));
   }
 }
 

@@ -732,4 +732,91 @@ describe('node:test plan, abort, timeout budgets, waitFor, callbacks and uncaugh
     expect(env.processObj.listenerCount('uncaughtException')).toBe(0);
     expect(env.processObj.listenerCount('unhandledRejection')).toBe(0);
   });
+
+  it('supports expectFailure, option precedence/validation, getTestContext, SuiteContext props, and filePath', async () => {
+    const env = makeEnv();
+    const testApi = env.testMod as TestFn & {
+      expectFailure: (name: unknown, optsOrFn?: unknown, fn?: unknown) => Promise<void>;
+      getTestContext: () => MiniContext | undefined;
+    };
+
+    expect(testApi.getTestContext()).toBeUndefined();
+    expect(() => env.testMod('empty-xfail', { expectFailure: {} }, () => {})).toThrow(
+      /must not be an empty object/,
+    );
+    expect(() => env.testMod({ timeout: -1 })).toThrowError(
+      expect.objectContaining({ code: 'ERR_OUT_OF_RANGE' }),
+    );
+    expect(() => env.testMod({ concurrency: 0 })).toThrowError(
+      expect.objectContaining({ code: 'ERR_OUT_OF_RANGE' }),
+    );
+    env.testMod({ timeout: null, concurrency: null, skip: true });
+    env.testMod({ timeout: Number.POSITIVE_INFINITY, concurrency: 2 ** 31, skip: true });
+
+    let precedenceSeen = '';
+    void env.testMod(
+      'ignored-name',
+      {
+        name: 'override-name',
+        fn: (t: MiniContext) => {
+          precedenceSeen = t.name;
+        },
+      },
+      () => {
+        precedenceSeen = 'wrong-fn';
+      },
+    );
+
+    const hookNames: Array<string | undefined> = [];
+    void env.testMod.describe('ctx-suite', (sCtx: unknown) => {
+      const sc = sCtx as {
+        passed: boolean;
+        attempt: number;
+        diagnostic: (m: string) => void;
+        fullName: string;
+      };
+      expect(typeof sc.passed).toBe('boolean');
+      expect(sc.attempt).toBe(0);
+      sc.diagnostic('suite-diag');
+
+      env.testMod.beforeEach(() => {
+        hookNames.push(testApi.getTestContext()?.name);
+      });
+      env.testMod.afterEach(() => {
+        hookNames.push(testApi.getTestContext()?.name);
+      });
+      void env.testMod('async-ctx-test', async (t: MiniContext) => {
+        expect(testApi.getTestContext()).toBe(t);
+        const later = await new Promise<MiniContext | undefined>((resolve) => {
+          setImmediate(() => resolve(testApi.getTestContext()));
+        });
+        expect(later).toBe(t);
+      });
+    });
+
+    void testApi.expectFailure('xfail-throws', () => {
+      throw new Error('expected boom');
+    });
+    void env.testMod('xfail-empty-str', { expectFailure: '' }, () => {
+      throw new Error('expected');
+    });
+    void env.testMod('xfail-pass', { expectFailure: 'known bug' }, () => {});
+    void env.testMod(
+      'xfail-match-ok',
+      { expectFailure: { label: 'Bug #124', match: /boom/ } },
+      () => {
+        throw new Error('boom');
+      },
+    );
+
+    const out = await env.flushExit();
+    expect(precedenceSeen).toBe('override-name');
+    expect(hookNames).toEqual(['ctx-suite', 'ctx-suite']);
+    expect(out).toMatch(/ok \d+ - xfail-throws # EXPECTED FAILURE/);
+    expect(out).toMatch(/ok \d+ - xfail-empty-str # EXPECTED FAILURE /);
+    expect(out).toMatch(/not ok \d+ - xfail-pass # EXPECTED FAILURE known bug/);
+    expect(out).toContain("failureType: 'expectedFailure'");
+    expect(out).toMatch(/ok \d+ - xfail-match-ok # EXPECTED FAILURE Bug \\#124/);
+    expect(out).toContain('# suite-diag');
+  });
 });

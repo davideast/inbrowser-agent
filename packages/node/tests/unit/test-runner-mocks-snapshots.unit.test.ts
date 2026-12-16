@@ -221,7 +221,8 @@ describe('mock.fn/method/getter/setter hardening', () => {
     const dm = mock.method(derived, 'hi', () => 2) as { mock: { restore: () => void } };
     expect(derived.hi()).toBe(2);
     dm.mock.restore();
-    expect(Object.hasOwn(derived, 'hi')).toBe(false);
+    expect(Object.hasOwn(derived, 'hi')).toBe(true);
+    expect(derived.hi()).toBe(1);
 
     // Rejects getter/setter on plain data props and bad options/times.
     const plain = {
@@ -822,5 +823,106 @@ describe('run/mock/reporter follow-up regressions', () => {
     }
     expect(out).not.toContain('\r');
     expect(out).toContain('ok 1 - a b');
+  });
+
+  it('exposes t.assert mock matchers, filtered keys, MockDate metadata, and mock.property lifecycle', async () => {
+    const env = makeEnv();
+    const testMod = env.target.test as (name: string, fn: (t: unknown) => unknown) => Promise<void>;
+
+    let failureMsg = '';
+    await testMod('assert + property + date', async (rawT: unknown) => {
+      const t = rawT as {
+        plan: (n: number) => void;
+        assert: Record<string, (...args: unknown[]) => unknown>;
+        mock: {
+          fn: () => ((...args: unknown[]) => unknown) & { mock: Record<string, unknown> };
+          property: (
+            obj: unknown,
+            prop: PropertyKey,
+            val?: unknown,
+          ) => {
+            mock: {
+              accesses: Array<{ type: string; value: unknown }>;
+              accessCount: () => number;
+              mockImplementation: (v: unknown) => void;
+              mockImplementationOnce: (v: unknown, onAccess?: number) => void;
+              resetAccesses: () => void;
+              restore: () => void;
+            };
+          };
+          timers: {
+            enable: (opts?: unknown) => void;
+            reset: () => void;
+          };
+        };
+      };
+
+      for (const excluded of ['AssertionError', 'CallTracker', 'strict', 'Assert', 'options']) {
+        expect(Object.keys(t.assert)).not.toContain(excluded);
+      }
+
+      t.plan(5);
+      const fn = t.mock.fn();
+      expect(() => t.assert.called(fn)).toThrow(/Expected mock function to have been called/);
+      expect(() => t.assert.called({})).toThrow(/mock function/);
+      expect(() => t.assert.callCount(fn, -1)).toThrow(/out of range/);
+      expect(() => t.assert.nthCalledWith(fn, 0, 1)).toThrow(/out of range/);
+      fn(1, { ok: true });
+      t.assert.called(fn);
+      t.assert.callCount(fn, 1);
+      t.assert.nthCalledWith(fn, 1, 1, { ok: true });
+      t.assert.lastCalledWith(fn, 1, { ok: true });
+      expect(() => t.assert.lastCalledWith(fn, 2)).toThrow(/Expected call 1 of mock function/);
+
+      const sym = Symbol('tag');
+      const box: Record<PropertyKey, unknown> = { a: 10, [sym]: 'x' };
+      const prop = t.mock.property(box, 'a', 20);
+      expect(box.a).toBe(20);
+      prop.mock.mockImplementation(99);
+      expect(box.a).toBe(99);
+      expect(prop.mock.accessCount()).toBe(3);
+      prop.mock.mockImplementationOnce(42);
+      expect(box.a).toBe(42);
+      expect(box.a).toBe(99);
+      expect(() => prop.mock.mockImplementationOnce(1, 0)).toThrow(/out of range/);
+      prop.mock.resetAccesses();
+      expect(prop.mock.accessCount()).toBe(0);
+      prop.mock.restore();
+      expect(box.a).toBe(10);
+
+      const symProp = t.mock.property(box, sym, undefined);
+      expect(box[sym]).toBeUndefined();
+      symProp.mock.restore();
+      expect(box[sym]).toBe('x');
+
+      const ro: Record<string, unknown> = {};
+      Object.defineProperty(ro, 'fixed', { value: 1, writable: false, configurable: true });
+      t.mock.property(ro, 'fixed', 2);
+      expect(() => {
+        ro.fixed = 3;
+      }).toThrow(/cannot be set/);
+
+      t.mock.timers.enable({ apis: ['Date'], now: 500 });
+      try {
+        expect((Date as unknown as { isMock?: boolean }).isMock).toBe(true);
+        expect(Date.toString()).toBe('function Date() { [native code] }');
+        const env2 = makeEnv();
+        const t2 = env2.target.test as {
+          mock: { timers: { enable: (opts?: unknown) => void; reset: () => void } };
+        };
+        try {
+          t2.mock.timers.enable({ apis: ['Date'] });
+        } catch (err) {
+          failureMsg = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        t.mock.timers.reset();
+      }
+      t.assert.ok(true);
+    });
+
+    await env.waitForIdle();
+    expect(failureMsg).toContain('Date is already being mocked!');
+    expect(env.stdout.join('')).toContain('ok 1 - assert + property + date');
   });
 });

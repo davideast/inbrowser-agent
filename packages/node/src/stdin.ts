@@ -25,9 +25,12 @@ export function createStdin(
   const input = Object.assign(
     new Readable({
       highWaterMark: promptInput ? 0 : undefined,
-      read() {
+      read(size?: number) {
+        if ((size ?? 0) === 0 && (paused || input.readableFlowing === false || input.isPaused())) {
+          return;
+        }
         demand = true;
-        if (!paused && !held) {
+        if (!paused && !held && input.readableFlowing !== false && !input.isPaused()) {
           held = true;
           retain();
         }
@@ -78,6 +81,7 @@ export function createStdin(
   input.on('end', done);
   input.on('pause', () => {
     paused = true;
+    demand = false;
     // Pause stops flowing delivery and releases the input handle. Readable
     // still owns buffering and explicit pull reads while the stream is paused.
     if (held) {
@@ -86,7 +90,14 @@ export function createStdin(
     }
   });
   input.on('resume', () => {
-    if (input.destroyed || input.readableEnded) return;
+    if (
+      input.destroyed ||
+      input.readableEnded ||
+      input.readableFlowing === false ||
+      input.isPaused()
+    ) {
+      return;
+    }
     paused = false;
     if (!held) {
       held = true;

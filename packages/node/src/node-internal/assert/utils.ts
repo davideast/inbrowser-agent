@@ -608,6 +608,13 @@ function getErrMessage(
     const loc = resolveNamedFrame(call, rawFileName, rawLine, rawColumn, savedPrepare);
     if (loc === 'generated') continue;
     if (loc.rawFileName.startsWith('node:') && BuiltinModule.exists(loc.rawFileName.slice(5))) {
+      if (
+        loc.rawFileName === 'node:test' ||
+        loc.rawFileName === 'node:assert' ||
+        loc.rawFileName === 'node:assert/strict'
+      ) {
+        continue;
+      }
       return undefined;
     }
     identifier = `${loc.rawFileName}:${loc.oneBasedLine}:${loc.oneBasedColumn}:${loc.lineAlreadyUnwrapped ? 1 : 0}:${loc.hasSourceMap ? 1 : 0}`;
@@ -618,6 +625,14 @@ function getErrMessage(
         loc.oneBasedLine,
         loc.lineAlreadyUnwrapped,
       );
+      if (
+        !resolved &&
+        (loc.rawFileName.startsWith('http://') ||
+          loc.rawFileName.startsWith('https://') ||
+          loc.rawFileName.startsWith('blob:'))
+      ) {
+        continue;
+      }
       if (resolved && resolved.zeroBasedLine >= 0) {
         const src = readGuestSource(resolved.guestPath);
         if (src !== undefined) {
