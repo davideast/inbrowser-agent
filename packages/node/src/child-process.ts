@@ -763,15 +763,9 @@ export function resolveSpawnTarget(
   fs: ReturnType<typeof createFs>,
 ): ResolvedTarget {
   if (effectiveFile === 'node' || effectiveFile === '/bin/node') {
-    if (effectiveArgs.length === 0) {
-      throw fault('ENOSYS', 'Child spawn requires a Node entry file');
-    }
     return { ok: true, command: 'node', args: effectiveArgs };
   }
   if (effectiveFile === 'sh' || effectiveFile === '/bin/sh') {
-    if (effectiveArgs.length === 0) {
-      throw fault('ENOSYS', 'Child spawn requires shell arguments');
-    }
     return { ok: true, command: 'sh', args: effectiveArgs };
   }
 
@@ -874,6 +868,7 @@ export function createChildProcess(
   fs: ReturnType<typeof createFs>,
   onPrepareSync?: (prepare: PrepareSyncChild) => void,
   emitWarning?: (message: string, type?: string, code?: string) => void,
+  allocPid?: () => number | undefined,
 ) {
   let syncHelper: Worker | null = null;
   let syncHelperReady: Promise<void> | null = null;
@@ -908,6 +903,7 @@ export function createChildProcess(
       }
     };
     const resolveLocalFile = (baseDir: string, spec: string): string | null => {
+      if (!spec || spec === '-') return null;
       const candidate = path.resolve(baseDir, spec);
       for (const file of [candidate, `${candidate}.js`, `${candidate}.cjs`, `${candidate}.mjs`]) {
         try {
@@ -1648,6 +1644,31 @@ export function createChildProcess(
       throw fault('ENOSYS', 'Unsupported child spawn option');
     }
 
+    let preallocatedPid: number | undefined;
+    let cwdValid = true;
+    try {
+      const st = fs.statSync?.(spec.cwd);
+      if (record(st) && typeof st.isDirectory === 'function' && !st.isDirectory()) {
+        cwdValid = false;
+      }
+    } catch {
+      cwdValid = false;
+    }
+    if (cwdValid && allocPid) {
+      try {
+        const allocated = allocPid();
+        if (typeof allocated === 'number' && Number.isSafeInteger(allocated) && allocated > 0) {
+          preallocatedPid = allocated;
+        }
+      } catch {
+        // Mock syscall hosts in unit tests may omit proc.allocPid.
+      }
+    }
+    if (preallocatedPid !== undefined) {
+      child.pid = preallocatedPid;
+    }
+    let hasSpawned = false;
+
     channel.port1.onmessage = captured((event: MessageEvent<unknown>) => {
       const message = event.data;
       if (!record(message) || message.version !== VERSION || settled || exitPending) return;
@@ -1668,6 +1689,7 @@ export function createChildProcess(
           );
       } else if (message.type === 'spawned' && typeof message.pid === 'number') {
         prepared.release();
+        hasSpawned = true;
         child.pid = message.pid;
         child.emit('spawn');
       } else if (
@@ -1747,6 +1769,7 @@ export function createChildProcess(
           }
         }
       } else if (message.type === 'error' && typeof message.message === 'string') {
+        if (!hasSpawned) child.pid = undefined;
         finish(1, fault(typeof message.code === 'string' ? message.code : 'EIO', message.message));
       }
     });
@@ -1755,6 +1778,7 @@ export function createChildProcess(
         {
           type: 'spawn-child',
           version: VERSION,
+          ...(preallocatedPid !== undefined ? { pid: preallocatedPid } : {}),
           command: resolved.command,
           stdinPipe: slots[0] === 'pipe',
           stdinInherit: prepared.bindings[0] === 'inherit',

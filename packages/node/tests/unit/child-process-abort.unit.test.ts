@@ -149,5 +149,28 @@ describe('child-process AbortSignal and option validation', () => {
       command: 'node',
       args: ['/usr/bin/env'],
     });
+
+    expect(resolveSpawnTarget('node', [], '/work', {}, fakeFs(new Set()))).toEqual({
+      ok: true,
+      command: 'node',
+      args: [],
+    });
+    expect(
+      resolveSpawnTarget('/bin/node', ['-', '--flag'], '/work', {}, fakeFs(new Set())),
+    ).toEqual({
+      ok: true,
+      command: 'node',
+      args: ['-', '--flag'],
+    });
+    expect(resolveSpawnTarget('sh', [], '/work', {}, fakeFs(new Set()))).toEqual({
+      ok: true,
+      command: 'sh',
+      args: [],
+    });
+    expect(resolveSpawnTarget('/bin/sh', [], '/work', {}, fakeFs(new Set()))).toEqual({
+      ok: true,
+      command: 'sh',
+      args: [],
+    });
   });
 });

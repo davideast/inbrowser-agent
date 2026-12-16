@@ -706,6 +706,14 @@ export function createRunFunction(
                 procRecord.execArgv = [...stripTestRunnerFlag(liveExec), ...(execArgvOption ?? [])];
                 bridge.syncExecArgv();
               }
+              const envRecord = isRecord(procRecord?.env) ? procRecord.env : undefined;
+              const hadTestContext = envRecord
+                ? Object.hasOwn(envRecord, 'NODE_TEST_CONTEXT')
+                : false;
+              const prevTestContext = envRecord ? envRecord.NODE_TEST_CONTEXT : undefined;
+              if (envRecord) {
+                envRecord.NODE_TEST_CONTEXT = 'child-v8';
+              }
 
               try {
                 const importFile = async (): Promise<void> => {
@@ -786,6 +794,13 @@ export function createRunFunction(
                   filePath,
                 );
               } finally {
+                if (envRecord) {
+                  if (hadTestContext) {
+                    envRecord.NODE_TEST_CONTEXT = prevTestContext;
+                  } else {
+                    Reflect.deleteProperty(envRecord, 'NODE_TEST_CONTEXT');
+                  }
+                }
                 if (swapExec && procRecord) {
                   procRecord.execArgv = prevExec;
                   bridge.syncExecArgv();

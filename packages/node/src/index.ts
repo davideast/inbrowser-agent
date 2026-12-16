@@ -558,7 +558,11 @@ export class BrowserContainer {
   // Per-origin preview bridges; absent in prefix mode.
   private readonly bridges?: PreviewBridges;
   private nextId = 1;
-  private nextPid = 1;
+  private readonly pidCounter = (() => {
+    const view = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.store(view, 0, 1);
+    return view;
+  })();
   private startingProcesses = 0;
   private finishing = new Map<number, { parent?: number; promise: Promise<void> }>();
   private startingByParent = new Map<number, Set<Promise<unknown>>>();
@@ -786,7 +790,13 @@ export class BrowserContainer {
       options.claimOnUncontrolled ?? options.serviceWorker !== 'existing',
     );
     try {
-      if ((await container.rpc({ op: 'ready', resources: policy })) !== VERSION)
+      if (
+        (await container.rpc({
+          op: 'ready',
+          resources: policy,
+          pidCounter: container.pidCounter.buffer,
+        })) !== VERSION
+      )
         throw fault(
           'EPROTO',
           'Incompatible kernel protocol version; serve matching runtime assets',
@@ -2191,6 +2201,7 @@ export class BrowserContainer {
     execArgv: unknown = [],
     outputPipes: OutputPipes = createOutputPipes(),
     stdio: StdioBindings = [null, null, null],
+    reservedPid?: number,
   ): Promise<ContainerProcess> {
     installResourcePolicy(this.policy);
     const startup = parseExecArgv(execArgv);
@@ -2226,7 +2237,10 @@ export class BrowserContainer {
     }
     const cleanArgv = Array.from(argv);
     const cleanEnv = options.env ? Object.fromEntries(Object.entries(options.env)) : undefined;
-    if ((command !== 'node' && command !== 'sh' && command !== 'posix') || cleanArgv.length < 1)
+    if (
+      (command !== 'node' && command !== 'sh' && command !== 'posix') ||
+      (cleanArgv.length < 1 && (parent === undefined || command === 'posix'))
+    )
       throw fault('ENOSYS', 'Only node <entry> or sh -c <command> is supported');
     if (this.closed) throw fault('EPIPE', 'Container closed');
     if (parent !== undefined && !this.processes.has(parent))
@@ -2245,7 +2259,15 @@ export class BrowserContainer {
         limit: maxProcesses,
         actual: activeProcesses + 1,
       });
-    const pid = this.nextPid++;
+    const pid =
+      parent !== undefined &&
+      reservedPid !== undefined &&
+      Number.isSafeInteger(reservedPid) &&
+      reservedPid > 0 &&
+      !this.processes.has(reservedPid) &&
+      !this.finishing.has(reservedPid)
+        ? reservedPid
+        : Atomics.add(this.pidCounter, 0, 1);
     const ppid = thread
       ? parent !== undefined
         ? (this.processes.get(parent)?.ppid ?? 0)
@@ -3072,6 +3094,10 @@ export class BrowserContainer {
         message.ipcSerialization !== 'advanced') ||
       !Array.isArray(message.args) ||
       !Array.from(message.args).every((arg) => typeof arg === 'string') ||
+      (message.pid !== undefined &&
+        (typeof message.pid !== 'number' ||
+          !Number.isSafeInteger(message.pid) ||
+          message.pid < 1)) ||
       !record(message.options) ||
       Array.isArray(message.options)
     ) {
@@ -3198,6 +3224,7 @@ export class BrowserContainer {
       message.execArgv,
       isOutputPipes(message.outputPipes) ? message.outputPipes : outputPipes,
       isStdioBindings(message.stdio) ? message.stdio : [null, 'inherit', 'inherit'],
+      typeof message.pid === 'number' ? message.pid : undefined,
     ).catch((error: unknown) => {
       if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
       closeSpawnThreadPorts();

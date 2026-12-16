@@ -198,6 +198,108 @@ function createMockProxy(
   return proxy as AnyFn & { mock: MockFunctionContext };
 }
 
+function findPropertyDescriptor(
+  object: object,
+  propName: PropertyKey,
+): { ownDesc: PropertyDescriptor | undefined; resolvedDesc: PropertyDescriptor | undefined } {
+  const ownDesc = Object.getOwnPropertyDescriptor(object, propName);
+  let protoHolder: object | null = object;
+  let resolvedDesc = ownDesc;
+  while (!resolvedDesc && protoHolder !== null) {
+    protoHolder = Object.getPrototypeOf(protoHolder);
+    if (protoHolder !== null) {
+      resolvedDesc = Object.getOwnPropertyDescriptor(protoHolder, propName);
+    }
+  }
+  return { ownDesc, resolvedDesc };
+}
+
+export interface MockPropertyAccessRecord {
+  type: 'get' | 'set';
+  value: unknown;
+  stack: Error;
+}
+
+export class MockPropertyContext implements Restorable {
+  #currentValue: unknown;
+  readonly #accesses: MockPropertyAccessRecord[] = [];
+  readonly #onceValues = new Map<number, unknown>();
+  readonly #restoreFn: () => void;
+
+  constructor(initialValue: unknown, restoreFn: () => void) {
+    this.#currentValue = initialValue;
+    this.#restoreFn = restoreFn;
+  }
+
+  get accesses(): MockPropertyAccessRecord[] {
+    return this.#accesses.slice();
+  }
+
+  accessCount(): number {
+    return this.#accesses.length;
+  }
+
+  mockImplementation(value: unknown): void {
+    this.recordSet(value);
+  }
+
+  mockImplementationOnce(value: unknown, onAccess?: number): void {
+    const minAccess = this.#accesses.length;
+    let index = minAccess;
+    if (onAccess !== undefined) {
+      if (typeof onAccess !== 'number') {
+        throw createInvalidArgType('onAccess', 'of type number', onAccess);
+      }
+      if (!Number.isInteger(onAccess)) {
+        throw createOutOfRange('onAccess', 'an integer', onAccess);
+      }
+      if (onAccess < minAccess || onAccess > Number.MAX_SAFE_INTEGER) {
+        throw createOutOfRange('onAccess', `>= ${minAccess} && <= 9007199254740991`, onAccess);
+      }
+      index = onAccess;
+    }
+    this.#onceValues.set(index, value);
+  }
+
+  resetAccesses(): void {
+    this.#accesses.length = 0;
+  }
+
+  restore(): void {
+    this.#restoreFn();
+  }
+
+  /** @internal */
+  recordGet(): unknown {
+    const index = this.#accesses.length;
+    let value: unknown;
+    if (this.#onceValues.has(index)) {
+      value = this.#onceValues.get(index);
+      this.#onceValues.delete(index);
+    } else {
+      value = this.#currentValue;
+    }
+    const entry = Object.assign(Object.create(null) as Record<string, unknown>, {
+      type: 'get',
+      value,
+      stack: new Error(),
+    }) as unknown as MockPropertyAccessRecord;
+    this.#accesses.push(entry);
+    return value;
+  }
+
+  /** @internal */
+  recordSet(value: unknown): void {
+    this.#currentValue = value;
+    const entry = Object.assign(Object.create(null) as Record<string, unknown>, {
+      type: 'set',
+      value,
+      stack: new Error(),
+    }) as unknown as MockPropertyAccessRecord;
+    this.#accesses.push(entry);
+  }
+}
+
 type TimerApiName =
   | 'setTimeout'
   | 'setInterval'
@@ -583,6 +685,9 @@ export class MockTimers {
       }
 
       if (enabledSet.has('Date')) {
+        if (Reflect.get(globalThis.Date, 'isMock') === true) {
+          throw createInvalidState('Date is already being mocked!');
+        }
         const RealDate = globalThis.Date;
         const getNow = (): number => this.#now;
         const MockDate = new Proxy(RealDate, {
@@ -595,7 +700,17 @@ export class MockTimers {
           apply(target) {
             return new target(getNow()).toString();
           },
+          has(target, prop) {
+            if (prop === 'isMock') return true;
+            return Reflect.has(target, prop);
+          },
           get(target, prop, receiver) {
+            if (prop === 'isMock') {
+              return true;
+            }
+            if (prop === 'toString') {
+              return () => RealDate.toString();
+            }
             if (prop === 'now') {
               return () => getNow();
             }
@@ -882,7 +997,7 @@ export class MockTracker {
     options?: MockMethodOptions,
   ): AnyFn & { mock: MockFunctionContext } {
     if (typeof methodName !== 'string' && typeof methodName !== 'symbol') {
-      throw createInvalidArgType('methodName', 'of type string or symbol', methodName);
+      throw createInvalidArgType('methodName', 'one of type string or symbol', methodName);
     }
     if ((typeof object !== 'object' || object === null) && typeof object !== 'function') {
       throw createInvalidArgType('object', 'of type object', object);
@@ -924,15 +1039,7 @@ export class MockTracker {
       );
     }
 
-    const ownDesc = Object.getOwnPropertyDescriptor(object, methodName);
-    let protoHolder: object | null = object;
-    let resolvedDesc = ownDesc;
-    while (!resolvedDesc && protoHolder !== null) {
-      protoHolder = Object.getPrototypeOf(protoHolder);
-      if (protoHolder !== null) {
-        resolvedDesc = Object.getOwnPropertyDescriptor(protoHolder, methodName);
-      }
-    }
+    const { ownDesc, resolvedDesc } = findPropertyDescriptor(object, methodName);
 
     const originalVal: unknown = isGetter
       ? resolvedDesc?.get
@@ -948,7 +1055,10 @@ export class MockTracker {
       if (restored) return;
       restored = true;
       if (ownDesc === undefined) {
-        Reflect.deleteProperty(object, methodName);
+        Object.defineProperty(object, methodName, {
+          ...resolvedDesc,
+          configurable: true,
+        });
       } else {
         Object.defineProperty(object, methodName, ownDesc);
       }
@@ -1038,6 +1148,65 @@ export class MockTracker {
       ...baseOpts,
       setter: setterVal as boolean,
     });
+  }
+
+  property(
+    object: unknown,
+    propertyName: PropertyKey,
+    value?: unknown,
+  ): Record<PropertyKey, unknown> & { mock: MockPropertyContext } {
+    if ((typeof object !== 'object' || object === null) && typeof object !== 'function') {
+      throw createInvalidArgType('object', 'of type object', object);
+    }
+    if (typeof propertyName !== 'string' && typeof propertyName !== 'symbol') {
+      throw createInvalidArgType('propertyName', 'one of type string or symbol', propertyName);
+    }
+
+    const { ownDesc, resolvedDesc } = findPropertyDescriptor(object, propertyName);
+    if (!resolvedDesc) {
+      throw createInvalidArgValue('propertyName', propertyName, 'is not a property of the object');
+    }
+
+    const initialValue = arguments.length >= 3 ? value : resolvedDesc.value;
+    const writable =
+      'writable' in resolvedDesc ? Boolean(resolvedDesc.writable) : Boolean(resolvedDesc.set);
+    let restored = false;
+    const restoreFn = (): void => {
+      if (restored) return;
+      restored = true;
+      if (ownDesc === undefined) {
+        Reflect.deleteProperty(object, propertyName);
+      } else {
+        Object.defineProperty(object, propertyName, ownDesc);
+      }
+    };
+
+    const ctx = new MockPropertyContext(initialValue, restoreFn);
+    Object.defineProperty(object, propertyName, {
+      configurable: ownDesc ? Boolean(ownDesc.configurable) : true,
+      enumerable: Boolean(resolvedDesc.enumerable),
+      get() {
+        return ctx.recordGet();
+      },
+      set(nextVal: unknown) {
+        if (!writable) {
+          throw createInvalidArgValue('propertyName', propertyName, 'cannot be set');
+        }
+        ctx.recordSet(nextVal);
+      },
+    });
+
+    this.registerRestorable(ctx);
+    return new Proxy(object as Record<PropertyKey, unknown>, {
+      get(target, prop, receiver) {
+        if (prop === 'mock') return ctx;
+        return Reflect.get(target, prop, receiver);
+      },
+      has(target, prop) {
+        if (prop === 'mock') return true;
+        return Reflect.has(target, prop);
+      },
+    }) as Record<PropertyKey, unknown> & { mock: MockPropertyContext };
   }
 
   restoreAll(): void {

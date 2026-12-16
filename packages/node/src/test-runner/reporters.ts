@@ -251,6 +251,15 @@ function formatTapItem(rawEvent: unknown, state: { headerPrinted: boolean }): st
           typeof data.todo === 'string' && data.todo.length > 0
             ? ` # TODO ${escapeTapText(data.todo)}`
             : ' # TODO';
+      } else if (
+        isRecord(data) &&
+        data.expectFailure !== undefined &&
+        data.expectFailure !== false
+      ) {
+        directive =
+          typeof data.expectFailure === 'string'
+            ? ` # EXPECTED FAILURE ${escapeTapText(data.expectFailure)}`
+            : ' # EXPECTED FAILURE';
       }
       const details = readDetails(data);
       out += `${indent}${status} ${testNumber} - ${escapeTapText(readEventName(data))}${directive}\n`;

@@ -3014,6 +3014,9 @@ function closeUnownedDescriptor(actual: number) {
 }
 
 function removeProcess(pid: number) {
+  for (const [childPid, ownerPid] of reservedPids) {
+    if (ownerPid === pid) reservedPids.delete(childPid);
+  }
   const proc = processes.get(pid);
   if (!proc) return;
   for (const pw of proc.watchers.values()) closeKernelWatch(pw.base);
@@ -3440,6 +3443,11 @@ function syscall(pid: number, op: string, args: unknown[]): unknown {
     listeners.set(port, pid);
     return port;
   }
+  if (op === 'proc.allocPid') {
+    const reserved = Atomics.add(pidCounter, 0, 1);
+    reservedPids.set(reserved, pid);
+    return reserved;
+  }
   if (op === 'closeServer') {
     const port = args[0];
     if (typeof port !== 'number' || listeners.get(port) !== pid)
@@ -3449,6 +3457,15 @@ function syscall(pid: number, op: string, args: unknown[]): unknown {
   }
   throw fault('ENOSYS', `Unsupported syscall: ${op}`);
 }
+
+function createDefaultPidCounter(): Int32Array {
+  const view = new Int32Array(new SharedArrayBuffer(4));
+  Atomics.store(view, 0, 2);
+  return view;
+}
+
+let pidCounter: Int32Array = createDefaultPidCounter();
+const reservedPids = new Map<number, number>();
 
 function attach(
   pid: number,
@@ -3469,6 +3486,12 @@ function attach(
     (flow !== undefined && !isFlowBuffer(flow))
   )
     throw fault('EINVAL', 'Invalid process channel');
+  if (reservedPids.has(pid)) {
+    if (reservedPids.get(pid) !== descriptorParent) {
+      throw fault('EACCES', 'Reserved process identifier belongs to another parent');
+    }
+    reservedPids.delete(pid);
+  }
   const maxProcesses = resourceLimits().child.maxProcesses;
   if (processes.size >= maxProcesses)
     throw fault('EAGAIN', `Process count exceeds ${maxProcesses} process limit`, {
@@ -4026,6 +4049,9 @@ self.onmessage = (event: MessageEvent<unknown>) => {
     let value: unknown;
     if (request.op === 'ready') {
       installResourcePolicy(requireResourcePolicy(request.resources));
+      if (request.pidCounter instanceof SharedArrayBuffer && request.pidCounter.byteLength === 4) {
+        pidCounter = new Int32Array(request.pidCounter);
+      }
       value = VERSION;
     } else if (request.op === 'hostWatch' && request.port instanceof MessagePort)
       hostWatch(request.token, request.path, request.recursive, request.port);

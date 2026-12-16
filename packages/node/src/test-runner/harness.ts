@@ -16,6 +16,7 @@ import {
   type TestsStreamEvent,
   createInvalidArgType,
   createInvalidArgValue,
+  createOutOfRange,
   createTestFailureError,
   extractCallerLocation,
   formatSummaryDiagnosticMessages,
@@ -58,8 +59,11 @@ interface AsyncLocalStorageLike<T> {
 
 interface ControllerBridge {
   readonly syncStack: TestNode[];
+  readonly syncContextStack: TestNode[];
   readonly als: AsyncLocalStorageLike<TestNode | undefined> | undefined;
+  readonly contextAls: AsyncLocalStorageLike<TestNode | undefined> | undefined;
   resolveCurrentParent(): TestNode;
+  resolveCurrentContextNode(): TestNode | undefined;
   startCapturing(harness: HarnessInstance): void;
   stopCapturing(harness: HarnessInstance): void;
   rethrowReporterError(err: unknown): void;
@@ -100,12 +104,45 @@ function tryCreateAsyncContextStore<T>(
   }
 }
 
+function resolveExpectFailureConfig(raw: unknown): {
+  active: boolean;
+  eventValue: boolean | string;
+  matcher: unknown;
+} {
+  if (raw === undefined || raw === false) {
+    return { active: false, eventValue: false, matcher: undefined };
+  }
+  if (typeof raw === 'string') {
+    return { active: true, eventValue: raw, matcher: undefined };
+  }
+  if (raw instanceof RegExp || typeof raw === 'function') {
+    return { active: true, eventValue: true, matcher: raw };
+  }
+  if (typeof raw === 'object' && raw !== null) {
+    const keys = Object.keys(raw);
+    if (keys.every((k) => k === 'label' || k === 'match')) {
+      const rec = raw as Record<string, unknown>;
+      return {
+        active: true,
+        eventValue: typeof rec.label === 'string' ? rec.label : true,
+        matcher: rec.match,
+      };
+    }
+    return { active: true, eventValue: true, matcher: raw };
+  }
+  return { active: true, eventValue: true, matcher: undefined };
+}
+
 function validateTimeoutOption(value: unknown): number {
-  if (typeof value !== 'number' || Number.isNaN(value) || value < 0) {
+  if (typeof value !== 'number') {
     throw createInvalidArgType('options.timeout', 'number', value);
   }
-  if (Number.isFinite(value) && value > TIMEOUT_MAX) {
-    throw createInvalidArgValue('options.timeout', value, `must be <= ${TIMEOUT_MAX}`);
+  if (
+    Number.isNaN(value) ||
+    value < 0 ||
+    (value !== Number.POSITIVE_INFINITY && value > TIMEOUT_MAX)
+  ) {
+    throw createOutOfRange('options.timeout', `>= 0 && <= ${TIMEOUT_MAX}`, value);
   }
   return value;
 }
@@ -156,16 +193,30 @@ function parseTestCall(nameArg: unknown, optionsArg: unknown, fnArg: unknown): P
   }
 
   const optsRecord = isRecord(rawOptions) ? rawOptions : {};
+  if (typeof optsRecord.fn === 'function') {
+    const optFn = optsRecord.fn as UserFn;
+    fn = optFn;
+    if (name === '<anonymous>' && optFn.name) {
+      name = optFn.name;
+    }
+  }
+  if (typeof optsRecord.name === 'string') {
+    name = optsRecord.name;
+  }
+
   const options: TestOptions = {};
-  if (optsRecord.concurrency !== undefined) {
+  if (optsRecord.concurrency !== undefined && optsRecord.concurrency !== null) {
     if (typeof optsRecord.concurrency === 'boolean') {
       options.concurrency = optsRecord.concurrency;
     } else if (typeof optsRecord.concurrency === 'number') {
-      if (!Number.isInteger(optsRecord.concurrency) || optsRecord.concurrency < 1) {
-        throw createInvalidArgValue(
+      if (!Number.isInteger(optsRecord.concurrency)) {
+        throw createOutOfRange('options.concurrency', 'an integer', optsRecord.concurrency);
+      }
+      if (optsRecord.concurrency < 1 || optsRecord.concurrency > 4_294_967_295) {
+        throw createOutOfRange(
           'options.concurrency',
+          '>= 1 && <= 4294967295',
           optsRecord.concurrency,
-          'must be a positive integer',
         );
       }
       options.concurrency = optsRecord.concurrency;
@@ -192,7 +243,7 @@ function parseTestCall(nameArg: unknown, optionsArg: unknown, fnArg: unknown): P
   if (optsRecord.todo !== undefined) {
     options.todo = typeof optsRecord.todo === 'string' ? optsRecord.todo : Boolean(optsRecord.todo);
   }
-  if (optsRecord.timeout !== undefined) {
+  if (optsRecord.timeout !== undefined && optsRecord.timeout !== null) {
     options.timeout = validateTimeoutOption(optsRecord.timeout);
   }
   if (optsRecord.plan !== undefined) {
@@ -204,6 +255,21 @@ function parseTestCall(nameArg: unknown, optionsArg: unknown, fnArg: unknown): P
       throw createInvalidArgType('options.plan', 'non-negative integer', optsRecord.plan);
     }
     options.plan = optsRecord.plan;
+  }
+  if (optsRecord.expectFailure !== undefined) {
+    if (
+      typeof optsRecord.expectFailure === 'object' &&
+      optsRecord.expectFailure !== null &&
+      !(optsRecord.expectFailure instanceof RegExp) &&
+      Object.keys(optsRecord.expectFailure).length === 0
+    ) {
+      throw createInvalidArgValue(
+        'options.expectFailure',
+        optsRecord.expectFailure,
+        'must not be an empty object',
+      );
+    }
+    options.expectFailure = optsRecord.expectFailure;
   }
 
   return {
@@ -366,6 +432,7 @@ class TestNode implements ContextBackingNode {
   readonly #attempt = 0;
   #skip: boolean | string | undefined;
   #todo: boolean | string | undefined;
+  #expectFailure: unknown;
   #runOnlyChildren: boolean;
   #hasOnlyTests = false;
   #acceptingSubtests = true;
@@ -423,6 +490,12 @@ class TestNode implements ContextBackingNode {
     ) {
       this.#todo = true;
     }
+    this.#expectFailure =
+      params.options.expectFailure !== undefined && params.options.expectFailure !== false
+        ? params.options.expectFailure
+        : params.parent && params.parent.kind !== 'root'
+          ? params.parent.#expectFailure
+          : undefined;
     if (params.options.plan !== undefined) {
       this.#plannedCount = params.options.plan;
     }
@@ -491,7 +564,7 @@ class TestNode implements ContextBackingNode {
   }
 
   get filePath(): string | undefined {
-    return this.location.file ?? this.harness.defaultFilePath;
+    return this.harness.defaultFilePath ?? this.location.file;
   }
 
   get signal(): AbortSignal {
@@ -1167,6 +1240,44 @@ class TestNode implements ContextBackingNode {
           }
           await this.awaitUnfinishedSubtests();
         }
+        const efConfig = resolveExpectFailureConfig(this.#expectFailure);
+        if (efConfig.active && !wasSkippedBeforeRun && !this.#abortController.signal.aborted) {
+          if (this.#error === null) {
+            this.#error = createTestFailureError(
+              'test was expected to fail but passed',
+              'expectedFailure',
+            );
+          } else {
+            const actualErr = isTestFailureError(this.#error) ? this.#error.cause : this.#error;
+            if (efConfig.matcher !== undefined) {
+              const rawAssert = this.deps.loadModule('node:assert');
+              const assertThrows =
+                (typeof rawAssert === 'function' || isRecord(rawAssert)) &&
+                typeof Reflect.get(rawAssert, 'throws') === 'function'
+                  ? (Reflect.get(rawAssert, 'throws') as (
+                      block: () => unknown,
+                      error: unknown,
+                    ) => void)
+                  : undefined;
+              try {
+                if (assertThrows) {
+                  assertThrows.call(
+                    rawAssert,
+                    () => {
+                      throw actualErr;
+                    },
+                    efConfig.matcher,
+                  );
+                }
+                this.#error = null;
+              } catch (matchErr) {
+                this.#error = createTestFailureError(matchErr, 'testCodeFailure');
+              }
+            } else {
+              this.#error = null;
+            }
+          }
+        }
         if (this.#error === null && this.#failedSubtestCount > 0) {
           const n = this.#failedSubtestCount;
           this.#error = createTestFailureError(
@@ -1339,10 +1450,17 @@ class TestNode implements ContextBackingNode {
       : this.#outputNumber;
   }
 
-  private directiveFields(): { skip?: string | boolean; todo?: string | boolean } {
-    if (isDirective(this.#skip)) return { skip: this.#skip };
-    if (isDirective(this.#todo)) return { todo: this.#todo };
-    return {};
+  private directiveFields(): {
+    skip?: string | boolean;
+    todo?: string | boolean;
+    expectFailure?: unknown;
+  } {
+    const out: { skip?: string | boolean; todo?: string | boolean; expectFailure?: unknown } = {};
+    if (isDirective(this.#skip)) out.skip = this.#skip;
+    else if (isDirective(this.#todo)) out.todo = this.#todo;
+    const ef = resolveExpectFailureConfig(this.#expectFailure);
+    if (ef.active) out.expectFailure = ef.eventValue;
+    return out;
   }
 
   private emitComplete(durationMs: number): void {
@@ -1540,8 +1658,19 @@ class TestNode implements ContextBackingNode {
       throw createAbortFailure(hook.options.signal);
     }
     const hookTimeout = hook.options.timeout ?? this.harness.defaultTimeout;
-    const runPromise = this.callUserFn(hook.fn, ctx, scopeOverride ?? hook.owner);
-    await raceHookPromise(this.deps, runPromise, hookTimeout, hook.options.signal);
+    this.harness.pushHookOwner(hook.owner);
+    try {
+      const runPromise = this.callUserFn(
+        hook.fn,
+        ctx,
+        scopeOverride ?? hook.owner,
+        undefined,
+        hook.owner,
+      );
+      await raceHookPromise(this.deps, runPromise, hookTimeout, hook.options.signal);
+    } finally {
+      this.harness.popHookOwner(hook.owner);
+    }
   }
 
   private async callUserFn(
@@ -1549,6 +1678,7 @@ class TestNode implements ContextBackingNode {
     ctx: TestContext | SuiteContext,
     scopeNode: TestNode,
     onCbAndPromise?: (err: TestFailureError) => void,
+    contextNode: TestNode = scopeNode,
   ): Promise<void> {
     if (fn.length === 2) {
       let calledCount = 0;
@@ -1575,7 +1705,11 @@ class TestNode implements ContextBackingNode {
         if (err) rejectCb(err);
         else resolveCb();
       };
-      const ret = this.harness.runInNodeScope(scopeNode, () => Reflect.apply(fn, ctx, [ctx, done]));
+      const ret = this.harness.runInNodeScope(
+        scopeNode,
+        () => Reflect.apply(fn, ctx, [ctx, done]),
+        contextNode,
+      );
       if (isPromiseLike(ret)) {
         const cbErr = createTestFailureError(
           'passed a callback but also returned a Promise',
@@ -1593,7 +1727,11 @@ class TestNode implements ContextBackingNode {
       return;
     }
 
-    const ret = this.harness.runInNodeScope(scopeNode, () => Reflect.apply(fn, ctx, [ctx]));
+    const ret = this.harness.runInNodeScope(
+      scopeNode,
+      () => Reflect.apply(fn, ctx, [ctx]),
+      contextNode,
+    );
     if (isPromiseLike(ret)) {
       await Promise.resolve(ret);
     }
@@ -1630,6 +1768,7 @@ export class HarnessInstance {
   readonly #bridge: ControllerBridge;
   readonly #runningNodes: TestNode[] = [];
   readonly #bodyRunningNodes: TestNode[] = [];
+  readonly #hookOwnerStack: TestNode[] = [];
   readonly #pendingDiscoveries: TestNode[] = [];
   readonly #inFlightThenables = new Set<Promise<void>>();
   #drainingDiscoveries: Promise<void> | undefined;
@@ -1757,6 +1896,21 @@ export class HarnessInstance {
     if (idx !== -1) this.#bodyRunningNodes.splice(idx, 1);
   }
 
+  pushHookOwner(node: TestNode): void {
+    this.#hookOwnerStack.push(node);
+  }
+
+  popHookOwner(node: TestNode): void {
+    const idx = this.#hookOwnerStack.lastIndexOf(node);
+    if (idx !== -1) this.#hookOwnerStack.splice(idx, 1);
+  }
+
+  currentHookOwner(): TestNode | undefined {
+    return this.#hookOwnerStack.length > 0
+      ? this.#hookOwnerStack[this.#hookOwnerStack.length - 1]
+      : undefined;
+  }
+
   deepestBodyRunningNode(): TestNode | undefined {
     let best: TestNode | undefined;
     for (let i = this.#bodyRunningNodes.length - 1; i >= 0; i -= 1) {
@@ -1768,14 +1922,18 @@ export class HarnessInstance {
     return best;
   }
 
-  runInNodeScope<R>(node: TestNode, fn: () => R): R {
+  runInNodeScope<R>(node: TestNode, fn: () => R, contextNode: TestNode = node): R {
     this.#bridge.syncStack.push(node);
+    this.#bridge.syncContextStack.push(contextNode);
+    const runWithContext = (): R =>
+      this.#bridge.contextAls ? this.#bridge.contextAls.run(contextNode, fn) : fn();
     try {
       if (this.#bridge.als) {
-        return this.#bridge.als.run(node, fn);
+        return this.#bridge.als.run(node, runWithContext);
       }
-      return fn();
+      return runWithContext();
     } finally {
+      this.#bridge.syncContextStack.pop();
       this.#bridge.syncStack.pop();
     }
   }
@@ -1839,7 +1997,10 @@ export class HarnessInstance {
     }
     const parsed = parseTestCall(nameArg, optionsArg, fnArg);
     if (preset) {
-      Object.assign(parsed.options, preset);
+      for (const [k, v] of Object.entries(preset)) {
+        if (k === 'expectFailure' && parsed.options.expectFailure !== undefined) continue;
+        Reflect.set(parsed.options, k, v);
+      }
     }
     let parent = explicitParent ?? this.root;
     if (parent.kind === 'root') {
@@ -2429,7 +2590,9 @@ export function createTestModuleController(
   const snapshotManager = new SnapshotManager(deps);
   const rootMock = createMockTracker(deps, builtinsTarget);
   const syncStack: TestNode[] = [];
+  const syncContextStack: TestNode[] = [];
   const als = tryCreateAsyncContextStore<TestNode>(deps);
+  const contextAls = tryCreateAsyncContextStore<TestNode>(deps);
   const fileHarnessStack: HarnessInstance[] = [];
   const capturingStack: HarnessInstance[] = [];
   const lockTails = new Map<object | undefined, Promise<void>>();
@@ -2502,7 +2665,22 @@ export function createTestModuleController(
 
   const bridge: ControllerBridge = {
     syncStack,
+    syncContextStack,
     als,
+    contextAls,
+    resolveCurrentContextNode(): TestNode | undefined {
+      if (syncContextStack.length > 0) return syncContextStack[syncContextStack.length - 1];
+      const fromAls = contextAls?.getStore();
+      if (fromAls) return fromAls;
+      const fh =
+        fileHarnessStack.length > 0 ? fileHarnessStack[fileHarnessStack.length - 1] : undefined;
+      const harness = fh ?? defaultHarness;
+      const hookOwner = harness.currentHookOwner();
+      if (hookOwner) return hookOwner;
+      const discovering = harness.getAsyncDiscoveryNode();
+      if (discovering) return discovering;
+      return harness.deepestBodyRunningNode();
+    },
     resolveCurrentParent(): TestNode {
       if (syncStack.length > 0) return syncStack[syncStack.length - 1];
       const fromAls = als?.getStore();
@@ -2590,6 +2768,9 @@ export function createTestModuleController(
   const testTodo = (name?: unknown, options?: unknown, fn?: unknown): Promise<void> =>
     registerGlobal('test', name, options, fn, { todo: true });
 
+  const testExpectFailure = (name?: unknown, options?: unknown, fn?: unknown): Promise<void> =>
+    registerGlobal('test', name, options, fn, { expectFailure: true });
+
   const suite = (name?: unknown, options?: unknown, fn?: unknown): Promise<void> =>
     registerGlobal('suite', name, options, fn);
 
@@ -2602,11 +2783,25 @@ export function createTestModuleController(
   const suiteTodo = (name?: unknown, options?: unknown, fn?: unknown): Promise<void> =>
     registerGlobal('suite', name, options, fn, { todo: true });
 
+  const suiteExpectFailure = (name?: unknown, options?: unknown, fn?: unknown): Promise<void> =>
+    registerGlobal('suite', name, options, fn, { expectFailure: true });
+
+  const getTestContext = (): TestContext | undefined => {
+    const node = bridge.resolveCurrentContextNode();
+    return node ? node.testContext : undefined;
+  };
+
   Object.defineProperties(suite, {
     name: { value: 'suite', writable: false, enumerable: false, configurable: true },
     skip: { value: suiteSkip, writable: true, enumerable: true, configurable: true },
     todo: { value: suiteTodo, writable: true, enumerable: true, configurable: true },
     only: { value: suiteOnly, writable: true, enumerable: true, configurable: true },
+    expectFailure: {
+      value: suiteExpectFailure,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
   });
 
   const before = (fn?: unknown, options?: unknown): void => {
@@ -2809,6 +3004,13 @@ export function createTestModuleController(
     skip: { value: testSkip, writable: true, enumerable: true, configurable: true },
     todo: { value: testTodo, writable: true, enumerable: true, configurable: true },
     only: { value: testOnly, writable: true, enumerable: true, configurable: true },
+    expectFailure: {
+      value: testExpectFailure,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    },
+    getTestContext: { value: getTestContext, writable: true, enumerable: true, configurable: true },
     after: { value: after, writable: true, enumerable: true, configurable: true },
     afterEach: { value: afterEach, writable: true, enumerable: true, configurable: true },
     before: { value: before, writable: true, enumerable: true, configurable: true },

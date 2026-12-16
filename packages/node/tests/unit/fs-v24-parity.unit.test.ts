@@ -534,4 +534,44 @@ describe('fs v24 parity regressions', () => {
     });
     expect(fhOut).toBe('abcdefgh');
   });
+
+  it('does not leak stdin retain handles when resume() is immediately followed by pause()', async () => {
+    let retained = 0;
+    const dummyPort = new MessageChannel();
+    try {
+      const fakeSys = {
+        call(op: string): unknown {
+          if (op === 'stdin.read') return false;
+          if (op === 'stdin.close') return undefined;
+          throw new Error(`unexpected ${op}`);
+        },
+      };
+      const input = createStdin(
+        fakeSys as never,
+        dummyPort.port1,
+        () => {
+          retained++;
+        },
+        () => {
+          retained--;
+        },
+        false,
+        () => {},
+      );
+      input.stream.resume();
+      input.stream.pause();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(retained).toBe(0);
+
+      input.stream.resume();
+      input.stream.pause();
+      input.stream.resume();
+      input.stream.pause();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(retained).toBe(0);
+    } finally {
+      dummyPort.port1.close();
+      dummyPort.port2.close();
+    }
+  });
 });

@@ -2,6 +2,7 @@ import type { TestRunnerBuiltinsDeps } from '../builtins/test-runner';
 
 export type TestFailureType =
   | 'testCodeFailure'
+  | 'expectedFailure'
   | 'hookFailed'
   | 'subtestsFailed'
   | 'cancelledByParent'
@@ -65,6 +66,7 @@ export interface TestOutcomeData extends SourceLocation {
   details: TestResultDetails;
   skip?: string | boolean;
   todo?: string | boolean;
+  expectFailure?: unknown;
 }
 
 export interface TestPlanData extends SourceLocation {
@@ -151,6 +153,8 @@ export type TestsStreamEvent =
 export type EventSink = (event: TestsStreamEvent) => void;
 
 export interface TestOptions {
+  name?: string;
+  fn?: unknown;
   concurrency?: number | boolean;
   only?: boolean;
   signal?: AbortSignal;
@@ -158,6 +162,7 @@ export interface TestOptions {
   timeout?: number;
   todo?: boolean | string;
   plan?: number;
+  expectFailure?: unknown;
 }
 
 export interface HookOptions {
@@ -207,18 +212,49 @@ export function describeReceivedValue(value: unknown): string {
     return `function ${value.name || ''}`.trim();
   }
   if (typeof value === 'object') {
+    if (Array.isArray(value)) return 'an instance of Array';
     const ctorName = value.constructor?.name;
     return ctorName ? `an instance of ${ctorName}` : 'Object';
   }
   if (typeof value === 'string') {
-    return `type string (${JSON.stringify(value)})`;
+    const truncated = value.length > 26 ? `${value.slice(0, 23)}...` : value;
+    return `type string ('${truncated.replace(/'/g, "\\'")}')`;
   }
   return `type ${typeof value} (${String(value)})`;
 }
 
+function formatExpectedTypeDescription(expected: string): string {
+  if (
+    expected.startsWith('of type ') ||
+    expected.startsWith('one of ') ||
+    expected.startsWith('an ') ||
+    expected.startsWith('a ')
+  ) {
+    return expected;
+  }
+  const lower = expected.toLowerCase();
+  if (
+    lower === 'string' ||
+    lower === 'number' ||
+    lower === 'boolean' ||
+    lower === 'function' ||
+    lower === 'object' ||
+    lower === 'symbol' ||
+    lower === 'bigint' ||
+    lower === 'undefined'
+  ) {
+    return `of type ${lower}`;
+  }
+  if (expected === 'AbortSignal') return 'an instance of AbortSignal';
+  if (expected === 'boolean or number') return 'one of type boolean or number';
+  if (expected === 'non-negative integer') return 'a non-negative integer';
+  return expected;
+}
+
 export function createInvalidArgType(name: string, expected: string, actual: unknown): CodedError {
+  const kind = name.includes('.') ? 'property' : 'argument';
   const err = new TypeError(
-    `The "${name}" argument must be ${expected}. Received ${describeReceivedValue(actual)}`,
+    `The "${name}" ${kind} must be ${formatExpectedTypeDescription(expected)}. Received ${describeReceivedValue(actual)}`,
   );
   return Object.assign(err, { code: 'ERR_INVALID_ARG_TYPE' });
 }
@@ -229,15 +265,24 @@ export function createInvalidArgValue(
   reason = 'is invalid',
 ): CodedError {
   let rendered: string;
-  if (typeof value === 'string') rendered = JSON.stringify(value);
-  else {
+  if (typeof value === 'string') rendered = `'${value.replace(/'/g, "\\'")}'`;
+  else if (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === 0 &&
+    Object.getPrototypeOf(value) === Object.prototype
+  ) {
+    rendered = '{}';
+  } else {
     try {
       rendered = String(value);
     } catch {
       rendered = Object.prototype.toString.call(value);
     }
   }
-  const err = new TypeError(`The argument '${name}' ${reason}. Received ${rendered}`);
+  const kind = name.includes('.') ? 'property' : 'argument';
+  const err = new TypeError(`The ${kind} '${name}' ${reason}. Received ${rendered}`);
   return Object.assign(err, { code: 'ERR_INVALID_ARG_VALUE' });
 }
 

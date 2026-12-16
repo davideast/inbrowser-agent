@@ -54,5 +54,9 @@ export function createChildProcessBuiltin({
     fs,
     onPrepareSync,
     emitWarning,
+    () => {
+      const pid = sys.call('proc.allocPid', []);
+      return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+    },
   );
 }

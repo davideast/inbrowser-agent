@@ -281,7 +281,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     !isFlowBuffer(boot.flow) ||
     !isResourcePolicy(boot.resources) ||
     !Array.isArray(boot.argv) ||
-    typeof boot.argv[0] !== 'string' ||
+    (boot.command === 'posix' && typeof boot.argv[0] !== 'string') ||
     Array.from(boot.argv).some((arg) => typeof arg !== 'string' || arg.includes('\0')) ||
     typeof boot.moduleBase !== 'string' ||
     !record(boot.options) ||
@@ -2772,45 +2772,144 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       idle();
       return;
     }
-    const program = boot.command === 'sh' ? parseShell(boot.argv) : undefined;
-    const singleExpanded =
-      program && program.length === 1 && !program[0]?.redirects.length
-        ? expandShellWords(program[0]!, process.env)
-        : undefined;
-    const singleBuiltin = singleExpanded ? runShellBuiltin(singleExpanded) : undefined;
-    if (singleBuiltin) {
-      if (singleBuiltin.stdout) output('stdout', singleBuiltin.stdout);
-      process.exitCode = singleBuiltin.status;
-      evaluating = false;
-      idle();
-      return;
-    }
-    if (program && (program.length > 1 || program[0]?.redirects.length)) {
-      process.exitCode = await runShell(
-        program,
-        cwd,
-        process.env,
-        fs,
-        builtins.child_process.spawn,
-        (text) => output('stderr', text),
-        (text) => output('stdout', text),
-      );
-      evaluating = false;
-      idle();
-      return;
-    }
-    let singleTarget: ShellEntryTarget | undefined;
-    if (program?.[0]) {
-      singleTarget = shellTarget(program[0], cwd, process.env, fs, singleExpanded);
-      if (singleTarget.kind === 'posix') {
-        process.exitCode = await runPosixEntry(singleTarget.name, singleTarget.argv);
-        evaluating = false;
-        idle();
-        return;
+    const drainStdinSource = (maxBytes: number, tooLargeMessage: string) =>
+      new Promise<string>((resolve, reject) => {
+        const stream = input.stream;
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        const finish = (err?: unknown) => {
+          stream.removeListener('data', onData);
+          stream.removeListener('end', onEnd);
+          stream.removeListener('close', onClose);
+          stream.removeListener('error', onError);
+          if (err !== undefined) {
+            reject(err);
+            return;
+          }
+          resolve(Buffer.concat(chunks, total).toString('utf8'));
+        };
+        const onData = (chunk: unknown) => {
+          const bytes =
+            chunk instanceof Uint8Array
+              ? chunk
+              : typeof chunk === 'string'
+                ? Buffer.from(chunk, 'utf8')
+                : Buffer.from(String(chunk), 'utf8');
+          total += bytes.byteLength;
+          if (total > maxBytes) {
+            finish(fault('E2BIG', tooLargeMessage));
+            return;
+          }
+          chunks.push(bytes);
+        };
+        const onEnd = () => finish();
+        const onClose = () => finish();
+        const onError = (err: unknown) => finish(err);
+        if (stream.readableEnded || stream.destroyed) {
+          finish();
+          return;
+        }
+        stream.on('data', onData);
+        stream.on('end', onEnd);
+        stream.on('close', onClose);
+        stream.on('error', onError);
+        stream.resume();
+      });
+
+    const executeShellLine = async (
+      shellArgs: string[],
+    ): Promise<{ nodeArgv?: string[]; status?: number }> => {
+      const program = parseShell(shellArgs);
+      const singleExpanded =
+        program.length === 1 && !program[0]?.redirects.length
+          ? expandShellWords(program[0]!, process.env)
+          : undefined;
+      const singleBuiltin = singleExpanded ? runShellBuiltin(singleExpanded) : undefined;
+      if (singleBuiltin) {
+        if (singleBuiltin.stdout) output('stdout', singleBuiltin.stdout);
+        return { status: singleBuiltin.status };
+      }
+      if (program.length > 1 || program[0]?.redirects.length) {
+        return {
+          status: await runShell(
+            program,
+            cwd,
+            process.env,
+            fs,
+            builtins.child_process.spawn,
+            (text) => output('stderr', text),
+            (text) => output('stdout', text),
+          ),
+        };
+      }
+      if (program[0]) {
+        const singleTarget = shellTarget(program[0], cwd, process.env, fs, singleExpanded);
+        if (singleTarget.kind === 'posix') {
+          return { status: await runPosixEntry(singleTarget.name, singleTarget.argv) };
+        }
+        return { nodeArgv: singleTarget.argv };
+      }
+      return { status: 0 };
+    };
+
+    let shellNodeArgv: string[] | undefined;
+    if (boot.command === 'sh') {
+      if (boot.argv.length === 0) {
+        const script = await drainStdinSource(
+          limits.child.shellScriptBytes,
+          'Shell script exceeds 64 KiB',
+        );
+        const lines = script
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0 && !line.startsWith('#'));
+        if (lines.length === 0) {
+          process.exitCode = 0;
+          evaluating = false;
+          idle();
+          return;
+        }
+        let lastStatus = 0;
+        for (let index = 0; index < lines.length; index++) {
+          const res = await executeShellLine(['-c', lines[index]!]);
+          if (res.nodeArgv !== undefined) {
+            if (index === lines.length - 1) {
+              shellNodeArgv = res.nodeArgv;
+              break;
+            }
+            const proc = await new Promise<{ status: number }>((resolve, reject) => {
+              const child = builtins.child_process.spawn('/bin/node', res.nodeArgv!, {
+                cwd,
+                env: { ...process.env },
+                stdio: 'inherit',
+              });
+              child.on('error', reject);
+              child.on('close', (code: number | null) => resolve({ status: code ?? 1 }));
+            });
+            lastStatus = proc.status;
+          } else {
+            lastStatus = res.status ?? 0;
+          }
+        }
+        if (shellNodeArgv === undefined) {
+          process.exitCode = lastStatus;
+          evaluating = false;
+          idle();
+          return;
+        }
+      } else {
+        const res = await executeShellLine(boot.argv);
+        if (res.nodeArgv === undefined) {
+          process.exitCode = res.status ?? 0;
+          evaluating = false;
+          idle();
+          return;
+        }
+        shellNodeArgv = res.nodeArgv;
       }
     }
-    let argv = singleTarget ? singleTarget.argv : initialNodeArgv;
-    if (program?.[0] && argv[0]?.startsWith('-')) {
+    let argv = shellNodeArgv ?? initialNodeArgv;
+    if (boot.command === 'sh' && argv[0]?.startsWith('-')) {
       const split = splitNodeCliArgv(argv);
       try {
         startup = parseExecArgv([...startup.argv, ...split.execArgv]);
@@ -2836,13 +2935,25 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
     }
     const testRunnerMode = !boot.thread && hasExecArgvFlag(startup.argv, '--test');
-    const rawEvalSource = testRunnerMode
+    let rawEvalSource = testRunnerMode
       ? '// child_process\n'
       : record(boot.thread)
         ? typeof boot.thread.evalSource === 'string'
           ? boot.thread.evalSource
           : undefined
         : cliEval.source;
+    if (
+      boot.command === 'node' &&
+      !boot.thread &&
+      !testRunnerMode &&
+      rawEvalSource === undefined &&
+      (argv.length === 0 || argv[0] === '-')
+    ) {
+      rawEvalSource = await drainStdinSource(
+        limits.modules.sourceBytes,
+        'Stdin script exceeds source size limit',
+      );
+    }
     const entry = argv[0];
     if (!testRunnerMode && rawEvalSource === undefined && typeof entry !== 'string')
       throw fault('EINVAL', 'Missing process entry');
