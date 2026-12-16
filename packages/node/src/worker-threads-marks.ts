@@ -50,6 +50,115 @@ export function registerStructuredClonePortHandler(handler: StructuredClonePortH
   structuredClonePortHandler = handler;
 }
 
+export interface CustomCloneEntry {
+  clone: () => unknown;
+  sizeBytes: number;
+}
+type CustomCloneHook = (value: unknown) => CustomCloneEntry | undefined;
+const customCloneHooks: CustomCloneHook[] = [];
+
+export function registerCustomCloneHook(hook: CustomCloneHook): void {
+  if (!customCloneHooks.includes(hook)) customCloneHooks.push(hook);
+}
+
+export function matchCustomClone(value: unknown): CustomCloneEntry | undefined {
+  if (customCloneHooks.length === 0 || value === null || typeof value !== 'object') {
+    return undefined;
+  }
+  for (const hook of customCloneHooks) {
+    const entry = hook(value);
+    if (entry) return entry;
+  }
+  return undefined;
+}
+
+function extractCustomClones(root: unknown): {
+  value: unknown;
+  clones: Map<number, CustomCloneEntry>;
+  markerKey: string;
+} {
+  const clones = new Map<number, CustomCloneEntry>();
+  const markerKey = `__ibClone_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
+  if (customCloneHooks.length === 0) return { value: root, clones, markerKey };
+  const direct = matchCustomClone(root);
+  if (direct) {
+    clones.set(0, direct);
+    return { value: { [markerKey]: 0 }, clones, markerKey };
+  }
+  const seen = new Set<object>();
+  let nextId = 0;
+  const walk = (node: unknown): unknown => {
+    if (node === null || typeof node !== 'object') return node;
+    const matched = matchCustomClone(node);
+    if (matched) {
+      const id = nextId++;
+      clones.set(id, matched);
+      return { [markerKey]: id };
+    }
+    if (seen.has(node)) return node;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      let changed = false;
+      const out = node.map((item) => {
+        const next = walk(item);
+        if (next !== item) changed = true;
+        return next;
+      });
+      return changed ? out : node;
+    }
+    if (Object.getPrototypeOf(node) === Object.prototype) {
+      let changed = false;
+      const out: Record<string, unknown> = {};
+      for (const key of Object.keys(node)) {
+        const val: unknown = Reflect.get(node, key);
+        const next = walk(val);
+        if (next !== val) changed = true;
+        out[key] = next;
+      }
+      return changed ? out : node;
+    }
+    return node;
+  };
+  const rewritten = walk(root);
+  return { value: clones.size > 0 ? rewritten : root, clones, markerKey };
+}
+
+function restoreCustomClones(
+  root: unknown,
+  clones: Map<number, CustomCloneEntry>,
+  markerKey: string,
+): unknown {
+  if (clones.size === 0) return root;
+  const seen = new Set<object>();
+  const walk = (node: unknown): unknown => {
+    if (node === null || typeof node !== 'object') return node;
+    if (
+      Object.getPrototypeOf(node) === Object.prototype &&
+      Object.keys(node).length === 1 &&
+      Object.hasOwn(node, markerKey)
+    ) {
+      const id = Reflect.get(node, markerKey);
+      if (typeof id === 'number') {
+        const entry = clones.get(id);
+        if (entry) return entry.clone();
+      }
+    }
+    if (seen.has(node)) return node;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (let i = 0; i < node.length; i++) node[i] = walk(node[i]);
+      return node;
+    }
+    if (Object.getPrototypeOf(node) === Object.prototype) {
+      for (const key of Object.keys(node)) {
+        Reflect.set(node, key, walk(Reflect.get(node, key)));
+      }
+    }
+    return node;
+  };
+  return walk(root);
+}
+
 let channelSupportInstalled = false;
 let structuredCloneWrapped = false;
 
@@ -420,15 +529,18 @@ export function installStructuredCloneMarks(): void {
       }
       if (transfer) assertTransferableAllowed(transfer);
       assertCloneableGraph(value);
+      const { value: preparedValue, clones, markerKey } = extractCustomClones(value);
       if (transfer && structuredClonePortHandler && transfer.some(isThreadPort)) {
-        return structuredClonePortHandler(value, transfer, (nv, nt) =>
+        const cloned = structuredClonePortHandler(preparedValue, transfer, (nv, nt) =>
           Reflect.apply(baseClone, this, [nv, { transfer: nt }]),
         );
+        return restoreCustomClones(cloned, clones, markerKey);
       }
-      if (arguments.length === 1) {
-        return Reflect.apply(baseClone, this, [value]);
-      }
-      return Reflect.apply(baseClone, this, [value, nextOptions]);
+      const cloned =
+        arguments.length === 1
+          ? Reflect.apply(baseClone, this, [preparedValue])
+          : Reflect.apply(baseClone, this, [preparedValue, nextOptions]);
+      return restoreCustomClones(cloned, clones, markerKey);
     },
   }.structuredClone;
   Object.defineProperty(wrapped, 'length', {

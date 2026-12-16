@@ -63,7 +63,23 @@ import {
   validateNumber,
   validateObject,
 } from './node-errors';
+import {
+  type EwmaState,
+  decodeHistogramCbor,
+  encodeHistogramCbor,
+} from './perf-hooks-histogram-codec';
+import {
+  type QrdeBucket,
+  type QrdePreparedSnapshot,
+  computeQrde,
+  validateQrdeOptions,
+} from './perf-hooks-qrde';
 import { record } from './protocol';
+import {
+  markAsUncloneable,
+  markAsUntransferable,
+  registerCustomCloneHook,
+} from './worker-threads-marks';
 
 // Other standard Node entry types (dns/gc/http/http2/net/quic) have no source
 // in this runtime; they are omitted from supportedEntryTypes and ignored by
@@ -137,21 +153,34 @@ function bitLength(value: bigint): number {
 }
 
 interface HdrState {
+  readonly lowestTrackable: bigint;
   readonly highestTrackable: bigint;
+  readonly figures: number;
   readonly unitMagnitude: number;
   readonly subBucketHalfCountMagnitude: number;
   readonly subBucketCount: number;
   readonly subBucketHalfCount: number;
   readonly countsLen: number;
+  normalizingIndexOffset: number;
+  conversionRatio: number;
   counts: BigInt64Array;
   hdrTotalCount: bigint;
   exceeds: bigint;
   minValue: bigint;
   maxValue: bigint;
   lastDeltaNs: bigint | undefined;
+  resetCount: number;
+  ewma: EwmaState | undefined;
+  version: number;
+  qrdeCache: QrdePreparedSnapshot | undefined;
 }
 
-function createHdrState(lowest: bigint, highest: bigint, figures: number): HdrState {
+function createHdrState(
+  lowest: bigint,
+  highest: bigint,
+  figures: number,
+  ewma?: EwmaState,
+): HdrState {
   const unitMagnitude = Math.max(0, bitLength(lowest) - 1);
   const largestSingleUnit = 2n * 10n ** BigInt(figures);
   const subBucketCountMagnitude = Math.max(1, bitLength(largestSingleUnit - 1n));
@@ -170,19 +199,191 @@ function createHdrState(lowest: bigint, highest: bigint, figures: number): HdrSt
   const countsLen = (bucketsNeeded + 1) * subBucketHalfCount;
 
   return {
+    lowestTrackable: lowest,
     highestTrackable: highest,
+    figures,
     unitMagnitude,
     subBucketHalfCountMagnitude,
     subBucketCount,
     subBucketHalfCount,
     countsLen,
+    normalizingIndexOffset: 0,
+    conversionRatio: 1,
     counts: new BigInt64Array(countsLen),
     hdrTotalCount: 0n,
     exceeds: 0n,
     minValue: INT64_MAX,
     maxValue: 0n,
     lastDeltaNs: undefined,
+    resetCount: 0,
+    ewma: ewma ? { ...ewma } : undefined,
+    version: 0,
+    qrdeCache: undefined,
   };
+}
+
+function cloneHdrState(src: HdrState, includeEwma = true): HdrState {
+  return {
+    lowestTrackable: src.lowestTrackable,
+    highestTrackable: src.highestTrackable,
+    figures: src.figures,
+    unitMagnitude: src.unitMagnitude,
+    subBucketHalfCountMagnitude: src.subBucketHalfCountMagnitude,
+    subBucketCount: src.subBucketCount,
+    subBucketHalfCount: src.subBucketHalfCount,
+    countsLen: src.countsLen,
+    normalizingIndexOffset: src.normalizingIndexOffset,
+    conversionRatio: src.conversionRatio,
+    counts: src.counts.slice(),
+    hdrTotalCount: src.hdrTotalCount,
+    exceeds: src.exceeds,
+    minValue: src.minValue,
+    maxValue: src.maxValue,
+    lastDeltaNs: src.lastDeltaNs,
+    resetCount: src.resetCount,
+    ewma: includeEwma && src.ewma ? { ...src.ewma } : undefined,
+    version: src.version,
+    qrdeCache: undefined,
+  };
+}
+
+function bumpHdrVersion(state: HdrState): void {
+  state.version++;
+  state.qrdeCache = undefined;
+}
+
+function ewmaUpdate(state: HdrState, value: bigint): void {
+  const ewma = state.ewma;
+  if (!ewma) return;
+  const v = Number(value);
+  const { alpha, threshold } = ewma;
+  if (state.hdrTotalCount === 1n) {
+    ewma.mean = v;
+    ewma.variance = 0;
+    ewma.errorRate = v > threshold ? alpha : 0;
+    return;
+  }
+  const diff = v - ewma.mean;
+  const incr = alpha * diff;
+  ewma.mean += incr;
+  ewma.variance = (1 - alpha) * (ewma.variance + diff * incr);
+  ewma.errorRate = (1 - alpha) * ewma.errorRate + alpha * (v > threshold ? 1 : 0);
+}
+
+function recomputeHdrBounds(state: HdrState): void {
+  let total = 0n;
+  let minVal = INT64_MAX;
+  let maxVal = 0n;
+  for (let i = 0; i < state.countsLen; i++) {
+    const c = state.counts[i]!;
+    if (c === 0n) continue;
+    total += c;
+    const { lowest, size } = hdrRangeAtIndex(state, i);
+    if (lowest < minVal) minVal = lowest;
+    const high = lowest + size - 1n;
+    if (high > maxVal) maxVal = high;
+  }
+  state.hdrTotalCount = total;
+  state.minValue = total === 0n ? INT64_MAX : minVal;
+  state.maxValue = total === 0n ? 0n : maxVal;
+}
+
+function hdrResetState(state: HdrState, incrementResetCount: boolean): void {
+  state.counts.fill(0n);
+  state.hdrTotalCount = 0n;
+  state.exceeds = 0n;
+  state.minValue = INT64_MAX;
+  state.maxValue = 0n;
+  state.lastDeltaNs = undefined;
+  if (state.ewma) {
+    state.ewma.mean = 0;
+    state.ewma.variance = 0;
+    state.ewma.errorRate = 0;
+  }
+  if (incrementResetCount) state.resetCount++;
+  bumpHdrVersion(state);
+}
+
+function hdrBuildQrdeSnapshot(state: HdrState): QrdePreparedSnapshot {
+  const buckets: QrdeBucket[] = [];
+  let cum = 0n;
+  for (let i = 0; i < state.countsLen; i++) {
+    const c = state.counts[i]!;
+    if (c === 0n) continue;
+    cum += c;
+    const { lowest, size } = hdrRangeAtIndex(state, i);
+    const low = Number(lowest);
+    const high = Number(lowest + size);
+    const point = size > 1n ? Number(lowest + (size >> 1n)) : low;
+    buckets.push({ low, high, point, count: c, cumEnd: cum });
+  }
+  return { totalCount: cum, buckets, version: state.version };
+}
+
+function hdrSkewness(state: HdrState): number {
+  if (state.hdrTotalCount < 3n) return 0;
+  const mean = hdrMean(state);
+  const stddev = hdrStddev(state);
+  if (!Number.isFinite(stddev) || stddev === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < state.countsLen; i++) {
+    const c = state.counts[i]!;
+    if (c === 0n) continue;
+    const { lowest, size } = hdrRangeAtIndex(state, i);
+    const z = (Number(lowest + (size >> 1n)) - mean) / stddev;
+    total += z * z * z * Number(c);
+  }
+  return total / Number(state.hdrTotalCount);
+}
+
+function hdrKurtosis(state: HdrState): number {
+  if (state.hdrTotalCount < 4n) return 0;
+  const mean = hdrMean(state);
+  const stddev = hdrStddev(state);
+  if (!Number.isFinite(stddev) || stddev === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < state.countsLen; i++) {
+    const c = state.counts[i]!;
+    if (c === 0n) continue;
+    const { lowest, size } = hdrRangeAtIndex(state, i);
+    const z = (Number(lowest + (size >> 1n)) - mean) / stddev;
+    const z2 = z * z;
+    total += z2 * z2 * Number(c);
+  }
+  return total / Number(state.hdrTotalCount) - 3;
+}
+
+function hdrKsTest(a: HdrState, b: HdrState): number {
+  if (a.hdrTotalCount === 0n || b.hdrTotalCount === 0n) return 0;
+  const na = Number(a.hdrTotalCount);
+  const nb = Number(b.hdrTotalCount);
+  let ia = 0;
+  let ib = 0;
+  let cumA = 0;
+  let cumB = 0;
+  let maxDiff = 0;
+  const nextNonZero = (state: HdrState, start: number): number => {
+    let i = start;
+    while (i < state.countsLen && state.counts[i] === 0n) i++;
+    return i;
+  };
+  ia = nextNonZero(a, 0);
+  ib = nextNonZero(b, 0);
+  while (ia < a.countsLen || ib < b.countsLen) {
+    const valA = ia < a.countsLen ? hdrRangeAtIndex(a, ia).lowest : null;
+    const valB = ib < b.countsLen ? hdrRangeAtIndex(b, ib).lowest : null;
+    if (valA !== null && (valB === null || valA <= valB)) {
+      cumA += Number(a.counts[ia]!);
+      ia = nextNonZero(a, ia + 1);
+    }
+    if (valB !== null && (valA === null || valB <= valA)) {
+      cumB += Number(b.counts[ib]!);
+      ib = nextNonZero(b, ib + 1);
+    }
+    const diff = Math.abs(cumA / na - cumB / nb);
+    if (diff > maxDiff) maxDiff = diff;
+  }
+  return maxDiff;
 }
 
 function hdrCountsIndex(state: HdrState, value: bigint): number {
@@ -234,6 +435,7 @@ function hdrRecordValues(state: HdrState, value: bigint, count: bigint): boolean
   state.hdrTotalCount += count;
   if (value < state.minValue) state.minValue = value;
   if (value > state.maxValue) state.maxValue = value;
+  bumpHdrVersion(state);
   return true;
 }
 
@@ -355,16 +557,83 @@ function buildPerfConstants(): Record<string, number> {
   return target;
 }
 
+interface HistogramSlot {
+  hdr: HdrState;
+  recordable: boolean;
+  numberMap: Map<number, number>;
+  bigintMap: Map<number, bigint>;
+}
+
 const kHistogramToken = Symbol('kHistogramToken');
-const histogramStates = new WeakMap<
-  object,
-  {
-    hdr: HdrState;
-    recordable: boolean;
-    numberMap: Map<number, number>;
-    bigintMap: Map<number, bigint>;
+const histogramStates = new WeakMap<object, HistogramSlot>();
+
+function wrapHistogramSlot(hdr: HdrState, recordable: boolean): Histogram {
+  const instance = recordable
+    ? new RecordableHistogram(kHistogramToken)
+    : new Histogram(kHistogramToken);
+  histogramStates.set(instance, {
+    hdr,
+    recordable,
+    numberMap: new Map(),
+    bigintMap: new Map(),
+  });
+  return instance;
+}
+
+registerCustomCloneHook((value) => {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const slot = histogramStates.get(value);
+  if (!slot) return undefined;
+  return {
+    sizeBytes: Math.max(64, slot.hdr.counts.byteLength),
+    clone: () => wrapHistogramSlot(slot.hdr, slot.recordable),
+  };
+});
+
+function parseHistogramValue(val: unknown, name = 'val'): bigint {
+  if (typeof val === 'bigint') {
+    if (val < 1n || val > INT64_MAX) {
+      throw nodeError(RangeError, 'ERR_OUT_OF_RANGE', 'value is out of range');
+    }
+    return val;
   }
->();
+  validateInteger(val, name, 1, Number.MAX_SAFE_INTEGER);
+  return BigInt(val as number);
+}
+
+function parseHistogramBounds(options: Record<string, unknown>): {
+  lowest: bigint;
+  highest: bigint;
+  figures: number;
+} {
+  const { lowest = 1, highest = Number.MAX_SAFE_INTEGER, figures = 3 } = options;
+
+  let lowestBig: bigint;
+  if (typeof lowest === 'bigint') {
+    if (lowest < 1n || lowest > INT64_MAX)
+      throw outOfRange('options.lowest', `>= 1n && <= ${INT64_MAX}n`, lowest);
+    lowestBig = lowest;
+  } else {
+    validateInteger(lowest, 'options.lowest', 1, Number.MAX_SAFE_INTEGER);
+    lowestBig = BigInt(lowest as number);
+  }
+
+  let highestBig: bigint;
+  if (typeof highest === 'bigint') {
+    if (highest < 1n || highest > INT64_MAX)
+      throw outOfRange('options.highest', `>= 1n && <= ${INT64_MAX}n`, highest);
+    highestBig = highest;
+  } else {
+    validateInteger(highest, 'options.highest', 1, Number.MAX_SAFE_INTEGER);
+    highestBig = BigInt(highest as number);
+  }
+  const minHighest = 2n * lowestBig;
+  if (highestBig < minHighest)
+    throw outOfRange('options.highest', `>= 2 * options.lowest (${minHighest}n)`, highest);
+
+  validateInteger(figures, 'options.figures', 1, 5);
+  return { lowest: lowestBig, highest: highestBig, figures: figures as number };
+}
 
 function requireHistogram(self: unknown) {
   const slot = typeof self === 'object' && self !== null ? histogramStates.get(self) : undefined;
@@ -431,10 +700,42 @@ class Histogram {
     return hdrStddev(requireHistogram(this).hdr);
   }
 
+  get skewness(): number {
+    return hdrSkewness(requireHistogram(this).hdr);
+  }
+
+  get kurtosis(): number {
+    return hdrKurtosis(requireHistogram(this).hdr);
+  }
+
+  get ewmaMean(): number {
+    return requireHistogram(this).hdr.ewma?.mean ?? 0;
+  }
+
+  get ewmaStddev(): number {
+    const ewma = requireHistogram(this).hdr.ewma;
+    return ewma ? Math.sqrt(Math.max(0, ewma.variance)) : 0;
+  }
+
+  get ewmaErrorRate(): number {
+    return requireHistogram(this).hdr.ewma?.errorRate ?? 0;
+  }
+
+  burnRate(budget?: unknown): number {
+    const { hdr } = requireHistogram(this);
+    if (budget !== undefined) validateNumber(budget, 'budget');
+    const target = typeof budget === 'number' ? budget : 0;
+    if (target <= 0 || !hdr.ewma) return 0;
+    return hdr.ewma.errorRate / target;
+  }
+
+  get resetCount(): number {
+    return requireHistogram(this).hdr.resetCount;
+  }
+
   percentile(percentile: unknown): number {
     const { hdr } = requireHistogram(this);
     validateNumber(percentile, 'percentile');
-    // validateNumber narrowed `percentile` to number.
     const p = percentile as number;
     if (Number.isNaN(p) || p <= 0 || p > 100) throw outOfRange('percentile', '> 0 && <= 100', p);
     return Number(hdrValueAtPercentile(hdr, p));
@@ -443,7 +744,6 @@ class Histogram {
   percentileBigInt(percentile: unknown): bigint {
     const { hdr } = requireHistogram(this);
     validateNumber(percentile, 'percentile');
-    // validateNumber narrowed `percentile` to number.
     const p = percentile as number;
     if (Number.isNaN(p) || p <= 0 || p > 100) throw outOfRange('percentile', '> 0 && <= 100', p);
     return hdrValueAtPercentile(hdr, p);
@@ -461,14 +761,108 @@ class Histogram {
     return slot.bigintMap;
   }
 
-  reset(): void {
+  export(): Uint8Array {
     const { hdr } = requireHistogram(this);
-    hdr.counts.fill(0n);
-    hdr.hdrTotalCount = 0n;
-    hdr.exceeds = 0n;
-    hdr.minValue = INT64_MAX;
-    hdr.maxValue = 0n;
-    hdr.lastDeltaNs = undefined;
+    return encodeHistogramCbor({
+      lowest: hdr.lowestTrackable,
+      highest: hdr.highestTrackable,
+      figures: hdr.figures,
+      totalCount: hdr.hdrTotalCount,
+      rawMinValue: hdr.minValue,
+      rawMaxValue: hdr.maxValue,
+      normalizingIndexOffset: hdr.normalizingIndexOffset,
+      conversionRatio: hdr.conversionRatio,
+      countsLen: hdr.countsLen,
+      counts: hdr.counts,
+      ewma: hdr.ewma,
+    });
+  }
+
+  snapshot(): Histogram {
+    const { hdr } = requireHistogram(this);
+    return wrapHistogramSlot(cloneHdrState(hdr, true), false);
+  }
+
+  diff(other: unknown): Histogram {
+    const current = requireHistogram(this).hdr;
+    const prevSlot =
+      typeof other === 'object' && other !== null ? histogramStates.get(other) : undefined;
+    if (!prevSlot) throw invalidArgType('other', 'Histogram', other);
+    const previous = prevSlot.hdr;
+    if (current.resetCount !== previous.resetCount) {
+      throw nodeError(
+        Error,
+        'ERR_INVALID_STATE',
+        'Cannot diff histograms after reset() or subtract()',
+      );
+    }
+    if (
+      current.lowestTrackable !== previous.lowestTrackable ||
+      current.highestTrackable !== previous.highestTrackable ||
+      current.figures !== previous.figures ||
+      current.normalizingIndexOffset !== previous.normalizingIndexOffset ||
+      current.countsLen !== previous.countsLen ||
+      current.conversionRatio !== previous.conversionRatio
+    ) {
+      throw nodeError(
+        RangeError,
+        'ERR_INVALID_ARG_VALUE',
+        'Histograms must have matching configurations to compute diff()',
+      );
+    }
+    if (current.exceeds < previous.exceeds) {
+      throw nodeError(
+        RangeError,
+        'ERR_INVALID_ARG_VALUE',
+        'Previous histogram exceeds count is greater than current histogram',
+      );
+    }
+    const delta = createHdrState(
+      current.lowestTrackable,
+      current.highestTrackable,
+      current.figures,
+    );
+    delta.normalizingIndexOffset = current.normalizingIndexOffset;
+    delta.conversionRatio = current.conversionRatio;
+    delta.exceeds = current.exceeds - previous.exceeds;
+    for (let i = 0; i < current.countsLen; i++) {
+      const diffCount = current.counts[i]! - previous.counts[i]!;
+      if (diffCount < 0n) {
+        throw nodeError(
+          RangeError,
+          'ERR_INVALID_ARG_VALUE',
+          'Previous histogram has counts greater than current histogram',
+        );
+      }
+      delta.counts[i] = diffCount;
+    }
+    recomputeHdrBounds(delta);
+    return wrapHistogramSlot(delta, false);
+  }
+
+  ksTest(other: unknown): number {
+    const a = requireHistogram(this).hdr;
+    const otherSlot =
+      typeof other === 'object' && other !== null ? histogramStates.get(other) : undefined;
+    if (!otherSlot) throw invalidArgType('other', 'Histogram', other);
+    return hdrKsTest(a, otherSlot.hdr);
+  }
+
+  qrde(options?: unknown): Promise<ReturnType<typeof computeQrde>> {
+    const { hdr } = requireHistogram(this);
+    const parsed = validateQrdeOptions(options);
+    let prepared: QrdePreparedSnapshot;
+    if (parsed.cache && hdr.qrdeCache && hdr.qrdeCache.version === hdr.version) {
+      prepared = hdr.qrdeCache;
+    } else {
+      prepared = hdrBuildQrdeSnapshot(hdr);
+      if (parsed.cache) hdr.qrdeCache = prepared;
+    }
+    return Promise.resolve().then(() => computeQrde(prepared, parsed));
+  }
+
+  reset(): void {
+    hdrResetState(requireHistogram(this).hdr, true);
   }
 
   toJSON() {
@@ -482,6 +876,29 @@ class Histogram {
       percentiles: Object.fromEntries(this.percentiles.entries()),
     };
   }
+
+  [Symbol.for('nodejs.util.inspect.custom')](
+    depth: number | null,
+    opts: Record<string, unknown>,
+    inspect: (val: unknown, options?: unknown) => string,
+  ): string {
+    const name = this.constructor?.name || 'Histogram';
+    if (typeof depth === 'number' && depth < 0) return `[${name}]`;
+    const slot = histogramStates.get(this);
+    if (!slot) return `[${name}]`;
+    const summary = {
+      min: this.min,
+      max: this.max,
+      mean: this.mean,
+      exceeds: this.exceeds,
+      stddev: this.stddev,
+      skewness: this.skewness,
+      kurtosis: this.kurtosis,
+      count: this.count,
+      percentiles: this.percentiles,
+    };
+    return `Histogram ${inspect(summary, opts)}`;
+  }
 }
 
 class RecordableHistogram extends Histogram {
@@ -493,17 +910,35 @@ class RecordableHistogram extends Histogram {
 
   record(val: unknown): void {
     const { hdr } = requireRecordableHistogram(this);
-    let amount: bigint;
-    if (typeof val === 'bigint') {
-      if (val < 1n || val > INT64_MAX)
-        throw nodeError(RangeError, 'ERR_OUT_OF_RANGE', 'value is out of range');
-      amount = val;
+    const amount = parseHistogramValue(val, 'val');
+    if (hdrRecordValues(hdr, amount, 1n)) {
+      ewmaUpdate(hdr, amount);
     } else {
-      validateInteger(val, 'val', 1, Number.MAX_SAFE_INTEGER);
-      // validateInteger narrowed `val` to a safe positive integer.
-      amount = BigInt(val as number);
+      hdr.exceeds += 1n;
+      bumpHdrVersion(hdr);
     }
-    if (!hdrRecordValues(hdr, amount, 1n)) hdr.exceeds += 1n;
+  }
+
+  recordCorrected(val: unknown, expectedInterval: unknown): void {
+    const { hdr } = requireRecordableHistogram(this);
+    const amount = parseHistogramValue(val, 'val');
+    const interval = parseHistogramValue(expectedInterval, 'expectedInterval');
+    if (hdrRecordValues(hdr, amount, 1n)) {
+      ewmaUpdate(hdr, amount);
+    } else {
+      hdr.exceeds += 1n;
+      bumpHdrVersion(hdr);
+    }
+    if (amount > interval) {
+      for (let missing = amount - interval; missing >= interval; missing -= interval) {
+        if (hdrRecordValues(hdr, missing, 1n)) {
+          ewmaUpdate(hdr, missing);
+        } else {
+          hdr.exceeds += 1n;
+          bumpHdrVersion(hdr);
+        }
+      }
+    }
   }
 
   recordDelta(): void {
@@ -515,7 +950,12 @@ class RecordableHistogram extends Histogram {
     const rawDelta = nowNs - prev;
     // Browser performance.now() is coarsened; clamp consecutive samples to >= 1 ns.
     const delta = rawDelta >= 1n ? rawDelta : 1n;
-    if (!hdrRecordValues(hdr, delta, 1n)) hdr.exceeds += 1n;
+    if (hdrRecordValues(hdr, delta, 1n)) {
+      ewmaUpdate(hdr, delta);
+    } else {
+      hdr.exceeds += 1n;
+      bumpHdrVersion(hdr);
+    }
   }
 
   add(other: unknown): void {
@@ -524,56 +964,163 @@ class RecordableHistogram extends Histogram {
       typeof other === 'object' && other !== null ? histogramStates.get(other) : undefined;
     if (!src || !src.recordable) throw invalidArgType('other', 'RecordableHistogram', other);
     for (let i = 0; i < src.hdr.countsLen; i++) {
-      const c = src.hdr.counts[i];
+      const c = src.hdr.counts[i]!;
       if (c === 0n) continue;
       const { lowest } = hdrRangeAtIndex(src.hdr, i);
       // Dropped unrepresentable buckets are neither counted nor exceeded in Node.
       hdrRecordValues(dest.hdr, lowest, c);
     }
     dest.hdr.exceeds += src.hdr.exceeds;
+    bumpHdrVersion(dest.hdr);
+  }
+
+  subtract(other: unknown): void {
+    const dest = requireRecordableHistogram(this);
+    const src =
+      typeof other === 'object' && other !== null ? histogramStates.get(other) : undefined;
+    if (!src) throw invalidArgType('other', 'Histogram', other);
+    dest.hdr.resetCount++;
+    for (let i = 0; i < src.hdr.countsLen; i++) {
+      const c = src.hdr.counts[i]!;
+      if (c === 0n) continue;
+      const { lowest } = hdrRangeAtIndex(src.hdr, i);
+      if (lowest > dest.hdr.highestTrackable || lowest > INT64_MAX) continue;
+      const idx = hdrCountsIndex(dest.hdr, lowest);
+      if (idx < 0 || idx >= dest.hdr.countsLen) continue;
+      const cur = dest.hdr.counts[idx]!;
+      dest.hdr.counts[idx] = cur > c ? cur - c : 0n;
+    }
+    dest.hdr.exceeds = dest.hdr.exceeds > src.hdr.exceeds ? dest.hdr.exceeds - src.hdr.exceeds : 0n;
+    recomputeHdrBounds(dest.hdr);
+    bumpHdrVersion(dest.hdr);
   }
 }
 
 export function createHistogram(options: unknown = {}): RecordableHistogram {
   validateObject(options, 'options');
-  const { lowest = 1, highest = Number.MAX_SAFE_INTEGER, figures = 3 } = options;
-
-  let lowestBig: bigint;
-  if (typeof lowest === 'bigint') {
-    if (lowest < 1n || lowest > INT64_MAX)
-      throw outOfRange('options.lowest', `>= 1n && <= ${INT64_MAX}n`, lowest);
-    lowestBig = lowest;
-  } else {
-    validateInteger(lowest, 'options.lowest', 1, Number.MAX_SAFE_INTEGER);
-    // validateInteger narrowed `lowest` to a safe integer.
-    lowestBig = BigInt(lowest as number);
+  const { lowest, highest, figures } = parseHistogramBounds(options);
+  let ewma: EwmaState | undefined;
+  const rawHalfLife = options.halfLife;
+  const rawThreshold = options.threshold;
+  if (rawHalfLife !== undefined) {
+    validateNumber(rawHalfLife, 'options.halfLife');
+    const halfLife = rawHalfLife as number;
+    if (!Number.isFinite(halfLife) || halfLife <= 0) {
+      throw outOfRange('options.halfLife', '> 0', halfLife);
+    }
+    let threshold = 0;
+    if (rawThreshold !== undefined) {
+      validateNumber(rawThreshold, 'options.threshold');
+      threshold = rawThreshold as number;
+    }
+    ewma = {
+      alpha: 1 - Math.exp(-Math.LN2 / halfLife),
+      mean: 0,
+      variance: 0,
+      errorRate: 0,
+      threshold,
+    };
   }
-
-  let highestBig: bigint;
-  if (typeof highest === 'bigint') {
-    if (highest < 1n || highest > INT64_MAX)
-      throw outOfRange('options.highest', `>= 1n && <= ${INT64_MAX}n`, highest);
-    highestBig = highest;
-  } else {
-    validateInteger(highest, 'options.highest', 1, Number.MAX_SAFE_INTEGER);
-    // validateInteger narrowed `highest` to a safe integer.
-    highestBig = BigInt(highest as number);
-  }
-  const minHighest = 2n * lowestBig;
-  if (highestBig < minHighest)
-    throw outOfRange('options.highest', `>= 2 * options.lowest (${minHighest}n)`, highest);
-
-  validateInteger(figures, 'options.figures', 1, 5);
-  const instance = new RecordableHistogram(kHistogramToken);
-  histogramStates.set(instance, {
-    // validateInteger narrowed `figures` to an integer in [1, 5].
-    hdr: createHdrState(lowestBig, highestBig, figures as number),
-    recordable: true,
-    numberMap: new Map(),
-    bigintMap: new Map(),
-  });
-  return instance;
+  return wrapHistogramSlot(
+    createHdrState(lowest, highest, figures, ewma),
+    true,
+  ) as RecordableHistogram;
 }
+
+export function importHistogram(data: unknown): RecordableHistogram {
+  const decoded = decodeHistogramCbor(data);
+  const hdr = createHdrState(decoded.lowest, decoded.highest, decoded.figures, decoded.ewma);
+  if (decoded.countsLen !== hdr.countsLen) {
+    throw nodeError(
+      RangeError,
+      'ERR_INVALID_ARG_VALUE',
+      'Invalid serialized histogram: countsLen does not match layout',
+    );
+  }
+  hdr.normalizingIndexOffset = decoded.normalizingIndexOffset;
+  hdr.conversionRatio = decoded.conversionRatio;
+  for (const entry of decoded.sparseCounts) {
+    hdr.counts[entry.index] = entry.count;
+  }
+  recomputeHdrBounds(hdr);
+  if (decoded.hasRawMin) hdr.minValue = decoded.rawMinValue;
+  if (decoded.hasRawMax) hdr.maxValue = decoded.rawMaxValue;
+  return wrapHistogramSlot(hdr, true) as RecordableHistogram;
+}
+
+const kSlidingWindowState = new WeakMap<
+  object,
+  {
+    chunks: HdrState[];
+    head: number;
+    recordsPerChunk: number | undefined;
+    currentRecords: number;
+    lowest: bigint;
+    highest: bigint;
+    figures: number;
+    timer: unknown;
+  }
+>();
+
+function requireSlidingWindow(self: unknown) {
+  const state =
+    typeof self === 'object' && self !== null ? kSlidingWindowState.get(self) : undefined;
+  if (!state) {
+    throw typeError('ERR_INVALID_THIS', 'Value of "this" must be of type SlidingWindowHistogram');
+  }
+  return state;
+}
+
+class SlidingWindowHistogram {
+  constructor(token?: unknown) {
+    if (token !== kHistogramToken)
+      throw typeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+  }
+
+  record(val: unknown): void {
+    const state = requireSlidingWindow(this);
+    const amount = parseHistogramValue(val, 'val');
+    if (state.recordsPerChunk !== undefined) {
+      if (state.currentRecords >= state.recordsPerChunk) {
+        state.head = (state.head + 1) % state.chunks.length;
+        hdrResetState(state.chunks[state.head]!, false);
+        state.currentRecords = 0;
+      }
+      state.currentRecords++;
+    }
+    const current = state.chunks[state.head]!;
+    if (!hdrRecordValues(current, amount, 1n)) {
+      current.exceeds += 1n;
+      bumpHdrVersion(current);
+    }
+  }
+
+  snapshot(): Histogram {
+    const state = requireSlidingWindow(this);
+    const merged = createHdrState(state.lowest, state.highest, state.figures);
+    for (const chunk of state.chunks) {
+      for (let i = 0; i < chunk.countsLen; i++) {
+        const c = chunk.counts[i]!;
+        if (c !== 0n) merged.counts[i] += c;
+      }
+      merged.exceeds += chunk.exceeds;
+    }
+    recomputeHdrBounds(merged);
+    return wrapHistogramSlot(merged, false);
+  }
+
+  reset(): void {
+    const state = requireSlidingWindow(this);
+    for (const chunk of state.chunks) hdrResetState(chunk, false);
+    state.head = 0;
+    state.currentRecords = 0;
+  }
+}
+
+Object.defineProperty(SlidingWindowHistogram, 'name', {
+  value: 'SlidingWindowHistogram',
+  configurable: true,
+});
 
 const kNodeEntryFields = new WeakMap<
   object,
@@ -678,6 +1225,9 @@ export interface PerfHooksRuntimeDeps {
   setInterval?: (fn: (...args: unknown[]) => void, delay?: unknown, ...args: unknown[]) => unknown;
   clearInterval?: (timer: unknown) => void;
   getLoopExit?: () => number;
+  getLoopStart?: () => number;
+  getIdleTime?: () => number;
+  getUvMetricsInfo?: () => { loopCount: number; events: number; eventsWaiting: number };
   bootNow?: number;
 }
 
@@ -730,12 +1280,189 @@ function isEluObject(val: unknown): val is { idle: number; active: number } {
  * after Node's lib/perf_hooks.js, lib/internal/perf/observe.js,
  * lib/internal/perf/timerify.js, and lib/internal/histogram.js.
  */
+const NativePerformanceEntry = globalThis.PerformanceEntry;
+const NodePerformanceEntry = function PerformanceEntry() {
+  throw typeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+} as unknown as {
+  new (): PerformanceEntry;
+  prototype: Record<string | symbol, unknown>;
+};
+Object.defineProperty(NodePerformanceEntry, 'name', {
+  value: 'PerformanceEntry',
+  configurable: true,
+});
+Object.defineProperty(NodePerformanceEntry, 'prototype', {
+  value: NativePerformanceEntry.prototype,
+  writable: false,
+  enumerable: false,
+  configurable: false,
+});
+Object.setPrototypeOf(NodePerformanceEntry, NativePerformanceEntry);
+Object.defineProperty(NodePerformanceEntry, Symbol.hasInstance, {
+  configurable: true,
+  value(instance: unknown): boolean {
+    return (
+      typeof instance === 'object' &&
+      instance !== null &&
+      Object.prototype.isPrototypeOf.call(NativePerformanceEntry.prototype, instance)
+    );
+  },
+});
+
+const kResourceTimingFields = new WeakMap<object, Record<string, unknown>>();
+const RESOURCE_TIMING_ATTRS = [
+  'name',
+  'entryType',
+  'startTime',
+  'duration',
+  'initiatorType',
+  'workerStart',
+  'redirectStart',
+  'redirectEnd',
+  'fetchStart',
+  'domainLookupStart',
+  'domainLookupEnd',
+  'connectStart',
+  'connectEnd',
+  'secureConnectionStart',
+  'nextHopProtocol',
+  'requestStart',
+  'finalResponseHeadersStart',
+  'firstInterimResponseStart',
+  'responseStart',
+  'responseEnd',
+  'encodedBodySize',
+  'decodedBodySize',
+  'transferSize',
+  'deliveryType',
+  'responseStatus',
+  'renderBlockingStatus',
+  'contentType',
+  'contentEncoding',
+] as const;
+
+const RESOURCE_TIMING_INSPECT_ORDER = [
+  'name',
+  'entryType',
+  'startTime',
+  'duration',
+  'initiatorType',
+  'nextHopProtocol',
+  'workerStart',
+  'redirectStart',
+  'redirectEnd',
+  'fetchStart',
+  'domainLookupStart',
+  'domainLookupEnd',
+  'connectStart',
+  'connectEnd',
+  'secureConnectionStart',
+  'requestStart',
+  'finalResponseHeadersStart',
+  'firstInterimResponseStart',
+  'responseStart',
+  'responseEnd',
+  'transferSize',
+  'encodedBodySize',
+  'decodedBodySize',
+  'deliveryType',
+  'responseStatus',
+  'renderBlockingStatus',
+  'contentType',
+  'contentEncoding',
+] as const;
+
+function requireResourceTiming(self: unknown): Record<string, unknown> {
+  const fields =
+    typeof self === 'object' && self !== null ? kResourceTimingFields.get(self) : undefined;
+  if (!fields) {
+    throw typeError(
+      'ERR_INVALID_THIS',
+      'Value of "this" must be of type PerformanceResourceTiming',
+    );
+  }
+  return fields;
+}
+
+const NodePerformanceResourceTiming = function PerformanceResourceTiming() {
+  throw typeError('ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+} as unknown as {
+  new (): PerformanceResourceTiming;
+  prototype: Record<string | symbol, unknown>;
+};
+Object.defineProperty(NodePerformanceResourceTiming, 'name', {
+  value: 'PerformanceResourceTiming',
+  configurable: true,
+});
+if (typeof globalThis.PerformanceResourceTiming === 'function') {
+  Object.setPrototypeOf(
+    NodePerformanceResourceTiming.prototype,
+    globalThis.PerformanceResourceTiming.prototype,
+  );
+  Object.setPrototypeOf(NodePerformanceResourceTiming, globalThis.PerformanceResourceTiming);
+} else {
+  Object.setPrototypeOf(
+    NodePerformanceResourceTiming.prototype,
+    globalThis.PerformanceEntry.prototype,
+  );
+  Object.setPrototypeOf(NodePerformanceResourceTiming, globalThis.PerformanceEntry);
+}
+Object.defineProperty(NodePerformanceResourceTiming.prototype, Symbol.toStringTag, {
+  configurable: true,
+  enumerable: false,
+  value: 'PerformanceResourceTiming',
+  writable: false,
+});
+for (const attr of RESOURCE_TIMING_ATTRS) {
+  Object.defineProperty(NodePerformanceResourceTiming.prototype, attr, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      return requireResourceTiming(this)[attr];
+    },
+  });
+}
+Object.defineProperties(NodePerformanceResourceTiming.prototype, {
+  toJSON: {
+    enumerable: true,
+    writable: true,
+    configurable: true,
+    value: function toJSON(this: unknown) {
+      return { ...requireResourceTiming(this) };
+    },
+  },
+  [Symbol.for('nodejs.util.inspect.custom')]: {
+    configurable: true,
+    writable: true,
+    value: function inspectResourceTiming(
+      this: unknown,
+      _depth: number,
+      opts: Record<string, unknown>,
+      inspect: (val: unknown, options?: unknown) => string,
+    ) {
+      const fields = requireResourceTiming(this);
+      const summary: Record<string, unknown> = {};
+      for (const key of RESOURCE_TIMING_INSPECT_ORDER) {
+        summary[key] = fields[key];
+      }
+      return `PerformanceResourceTiming ${inspect(summary, opts)}`;
+    },
+  },
+});
+
+const MAX_CHUNK_DURATION_MS = 18_446_744_073_709;
+const MAX_SWH_CHUNKS = 1024;
+
 export function createPerfHooks(
   setImmediate: (callback: () => void) => unknown,
   runtimeDeps: PerfHooksRuntimeDeps = {},
 ) {
   const timeline = globalThis.performance;
-  const bootNow = runtimeDeps.bootNow ?? timeline.now();
+  const bootNow = Math.max(0.004, runtimeDeps.bootNow ?? timeline.now());
+  const nodeStartVal = 0;
+  const v8StartVal = Math.max(nodeStartVal + 0.001, bootNow * 0.25);
+  const environmentVal = Math.max(v8StartVal + 0.001, bootNow * 0.6);
+  const bootstrapCompleteVal = Math.max(environmentVal + 0.001, bootNow);
   let loopTurns = 0;
   const sampleHrNs = runtimeDeps.hrtimeNs ?? (() => BigInt(Math.round(timeline.now() * 1_000_000)));
   const startInterval =
@@ -846,6 +1573,12 @@ export function createPerfHooks(
   // native methods so repeated installs do not nest wrappers.
   const timelineOverrides: Record<string, (...args: unknown[]) => unknown> = {
     mark(this: unknown, ...args: unknown[]) {
+      const opts = args[1];
+      if (record(opts) && Object.hasOwn(opts, 'startTime') && opts.startTime !== undefined) {
+        if (typeof opts.startTime !== 'number') {
+          throw invalidArgType('startTime', 'number', opts.startTime);
+        }
+      }
       const entry = Reflect.apply(native.mark, this, args) as PerformanceEntry;
       enqueue(entry);
       return entry;
@@ -1068,6 +1801,13 @@ export function createPerfHooks(
     return timerified as unknown as Fn;
   }
 
+  function getEffectiveLoopStart(): number {
+    if (!runtimeDeps.getLoopStart) return bootNow;
+    const raw = runtimeDeps.getLoopStart();
+    if (raw < 0) return -1;
+    return Math.max(bootstrapCompleteVal, raw);
+  }
+
   function eventLoopUtilization(util1?: unknown, util2?: unknown): EluSnapshot {
     if (util2) {
       if (!isEluObject(util1)) throw invalidArgType('utilization1', 'Object', util1);
@@ -1077,10 +1817,20 @@ export function createPerfHooks(
       const total = idle + active;
       return { idle, active, utilization: active === 0 && total === 0 ? 0 : active / total };
     }
-    const active = Math.max(0, timeline.now() - bootNow);
+    const effectiveLoopStart = getEffectiveLoopStart();
+    let idle: number;
+    let active: number;
+    if (effectiveLoopStart < 0) {
+      idle = 0;
+      active = 0;
+    } else {
+      idle = Math.max(0, runtimeDeps.getIdleTime?.() ?? 0);
+      const elapsed = Math.max(idle, timeline.now() - effectiveLoopStart);
+      active = elapsed - idle;
+    }
     if (util1) {
       if (!isEluObject(util1)) throw invalidArgType('utilization1', 'Object', util1);
-      const dIdle = 0 - util1.idle;
+      const dIdle = idle - util1.idle;
       const dActive = active - util1.active;
       const total = dIdle + dActive;
       return {
@@ -1089,8 +1839,16 @@ export function createPerfHooks(
         utilization: dActive === 0 && total === 0 ? 0 : dActive / total,
       };
     }
-    return { idle: 0, active, utilization: active > 0 ? 1 : 0 };
+    const total = idle + active;
+    return { idle, active, utilization: active === 0 && total === 0 ? 0 : active / total };
   }
+
+  const readUvMetrics = () =>
+    runtimeDeps.getUvMetricsInfo?.() ?? {
+      loopCount: loopTurns,
+      events: loopTurns,
+      eventsWaiting: 0,
+    };
 
   const nodeTiming = Object.create(PerformanceNodeTiming.prototype) as PerformanceEntry;
   Object.defineProperties(nodeTiming, {
@@ -1100,32 +1858,32 @@ export function createPerfHooks(
     duration: {
       enumerable: true,
       configurable: true,
-      get: () => timeline.now(),
+      get: () => Math.max(bootstrapCompleteVal, timeline.now()),
     },
     nodeStart: {
       enumerable: true,
       configurable: true,
-      get: () => 0,
+      get: () => nodeStartVal,
     },
     v8Start: {
       enumerable: true,
       configurable: true,
-      get: () => 0,
+      get: () => v8StartVal,
     },
     environment: {
       enumerable: true,
       configurable: true,
-      get: () => bootNow,
+      get: () => environmentVal,
     },
     loopStart: {
       enumerable: true,
       configurable: true,
-      get: () => bootNow,
+      get: () => getEffectiveLoopStart(),
     },
     bootstrapComplete: {
       enumerable: true,
       configurable: true,
-      get: () => bootNow,
+      get: () => bootstrapCompleteVal,
     },
     loopExit: {
       enumerable: true,
@@ -1135,21 +1893,24 @@ export function createPerfHooks(
     idleTime: {
       enumerable: true,
       configurable: true,
-      get: () => 0,
+      get: () => Math.max(0, runtimeDeps.getIdleTime?.() ?? 0),
     },
     uvMetricsInfo: {
       enumerable: true,
       configurable: true,
-      get: () => ({ loopCount: loopTurns, events: loopTurns, eventsWaiting: 0 }),
+      get: () => readUvMetrics(),
     },
     uvMetricsInfoBigInt: {
       enumerable: false,
       configurable: true,
-      get: () => ({
-        loopCount: BigInt(loopTurns),
-        events: BigInt(loopTurns),
-        eventsWaiting: 0n,
-      }),
+      get: () => {
+        const info = readUvMetrics();
+        return {
+          loopCount: BigInt(info.loopCount),
+          events: BigInt(info.events),
+          eventsWaiting: BigInt(info.eventsWaiting),
+        };
+      },
     },
   });
 
@@ -1185,10 +1946,16 @@ export function createPerfHooks(
       typeof timingInfo.finalNetworkRequestStartTime === 'number'
         ? timingInfo.finalNetworkRequestStartTime
         : fetchStart;
-    const responseStart =
+    const finalResponseHeadersStart =
       typeof timingInfo.finalNetworkResponseStartTime === 'number'
         ? timingInfo.finalNetworkResponseStartTime
         : requestStart;
+    const firstInterimResponseStart =
+      typeof timingInfo.firstInterimNetworkResponseStartTime === 'number'
+        ? timingInfo.firstInterimNetworkResponseStartTime
+        : 0;
+    const responseStart =
+      firstInterimResponseStart !== 0 ? firstInterimResponseStart : finalResponseHeadersStart;
     const conn = record(timingInfo.finalConnectionTimingInfo)
       ? timingInfo.finalConnectionTimingInfo
       : undefined;
@@ -1210,8 +1977,13 @@ export function createPerfHooks(
       conn && typeof conn.secureConnectionStartTime === 'number'
         ? conn.secureConnectionStartTime
         : 0;
-    const nextHopProtocol =
-      conn && typeof conn.alpnNegotiatedProtocol === 'string' ? conn.alpnNegotiatedProtocol : '';
+    const nextHopProtocol = conn
+      ? 'ALPNNegotiatedProtocol' in conn
+        ? conn.ALPNNegotiatedProtocol
+        : typeof conn.alpnNegotiatedProtocol === 'string'
+          ? conn.alpnNegotiatedProtocol
+          : undefined
+      : undefined;
 
     const body = record(bodyInfo) ? bodyInfo : undefined;
     const encodedBodySize =
@@ -1230,10 +2002,13 @@ export function createPerfHooks(
       cacheMode === 'local' ? 0 : cacheMode === 'validated' ? 300 : encodedBodySize + 300;
     const status = typeof responseStatus === 'number' ? responseStatus : 0;
     const delivery = typeof deliveryType === 'string' ? deliveryType : '';
+    const renderBlockingStatus = timingInfo.renderBlocking ? 'blocking' : 'non-blocking';
+    const contentType = body && typeof body.contentType === 'string' ? body.contentType : '';
+    const contentEncoding =
+      body && typeof body.contentEncoding === 'string' ? body.contentEncoding : '';
 
-    // Inherits from native PerformanceResourceTiming.prototype without invoking the illegal native constructor.
     const entry = Object.create(
-      globalThis.PerformanceResourceTiming.prototype,
+      NodePerformanceResourceTiming.prototype,
     ) as PerformanceResourceTiming;
     const fields: Record<string, unknown> = {
       name,
@@ -1252,6 +2027,8 @@ export function createPerfHooks(
       connectEnd,
       secureConnectionStart,
       requestStart,
+      finalResponseHeadersStart,
+      firstInterimResponseStart,
       responseStart,
       responseEnd: endTime,
       transferSize,
@@ -1259,20 +2036,11 @@ export function createPerfHooks(
       decodedBodySize,
       responseStatus: status,
       deliveryType: delivery,
+      renderBlockingStatus,
+      contentType,
+      contentEncoding,
     };
-    for (const [k, v] of Object.entries(fields)) {
-      Object.defineProperty(entry, k, {
-        enumerable: true,
-        configurable: true,
-        get: () => v,
-      });
-    }
-    Object.defineProperty(entry, 'toJSON', {
-      enumerable: true,
-      writable: true,
-      configurable: true,
-      value: () => ({ ...fields }),
-    });
+    kResourceTimingFields.set(entry, fields);
     enqueue(entry);
     bufferResourceTiming(entry);
     return entry;
@@ -1338,10 +2106,13 @@ export function createPerfHooks(
 
   function monitorEventLoopDelay(options: unknown = {}): IntervalHistogram {
     validateObject(options, 'options');
-    const { resolution = 10 } = options;
-    validateInteger(resolution, 'options.resolution', 1, Number.MAX_SAFE_INTEGER);
-    // validateInteger narrowed `resolution` to a positive safe integer.
-    const resMs = resolution as number;
+    const { resolution = 10, samplePerIteration = false } = options;
+    if (typeof samplePerIteration !== 'boolean') {
+      throw invalidArgType('options.samplePerIteration', 'boolean', samplePerIteration);
+    }
+    const effectiveResolution = samplePerIteration ? 1 : resolution;
+    validateInteger(effectiveResolution, 'options.resolution', 1, Number.MAX_SAFE_INTEGER);
+    const resMs = effectiveResolution as number;
     const instance = new IntervalHistogram(kHistogramToken, resMs);
     histogramStates.set(instance, {
       hdr: createHdrState(1n, 3_600_000_000_000n, 3),
@@ -1349,6 +2120,60 @@ export function createPerfHooks(
       numberMap: new Map(),
       bigintMap: new Map(),
     });
+    return instance;
+  }
+
+  function createSlidingWindowHistogram(options?: unknown): SlidingWindowHistogram {
+    validateObject(options, 'options');
+    const { chunks, chunkDuration, recordsPerChunk } = options;
+    validateInteger(chunks, 'options.chunks', 1, MAX_SWH_CHUNKS);
+    const chunkCount = chunks as number;
+    const hasDuration = chunkDuration !== undefined;
+    const hasRecords = recordsPerChunk !== undefined;
+    if (hasDuration === hasRecords) {
+      throw nodeError(
+        RangeError,
+        'ERR_INVALID_ARG_VALUE',
+        'The argument \'options\' must specify exactly one of "chunkDuration" or "recordsPerChunk".',
+      );
+    }
+    let durationMs: number | undefined;
+    let maxRecords: number | undefined;
+    if (hasDuration) {
+      validateInteger(chunkDuration, 'options.chunkDuration', 1, MAX_CHUNK_DURATION_MS);
+      durationMs = chunkDuration as number;
+    } else {
+      validateInteger(recordsPerChunk, 'options.recordsPerChunk', 1, Number.MAX_SAFE_INTEGER);
+      maxRecords = recordsPerChunk as number;
+    }
+    const { lowest, highest, figures } = parseHistogramBounds(options);
+    const ring: HdrState[] = [];
+    for (let i = 0; i < chunkCount; i++) {
+      ring.push(createHdrState(lowest, highest, figures));
+    }
+    const instance = new SlidingWindowHistogram(kHistogramToken);
+    const state = {
+      chunks: ring,
+      head: 0,
+      recordsPerChunk: maxRecords,
+      currentRecords: 0,
+      lowest,
+      highest,
+      figures,
+      timer: undefined as unknown,
+    };
+    if (durationMs !== undefined) {
+      const delay = Math.min(durationMs, MAX_TIMER_DELAY_MS);
+      const timer = startInterval(() => {
+        state.head = (state.head + 1) % state.chunks.length;
+        hdrResetState(state.chunks[state.head]!, false);
+      }, delay);
+      if (record(timer) && typeof timer.unref === 'function') timer.unref();
+      state.timer = timer;
+    }
+    kSlidingWindowState.set(instance, state);
+    markAsUncloneable(instance);
+    markAsUntransferable(instance);
     return instance;
   }
 
@@ -1612,16 +2437,18 @@ export function createPerfHooks(
 
   const moduleExports = {
     Performance: globalThis.Performance,
-    PerformanceEntry: globalThis.PerformanceEntry,
+    PerformanceEntry: NodePerformanceEntry,
     PerformanceMark: globalThis.PerformanceMark,
     PerformanceMeasure: globalThis.PerformanceMeasure,
     PerformanceObserver,
     PerformanceObserverEntryList,
-    PerformanceResourceTiming: globalThis.PerformanceResourceTiming,
+    PerformanceResourceTiming: NodePerformanceResourceTiming,
     monitorEventLoopDelay,
     eventLoopUtilization,
     timerify,
     createHistogram,
+    createSlidingWindowHistogram,
+    importHistogram,
     performance: timeline,
   };
   Object.defineProperty(moduleExports, 'constants', {

@@ -5,6 +5,7 @@ import {
   isEffectiveUncloneable,
   isNativeMessagePort,
   isThreadPort,
+  matchCustomClone,
 } from './worker-threads-marks';
 
 const views: Array<{
@@ -221,6 +222,14 @@ export function snapshotThreadValue(value: unknown, transfer: readonly unknown[]
         : value;
     }
     if (seen.has(value)) return seen.get(value);
+    const custom = matchCustomClone(value);
+    if (custom) {
+      clonedBytes += custom.sizeBytes;
+      if (clonedBytes > LIMIT) throw fault('E2BIG', 'Thread message exceeds limit');
+      const result = custom.clone();
+      seen.set(value, result);
+      return result;
+    }
     if (isThreadPort(value) || isNativeMessagePort(value)) {
       if (!transferred.has(value)) {
         throw new DOMException(

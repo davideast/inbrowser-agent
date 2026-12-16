@@ -2188,6 +2188,7 @@ export class BrowserContainer {
       threadId?: number;
       parentTid?: number;
       tidSab?: SharedArrayBuffer;
+      timeOrigin?: number;
       scope?: string;
       name?: string;
       dataUrl?: boolean;
@@ -2861,6 +2862,7 @@ export class BrowserContainer {
               ...(thread.threadId !== undefined ? { threadId: thread.threadId } : {}),
               ...(thread.parentTid !== undefined ? { parentTid: thread.parentTid } : {}),
               ...(thread.tidSab !== undefined ? { tidSab: thread.tidSab } : {}),
+              ...(thread.timeOrigin !== undefined ? { timeOrigin: thread.timeOrigin } : {}),
               ...(thread.scope !== undefined ? { scope: thread.scope } : {}),
               ...(thread.name !== undefined ? { name: thread.name } : {}),
               ...(thread.dataUrl !== undefined ? { dataUrl: thread.dataUrl } : {}),
@@ -3049,6 +3051,10 @@ export class BrowserContainer {
         (message.thread.tidSab === undefined ||
           (message.thread.tidSab instanceof SharedArrayBuffer &&
             message.thread.tidSab.byteLength === 4)) &&
+        (message.thread.timeOrigin === undefined ||
+          (typeof message.thread.timeOrigin === 'number' &&
+            Number.isFinite(message.thread.timeOrigin) &&
+            message.thread.timeOrigin > 0)) &&
         (message.thread.scope === undefined ||
           (typeof message.thread.scope === 'string' &&
             /^[A-Za-z0-9._:-]{1,128}$/.test(message.thread.scope))) &&
@@ -3165,6 +3171,11 @@ export class BrowserContainer {
               : {}),
             ...(message.thread.tidSab instanceof SharedArrayBuffer
               ? { tidSab: message.thread.tidSab }
+              : {}),
+            ...(typeof message.thread.timeOrigin === 'number' &&
+            Number.isFinite(message.thread.timeOrigin) &&
+            message.thread.timeOrigin > 0
+              ? { timeOrigin: message.thread.timeOrigin }
               : {}),
             ...(typeof message.thread.scope === 'string' ? { scope: message.thread.scope } : {}),
             ...(typeof message.thread.name === 'string' ? { name: message.thread.name } : {}),

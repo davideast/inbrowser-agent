@@ -11,6 +11,9 @@ export interface PerfHooksBuiltinDeps {
   clearInterval?: (timer: unknown) => void;
   process?: EventEmitter;
   getLoopExit?: () => number;
+  getLoopStart?: () => number;
+  getIdleTime?: () => number;
+  getUvMetricsInfo?: () => { loopCount: number; events: number; eventsWaiting: number };
   bootNow?: number;
 }
 
@@ -21,6 +24,9 @@ export function createPerfHooksBuiltin({
   setInterval,
   clearInterval,
   getLoopExit,
+  getLoopStart,
+  getIdleTime,
+  getUvMetricsInfo,
   bootNow,
 }: PerfHooksBuiltinDeps) {
   return createPerfHooks(setImmediate, {
@@ -29,6 +35,9 @@ export function createPerfHooksBuiltin({
     setInterval,
     clearInterval,
     getLoopExit,
+    getLoopStart,
+    getIdleTime,
+    getUvMetricsInfo,
     bootNow,
   });
 }

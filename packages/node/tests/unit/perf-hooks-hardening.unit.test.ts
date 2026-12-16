@@ -409,4 +409,167 @@ describe('histogram bounds, add invariants, validation, and eld overflow guard',
 
     expect(() => eld.enable.call({})).toThrow(/ELDHistogram/);
   });
+
+  it('supports v24 histogram EWMA, snapshot/diff, subtract, CBOR export/import, and ksTest', () => {
+    const { ph } = makeHarness();
+    const h = ph.createHistogram({
+      lowest: 1,
+      highest: 1000,
+      figures: 2,
+      halfLife: 8,
+      threshold: 50,
+    });
+    for (let i = 1; i <= 10; i++) h.record(i * 10);
+    expect(h.ewmaMean).toBeGreaterThan(0);
+    expect(h.ewmaStddev).toBeGreaterThan(0);
+    expect(h.ewmaErrorRate).toBeGreaterThan(0);
+    expect(h.burnRate(0.1)).toBeCloseTo(h.ewmaErrorRate / 0.1, 10);
+
+    const prev = h.snapshot();
+    expect(prev.constructor.name).toBe('Histogram');
+    expect((prev as unknown as { record?: unknown }).record).toBeUndefined();
+    expect(h.ksTest(prev)).toBe(0);
+
+    h.recordCorrected(100, 25);
+    expect(h.count).toBe(14);
+    const delta = h.diff(prev);
+    expect(delta.count).toBe(4);
+    expect(delta.ewmaMean).toBe(0);
+
+    const exported = h.export();
+    const restored = ph.importHistogram(exported);
+    expect(restored.count).toBe(h.count);
+    expect(restored.min).toBe(h.min);
+    expect(restored.max).toBe(h.max);
+    expect(restored.export()).toEqual(exported);
+
+    // Reject truncated and trailing-byte payloads with ERR_INVALID_ARG_VALUE.
+    expect(() => ph.importHistogram(exported.subarray(0, exported.length - 1))).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+    const withTrailing = new Uint8Array(exported.length + 1);
+    withTrailing.set(exported);
+    expect(() => ph.importHistogram(withTrailing)).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+
+    h.subtract(ph.createHistogram({ lowest: 1, highest: 1000, figures: 2 }));
+    expect(h.resetCount).toBe(1);
+    expect(() => h.diff(prev)).toThrowError(expect.objectContaining({ code: 'ERR_INVALID_STATE' }));
+  });
+
+  it('supports QRDE estimation with validation, caching, and >MAX_SAFE_INTEGER counts', async () => {
+    const { ph } = makeHarness();
+    const sample = ph.createHistogram();
+    sample.record(3);
+    sample.record(4);
+    sample.record(7);
+    const p = sample.qrde({ bins: 10, dequantize: 'none', cache: true });
+    sample.record(1000);
+    const res = await p;
+    expect(Object.getPrototypeOf(res)).toBeNull();
+    expect(res.count).toBe(3n);
+    expect(res.quantiles[5]).toBeCloseTo(122 / 27, 12);
+    const refreshed = await sample.qrde({ probabilities: [0, 0.5, 1], cache: true });
+    expect(refreshed.count).toBe(4n);
+
+    expect(() => sample.qrde({ bins: 0 })).toThrowError(
+      expect.objectContaining({ code: 'ERR_OUT_OF_RANGE' }),
+    );
+    expect(() => sample.qrde({ bins: 2, probabilities: [0, 1] })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }),
+    );
+
+    const big = ph.createHistogram();
+    big.record(1);
+    big.record(3);
+    for (let i = 0; i < 52; i++) {
+      const copy = ph.createHistogram();
+      copy.add(big);
+      big.add(copy);
+    }
+    big.record(1);
+    const bigRes = await big.qrde({ bins: 2, dequantize: 'none' });
+    expect(bigRes.count).toBe((1n << 53n) + 1n);
+    expect(bigRes.quantiles[1]).toBeCloseTo(2, 12);
+  });
+
+  it('rotates SlidingWindowHistogram chunks before recording and rejects invalid options', () => {
+    const { ph, intervals } = makeHarness();
+    const sw = ph.createSlidingWindowHistogram({
+      chunks: 2,
+      recordsPerChunk: 2,
+      highest: 100,
+    });
+    for (let i = 1; i <= 4; i++) sw.record(i);
+    expect(sw.snapshot().count).toBe(4);
+    expect(sw.snapshot().min).toBe(1);
+    sw.record(5);
+    expect(sw.snapshot().count).toBe(3);
+    expect(sw.snapshot().min).toBe(3);
+    sw.reset();
+    expect(sw.snapshot().count).toBe(0);
+
+    const timed = ph.createSlidingWindowHistogram({ chunks: 2, chunkDuration: 50, highest: 100 });
+    timed.record(10);
+    intervals[intervals.length - 1]!.fn();
+    intervals[intervals.length - 1]!.fn();
+    expect(timed.snapshot().count).toBe(0);
+
+    expect(() =>
+      ph.createSlidingWindowHistogram({ chunks: 2, chunkDuration: 1, recordsPerChunk: 1 }),
+    ).toThrowError(expect.objectContaining({ code: 'ERR_INVALID_ARG_VALUE' }));
+  });
+
+  it('enforces PerformanceEntry/ResourceTiming constructors, brand checks, mark validation, and nodeTiming order', () => {
+    const { ph } = makeHarness();
+    expect(() => new ph.PerformanceEntry()).toThrowError(
+      expect.objectContaining({ code: 'ERR_ILLEGAL_CONSTRUCTOR' }),
+    );
+    expect(() => new ph.PerformanceResourceTiming()).toThrowError(
+      expect.objectContaining({ code: 'ERR_ILLEGAL_CONSTRUCTOR' }),
+    );
+    const desc = Object.getOwnPropertyDescriptor(
+      ph.PerformanceResourceTiming.prototype,
+      'finalResponseHeadersStart',
+    );
+    expect(desc?.enumerable).toBe(true);
+    expect(() => desc?.get?.call({})).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_THIS' }),
+    );
+
+    const perf = ph.performance as Performance & {
+      markResourceTiming: (...args: unknown[]) => Record<string, unknown>;
+      nodeTiming: Record<string, number>;
+    };
+    const rt = perf.markResourceTiming(
+      {
+        finalNetworkResponseStartTime: 120,
+        firstInterimNetworkResponseStartTime: 40,
+        renderBlocking: true,
+        finalConnectionTimingInfo: { ALPNNegotiatedProtocol: ['h2'] },
+      },
+      'https://example.test/res',
+      'fetch',
+      {},
+      'local',
+      { contentType: 'text/plain', contentEncoding: 'br' },
+      200,
+    );
+    expect(rt.finalResponseHeadersStart).toBe(120);
+    expect(rt.firstInterimResponseStart).toBe(40);
+    expect(rt.responseStart).toBe(40);
+    expect(rt.renderBlockingStatus).toBe('blocking');
+    expect(rt.contentType).toBe('text/plain');
+    expect(rt.contentEncoding).toBe('br');
+    expect(rt.nextHopProtocol).toEqual(['h2']);
+
+    expect(() => perf.mark('bad', { startTime: 'a' as unknown as number })).toThrowError(
+      expect.objectContaining({ code: 'ERR_INVALID_ARG_TYPE' }),
+    );
+    expect(perf.nodeTiming.nodeStart).toBe(0);
+    expect(perf.nodeTiming.v8Start).toBeGreaterThan(perf.nodeTiming.nodeStart);
+    expect(perf.nodeTiming.environment).toBeGreaterThan(perf.nodeTiming.v8Start);
+    expect(perf.nodeTiming.bootstrapComplete).toBeGreaterThan(perf.nodeTiming.environment);
+  });
 });

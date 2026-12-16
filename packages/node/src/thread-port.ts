@@ -17,6 +17,7 @@ import {
   assertTransferableAllowed,
   isNativeMessagePort,
   isThreadPort,
+  matchCustomClone,
   registerStructuredClonePortHandler,
   registerThreadPortClosedCheck,
   registerThreadPortMover,
@@ -881,6 +882,12 @@ function measureThreadValue(
     seen.add(value);
     if (seen.size > NODES) throw fault('E2BIG', 'Thread graph exceeds node limit');
     let boxed: ReturnType<typeof unboxPrimitive>;
+    const custom = matchCustomClone(value);
+    if (custom) {
+      bytes += custom.sizeBytes;
+      if (bytes > LIMIT) throw fault('E2BIG', 'Thread message exceeds limit');
+      return;
+    }
     if (isThreadPort(value) || isNativeMessagePort(value)) {
       bytes += 64;
     } else if (

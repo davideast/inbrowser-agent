@@ -1274,6 +1274,7 @@ export function createWorkerThreads(
               threadId: assignedTid,
               parentTid: context?.id ?? 0,
               tidSab: sharedTidSab,
+              timeOrigin: globalThis.performance.timeOrigin,
               name: workerName,
               resourceLimits: { ...workerLimits },
               ...(scope !== undefined ? { scope } : {}),
