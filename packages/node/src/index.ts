@@ -193,6 +193,9 @@ export interface SpawnOptions {
   cwd?: string;
   env?: Record<string, string>;
 }
+interface InternalSpawnOptions extends SpawnOptions {
+  argv0?: string;
+}
 export class ContainerProcess {
   // Convenience captures keep the most recent `resources.child.captureBytes`
   // per stream; the live streams below are unbounded by it. The retained chunks
@@ -2143,6 +2146,8 @@ export class BrowserContainer {
     const terminal =
       options.terminal === undefined ? undefined : terminalDimensions(options.terminal);
     if (terminal && options.stdin === 'ignore') throw fault('EINVAL', 'A terminal requires input');
+    if (command !== 'node' && command !== 'sh')
+      throw fault('ENOSYS', 'Only node <entry> or sh -c <command> is supported');
     return this.spawnProcess(
       command,
       argv,
@@ -2159,7 +2164,7 @@ export class BrowserContainer {
   private async spawnProcess(
     command: string,
     argv: string[],
-    options: SpawnOptions,
+    options: InternalSpawnOptions,
     parent?: number,
     bridge?: MessagePort,
     stdinPipe = false,
@@ -2221,7 +2226,7 @@ export class BrowserContainer {
     }
     const cleanArgv = Array.from(argv);
     const cleanEnv = options.env ? Object.fromEntries(Object.entries(options.env)) : undefined;
-    if ((command !== 'node' && command !== 'sh') || cleanArgv.length < 1)
+    if ((command !== 'node' && command !== 'sh' && command !== 'posix') || cleanArgv.length < 1)
       throw fault('ENOSYS', 'Only node <entry> or sh -c <command> is supported');
     if (this.closed) throw fault('EPIPE', 'Container closed');
     if (parent !== undefined && !this.processes.has(parent))
@@ -2873,6 +2878,9 @@ export class BrowserContainer {
               options: {
                 ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
                 ...(cleanEnv !== undefined ? { env: cleanEnv } : {}),
+                ...(typeof options.argv0 === 'string' && !options.argv0.includes('\0')
+                  ? { argv0: options.argv0 }
+                  : {}),
                 terminal: terminal?.device.dimensions,
               },
               terminalFds: terminal?.fds,
@@ -3053,7 +3061,7 @@ export class BrowserContainer {
     if (
       !threadValid ||
       message.version !== VERSION ||
-      (message.command !== 'node' && message.command !== 'sh') ||
+      (message.command !== 'node' && message.command !== 'sh' && message.command !== 'posix') ||
       typeof message.stdinPipe !== 'boolean' ||
       typeof message.stdinInherit !== 'boolean' ||
       (message.outputPipes !== undefined && !isOutputPipes(message.outputPipes)) ||
@@ -3104,6 +3112,7 @@ export class BrowserContainer {
     const opts = message.options;
     if (
       typeof opts.cwd !== 'string' ||
+      (opts.argv0 !== undefined && (typeof opts.argv0 !== 'string' || opts.argv0.includes('\0'))) ||
       !record(opts.env) ||
       Array.isArray(opts.env) ||
       !Object.values(opts.env).every((value) => typeof value === 'string')
@@ -3174,7 +3183,11 @@ export class BrowserContainer {
     void this.spawnProcess(
       message.command,
       Array.from(message.args),
-      { cwd: opts.cwd, env },
+      {
+        cwd: opts.cwd,
+        env,
+        ...(typeof opts.argv0 === 'string' ? { argv0: opts.argv0 } : {}),
+      },
       pid,
       port,
       message.stdinPipe,

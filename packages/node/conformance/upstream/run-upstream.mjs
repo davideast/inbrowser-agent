@@ -114,7 +114,7 @@ async function main() {
   ) {
     throw new Error(`Invalid suite file ${opts.suite}`);
   }
-  const baseFiles = { '/tmp/.keep': '' };
+  const baseFiles = { '/tmp/.keep': '', '/dev/.keep': '' };
   for (const ent of fs.readdirSync(path.join(base, 'common'), { withFileTypes: true })) {
     if (ent.isFile() && /\.(m?js|json)$/.test(ent.name)) {
       baseFiles[`/work/test/common/${ent.name}`] = fs.readFileSync(

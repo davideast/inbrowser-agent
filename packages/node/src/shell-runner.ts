@@ -1,6 +1,7 @@
 import type { createChildProcess } from './child-process';
 import type { createFs } from './fs';
 import { OS_SIGNALS } from './node-internal/uv-errmap';
+import { posixBuiltinVirtualPath } from './posix-builtins';
 import { record } from './protocol';
 import {
   type ShellCommand,
@@ -8,7 +9,7 @@ import {
   expandShellWords,
   resolveRedirectFilename,
   runShellBuiltin,
-  shellEntry,
+  shellTarget,
 } from './shell';
 
 export async function runShell(
@@ -51,6 +52,7 @@ export async function runShell(
     const children: StageSlot[] = [];
     try {
       const launchChild = (
+        commandFile: string,
         argv: string[],
         env: Record<string, unknown>,
         stdio: Array<string | number>,
@@ -58,7 +60,7 @@ export async function runShell(
       ): StageSlot => {
         let child: SpawnedChild;
         try {
-          child = spawn('node', argv, { cwd, env, stdio });
+          child = spawn(commandFile, argv, { cwd, env, stdio });
         } catch (error) {
           closeFiles();
           throw error;
@@ -148,6 +150,7 @@ export async function runShell(
             fs.writeSync(stdio[2], text);
           }
         };
+        let spawnFile = 'node';
         let argv: string[];
         let builtinResult: { status: number; stdout: string } | undefined;
         try {
@@ -185,7 +188,11 @@ export async function runShell(
             });
             continue;
           }
-          argv = shellEntry(command, cwd, env, fs, expanded);
+          const target = shellTarget(command, cwd, env, fs, expanded);
+          if (target.kind === 'posix') {
+            spawnFile = posixBuiltinVirtualPath(target.name);
+          }
+          argv = target.argv;
         } catch (error) {
           try {
             if (!(error instanceof ShellError)) throw error;
@@ -203,7 +210,7 @@ export async function runShell(
         // Piped stdin is fed and backpressured through the kernel and output
         // through host flow control; downstream WASI `_start` blocks on reads
         // and streams too, so no deferred whole-pipe buffering is required.
-        children.push(launchChild(argv, env, stdio, closeFiles));
+        children.push(launchChild(spawnFile, argv, env, stdio, closeFiles));
       }
       for (let stage = 1; stage < children.length; stage++) {
         const output = children[stage - 1]?.child?.stdout;

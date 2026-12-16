@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ChildProcess,
   normalizeSpawnSpec,
+  resolveSpawnTarget,
   sanitizeKillSignal,
   validateKillSignal,
 } from '../../src/child-process';
@@ -59,10 +60,94 @@ describe('child-process AbortSignal and option validation', () => {
 
     const cp = new ChildProcess();
     expect(cp.pid).toBeUndefined();
+    expect(cp.kill()).toBe(false);
+    const disposeSym =
+      typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('nodejs.dispose');
+    const disposeMethod = Reflect.get(cp, disposeSym) as (() => void) | undefined;
+    expect(typeof disposeMethod).toBe('function');
+    disposeMethod?.call(cp);
+    expect(cp.killed).toBe(false);
     expect(() => cp.spawn(null)).toThrow(/must be of type object/);
     expect(() =>
       cp.spawn({ envPairs: null, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }),
     ).toThrow(/options\.envPairs/);
     expect(() => cp.spawn({ args: 'bad', file: '/bin/node' })).toThrow(/options\.args/);
+  });
+
+  it('validates serialization, emits DEP0190 for shell args, enumerates proto env, and resolves POSIX builtins', () => {
+    for (const bad of [null, 42, Number.POSITIVE_INFINITY, 'foo']) {
+      let err: unknown;
+      try {
+        normalizeSpawnSpec('/bin/node', [], { serialization: bad }, defaults);
+      } catch (caught) {
+        err = caught;
+      }
+      expect((err as Error & { code?: string }).code).toBe('ERR_INVALID_ARG_VALUE');
+      expect((err as Error).message).toContain("The property 'options.serialization'");
+    }
+    expect(
+      normalizeSpawnSpec('/bin/node', [], { serialization: 'advanced' }, defaults).spec
+        .serialization,
+    ).toBe('advanced');
+
+    let warned = 0;
+    const shellWithArgs = normalizeSpawnSpec(
+      'echo',
+      ['foo'],
+      { encoding: 'utf8', shell: true },
+      defaults,
+      undefined,
+      () => {
+        warned++;
+      },
+    );
+    expect(warned).toBe(1);
+    expect(shellWithArgs.spec.effectiveFile).toBe('/bin/sh');
+    expect(shellWithArgs.spec.effectiveArgs).toEqual(['-c', 'echo foo']);
+
+    normalizeSpawnSpec('echo foo', [], { shell: true }, defaults, undefined, () => {
+      warned++;
+    });
+    expect(warned).toBe(1);
+
+    const protoEnv = Object.setPrototypeOf(
+      { HELLO: 'world', NULL: null, UNDEF: undefined },
+      {
+        FOO: 'bar',
+      },
+    );
+    const envSpec = normalizeSpawnSpec('env', [], { env: protoEnv }, defaults);
+    expect(envSpec.spec.env).toEqual({ HELLO: 'world', NULL: 'null', FOO: 'bar' });
+
+    const fakeFs = (existing: Set<string>) =>
+      ({
+        statSync(target: unknown) {
+          const p = String(target);
+          if (!existing.has(p)) {
+            throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          }
+          return { isFile: () => true, isDirectory: () => false };
+        },
+        accessSync() {},
+        readFileSync: () => '#!/bin/node\n',
+      }) as unknown as Parameters<typeof resolveSpawnTarget>[4];
+
+    expect(resolveSpawnTarget('/usr/bin/env', [], '/work', {}, fakeFs(new Set()))).toEqual({
+      ok: true,
+      command: 'posix',
+      args: ['env'],
+    });
+    expect(resolveSpawnTarget('cat', ['a.txt'], '/work', { PATH: '' }, fakeFs(new Set()))).toEqual({
+      ok: false,
+      code: 'ENOENT',
+      errno: -2,
+    });
+    expect(
+      resolveSpawnTarget('/usr/bin/env', [], '/work', {}, fakeFs(new Set(['/usr/bin/env']))),
+    ).toEqual({
+      ok: true,
+      command: 'node',
+      args: ['/usr/bin/env'],
+    });
   });
 });

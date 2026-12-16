@@ -23,6 +23,7 @@ import {
 } from './node-errors';
 import { OS_SIGNALS } from './node-internal/uv-errmap';
 import { type OutputPipes, closeOutputPipe } from './output-pipe';
+import { resolvePosixBuiltinCandidate } from './posix-builtins';
 import { type StdioBindings, VERSION, fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
 import { kCustomPromisifiedSymbol } from './util-promisify';
@@ -444,6 +445,9 @@ function validateChildProcessSpawnOptions(options: unknown): {
   };
 }
 
+const DISPOSE_SYMBOL: symbol =
+  typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('nodejs.dispose');
+
 export class ChildProcess extends EventEmitter {
   stdin: Writable | null | undefined = undefined;
   stdout: Readable | null | undefined = undefined;
@@ -457,11 +461,26 @@ export class ChildProcess extends EventEmitter {
   spawnfile = '';
   spawnargs: string[] = [];
 
+  kill(_signal?: unknown): boolean {
+    return false;
+  }
+
   spawn(options: unknown): this {
     validateChildProcessSpawnOptions(options);
     throw fault('ENOSYS', 'ChildProcess.prototype.spawn requires an active container runtime');
   }
 }
+
+Object.defineProperty(ChildProcess.prototype, DISPOSE_SYMBOL, {
+  enumerable: false,
+  configurable: true,
+  writable: true,
+  value(this: ChildProcess) {
+    if (!this.killed) {
+      this.kill();
+    }
+  },
+});
 
 function validateNullFreeString(value: string, name: string): void {
   if (value.includes('\0')) {
@@ -525,6 +544,8 @@ const ALLOWED_SPAWN_OPTIONS = new Set([
   'shell',
   'stdioString',
   'argv0',
+  'encoding',
+  'serialization',
   'timeout',
   'killSignal',
   'detached',
@@ -538,6 +559,8 @@ export interface NormalizedSpawnSpec {
   spawnargs: string[];
   effectiveFile: string;
   effectiveArgs: string[];
+  argv0?: string;
+  serialization?: 'json' | 'advanced';
   cwd: string;
   env: Record<string, string>;
   stdio: unknown;
@@ -555,6 +578,7 @@ export function normalizeSpawnSpec(
   options: unknown,
   defaults: () => { cwd: string; env: Record<string, unknown>; execArgv: string[] },
   extraAllowedKeys?: ReadonlySet<string>,
+  onShellArgsWarning?: () => void,
 ): { spec: NormalizedSpawnSpec; rawOptions: Record<string, unknown> } {
   if (typeof file !== 'string') throw invalidArgType('file', 'string', file);
   validateNullFreeString(file, 'file');
@@ -627,6 +651,17 @@ export function normalizeSpawnSpec(
     if (typeof opts.argv0 !== 'string') throw invalidArgType('options.argv0', 'string', opts.argv0);
     validateNullFreeString(opts.argv0, 'options.argv0');
   }
+  if (
+    opts.serialization !== undefined &&
+    opts.serialization !== 'json' &&
+    opts.serialization !== 'advanced'
+  ) {
+    throw invalidArgValue(
+      'options.serialization',
+      opts.serialization,
+      "must be one of: undefined, 'json', 'advanced'",
+    );
+  }
 
   validateTimeout(opts.timeout);
   const timeout = typeof opts.timeout === 'number' ? opts.timeout : 0;
@@ -658,6 +693,9 @@ export function normalizeSpawnSpec(
   let effectiveFile = file;
   let effectiveArgs = stringArgs;
   if (opts.shell) {
+    if (stringArgs.length > 0) {
+      onShellArgsWarning?.();
+    }
     if (typeof opts.shell === 'string') {
       validateNullFreeString(opts.shell, 'options.shell');
       effectiveFile = opts.shell;
@@ -672,13 +710,22 @@ export function normalizeSpawnSpec(
     throw fault('EINVAL', 'Invalid child cwd or environment');
   }
   const env: Record<string, string> = {};
-  for (const key of Object.keys(suppliedEnv)) {
+  for (const key in suppliedEnv) {
+    if (key === '__proto__') continue;
     const value = suppliedEnv[key];
     if (value !== undefined) {
+      if (typeof value === 'symbol') {
+        throw new TypeError('Cannot convert a Symbol value to a string');
+      }
       validateNullFreeString(key, `options.env['${key}']`);
       const coerced = String(value);
       validateNullFreeString(coerced, `options.env['${key}']`);
-      env[key] = coerced;
+      Object.defineProperty(env, key, {
+        value: coerced,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
   }
 
@@ -688,6 +735,8 @@ export function normalizeSpawnSpec(
       spawnargs: effectiveArgs,
       effectiveFile,
       effectiveArgs,
+      ...(typeof opts.argv0 === 'string' ? { argv0: opts.argv0 } : {}),
+      ...(opts.serialization !== undefined ? { serialization: opts.serialization } : {}),
       cwd,
       env,
       stdio: opts.stdio,
@@ -703,7 +752,7 @@ export function normalizeSpawnSpec(
 }
 
 export type ResolvedTarget =
-  | { ok: true; command: 'node' | 'sh'; args: string[] }
+  | { ok: true; command: 'node' | 'sh' | 'posix'; args: string[] }
   | { ok: false; code: 'ENOENT' | 'EACCES'; errno: -2 | -13 };
 
 export function resolveSpawnTarget(
@@ -780,6 +829,10 @@ export function resolveSpawnTarget(
       }
       return { ok: true, command: 'sh', args: effectiveArgs };
     }
+    const posixBuiltin = resolvePosixBuiltinCandidate(candidate);
+    if (posixBuiltin) {
+      return { ok: true, command: 'posix', args: [posixBuiltin, ...effectiveArgs] };
+    }
   }
 
   return denied
@@ -820,9 +873,21 @@ export function createChildProcess(
   prepareStdio: (bindings: StdioBindings) => { bindings: StdioBindings; release: () => void },
   fs: ReturnType<typeof createFs>,
   onPrepareSync?: (prepare: PrepareSyncChild) => void,
+  emitWarning?: (message: string, type?: string, code?: string) => void,
 ) {
   let syncHelper: Worker | null = null;
   let syncHelperReady: Promise<void> | null = null;
+  let warnedDep0190 = false;
+  const warnShellArgs = () => {
+    if (warnedDep0190) return;
+    warnedDep0190 = true;
+    emitWarning?.(
+      'Passing args to a child process with shell option true can lead to security ' +
+        'vulnerabilities, as the arguments are not escaped, only concatenated.',
+      'DeprecationWarning',
+      'DEP0190',
+    );
+  };
 
   const mayUseSyncChild = (
     entryPath: string,
@@ -1042,7 +1107,8 @@ export function createChildProcess(
     execArgv: string[] = [],
     targetChild?: ChildProcess,
   ) => {
-    const { spec } = normalizeSpawnSpec(command, args, options, defaults);
+    const { spec } = normalizeSpawnSpec(command, args, options, defaults, undefined, warnShellArgs);
+    const resolvedSerialization = spec.serialization ?? ipcSerialization;
     if (
       (spec.uid !== undefined && spec.uid >= 0 && spec.uid !== 1000) ||
       (spec.gid !== undefined && spec.gid >= 0 && spec.gid !== 1000)
@@ -1150,6 +1216,14 @@ export function createChildProcess(
             }),
           )
         : null;
+    if (stdin) {
+      Object.defineProperty(stdin, 'readable', {
+        value: false,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+    }
     stdinRef = stdin;
     const outputPipes: OutputPipes = {
       stdout: routes.stdout ? inheritedPipes[routes.stdout] : new SharedArrayBuffer(4),
@@ -1206,8 +1280,11 @@ export function createChildProcess(
     };
     const child = Object.assign(targetChild ?? new BoundChildProcess(), {
       ...initialState,
+      spawnfile: spec.effectiveFile,
+      spawnargs: [spec.argv0 ?? spec.effectiveFile, ...spec.effectiveArgs],
       killed: false,
       kill(signal: unknown = 'SIGTERM') {
+        if (signal === 0) return !settled && !exitPending;
         if (signal !== 'SIGTERM' && signal !== 'SIGINT' && signal !== 'SIGKILL')
           throw fault('ENOSYS', 'Only SIGTERM, SIGINT and SIGKILL are supported');
         if (settled || exitPending) return false;
@@ -1316,7 +1393,7 @@ export function createChildProcess(
     });
     let relayed = 0;
     const ipc = ipcPorts
-      ? attachIpc(child, ipcPorts.port1, retain, release, false, ipcSerialization, {
+      ? attachIpc(child, ipcPorts.port1, retain, release, false, resolvedSerialization, {
           relayed: () => relayed,
         })
       : undefined;
@@ -1685,10 +1762,14 @@ export function createChildProcess(
           stdio: prepared.bindings,
           args: resolved.args,
           execArgv,
-          options: { cwd: spec.cwd, env: spec.env },
+          options: {
+            cwd: spec.cwd,
+            env: spec.env,
+            ...(spec.argv0 !== undefined ? { argv0: spec.argv0 } : {}),
+          },
           port: channel.port2,
           ipcPort: ipcPorts?.port2,
-          ipcSerialization,
+          ipcSerialization: resolvedSerialization,
         },
         [channel.port2, ...(ipcPorts ? [ipcPorts.port2] : [])],
       );
@@ -1839,6 +1920,7 @@ export function createChildProcess(
       killSignal,
       shell: opts.shell,
       argv0: opts.argv0,
+      ...(opts.serialization !== undefined ? { serialization: opts.serialization } : {}),
       windowsHide: Boolean(opts.windowsHide),
       windowsVerbatimArguments: Boolean(opts.windowsVerbatimArguments),
     });
@@ -1873,12 +1955,14 @@ export function createChildProcess(
 
       if (!userCb) return;
 
-      const stdout = strEncoding
-        ? stdoutChunks.join('')
-        : Buffer.concat(stdoutChunks.map((c) => (typeof c === 'string' ? Buffer.from(c) : c)));
-      const stderr = strEncoding
-        ? stderrChunks.join('')
-        : Buffer.concat(stderrChunks.map((c) => (typeof c === 'string' ? Buffer.from(c) : c)));
+      const stdout =
+        strEncoding || stdoutChunks.some((c) => typeof c === 'string')
+          ? stdoutChunks.join('')
+          : Buffer.concat(stdoutChunks.map((c) => (typeof c === 'string' ? Buffer.from(c) : c)));
+      const stderr =
+        strEncoding || stderrChunks.some((c) => typeof c === 'string')
+          ? stderrChunks.join('')
+          : Buffer.concat(stderrChunks.map((c) => (typeof c === 'string' ? Buffer.from(c) : c)));
 
       if (!ex && code === 0 && (signal === null || signal === undefined)) {
         userCb(null, stdout, stderr);
@@ -2138,6 +2222,7 @@ export function createChildProcess(
       options,
       defaults,
       SYNC_EXTRA_OPTIONS,
+      warnShellArgs,
     );
     const maxBufferRaw = rawOptions.maxBuffer === undefined ? MAX_BUFFER : rawOptions.maxBuffer;
     validateMaxBuffer(maxBufferRaw);
@@ -2289,7 +2374,11 @@ export function createChildProcess(
           stdio: prepared.bindings,
           args: resolved.args,
           execArgv: [],
-          options: { cwd: spec.cwd, env: spec.env },
+          options: {
+            cwd: spec.cwd,
+            env: spec.env,
+            ...(spec.argv0 !== undefined ? { argv0: spec.argv0 } : {}),
+          },
           port: channel.port2,
           ipcPort: undefined,
           ipcSerialization: 'json',
@@ -2604,6 +2693,7 @@ export function createChildProcess(
               'signal',
               'killSignal',
               'timeout',
+              'shell',
             ].includes(key),
         )
       )
@@ -2613,7 +2703,11 @@ export function createChildProcess(
         options.serialization !== 'json' &&
         options.serialization !== 'advanced'
       )
-        throw fault('ENOSYS', 'Unsupported fork serialization');
+        throw invalidArgValue(
+          'options.serialization',
+          options.serialization,
+          "must be one of: undefined, 'json', 'advanced'",
+        );
       let execCommand = 'node';
       if (options.execPath !== undefined) {
         if (typeof options.execPath !== 'string') {

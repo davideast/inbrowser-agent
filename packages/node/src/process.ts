@@ -88,6 +88,7 @@ import {
   outputWindow,
 } from './output-pipe';
 import { requestPageHeap } from './page-memory';
+import { type PosixBuiltinName, isPosixBuiltinName, runPosixBuiltin } from './posix-builtins';
 import { createFinalization } from './process-finalization';
 import { requestProcessKill } from './process-kill';
 import { parseKillPid, parseKillSignal } from './process-kill-args';
@@ -95,7 +96,14 @@ import { type ExceptionOrigin, createLifecycle, printable } from './process-life
 import { allowedFlags, buildConfig, installIdentity, release } from './process-metadata';
 import { createReport } from './process-report';
 import { createWarnings, invalidArgType } from './process-warning';
-import { ShellError, expandShellWords, parseShell, runShellBuiltin, shellEntry } from './shell';
+import {
+  type ShellEntryTarget,
+  ShellError,
+  expandShellWords,
+  parseShell,
+  runShellBuiltin,
+  shellTarget,
+} from './shell';
 import { runShell } from './shell-runner';
 import { createStdin } from './stdin';
 import { stripTypeScriptTypes } from './strip-types';
@@ -263,7 +271,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           (!Array.isArray(boot.thread.threadPorts) ||
             !boot.thread.threadPorts.every((item) => item instanceof MessagePort))))) ||
     (boot.httpAgentMode !== 'socket' && boot.httpAgentMode !== 'fetch') ||
-    (boot.command !== 'node' && boot.command !== 'sh') ||
+    (boot.command !== 'node' && boot.command !== 'sh' && boot.command !== 'posix') ||
     !(boot.port instanceof MessagePort) ||
     (boot.ipcPort !== undefined && !(boot.ipcPort instanceof MessagePort)) ||
     (boot.ipcSerialization !== undefined &&
@@ -277,6 +285,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     Array.from(boot.argv).some((arg) => typeof arg !== 'string' || arg.includes('\0')) ||
     typeof boot.moduleBase !== 'string' ||
     !record(boot.options) ||
+    (boot.options.argv0 !== undefined &&
+      (typeof boot.options.argv0 !== 'string' || boot.options.argv0.includes('\0'))) ||
     !isOutputPipes(boot.outputPipes) ||
     !Array.isArray(boot.fileStdio) ||
     boot.fileStdio.length > 3 ||
@@ -766,6 +776,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     const total = Math.round(gib * 1024 ** 3);
     return Math.min(total, Math.max(0, Math.trunc(total - heap.used)));
   };
+  const resolvedArgv0 =
+    boot.command === 'node' && typeof boot.options.argv0 === 'string'
+      ? boot.options.argv0
+      : '/bin/node';
   const processHolder = { process: class extends EventEmitter {} };
   const ProcessCtor = Reflect.get(processHolder, 'process') as typeof processHolder.process;
   const process = Object.assign(new ProcessCtor(), {
@@ -776,6 +790,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // Metadata is mutable without changing the already parsed startup behavior.
     execArgv: [...startup.argv],
     execPath: '/bin/node',
+    argv0: resolvedArgv0,
     env: createProcessEnvProxy(boot.options.env),
     pid:
       record(boot.thread) && typeof boot.thread.processId === 'number'
@@ -1359,7 +1374,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         if (!Object.hasOwn(process.env, key)) process.env[key] = value;
     },
   });
-  installIdentity(process, process.execPath);
+  installIdentity(process, resolvedArgv0);
   const diagnosticReport = createReport({
     process,
     // The worker thread's logical id (or 0 on the main thread).
@@ -2525,6 +2540,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       onPrepareSync: (prepare) => {
         prepareSyncChild = prepare;
       },
+      emitWarning: warnings.emitWarning,
     });
     const wrapSync = <T extends (...args: never[]) => unknown>(fn: T): T => {
       const wrapped = function (this: unknown, ...args: Parameters<T>) {
@@ -2683,6 +2699,52 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         cwd = path.resolve('/', cwd);
       }
     }
+    const runPosixEntry = async (
+      name: PosixBuiltinName,
+      args: readonly string[],
+    ): Promise<number> =>
+      await runPosixBuiltin(name, args, {
+        cwd,
+        env: process.env,
+        fs,
+        stdin: input.stream,
+        writeStdout: (chunk) => {
+          output('stdout', chunk);
+        },
+        writeStderr: (chunk) => {
+          output('stderr', chunk);
+        },
+        setTimeout: (callback, ms) => guestSetTimeout(callback, ms),
+        spawn: (cmd, cmdArgs, cmdEnv) =>
+          new Promise<number>((resolve) => {
+            const child = builtins.child_process.spawn(cmd, cmdArgs, {
+              cwd,
+              env: cmdEnv,
+              stdio: 'inherit',
+            });
+            child.once('error', (error: Error) => {
+              try {
+                output('stderr', `env: ${error.message}\n`);
+              } catch {
+                // Ignore broken stderr pipe.
+              }
+              resolve(127);
+            });
+            child.once('close', (code: number | null, signal: string | null) => {
+              resolve(code ?? (signal ? 128 : 1));
+            });
+          }),
+      });
+    if (boot.command === 'posix') {
+      const builtinName = boot.argv[0];
+      if (!builtinName || !isPosixBuiltinName(builtinName)) {
+        throw fault('ENOSYS', `Unsupported POSIX command: ${String(builtinName)}`);
+      }
+      process.exitCode = await runPosixEntry(builtinName, boot.argv.slice(1));
+      evaluating = false;
+      idle();
+      return;
+    }
     if (boot.command === 'sh' && boot.argv.length === 1 && boot.argv[0] === '-i') {
       if (!process.stdin.isTTY || !process.stderr.isTTY)
         throw fault('ENOTTY', 'Interactive shell requires terminal input and stderr');
@@ -2737,9 +2799,17 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       idle();
       return;
     }
-    let argv = program?.[0]
-      ? shellEntry(program[0], cwd, process.env, fs, singleExpanded)
-      : initialNodeArgv;
+    let singleTarget: ShellEntryTarget | undefined;
+    if (program?.[0]) {
+      singleTarget = shellTarget(program[0], cwd, process.env, fs, singleExpanded);
+      if (singleTarget.kind === 'posix') {
+        process.exitCode = await runPosixEntry(singleTarget.name, singleTarget.argv);
+        evaluating = false;
+        idle();
+        return;
+      }
+    }
+    let argv = singleTarget ? singleTarget.argv : initialNodeArgv;
     if (program?.[0] && argv[0]?.startsWith('-')) {
       const split = splitNodeCliArgv(argv);
       try {
@@ -3150,9 +3220,11 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
                       const util = getUtilBuiltins().util;
                       const inspectFn = util?.inspect;
                       const text =
-                        typeof inspectFn === 'function'
-                          ? String(inspectFn(value, { colors: terminalFds[1] === true }))
-                          : String(value);
+                        typeof value === 'string'
+                          ? value
+                          : typeof inspectFn === 'function'
+                            ? String(inspectFn(value, { colors: terminalFds[1] === true }))
+                            : String(value);
                       output('stdout', `${text}\n`);
                     },
                   }
