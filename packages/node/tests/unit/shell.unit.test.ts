@@ -7,6 +7,7 @@ import {
   resolveRedirectFilename,
   runShellBuiltin,
   shellEntry,
+  shellTarget,
 } from '../../src/shell';
 import { runShell } from '../../src/shell-runner';
 
@@ -128,5 +129,45 @@ describe('shell parameter expansion and ulimit parity', () => {
     );
     expect(status).toBe(134);
     expect(spawnedCalls).toEqual([{ file: 'node', args: ['/work/test.js', 'child'] }]);
+  });
+
+  it('resolves POSIX builtins in shellTarget and spawns builtin virtual paths in pipelines', async () => {
+    const program = parseShell(['-c', 'echo bar | cat']);
+    expect(shellTarget(program[0]!, '/work', { PATH: '/bin' }, fakeFs())).toEqual({
+      kind: 'posix',
+      name: 'echo',
+      argv: ['bar'],
+    });
+    expect(shellTarget(program[1]!, '/work', { PATH: '/bin' }, fakeFs())).toEqual({
+      kind: 'posix',
+      name: 'cat',
+      argv: [],
+    });
+
+    const spawned: Array<{ file: string; args: unknown[] }> = [];
+    const stubSpawn = ((file: string, args: unknown[]) => {
+      spawned.push({ file, args });
+      const child = Object.assign(new EventEmitter(), {
+        stdin: Object.assign(new EventEmitter(), { write: () => true, end: () => {} }),
+        stdout: Object.assign(new EventEmitter(), { pipe: () => {}, destroy: () => {} }),
+        stderr: Object.assign(new EventEmitter(), { destroy: () => {} }),
+        exitCode: null as number | null,
+        signalCode: null as string | null,
+        kill: () => true,
+      });
+      queueMicrotask(() => {
+        child.exitCode = 0;
+        child.emit('spawn');
+        child.emit('close', 0, null);
+      });
+      return child;
+    }) as unknown as Parameters<typeof runShell>[4];
+
+    const exit = await runShell(program, '/work', { PATH: '/bin' }, fakeFs(), stubSpawn, () => {});
+    expect(exit).toBe(0);
+    expect(spawned).toEqual([
+      { file: '/bin/echo', args: ['bar'] },
+      { file: '/bin/cat', args: [] },
+    ]);
   });
 });

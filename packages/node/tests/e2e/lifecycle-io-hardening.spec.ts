@@ -940,3 +940,212 @@ test('shell expansion, ulimit, --abort-on-uncaught-exception, maxBuffer, and chi
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toBe('SHELL_CHILD_ABORT_PARITY_OK');
 });
+
+test('POSIX builtins, argv0 forwarding, Symbol.dispose, advanced serialization, DEP0190, and fork shell parity in Chromium', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const { BrowserContainer } = (await import('/runtime' + '.js')) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      let publicPosixRejected = false;
+      try {
+        await container.spawn('posix', ['pwd']);
+      } catch (err) {
+        publicPosixRejected =
+          err instanceof Error && (err as Error & { code?: string }).code === 'ENOSYS';
+      }
+
+      await container.mount({
+        '/tmp/.keep': '',
+        '/work/alpha.txt': 'hello ',
+        '/work/beta.txt': 'posix\n',
+        '/work/argv0-child.cjs': `
+          console.log(JSON.stringify({
+            argv0: process.argv0,
+            execPath: process.execPath,
+            title: process.title,
+          }));
+        `,
+        '/work/fork-child.cjs': `
+          console.log(JSON.stringify({ arg: process.argv[2], foo: process.env.foo }));
+        `,
+        '/work/adv-child.cjs': `
+          process.on('message', (msg) => {
+            process.send(msg);
+          });
+        `,
+        '/work/driver.mjs': `
+          import assert from 'node:assert/strict';
+          import cp from 'node:child_process';
+          import { once } from 'node:events';
+
+          // 1. POSIX builtins directly and via spawnSync / execFile / exec pipelines
+          assert.strictEqual(
+            cp.spawnSync('pwd', [], { cwd: '/tmp', encoding: 'utf8' }).stdout.trim(),
+            '/tmp',
+          );
+          assert.strictEqual(
+            cp.spawnSync('sleep', ['0']).status,
+            0,
+          );
+          const lsOut = cp.spawnSync('ls', [], { cwd: '/work', encoding: 'utf8' }).stdout.trim();
+          assert.ok(lsOut.includes('alpha.txt') && lsOut.includes('beta.txt'));
+          assert.strictEqual(
+            cp.spawnSync('cat', ['alpha.txt', 'beta.txt'], { cwd: '/work', encoding: 'utf8' }).stdout,
+            'hello posix\\n',
+          );
+          assert.strictEqual(
+            cp.spawnSync('cat', [], { input: 'sync-stdin' }).stdout.toString('utf8'),
+            'sync-stdin',
+          );
+
+          await new Promise((resolve, reject) => {
+            cp.exec('echo bar | cat', (err, stdout) => {
+              if (err) reject(err);
+              else {
+                assert.strictEqual(stdout.trim(), 'bar');
+                resolve();
+              }
+            });
+          });
+
+          // 2. Prototype env + /usr/bin/env
+          const protoEnv = Object.setPrototypeOf(
+            { ...process.env, HELLO: 'WORLD', NULL: null, UNDEF: undefined },
+            { PROTO_VAR: 'FROM_PROTO' },
+          );
+          const envRes = cp.spawnSync('/usr/bin/env', [], { env: protoEnv, encoding: 'utf8' });
+          assert.strictEqual(envRes.status, 0);
+          assert.ok(envRes.stdout.includes('HELLO=WORLD\\n'));
+          assert.ok(envRes.stdout.includes('PROTO_VAR=FROM_PROTO\\n'));
+          assert.ok(envRes.stdout.includes('NULL=null\\n'));
+          assert.ok(!envRes.stdout.includes('UNDEF='));
+
+          // 3. cat stdin.readable === false, kill(0) liveness, and [Symbol.dispose]() -> SIGTERM
+          const catProc = cp.spawn('cat');
+          assert.strictEqual(catProc.stdin.writable, true);
+          assert.strictEqual(catProc.stdin.readable, false);
+          assert.strictEqual(catProc.kill(0), true);
+          assert.strictEqual(typeof catProc[Symbol.dispose], 'function');
+          const catExit = new Promise((resolve) =>
+            catProc.once('exit', (code, signal) => resolve({ code, signal })),
+          );
+          catProc[Symbol.dispose]();
+          assert.strictEqual(catProc.killed, true);
+          assert.deepStrictEqual(await catExit, { code: null, signal: 'SIGTERM' });
+          assert.strictEqual(catProc.kill(0), false);
+
+          // 3b. node -pe string output and exec with encoding: null + setEncoding('utf-8')
+          const peRes = cp.spawnSync(process.execPath, ['-pe', 'process.env.BAZ'], {
+            env: { ...process.env, BAZ: 'buzz' },
+            encoding: 'utf8',
+          });
+          assert.strictEqual(peRes.stdout.trim(), 'buzz');
+
+          await new Promise((resolve) => {
+            const c = cp.exec(
+              process.execPath +
+                ' -e "console.log(Buffer.from([228,184,173,230,150,135,230,181,139,232,175,149]).toString())"',
+              { encoding: null, maxBuffer: 10 },
+              (err, stdout) => {
+                assert.strictEqual(err.code, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+                assert.strictEqual(stdout, '\\u4e2d\\u6587\\u6d4b\\u8bd5\\n');
+                resolve();
+              },
+            );
+            c.stdout.setEncoding('utf8');
+          });
+
+          // 4. argv0 forwarding on spawnSync and spawn
+          const defaultArgv0 = JSON.parse(
+            cp.spawnSync(process.execPath, ['/work/argv0-child.cjs'], { encoding: 'utf8' }).stdout,
+          );
+          assert.strictEqual(defaultArgv0.argv0, '/bin/node');
+          const customArgv0 = JSON.parse(
+            cp.spawnSync(process.execPath, ['/work/argv0-child.cjs'], {
+              argv0: 'customArgv0',
+              encoding: 'utf8',
+            }).stdout,
+          );
+          assert.deepStrictEqual(customArgv0, {
+            argv0: 'customArgv0',
+            execPath: '/bin/node',
+            title: 'customArgv0',
+          });
+
+          // 5. spawn DEP0190 + encoding + spawnargs
+          const warnings = [];
+          process.on('warning', (w) => warnings.push({ name: w.name, code: w.code }));
+          const shEcho = cp.spawn('echo', ['quoted'], { encoding: 'utf8', shell: true });
+          assert.notStrictEqual(shEcho.spawnfile, 'echo');
+          assert.strictEqual(
+            shEcho.spawnargs[shEcho.spawnargs.length - 1].replace(/"/g, ''),
+            'echo quoted',
+          );
+          let shEchoOut = '';
+          shEcho.stdout.on('data', (d) => {
+            shEchoOut += d;
+          });
+          await once(shEcho, 'close');
+          assert.strictEqual(shEchoOut.trim(), 'quoted');
+          assert.ok(warnings.some((w) => w.name === 'DeprecationWarning' && w.code === 'DEP0190'));
+
+          // 6. fork({ shell: true }) ignores shell
+          const forked = cp.fork('/work/fork-child.cjs', ['$foo'], {
+            shell: true,
+            env: { ...process.env, foo: 'bar' },
+            stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+          });
+          let forkOut = '';
+          forked.stdout.on('data', (c) => {
+            forkOut += c.toString('utf8');
+          });
+          const [forkCode] = await once(forked, 'close');
+          assert.strictEqual(forkCode, 0);
+          assert.deepStrictEqual(JSON.parse(forkOut), { arg: '$foo', foo: 'bar' });
+
+          // 7. options.serialization on spawn + validation parity
+          assert.throws(
+            () => cp.spawn(process.execPath, [], { serialization: 'invalid' }),
+            { code: 'ERR_INVALID_ARG_VALUE' },
+          );
+          assert.throws(
+            () => cp.fork('/work/adv-child.cjs', [], { serialization: 'invalid' }),
+            { code: 'ERR_INVALID_ARG_VALUE' },
+          );
+          const adv = cp.spawn(process.execPath, ['/work/adv-child.cjs'], {
+            stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+            serialization: 'advanced',
+          });
+          const circ = { label: 'loop' };
+          circ.self = circ;
+          adv.send({ buf: Buffer.from('abc'), big: 99n, map: new Map([['k', 1]]), circ });
+          const [echoed] = await once(adv, 'message');
+          assert.strictEqual(echoed.big, 99n);
+          assert.strictEqual(echoed.map.get('k'), 1);
+          assert.strictEqual(echoed.circ.self, echoed.circ);
+          adv.disconnect();
+          await once(adv, 'exit');
+
+          console.log('POSIX_AND_CHILD_PARITY_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/work/driver.mjs']);
+      return {
+        publicPosixRejected,
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.publicPosixRejected).toBe(true);
+  expect(res.stderr).toContain('[DEP0190] DeprecationWarning:');
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toBe('POSIX_AND_CHILD_PARITY_OK');
+});

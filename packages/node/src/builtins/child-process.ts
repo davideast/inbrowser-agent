@@ -13,6 +13,7 @@ export interface ChildProcessBuiltinDeps {
   sys: Syscalls;
   fs: ReturnType<typeof createFs>;
   onPrepareSync?: (prepare: PrepareSyncChild) => void;
+  emitWarning?: (message: string, type?: string, code?: string) => void;
 }
 
 export function createChildProcessBuiltin({
@@ -24,6 +25,7 @@ export function createChildProcessBuiltin({
   sys,
   fs,
   onPrepareSync,
+  emitWarning,
 }: ChildProcessBuiltinDeps) {
   return createChildProcess(
     defaults,
@@ -51,5 +53,6 @@ export function createChildProcessBuiltin({
     },
     fs,
     onPrepareSync,
+    emitWarning,
   );
 }

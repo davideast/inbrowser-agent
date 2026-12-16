@@ -1,5 +1,10 @@
 import path from 'path-browserify';
 import type { createFs } from './fs';
+import {
+  type PosixBuiltinName,
+  posixBuiltinVirtualPath,
+  resolvePosixBuiltinCandidate,
+} from './posix-builtins';
 import { fault, record } from './protocol';
 import { resourceLimits } from './resource-policy';
 import { isWasmBinary } from './wasi';
@@ -383,19 +388,23 @@ export function runShellBuiltin(argv: string[]): { status: number; stdout: strin
   return { status: 0, stdout: '' };
 }
 
-export function shellEntry(
+export type ShellEntryTarget =
+  | { kind: 'node'; argv: string[] }
+  | { kind: 'posix'; name: PosixBuiltinName; argv: string[] };
+
+export function shellTarget(
   parsed: ShellCommand,
   cwd: string,
   env: Record<string, unknown>,
   fs: ReturnType<typeof createFs>,
   preExpanded?: string[],
-): string[] {
+): ShellEntryTarget {
   const command = preExpanded ? [...preExpanded] : expandShellWords(parsed, env);
   const executable = command.shift();
   if (executable === undefined || executable === '')
     throw new ShellError(2, 'ENOSYS', 'Empty shell commands are unsupported');
   const search = typeof env.PATH === 'string' ? env.PATH : '/bin';
-  const find = (name: string): { filename: string; virtual: boolean } => {
+  const find = (name: string): { filename: string; virtual: 'node' | PosixBuiltinName | null } => {
     const candidates = name.includes('/')
       ? [path.resolve(cwd, name)]
       : search.split(':').map((directory) => path.resolve(cwd, directory || '.', name));
@@ -413,10 +422,10 @@ export function shellEntry(
           if (!fs.accessSync) throw fault('EPROTO', 'Missing filesystem access');
           try {
             fs.accessSync(filename, 1);
-            return { filename, virtual: false };
+            return { filename, virtual: null };
           } catch (error) {
             if (!record(error) || error.code !== 'EACCES') throw error;
-            if (isWasmBinary(fs, filename)) return { filename, virtual: false };
+            if (isWasmBinary(fs, filename)) return { filename, virtual: null };
             denied = true;
             continue;
           }
@@ -424,24 +433,43 @@ export function shellEntry(
       } catch (error) {
         if (!record(error) || (error.code !== 'ENOENT' && error.code !== 'ENOTDIR')) throw error;
       }
-      if (filename === '/bin/node') return { filename, virtual: true };
+      if (filename === '/bin/node') return { filename, virtual: 'node' };
+      const builtin = resolvePosixBuiltinCandidate(filename);
+      if (builtin) return { filename, virtual: builtin };
     }
     if (denied) throw new ShellError(126, 'EACCES', `Permission denied: ${name}`);
     throw new ShellError(127, 'ENOENT', `Command not found: ${name}`);
   };
   const target = find(executable);
-  if (target.virtual) {
+  if (target.virtual === 'node') {
     if (!command[0]) throw new ShellError(2, 'ENOSYS', 'Node shell commands require an entry file');
-    return command;
+    return { kind: 'node', argv: command };
   }
-  if (isWasmBinary(fs, target.filename)) return [target.filename, ...command];
+  if (target.virtual !== null) {
+    return { kind: 'posix', name: target.virtual, argv: command };
+  }
+  if (isWasmBinary(fs, target.filename))
+    return { kind: 'node', argv: [target.filename, ...command] };
   if (!fs.readFileSync) throw fault('EPROTO', 'Missing filesystem read');
   const source = fs.readFileSync(target.filename, 'utf8');
   if (typeof source !== 'string') throw fault('EPROTO', 'Invalid executable source');
   const header = source.split('\n', 1)[0]?.trim();
   const interpreter =
     header === '#!/usr/bin/env node' ? 'node' : header === '#!/bin/node' ? '/bin/node' : undefined;
-  if (!interpreter || !find(interpreter).virtual)
+  if (!interpreter || find(interpreter).virtual !== 'node')
     throw new ShellError(126, 'ENOSYS', `Unsupported executable interpreter: ${target.filename}`);
-  return [target.filename, ...command];
+  return { kind: 'node', argv: [target.filename, ...command] };
+}
+
+export function shellEntry(
+  parsed: ShellCommand,
+  cwd: string,
+  env: Record<string, unknown>,
+  fs: ReturnType<typeof createFs>,
+  preExpanded?: string[],
+): string[] {
+  const target = shellTarget(parsed, cwd, env, fs, preExpanded);
+  return target.kind === 'node'
+    ? target.argv
+    : [posixBuiltinVirtualPath(target.name), ...target.argv];
 }
