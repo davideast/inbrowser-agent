@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   cliEvalFlags,
+  hasExecArgvFlag,
   nodeOptionsRejectionMode,
   parseExecArgv,
   splitNodeCliArgv,
@@ -255,5 +256,26 @@ describe('splitNodeCliArgv and cliEvalFlags', () => {
       /--disable-warning= requires an argument/,
     );
     expect(() => parseExecArgv(['-e'])).toThrow(/Missing argument for -e/);
+  });
+
+  it('accepts --abort-on-uncaught-exception and --abort_on_uncaught_exception without altering defaults', () => {
+    expect(parseExecArgv()).toEqual({
+      argv: [],
+      preloads: [],
+      conditions: [],
+      importMetaResolve: false,
+    });
+    const parsedDash = parseExecArgv(['--abort-on-uncaught-exception']);
+    expect(parsedDash.argv).toEqual(['--abort-on-uncaught-exception']);
+    expect(hasExecArgvFlag(parsedDash.argv, '--abort-on-uncaught-exception')).toBe(true);
+
+    const parsedUnderscore = parseExecArgv(['--abort_on_uncaught_exception']);
+    expect(parsedUnderscore.argv).toEqual(['--abort_on_uncaught_exception']);
+    expect(hasExecArgvFlag(parsedUnderscore.argv, '--abort_on_uncaught_exception')).toBe(true);
+
+    expect(splitNodeCliArgv(['--abort-on-uncaught-exception', 'app.js', 'child'])).toEqual({
+      execArgv: ['--abort-on-uncaught-exception'],
+      argv: ['app.js', 'child'],
+    });
   });
 });

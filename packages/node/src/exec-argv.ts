@@ -21,6 +21,8 @@ const SPACE_VALUE_FLAGS = new Set([
   ...EVAL_SPACE_FLAGS,
 ]);
 const BOOL_CLI_FLAGS = new Set([
+  '--abort-on-uncaught-exception',
+  '--abort_on_uncaught_exception',
   '--experimental-strip-types',
   '--no-experimental-strip-types',
   '--pending-deprecation',

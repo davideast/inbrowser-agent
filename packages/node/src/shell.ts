@@ -15,8 +15,11 @@ export class ShellError extends Error {
 }
 
 type Redirect = { fd: 0 | 1 | 2; flags: 'r' | 'w' | 'a' };
+export type ShellWordPart = { type: 'text'; value: string } | { type: 'var'; name: string };
 type ShellWord = {
   value: string;
+  parts?: ShellWordPart[];
+  quoted?: boolean;
   assignment: boolean;
   operator?: '&&' | '||' | '|';
   redirect?: Redirect;
@@ -24,7 +27,9 @@ type ShellWord = {
 export type ShellCommand = {
   words: ShellWord[];
   when: 'always' | 'success' | 'failure' | 'pipe';
-  redirects: Array<Redirect & { filename: string }>;
+  redirects: Array<
+    Redirect & { filename: string; filenameParts?: ShellWordPart[]; quoted?: boolean }
+  >;
 };
 
 function words(script: string): ShellWord[] {
@@ -32,16 +37,36 @@ function words(script: string): ShellWord[] {
     throw new ShellError(2, 'E2BIG', 'Shell script exceeds 64 KiB');
   const result: ShellWord[] = [];
   let word = '';
+  let parts: ShellWordPart[] = [];
+  let hasVar = false;
+  let quoted = false;
   let started = false;
   let quote = '';
   let assignment = false;
   let unquotedName = true;
+  const pushText = () => {
+    if (!word) return;
+    parts.push({ type: 'text', value: word });
+    word = '';
+  };
   const push = () => {
     if (!started) return;
     if (result.length >= resourceLimits().child.shellWords)
       throw new ShellError(2, 'E2BIG', 'Too many shell arguments');
-    result.push({ value: word, assignment });
+    pushText();
+    const value = parts
+      .map((part) => (part.type === 'text' ? part.value : `$${part.name}`))
+      .join('');
+    result.push({
+      value,
+      ...(hasVar ? { parts } : {}),
+      ...(quoted ? { quoted: true } : {}),
+      assignment,
+    });
     word = '';
+    parts = [];
+    hasVar = false;
+    quoted = false;
     started = false;
     assignment = false;
     unquotedName = true;
@@ -63,8 +88,45 @@ function words(script: string): ShellWord[] {
       started = true;
       continue;
     }
-    if (char === '$' || char === '`')
-      throw new ShellError(2, 'ENOSYS', 'Shell expansion is unsupported');
+    if (char === '`') throw new ShellError(2, 'ENOSYS', 'Shell expansion is unsupported');
+    if (char === '$') {
+      const next = script[i + 1];
+      const pushVar = (name: string) => {
+        pushText();
+        parts.push({ type: 'var', name });
+        hasVar = true;
+        started = true;
+        unquotedName = false;
+      };
+      if (next === '{') {
+        const close = script.indexOf('}', i + 2);
+        if (close === -1)
+          throw new ShellError(2, 'EINVAL', 'Unterminated shell parameter expansion');
+        const inner = script.slice(i + 2, close);
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(inner))
+          throw new ShellError(2, 'ENOSYS', 'Shell expansion is unsupported');
+        pushVar(inner);
+        i = close;
+        continue;
+      }
+      if (next !== undefined && /[A-Za-z_]/.test(next)) {
+        let end = i + 2;
+        while (end < script.length && /[A-Za-z0-9_]/.test(script[end] ?? '')) end++;
+        pushVar(script.slice(i + 1, end));
+        i = end - 1;
+        continue;
+      }
+      if (
+        next === '(' ||
+        next === "'" ||
+        (next !== undefined && '0123456789@*#?-$!'.includes(next))
+      ) {
+        throw new ShellError(2, 'ENOSYS', 'Shell expansion is unsupported');
+      }
+      word += char;
+      started = true;
+      continue;
+    }
     if (quote === '"') {
       if (char === '"') quote = '';
       else word += char;
@@ -76,6 +138,7 @@ function words(script: string): ShellWord[] {
     }
     if (char === "'" || char === '"') {
       if (!assignment) unquotedName = false;
+      quoted = true;
       quote = char;
       started = true;
       continue;
@@ -155,7 +218,12 @@ export function parseShell(args: unknown[]): ShellCommand[] {
       const filename = tokens[++index];
       if (!filename || filename.operator || filename.redirect)
         throw new ShellError(2, 'EINVAL', 'Missing redirection filename');
-      command.redirects.push({ ...token.redirect, filename: filename.value });
+      command.redirects.push({
+        ...token.redirect,
+        filename: filename.value,
+        ...(filename.parts ? { filenameParts: filename.parts } : {}),
+        ...(filename.quoted ? { quoted: true } : {}),
+      });
     } else if (token.operator) {
       finish();
       command = {
@@ -169,12 +237,96 @@ export function parseShell(args: unknown[]): ShellCommand[] {
   return program;
 }
 
-export function shellEntry(
-  parsed: ShellCommand,
-  cwd: string,
+function expandParts(parts: ShellWordPart[], env: Record<string, unknown>): string {
+  let out = '';
+  for (const part of parts) {
+    if (part.type === 'text') out += part.value;
+    else {
+      const val = env[part.name];
+      if (val !== undefined) out += String(val);
+    }
+  }
+  return out;
+}
+
+function splitIfsWords(parts: ShellWordPart[], env: Record<string, unknown>): string[] {
+  const fields: string[] = [];
+  let cur = '';
+  let hasCur = false;
+  const flushCur = () => {
+    if (!hasCur) return;
+    fields.push(cur);
+    cur = '';
+    hasCur = false;
+  };
+  for (const part of parts) {
+    if (part.type === 'text') {
+      cur += part.value;
+      hasCur = true;
+      continue;
+    }
+    const raw = env[part.name] === undefined ? '' : String(env[part.name]);
+    if (!raw) continue;
+    let inSpace = false;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i]!;
+      if (ch === ' ' || ch === '\t' || ch === '\n') {
+        if (!inSpace) {
+          flushCur();
+          inSpace = true;
+        }
+      } else {
+        inSpace = false;
+        cur += ch;
+        hasCur = true;
+      }
+    }
+    if (inSpace) flushCur();
+  }
+  flushCur();
+  return fields;
+}
+
+function expandAssignmentValue(
+  token: ShellWord,
+  equals: number,
   env: Record<string, unknown>,
-  fs: ReturnType<typeof createFs>,
-): string[] {
+): string {
+  if (!token.parts) return token.value.slice(equals + 1);
+  const rhs: ShellWordPart[] = [];
+  let skip = equals + 1;
+  for (const part of token.parts) {
+    if (skip === 0) {
+      rhs.push(part);
+      continue;
+    }
+    if (part.type === 'text') {
+      if (part.value.length <= skip) {
+        skip -= part.value.length;
+      } else {
+        rhs.push({ type: 'text', value: part.value.slice(skip) });
+        skip = 0;
+      }
+    } else {
+      skip = 0;
+      rhs.push(part);
+    }
+  }
+  return expandParts(rhs, env);
+}
+
+export function resolveRedirectFilename(
+  redirect: ShellCommand['redirects'][number],
+  env: Record<string, unknown>,
+): string {
+  if (!redirect.filenameParts) return redirect.filename;
+  if (redirect.quoted) return expandParts(redirect.filenameParts, env);
+  const fields = splitIfsWords(redirect.filenameParts, env);
+  if (fields.length !== 1) throw new ShellError(2, 'EINVAL', 'Ambiguous redirection filename');
+  return fields[0]!;
+}
+
+export function expandShellWords(parsed: ShellCommand, env: Record<string, unknown>): string[] {
   const tokens = [...parsed.words];
   while (tokens[0]?.assignment) {
     const token = tokens.shift();
@@ -183,15 +335,65 @@ export function shellEntry(
     // The environment belongs to this process. Define own properties so names
     // such as __proto__ remain ordinary environment variables.
     Object.defineProperty(env, token.value.slice(0, equals), {
-      value: token.value.slice(equals + 1),
+      value: expandAssignmentValue(token, equals, env),
       enumerable: true,
       configurable: true,
       writable: true,
     });
   }
-  const command = tokens.map((token) => token.value);
+  const command: string[] = [];
+  for (const token of tokens) {
+    if (!token.parts) {
+      command.push(token.value);
+    } else if (token.quoted) {
+      command.push(expandParts(token.parts, env));
+    } else {
+      command.push(...splitIfsWords(token.parts, env));
+    }
+  }
+  return command;
+}
+
+export function runShellBuiltin(argv: string[]): { status: number; stdout: string } | undefined {
+  if (argv[0] !== 'ulimit') return undefined;
+  let coreFlag = false;
+  let limitArg: string | undefined;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg.startsWith('-') && arg.length > 1) {
+      for (let j = 1; j < arg.length; j++) {
+        const flag = arg[j]!;
+        if (flag === 'H' || flag === 'S') continue;
+        if (flag === 'c') {
+          coreFlag = true;
+          continue;
+        }
+        throw new ShellError(2, 'ENOSYS', `Unsupported ulimit option: -${flag}`);
+      }
+    } else if (limitArg === undefined) {
+      limitArg = arg;
+    } else {
+      throw new ShellError(2, 'EINVAL', 'Too many arguments to ulimit');
+    }
+  }
+  if (!coreFlag) throw new ShellError(2, 'ENOSYS', 'Unsupported ulimit resource');
+  if (limitArg === undefined) return { status: 0, stdout: '0\n' };
+  if (limitArg !== '0')
+    throw new ShellError(2, 'ENOSYS', `Unsupported ulimit core limit: ${limitArg}`);
+  return { status: 0, stdout: '' };
+}
+
+export function shellEntry(
+  parsed: ShellCommand,
+  cwd: string,
+  env: Record<string, unknown>,
+  fs: ReturnType<typeof createFs>,
+  preExpanded?: string[],
+): string[] {
+  const command = preExpanded ? [...preExpanded] : expandShellWords(parsed, env);
   const executable = command.shift();
-  if (!executable) throw new ShellError(2, 'ENOSYS', 'Empty shell commands are unsupported');
+  if (executable === undefined || executable === '')
+    throw new ShellError(2, 'ENOSYS', 'Empty shell commands are unsupported');
   const search = typeof env.PATH === 'string' ? env.PATH : '/bin';
   const find = (name: string): { filename: string; virtual: boolean } => {
     const candidates = name.includes('/')

@@ -24,6 +24,8 @@ export interface LifecycleHost {
   mode(): RejectionMode;
   /** Reports the status to the host. No guest frame runs after it. */
   terminate(code: number): never;
+  abort?: () => never;
+  abortOnUncaught?: () => boolean;
   /** Optional `process.reallyExit` dispatcher override checked at exit time. */
   reallyExit?(code: number): never;
   /** Prints a fatal error: stderr for a process, the error channel for a thread. */
@@ -226,10 +228,24 @@ export function createLifecycle(host: LifecycleHost) {
           delivered = true;
         } else delivered = process.emit('uncaughtException', error, origin);
       } catch (inner) {
+        if (!host.isThread && host.abortOnUncaught?.() && host.abort) {
+          try {
+            host.report(inner);
+          } finally {
+            host.abort();
+          }
+        }
         // A throw from the handler itself ends the process without `exit`.
         fatal(inner, () => (host.isThread ? 1 : 7));
       }
       if (delivered || exiting) return;
+      if (!host.isThread && host.abortOnUncaught?.() && host.abort) {
+        try {
+          host.report(error);
+        } finally {
+          host.abort();
+        }
+      }
       beginExit();
       exitCode = 1;
       try {
