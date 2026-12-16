@@ -635,11 +635,10 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
       Reflect.deleteProperty(perfProto, 'markResourceTiming');
       try {
         const ph = makePerfHooks();
-        expect(ph.PerformanceResourceTiming.name).toBe('PerformanceResourceTiming');
-        expect(Object.getPrototypeOf(ph.PerformanceResourceTiming)).toBe(
-          globalThis.PerformanceResourceTiming,
-        );
-        expect(() => new ph.PerformanceResourceTiming()).toThrowError(
+        const Prt = ph.PerformanceResourceTiming as unknown as new () => PerformanceResourceTiming;
+        expect(Prt.name).toBe('PerformanceResourceTiming');
+        expect(Object.getPrototypeOf(Prt)).toBe(globalThis.PerformanceResourceTiming);
+        expect(() => new Prt()).toThrowError(
           expect.objectContaining({ code: 'ERR_ILLEGAL_CONSTRUCTOR' }),
         );
         const perf = ph.performance as Performance & {
