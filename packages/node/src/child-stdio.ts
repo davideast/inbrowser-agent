@@ -8,6 +8,8 @@ export type StdioSlot = 'pipe' | 'ignore' | 'inherit' | number;
 
 export interface ChildStdio {
   slots: [StdioSlot, StdioSlot, StdioSlot];
+  /** Optional parent-side child pipe streams bridged into slots 0..2. */
+  pipes: [object | null, object | null, object | null];
   /** Whether one entry asked for the IPC channel. */
   ipc: boolean;
   /** Length of Node's `child.stdio`: one entry per configured descriptor. */
@@ -65,6 +67,7 @@ export function normalizeStdio(value: unknown, inspect: Inspect): ChildStdio {
   if (!Array.isArray(stdio)) throw invalidStdio(value, inspect);
   const entries = Math.max(3, stdio.length);
   const slots: [StdioSlot, StdioSlot, StdioSlot] = ['pipe', 'pipe', 'pipe'];
+  const pipes: [object | null, object | null, object | null] = [null, null, null];
   let ipc = false;
   // Node's own errors come first, in entry order; a shape Node would run but this
   // transport cannot carry is reported only once the whole array is Node-valid.
@@ -79,10 +82,8 @@ export function normalizeStdio(value: unknown, inspect: Inspect): ChildStdio {
     else if (typeof entry === 'number' && entry < 0) slot = 'pipe';
     else if (entry === 'ipc') {
       if (ipc) throw fault('ERR_IPC_ONE_PIPE', 'Child process can have only one IPC pipe');
-      if (index < 3)
-        unsupported ??=
-          'An IPC channel in place of a standard stream is unsupported; put it after the three standard streams';
       ipc = true;
+      if (index < 3) slots[index] = 'ignore';
       continue;
     } else if (typeof entry === 'number' || (record(entry) && typeof entry.fd === 'number')) {
       const fd = typeof entry === 'number' ? entry : entry.fd;
@@ -99,6 +100,15 @@ export function normalizeStdio(value: unknown, inspect: Inspect): ChildStdio {
         { code: 'ERR_INVALID_SYNC_FORK_INPUT' },
       );
     else if (record(entry) && handleStreams.has(entry)) {
+      if (index < 3) {
+        const compatible =
+          index === 0 ? typeof entry.pipe === 'function' : typeof entry.write === 'function';
+        if (compatible) {
+          slots[index] = 'pipe';
+          pipes[index] = entry;
+          continue;
+        }
+      }
       unsupported ??= "Passing another child's pipe stream as child stdio is unsupported";
       continue;
     } else throw invalidStdio(entry, inspect);
@@ -107,5 +117,5 @@ export function normalizeStdio(value: unknown, inspect: Inspect): ChildStdio {
       unsupported ??= 'Child descriptors beyond the three standard streams are unsupported';
   }
   if (unsupported !== undefined) throw fault('ENOSYS', unsupported);
-  return { slots, ipc, entries };
+  return { slots, pipes, ipc, entries };
 }

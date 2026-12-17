@@ -6,6 +6,7 @@ import {
   sanitizeKillSignal,
   validateKillSignal,
 } from '../../src/child-process';
+import { markHandleStream, normalizeStdio } from '../../src/child-stdio';
 
 const defaults = () => ({ cwd: '/app', env: { PATH: '/bin' }, execArgv: [] as string[] });
 
@@ -172,5 +173,36 @@ describe('child-process AbortSignal and option validation', () => {
       command: 'sh',
       args: [],
     });
+  });
+
+  it('normalizes ipc in standard slots and compatible handle streams in slots 0..2', () => {
+    const inspect = (v: unknown) => String(v);
+    expect(normalizeStdio(['ipc', 'inherit', 'inherit'], inspect)).toEqual({
+      slots: ['ignore', 'inherit', 'inherit'],
+      pipes: [null, null, null],
+      ipc: true,
+      entries: 3,
+    });
+    expect(normalizeStdio(['inherit', 'ipc', 'pipe'], inspect)).toEqual({
+      slots: ['inherit', 'ignore', 'pipe'],
+      pipes: [null, null, null],
+      ipc: true,
+      entries: 3,
+    });
+
+    const readable = markHandleStream({ pipe: () => {} });
+    const writable = markHandleStream({ write: () => true });
+    expect(normalizeStdio([readable, writable, writable], inspect)).toEqual({
+      slots: ['pipe', 'pipe', 'pipe'],
+      pipes: [readable, writable, writable],
+      ipc: false,
+      entries: 3,
+    });
+
+    expect(() => normalizeStdio([writable, 'pipe', 'pipe'], inspect)).toThrow(/pipe stream/);
+    expect(() => normalizeStdio(['pipe', readable, 'pipe'], inspect)).toThrow(/pipe stream/);
+    expect(() => normalizeStdio(['pipe', 'pipe', 'pipe', readable], inspect)).toThrow(
+      /pipe stream/,
+    );
   });
 });
