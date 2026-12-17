@@ -263,6 +263,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         (boot.thread.tidSab !== undefined &&
           (!(boot.thread.tidSab instanceof SharedArrayBuffer) ||
             boot.thread.tidSab.byteLength !== 4)) ||
+        (boot.thread.timeOrigin !== undefined &&
+          (typeof boot.thread.timeOrigin !== 'number' ||
+            !Number.isFinite(boot.thread.timeOrigin) ||
+            boot.thread.timeOrigin <= 0)) ||
         (boot.thread.scope !== undefined &&
           (typeof boot.thread.scope !== 'string' || boot.thread.scope.length > 128)) ||
         (boot.thread.dataUrl !== undefined && typeof boot.thread.dataUrl !== 'boolean') ||
@@ -1392,6 +1396,29 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     get: () => diagnosticReport,
   });
   let loopExitedAt = -1;
+  let loopStartedAt = -1;
+  let loopTurnCount = 0;
+  let loopIdleTimeMs = 0;
+  let lastTurnEndedAt: number | undefined;
+  let processBootNowRef = 0;
+  const markLoopWaitStart = () => {
+    if (lastTurnEndedAt === undefined) lastTurnEndedAt = performance.now();
+  };
+  const beginEventLoopTurn = () => {
+    const now = performance.now();
+    if (lastTurnEndedAt !== undefined) {
+      if (loopStartedAt < 0) loopStartedAt = Math.max(processBootNowRef, lastTurnEndedAt);
+      const gap = now - lastTurnEndedAt;
+      if (gap > 0) loopIdleTimeMs += gap;
+      lastTurnEndedAt = undefined;
+    } else if (loopStartedAt < 0) {
+      loopStartedAt = Math.max(processBootNowRef, now);
+    }
+    loopTurnCount++;
+  };
+  const endEventLoopTurn = () => {
+    lastTurnEndedAt = performance.now();
+  };
   const lifecycle = createLifecycle({
     process,
     mode: () => rejectionMode,
@@ -1618,6 +1645,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       firingTimeout = this;
       let threw = true;
       let thrownErr: unknown;
+      beginEventLoopTurn();
       try {
         const args = Array.isArray(this._timerArgs) ? Array.from(this._timerArgs) : [];
         if (dom) dom.enter();
@@ -1629,6 +1657,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         thrownErr = error;
       } finally {
         firingTimeout = prevFiring;
+        endEventLoopTurn();
         // Node schedules the next run from the start of this one when `_repeat`
         // is set (including a timeout mutated into an interval) and `_idleTimeout`
         // has not been cleared to -1. A refresh() in the callback already armed.
@@ -1959,6 +1988,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     const tickBuf: Array<() => void> = [];
     const prevBuf = nextTickBuffer;
     nextTickBuffer = tickBuf;
+    beginEventLoopTurn();
     try {
       let ok = runOneImmediate(batch);
       while (!ok && !exitPosted && activeBatch === batch && batchRemaining(batch) > 0) {
@@ -1969,6 +1999,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     } finally {
       tickBuf.length = 0;
       nextTickBuffer = prevBuf;
+      endEventLoopTurn();
     }
     if (!exitPosted) {
       cancelIdleTimer();
@@ -2269,7 +2300,41 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       configurable: true,
     });
   }
+  const parentTimeOrigin =
+    bootThreadRec &&
+    typeof bootThreadRec.timeOrigin === 'number' &&
+    Number.isFinite(bootThreadRec.timeOrigin) &&
+    bootThreadRec.timeOrigin > 0
+      ? bootThreadRec.timeOrigin
+      : undefined;
+  if (parentTimeOrigin !== undefined) {
+    const perfObj = globalThis.performance;
+    const nativeTimeOrigin = perfObj.timeOrigin;
+    const perfProto = Object.getPrototypeOf(perfObj) as Record<string, unknown> | null;
+    const nativeNowFn =
+      typeof perfProto?.now === 'function'
+        ? (perfProto.now as (this: Performance) => number)
+        : perfObj.now.bind(perfObj);
+    const originDelta = nativeTimeOrigin - parentTimeOrigin;
+    Object.defineProperties(perfObj, {
+      timeOrigin: {
+        enumerable: true,
+        configurable: true,
+        get: () => parentTimeOrigin,
+      },
+      now: {
+        enumerable: true,
+        configurable: true,
+        writable: true,
+        value: function now(this: Performance) {
+          return Reflect.apply(nativeNowFn, perfObj, []) + originDelta;
+        },
+      },
+    });
+  }
   const processBootNow = globalThis.performance.now();
+  processBootNowRef = processBootNow;
+  if (boot.thread) loopStartedAt = processBootNow;
   const httpAgentMode = boot.httpAgentMode;
   const httpOmitHeaders = boot.httpOmitHeaders;
   validateHttpHeaderPolicy(httpOmitHeaders);
@@ -3067,6 +3132,13 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       clearInterval: guestTimers.clearInterval,
       process,
       getLoopExit: () => loopExitedAt,
+      getLoopStart: () => loopStartedAt,
+      getIdleTime: () => loopIdleTimeMs,
+      getUvMetricsInfo: () => ({
+        loopCount: loopTurnCount,
+        events: loopTurnCount,
+        eventsWaiting: 0,
+      }),
       bootNow: processBootNow,
     });
     Object.defineProperties(globalThis, {
@@ -3356,6 +3428,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }
     // A failed entry has settled, so it is not an unsettled top-level await.
     evaluating = false;
+    markLoopWaitStart();
     // Node reports a failed ESM entry as a rejection.
     if (failure) uncaught(failure.error, 'unhandledRejection');
     try {

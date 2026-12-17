@@ -94,11 +94,61 @@ test('eager perf_hooks globals, top-level imports, worker elu diffs, and advisor
           assert.ok(util.inspect(dm).includes('trace-detail'));
           const nm = performance.measure('boot-span', 'nodeStart', 'bootstrapComplete');
           assert.equal(nm.startTime, 0);
+          assert.ok(performance.nodeTiming.v8Start > performance.nodeTiming.nodeStart);
+          assert.ok(performance.nodeTiming.environment > performance.nodeTiming.v8Start);
+          assert.ok(performance.nodeTiming.bootstrapComplete > performance.nodeTiming.environment);
           assert.equal(typeof performance.nodeTiming.uvMetricsInfoBigInt.loopCount, 'bigint');
           assert.equal(
             Object.hasOwn(JSON.parse(JSON.stringify(performance)).nodeTiming, 'uvMetricsInfoBigInt'),
             false,
           );
+
+          // Worker timeOrigin matches parent process (including nested workers) and uvMetricsInfo increments.
+          const tw = new Worker(\`
+            const { parentPort, Worker } = require('node:worker_threads');
+            const { performance } = require('node:perf_hooks');
+            setImmediate(() => {
+              const inner = new Worker("require('node:worker_threads').parentPort.postMessage(performance.timeOrigin);", { eval: true });
+              inner.once('message', (innerOrigin) => {
+                parentPort.postMessage({
+                  timeOrigin: performance.timeOrigin,
+                  innerOrigin,
+                  loopCount: performance.nodeTiming.uvMetricsInfoBigInt.loopCount,
+                });
+              });
+            });
+          \`, { eval: true });
+          const twInfo = await new Promise((resolve) => tw.once('message', resolve));
+          assert.equal(twInfo.timeOrigin, performance.timeOrigin);
+          assert.equal(twInfo.innerOrigin, performance.timeOrigin);
+          assert.ok(twInfo.loopCount > 0n);
+          await new Promise((r) => tw.once('exit', r));
+
+          // Real eventLoopUtilization idle accumulation and Histogram cloning/QRDE/SWH checks.
+          await new Promise((r) => setTimeout(r, 10));
+          assert.ok(performance.eventLoopUtilization().idle > 0);
+          const hist = ph.createHistogram({ highest: 1000, halfLife: 8, threshold: 50 });
+          hist.record(42);
+          const mc = new MessageChannel();
+          const clonedHist = await new Promise((resolve) => {
+            mc.port1.onmessage = (ev) => resolve(ev.data);
+            mc.port2.postMessage(hist);
+          });
+          mc.port1.close();
+          clonedHist.record(100);
+          assert.equal(hist.max, 100);
+          const snap = hist.snapshot();
+          const snapClone = structuredClone(snap);
+          assert.equal(snapClone.count, 2);
+          assert.equal(snapClone.record, undefined);
+          const restored = ph.importHistogram(hist.export());
+          assert.equal(restored.max, 100);
+          const qrdeRes = await hist.qrde({ bins: 4, dequantize: 'none' });
+          assert.equal(qrdeRes.count, 2n);
+          const swh = ph.createSlidingWindowHistogram({ chunks: 2, recordsPerChunk: 2, highest: 100 });
+          assert.throws(() => structuredClone(swh), { name: 'DataCloneError' });
+          assert.throws(() => new ph.PerformanceEntry(), { code: 'ERR_ILLEGAL_CONSTRUCTOR' });
+          assert.throws(() => new ph.PerformanceResourceTiming(), { code: 'ERR_ILLEGAL_CONSTRUCTOR' });
 
           // process.env Proxy semantics.
           const sym = Symbol('env');

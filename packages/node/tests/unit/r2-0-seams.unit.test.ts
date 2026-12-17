@@ -121,7 +121,11 @@ describe('Wave R2.0 modular builtin registry seams', () => {
 
     expect(perfHooks.performance).toBe(globalThis.performance);
     expect(perfHooks.Performance).toBe(globalThis.Performance);
-    expect(perfHooks.PerformanceEntry).toBe(globalThis.PerformanceEntry);
+    expect(perfHooks.PerformanceEntry.name).toBe('PerformanceEntry');
+    expect(Object.getPrototypeOf(perfHooks.PerformanceEntry)).toBe(globalThis.PerformanceEntry);
+    expect(() => new perfHooks.PerformanceEntry()).toThrowError(
+      expect.objectContaining({ code: 'ERR_ILLEGAL_CONSTRUCTOR' }),
+    );
     expect(perfHooks.PerformanceMark).toBe(globalThis.PerformanceMark);
     expect(perfHooks.PerformanceMeasure).toBe(globalThis.PerformanceMeasure);
 

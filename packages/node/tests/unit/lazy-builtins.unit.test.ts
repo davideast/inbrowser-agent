@@ -156,8 +156,11 @@ describe('lazy builtin registration', () => {
       hrtimeNs: () => 0n,
       bootNow: fixedBootNow,
     });
-    const timing = Reflect.get(perfHooks.performance, 'nodeTiming') as Record<string, unknown>;
-    expect(timing.environment).toBe(fixedBootNow);
+    const timing = Reflect.get(perfHooks.performance, 'nodeTiming') as Record<string, number>;
+    expect(timing.nodeStart).toBe(0);
+    expect(timing.v8Start).toBeGreaterThan(timing.nodeStart);
+    expect(timing.environment).toBeGreaterThan(timing.v8Start);
+    expect(timing.environment).toBeLessThan(timing.bootstrapComplete);
     expect(timing.loopStart).toBe(fixedBootNow);
     expect(timing.bootstrapComplete).toBe(fixedBootNow);
   });
