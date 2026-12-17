@@ -4,6 +4,8 @@ import { nodeError } from './node-errors';
 export interface DomainDeps {
   process: EventEmitter;
   events: unknown;
+  markDomainLoaded?: (stack: string, clearFn: () => void) => void;
+  setDomainCapture?: (fn: ((err: unknown) => void) | null) => void;
 }
 
 export interface DomainInstance extends EventEmitter {
@@ -53,6 +55,10 @@ export function createDomainBuiltin(deps: DomainDeps): DomainModule {
 
   const rawSetCapture = Reflect.get(proc, 'setUncaughtExceptionCaptureCallback');
   const setCapture = (fn: ((err: unknown) => void) | null): void => {
+    if (deps.setDomainCapture) {
+      deps.setDomainCapture(fn);
+      return;
+    }
     if (typeof rawSetCapture === 'function') {
       Reflect.apply(rawSetCapture, proc, [fn]);
     }
@@ -125,6 +131,11 @@ export function createDomainBuiltin(deps: DomainDeps): DomainModule {
     domainModule.active = null;
     setProcessDomain(null);
     updateExceptionCapture();
+  }
+
+  if (deps.markDomainLoaded) {
+    const loadStack = (new Error('domain loaded').stack ?? '').replace(/\(guest:/g, '(');
+    deps.markDomainLoaded(loadStack, domainUncaughtExceptionClear);
   }
 
   Domain.prototype._errorHandler = function _errorHandler(
@@ -314,13 +325,11 @@ export function createDomainBuiltin(deps: DomainDeps): DomainModule {
     }
 
     const origEmit = BaseEmitter.prototype.emit;
-    BaseEmitter.prototype.emit = function emit(
-      this: EventEmitter,
-      type: string | symbol,
-      ...args: unknown[]
-    ): boolean {
+    BaseEmitter.prototype.emit = function emit(this: EventEmitter, type: string | symbol): boolean {
       const domCandidate = Reflect.get(this, 'domain');
       const shouldEmitLocally = type === 'error' && this.listenerCount(type) > 0;
+      const emitArgs = new Array<unknown>(arguments.length);
+      for (let i = 0; i < arguments.length; i++) emitArgs[i] = arguments[i];
       if (
         shouldEmitLocally ||
         domCandidate === null ||
@@ -328,14 +337,14 @@ export function createDomainBuiltin(deps: DomainDeps): DomainModule {
         this === proc ||
         !(domCandidate instanceof Domain)
       ) {
-        return Reflect.apply(origEmit, this, [type, ...args]);
+        return Reflect.apply(origEmit, this, emitArgs);
       }
 
       const dom: DomainInstance = domCandidate;
       if (type === 'error') {
         const rawErr =
-          args.length > 0 && args[0]
-            ? args[0]
+          emitArgs.length > 1 && emitArgs[1]
+            ? emitArgs[1]
             : nodeError(Error, 'ERR_UNHANDLED_ERROR', 'Unhandled error.');
         if (isObjectOrFunction(rawErr)) {
           rawErr.domainEmitter = this;
@@ -383,7 +392,7 @@ export function createDomainBuiltin(deps: DomainDeps): DomainModule {
       }
 
       dom.enter();
-      const ret = Reflect.apply(origEmit, this, [type, ...args]);
+      const ret = Reflect.apply(origEmit, this, emitArgs);
       dom.exit();
       return Boolean(ret);
     };

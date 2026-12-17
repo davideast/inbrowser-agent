@@ -21,6 +21,8 @@ const SPACE_VALUE_FLAGS = new Set([
   ...EVAL_SPACE_FLAGS,
 ]);
 const BOOL_CLI_FLAGS = new Set([
+  '-i',
+  '--interactive',
   '--abort-on-uncaught-exception',
   '--abort_on_uncaught_exception',
   '--experimental-strip-types',
@@ -339,16 +341,18 @@ export function splitNodeCliArgv(argv: readonly string[]): { execArgv: string[];
 export interface CliEvalFlags {
   source: string | undefined;
   print: boolean;
+  interactive: boolean;
   inputType: InputType | undefined;
   stripTypes: boolean;
   disableWarnings: string[];
   pendingDeprecation: boolean;
 }
 
-/** Extracts `-e`/`-p`, `--input-type`, `--disable-warning`, strip-types, and deprecation options. */
+/** Extracts `-e`/`-p`, `-i`/`--interactive`, `--input-type`, `--disable-warning`, strip-types, and deprecation options. */
 export function cliEvalFlags(argv: readonly string[]): CliEvalFlags {
   let source: string | undefined;
   let print = false;
+  let interactive = false;
   let inputType: InputType | undefined;
   let stripTypes = true;
   let pendingDeprecation = false;
@@ -360,6 +364,8 @@ export function cliEvalFlags(argv: readonly string[]): CliEvalFlags {
         source = argv[++index];
         print = EVAL_PRINT_FLAGS.has(token);
       }
+    } else if (token === '-i' || token === '--interactive') {
+      interactive = true;
     } else if (token.startsWith('--eval=')) {
       source = token.slice('--eval='.length);
       print = false;
@@ -384,7 +390,7 @@ export function cliEvalFlags(argv: readonly string[]): CliEvalFlags {
       index++;
     }
   }
-  return { source, print, inputType, stripTypes, disableWarnings, pendingDeprecation };
+  return { source, print, interactive, inputType, stripTypes, disableWarnings, pendingDeprecation };
 }
 
 /** Drops `--test` from inherited execArgv without misreading value arguments. */

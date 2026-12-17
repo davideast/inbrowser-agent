@@ -679,3 +679,106 @@ test('REPLServer supports setPrompt, complete/completer, computed props, optiona
   expect(result.code).toBe(0);
   expect(result.stdout).toBe('REPL_PARITY_OK');
 });
+
+test('interactive CLI REPL (-i/--interactive), replDefaults, uncaught handling, and domain fs/abort parity', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/repl-domain-check.cjs': `
+          const assert = require('node:assert/strict');
+          const { spawn, spawnSync } = require('node:child_process');
+          const repl = require('node:repl');
+          const { Readable, Writable } = require('node:stream');
+          const domain = require('node:domain');
+          const fs = require('node:fs');
+
+          const bad = spawnSync(process.execPath, ['-i', '--input-type=module']);
+          assert.equal(bad.stderr.toString(), 'Cannot specify --input-type for REPL\\n');
+          assert.notEqual(bad.status, 0);
+
+          assert.throws(() => process.setUncaughtExceptionCaptureCallback(() => {}), (err) => {
+            assert.equal(err.code, 'ERR_DOMAIN_CANNOT_SET_UNCAUGHT_EXCEPTION_CAPTURE');
+            assert.ok(err.stack.includes('-'.repeat(40)));
+            return true;
+          });
+
+          (async () => {
+            // Standalone CLI REPL with --interactive -e 42 and replDefaults.
+            const child = spawn(process.execPath, ['--interactive', '-e', '42']);
+            let out = '';
+            child.stdout.setEncoding('utf8');
+            child.stdout.on('data', (d) => { out += d; });
+            child.stdin.write('module.id\\n');
+            child.stdin.write('[42, 23]\\n');
+            child.stdin.write('util.inspect.replDefaults.maxArrayLength = 1\\n');
+            child.stdin.write('[42, 23]\\n');
+            child.stdin.write('process.on("uncaughtException", () => console.log("CAUGHT_CLI")); console.log("short")\\n');
+            child.stdin.write('missingVar\\n');
+            child.stdin.end();
+            await new Promise((resolve) => child.once('exit', resolve));
+            assert.ok(out.includes("'<repl>'"), out);
+            assert.ok(out.includes('[ 42, ... 1 more item ]'), out);
+            assert.ok(out.includes('short'), out);
+            assert.ok(out.includes('CAUGHT_CLI'), out);
+
+            // Non-global REPL blocks uncaughtException listeners, restores newListener, and emits async exit.
+            const before = process.listenerCount('newListener');
+            let acc = '';
+            const inp = new Readable({ read() {} });
+            const ws = new Writable({ write(c, _e, cb) { acc += c.toString(); cb(); } });
+            const r = repl.start({ prompt: '', input: inp, output: ws, terminal: true });
+            assert.equal(r.useColors, false);
+            r.write('process.on("uncaughtException", () => {})\\n');
+            assert.match(acc, /TypeError \\[ERR_INVALID_REPL_INPUT\\]/);
+            let exitAsync = false;
+            const exitDone = new Promise((resolve) => {
+              r.once('exit', () => {
+                assert.equal(exitAsync, true);
+                resolve();
+              });
+            });
+            r.close();
+            exitAsync = true;
+            await exitDone;
+            assert.equal(process.listenerCount('newListener'), before);
+
+            // Implicit domain binding through fs callback.
+            const d = domain.create();
+            await new Promise((resolve, reject) => {
+              d.on('error', (err) => {
+                try {
+                  assert.equal(err.message, 'fs-domain-boom');
+                  assert.equal(err.domain, d);
+                  assert.equal(err.domainThrown, true);
+                  resolve();
+                } catch (e) {
+                  reject(e);
+                }
+              });
+              d.run(() => {
+                fs.stat('/does-not-exist-domain', () => {
+                  throw new Error('fs-domain-boom');
+                });
+              });
+            });
+
+            console.log('REPL_DOMAIN_OK');
+          })().catch((err) => { console.error(err && err.stack || err); process.exitCode = 1; });
+        `,
+      });
+      const proc = await container.spawn('node', ['/repl-domain-check.cjs']);
+      return { code: await proc.exit, stdout: proc.stdoutText.trim(), stderr: proc.stderrText };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.stderr).toBe('');
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe('REPL_DOMAIN_OK');
+});

@@ -222,8 +222,17 @@ export function createFs(
   let appendHint: 'append' | 'noAppend' | undefined;
   let emitWarningFn: ((message: string, type?: string, code?: string) => void) | undefined;
   let getModule: (() => Record<string, unknown>) | undefined;
+  let wrapDomainCallback:
+    | ((fn: (...args: unknown[]) => void) => (...args: unknown[]) => void)
+    | undefined;
   let showExistsDeprecation = true;
   let recursiveRmdirWarned = false;
+
+  const requireCb = (callback: unknown): ((...args: unknown[]) => void) => {
+    if (typeof callback !== 'function') throw invalidArgType('cb', 'of type function', callback);
+    const fn = callback as (...args: unknown[]) => void;
+    return wrapDomainCallback ? wrapDomainCallback(fn) : fn;
+  };
 
   const emitWarning = (message: string, type?: string, code?: string): void => {
     emitWarningFn?.(message, type, code);
@@ -1842,6 +1851,13 @@ export function createFs(
   Object.defineProperty(methods, 'setEmitWarning', {
     value: (fn: (message: string, type?: string, code?: string) => void): void => {
       emitWarningFn = fn;
+    },
+  });
+  Object.defineProperty(methods, 'setDomainCallbackWrapper', {
+    value: (
+      fn: ((cb: (...args: unknown[]) => void) => (...args: unknown[]) => void) | undefined,
+    ): void => {
+      wrapDomainCallback = fn;
     },
   });
   Object.defineProperty(methods, 'setModuleRef', {

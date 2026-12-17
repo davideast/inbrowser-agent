@@ -663,10 +663,29 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     return fallbackInspect(val, opts);
   };
 
-  const writerOptions: Record<string, unknown> =
-    isObjectOrFunction(deps.util.inspect) && isRecord(deps.util.inspect.defaultOptions)
-      ? { ...deps.util.inspect.defaultOptions, showProxy: true }
-      : { showProxy: true };
+  const inspectObj = isObjectOrFunction(deps.util.inspect)
+    ? (deps.util.inspect as unknown as Record<string, unknown>)
+    : undefined;
+  let replDefaults: Record<string, unknown>;
+  if (inspectObj && isRecord(inspectObj.replDefaults)) {
+    replDefaults = inspectObj.replDefaults;
+  } else {
+    const baseDefaults =
+      inspectObj && isRecord(inspectObj.defaultOptions) ? inspectObj.defaultOptions : {};
+    replDefaults = { ...baseDefaults, showProxy: true };
+    if (inspectObj) {
+      Object.defineProperty(inspectObj, 'replDefaults', {
+        value: replDefaults,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+  }
+  const writerOptions: Record<string, unknown> = Object.create(replDefaults) as Record<
+    string,
+    unknown
+  >;
 
   const writer: ((obj: unknown) => string) & { options: Record<string, unknown> } = Object.assign(
     (obj: unknown): string => inspectFn(obj, writer.options),
@@ -800,7 +819,14 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     const outCandidate = options.output;
     const isTtyOut = isRecord(outCandidate) && Boolean(outCandidate.isTTY);
     const terminal = options.terminal !== undefined ? Boolean(options.terminal) : isTtyOut;
-    const useColors = options.useColors !== undefined ? Boolean(options.useColors) : terminal;
+    const useColors =
+      options.useColors !== undefined
+        ? Boolean(options.useColors)
+        : terminal &&
+          isRecord(outCandidate) &&
+          (typeof outCandidate.hasColors === 'function'
+            ? Boolean(Reflect.apply(outCandidate.hasColors, outCandidate, []))
+            : Boolean(outCandidate.isTTY));
 
     const initialPrompt = typeof resolvedPrompt === 'string' ? resolvedPrompt : '> ';
 
@@ -864,17 +890,53 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
         errText = '';
       }
       if (e instanceof Error) {
-        if (
+        const isInvalidReplInput =
+          isRecord(e) && Reflect.get(e, 'code') === 'ERR_INVALID_REPL_INPUT';
+        const hasUserFrame =
+          typeof e.stack === 'string' &&
+          e.stack
+            .split('\n')
+            .slice(1)
+            .some(
+              (line) =>
+                line.trimStart().startsWith('at ') &&
+                !line.includes(' (REPL') &&
+                !line.includes('eval (<anonymous>)') &&
+                !line.includes('Object.evaluate (') &&
+                !line.includes('evaluatePreparedHere (') &&
+                !line.includes('Object.runInThisContext (') &&
+                !line.includes('http://127.0.0.1:') &&
+                !line.includes('eval at <anonymous>') &&
+                !line.includes('Object.evaluateInScope') &&
+                !line.includes('evaluateIn '),
+            );
+        if (isInvalidReplInput) {
+          const header = `TypeError [ERR_INVALID_REPL_INPUT]: ${e.message}`;
+          const rest =
+            typeof e.stack === 'string' && e.stack.includes('\n')
+              ? e.stack.slice(e.stack.indexOf('\n'))
+              : '';
+          const prefixed = `Uncaught:\n${header}${rest}`;
+          self.output.write(prefixed.endsWith('\n') ? prefixed : `${prefixed}\n`);
+          self.clearBufferedCommand();
+          if (!closed) {
+            self.displayPrompt();
+          }
+          return;
+        }
+        if (e.name === 'ReferenceError' && !hasUserFrame && Object.keys(e).length === 0) {
+          errText = `${e.name}: ${e.message}`;
+        } else if (
           typeof e.stack === 'string' &&
           e.stack.length > 0 &&
           Object.keys(e).length === 0 &&
           !errText.includes('\n    at ')
         ) {
-          errText = e.stack;
+          errText = hasUserFrame ? e.stack : `${e.name}: ${e.message}`;
         } else if (errText.startsWith('[') && errText.endsWith(']') && !errText.includes('\n')) {
           errText = errText.slice(1, -1);
         } else if (errText === '' && typeof e.stack === 'string') {
-          errText = e.stack;
+          errText = hasUserFrame ? e.stack : `${e.name}: ${e.message}`;
         }
       } else if (errText === '' && isRecord(e) && typeof e.stack === 'string') {
         errText = e.stack;
@@ -919,6 +981,14 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     };
 
     const emitEvalError = (execErr: unknown): void => {
+      if (self.useGlobal && deps.process.listenerCount('uncaughtException') > 0) {
+        deps.process.emit('uncaughtException', execErr, 'uncaughtException');
+        self.clearBufferedCommand();
+        if (!closed) {
+          self.displayPrompt();
+        }
+        return;
+      }
       const pd = Reflect.get(deps.process, 'domain');
       if (isObjectOrFunction(pd) && typeof pd.emit === 'function') {
         Reflect.apply(pd.emit, pd, ['error', execErr]);
@@ -1026,7 +1096,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
         function replWriter(obj: unknown): string {
           const base = isRecord(writer.options) ? writer.options : {};
           const own = isRecord(instWriter.options) ? instWriter.options : {};
-          return inspectFn(obj, { ...base, ...own });
+          return inspectFn(obj, { ...replDefaults, ...base, ...own });
         },
         { options: instOpts },
       );
@@ -1041,10 +1111,30 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
     let sawSIGINT = false;
     let sawCtrlD = false;
 
+    const processNewListener = (eventName: unknown): void => {
+      if (eventName === 'uncaughtException' && !self.useGlobal) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_REPL_INPUT',
+          'Listeners for `uncaughtException` cannot be used in the REPL',
+        );
+      }
+    };
+    deps.process.on('newListener', processNewListener);
+
     self.on('close', () => {
+      deps.process.removeListener('newListener', processNewListener);
       if (!closed) {
         closed = true;
-        self.emit('exit');
+        const nextTickFn = Reflect.get(deps.process, 'nextTick');
+        const emitExit = () => {
+          self.emit('exit');
+        };
+        if (typeof nextTickFn === 'function') {
+          Reflect.apply(nextTickFn, deps.process, [emitExit]);
+        } else {
+          queueMicrotask(emitExit);
+        }
       }
     });
 
