@@ -13,6 +13,10 @@ export interface WorkerThreadsBuiltinDeps {
   tidSab?: SharedArrayBuffer;
   isVmContext?: (obj: object) => boolean;
   installGlobals?: boolean;
+  emitWorker?: (worker: object) => void;
+  emitWarning?: (message: string, type?: string, code?: string) => void;
+  emitWorkerMessage?: (value: unknown, sourceTid: number) => void;
+  hasWorkerMessageListeners?: () => boolean;
   process?: EventEmitter;
   events?: unknown;
   stream?: unknown;
@@ -32,11 +36,19 @@ export function createWorkerThreadsBuiltin({
   tidSab,
   isVmContext,
   installGlobals,
+  emitWorker,
+  emitWarning,
+  emitWorkerMessage,
+  hasWorkerMessageListeners,
 }: WorkerThreadsBuiltinDeps) {
   return createWorkerThreads(defaults, retain, release, output, context, {
     scope,
     tidSab,
     isVmContext,
     installGlobals,
+    emitWorker,
+    emitWarning,
+    emitWorkerMessage,
+    hasWorkerMessageListeners,
   });
 }

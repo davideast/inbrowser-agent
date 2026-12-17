@@ -564,6 +564,10 @@ export class BrowserContainer {
     return view;
   })();
   private startingProcesses = 0;
+  private pendingThreads = new Map<
+    string,
+    Array<(target: NonNullable<ReturnType<typeof this.processes.get>> | undefined) => void>
+  >();
   private finishing = new Map<number, { parent?: number; promise: Promise<void> }>();
   private startingByParent = new Map<number, Set<Promise<unknown>>>();
   private allStarting = new Set<Promise<unknown>>();
@@ -2525,6 +2529,14 @@ export class BrowserContainer {
         this.processes.set(pid, process);
         registered = true;
         this.startingProcesses--;
+        if (thread?.scope !== undefined && thread.threadId !== undefined) {
+          const key = `${thread.scope}:${thread.threadId}`;
+          const queued = this.pendingThreads.get(key);
+          if (queued) {
+            this.pendingThreads.delete(key);
+            for (const deliver of queued) deliver(process);
+          }
+        }
 
         const outWindow = outputWindow(
           this.policy.child.outputObserverBytes,
@@ -2569,6 +2581,106 @@ export class BrowserContainer {
           }
           if (message.type === 'spawn-child') {
             this.handleSpawnChild(pid, message, outputPipes);
+            return;
+          }
+          if (message.type === 'thread-message' && message.version === VERSION) {
+            const replyPort = message.replyPort;
+            const rawPorts = Array.isArray(message.threadPorts)
+              ? message.threadPorts.filter(
+                  (item): item is MessagePort => item instanceof MessagePort,
+                )
+              : [];
+            const rawBuffers = Array.isArray(message.transferBuffers)
+              ? message.transferBuffers.filter(
+                  (item): item is ArrayBuffer => item instanceof ArrayBuffer,
+                )
+              : [];
+            const closeAll = () => {
+              for (const p of rawPorts) {
+                try {
+                  p.postMessage({ version: VERSION, type: 'close' });
+                  p.close();
+                } catch {
+                  // Best effort.
+                }
+              }
+              if (replyPort instanceof MessagePort) {
+                try {
+                  replyPort.postMessage({
+                    version: VERSION,
+                    type: 'error',
+                    code: 'ERR_WORKER_MESSAGING_FAILED',
+                  });
+                } catch {
+                  // Sender gone.
+                }
+                try {
+                  replyPort.close();
+                } catch {
+                  // Best effort.
+                }
+              }
+            };
+            const targetTid = message.targetTid;
+            if (
+              !(replyPort instanceof MessagePort) ||
+              typeof targetTid !== 'number' ||
+              !Number.isSafeInteger(targetTid) ||
+              targetTid < 0 ||
+              process.threadScope === undefined
+            ) {
+              closeAll();
+              return;
+            }
+            const deliverTo = (
+              targetProc: NonNullable<ReturnType<typeof this.processes.get>> | undefined,
+            ) => {
+              if (!targetProc) {
+                closeAll();
+                return;
+              }
+              const transferSet = new Set<Transferable>();
+              transferSet.add(replyPort);
+              for (const p of rawPorts) transferSet.add(p);
+              for (const b of rawBuffers) transferSet.add(b);
+              try {
+                targetProc.worker.postMessage(
+                  {
+                    type: 'thread-message',
+                    version: VERSION,
+                    sourceTid: process.threadId ?? 0,
+                    value: message.value,
+                    replyPort,
+                    ...(rawPorts.length ? { threadPorts: rawPorts } : {}),
+                    ...(Array.isArray(message.portStates)
+                      ? { portStates: message.portStates }
+                      : {}),
+                    ...(rawBuffers.length ? { transferBuffers: rawBuffers } : {}),
+                  },
+                  Array.from(transferSet),
+                );
+              } catch {
+                closeAll();
+              }
+            };
+            let targetProc: NonNullable<ReturnType<typeof this.processes.get>> | undefined;
+            for (const candidate of this.processes.values()) {
+              if (
+                candidate.threadScope === process.threadScope &&
+                candidate.threadId === targetTid
+              ) {
+                targetProc = candidate;
+                break;
+              }
+            }
+            if (targetProc) {
+              deliverTo(targetProc);
+            } else {
+              const key = `${process.threadScope}:${targetTid}`;
+              const queued = this.pendingThreads.get(key);
+              if (queued) queued.push(deliverTo);
+              else closeAll();
+            }
             return;
           }
           if (
@@ -2956,7 +3068,17 @@ export class BrowserContainer {
         throw error;
       } finally {
         runDone = true;
-        if (!registered) this.startingProcesses--;
+        if (!registered) {
+          this.startingProcesses--;
+          if (thread?.scope !== undefined && thread.threadId !== undefined) {
+            const key = `${thread.scope}:${thread.threadId}`;
+            const queued = this.pendingThreads.get(key);
+            if (queued) {
+              this.pendingThreads.delete(key);
+              for (const deliver of queued) deliver(undefined);
+            }
+          }
+        }
         if (tracked) {
           this.allStarting.delete(tracked);
           if (parent !== undefined) {
@@ -3217,6 +3339,17 @@ export class BrowserContainer {
               : {}),
           }
         : undefined;
+    if (threadPayload?.scope !== undefined) {
+      const parentProc = this.processes.get(pid);
+      if (parentProc && parentProc.threadScope === undefined) {
+        parentProc.threadScope = threadPayload.scope;
+        parentProc.threadId = 0;
+      }
+      if (threadPayload.threadId !== undefined) {
+        const key = `${threadPayload.scope}:${threadPayload.threadId}`;
+        if (!this.pendingThreads.has(key)) this.pendingThreads.set(key, []);
+      }
+    }
     void this.spawnProcess(
       message.command,
       Array.from(message.args),

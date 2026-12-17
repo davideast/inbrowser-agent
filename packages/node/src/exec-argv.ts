@@ -129,7 +129,7 @@ function rejectionMode(value: string): UnhandledRejectionsMode | { problem: stri
  * Node's NODE_OPTIONS splitting: spaces separate, `"` groups, a backslash
  * escapes inside quotes. A value Node cannot split is the message it exits with.
  */
-function nodeOptionTokens(value: string): string[] | { problem: string } {
+export function nodeOptionTokens(value: string): string[] | { problem: string } {
   const tokens: string[] = [];
   let quoted = false;
   let fresh = true;

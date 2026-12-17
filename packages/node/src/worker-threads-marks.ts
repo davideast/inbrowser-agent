@@ -6,8 +6,11 @@ import { record } from './protocol';
 const untransferables = new WeakSet<object>();
 const uncloneables = new WeakSet<object>();
 const refedNativePorts = new WeakSet<MessagePort>();
+const movedThreadPorts = new WeakSet<object>();
 const threadPortReceivers = new WeakMap<object, () => { message: unknown } | undefined>();
+const broadcastChannelReceivers = new WeakMap<object, () => { message: unknown } | undefined>();
 const threadPortClosedChecks = new WeakMap<object, () => boolean>();
+const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 
 let anyUntransferable = false;
 let anyUncloneable = false;
@@ -30,6 +33,14 @@ export function isNativeMessagePort(value: unknown): value is MessagePort {
 
 export function isThreadPort(value: unknown): boolean {
   return typeof value === 'object' && value !== null && threadPortReceivers.has(value);
+}
+
+export function markMovedThreadPort(port: object): void {
+  movedThreadPorts.add(port);
+}
+
+export function isMovedThreadPort(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && movedThreadPorts.has(value);
 }
 
 type ThreadPortMover = (port: object) => object;
@@ -556,6 +567,10 @@ export function receiveMessageOnPort(port: unknown): { message: unknown } | unde
     if (threadReceiver) {
       return threadReceiver();
     }
+    const bcReceiver = broadcastChannelReceivers.get(port);
+    if (bcReceiver) {
+      return bcReceiver();
+    }
   }
   if (isNativeMessagePort(port)) {
     return undefined;
@@ -563,7 +578,7 @@ export function receiveMessageOnPort(port: unknown): { message: unknown } | unde
   throw nodeError(
     TypeError,
     'ERR_INVALID_ARG_TYPE',
-    'The "port" argument must be an instance of MessagePort.',
+    'The "port" argument must be a MessagePort instance',
   );
 }
 
@@ -614,12 +629,75 @@ export function moveMessagePortToContext<T>(
 
 type BcHandler = ((this: BroadcastChannel, ev: MessageEvent) => unknown) | null;
 
+const BC_ENVELOPE_KEY = '__ibbcOrigin';
+
+function assertBroadcastCloneable(root: unknown): void {
+  const seen = new Set<object>();
+  const stack: unknown[] = [root];
+  let steps = 0;
+  while (stack.length > 0) {
+    if (++steps > 2_000_000) return;
+    const cur = stack.pop();
+    if (cur === null || typeof cur !== 'object') continue;
+    if (isNativeMessagePort(cur) || isThreadPort(cur)) {
+      throw new DOMException(
+        'Object that needs transfer was found in message but not listed in transferList',
+        'DataCloneError',
+      );
+    }
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    if (
+      cur instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer === 'function' && cur instanceof SharedArrayBuffer) ||
+      ArrayBuffer.isView(cur) ||
+      cur instanceof Date ||
+      cur instanceof RegExp ||
+      cur instanceof Boolean ||
+      cur instanceof Number ||
+      cur instanceof String ||
+      (typeof BigInt === 'function' && cur instanceof BigInt) ||
+      (typeof Blob === 'function' && cur instanceof Blob)
+    ) {
+      continue;
+    }
+    if (cur instanceof Map) {
+      for (const [k, v] of cur.entries()) stack.push(k, v);
+    } else if (cur instanceof Set) {
+      for (const item of cur.values()) stack.push(item);
+    } else if (cur instanceof Error) {
+      if (Object.hasOwn(cur, 'cause')) stack.push(Reflect.get(cur, 'cause'));
+    } else {
+      for (const key of Object.keys(cur)) {
+        stack.push(Reflect.get(cur, key));
+      }
+    }
+  }
+}
+
 export function createScopedBroadcastChannel(
   retain: () => void,
   release: () => void,
   prefix: string,
 ): typeof BroadcastChannel {
   const Native = NativeBroadcastChannel;
+  const threadOrigin = `${Math.random().toString(36).slice(2)}:${Date.now().toString(36)}`;
+  const allChannels: ScopedBroadcastChannel[] = [];
+  const byName = new Map<string, Set<ScopedBroadcastChannel>>();
+  let flushScheduled = false;
+
+  const scheduleFlush = () => {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    hostSetTimeout(() => {
+      flushScheduled = false;
+      const snapshot = allChannels.slice();
+      for (const ch of snapshot) {
+        ch._flushQueue();
+      }
+    }, 0);
+  };
+
   class ScopedBroadcastChannel extends EventTarget {
     readonly #name: string;
     #native: BroadcastChannel | undefined;
@@ -627,8 +705,11 @@ export function createScopedBroadcastChannel(
     #held = false;
     #onmessage: BcHandler = null;
     #onmessageerror: BcHandler = null;
+    #msgListenerCount = 0;
+    readonly #queue: Array<{ type: 'message' | 'messageerror'; data: unknown }> = [];
     readonly #onMsgBound: EventListener;
     readonly #onErrBound: EventListener;
+    readonly #dispatchScoped: (type: 'message' | 'messageerror', data: unknown) => void;
 
     constructor(name: string) {
       if (arguments.length === 0) {
@@ -649,16 +730,107 @@ export function createScopedBroadcastChannel(
           Reflect.apply(this.#onmessageerror, this, [ev]);
         }
       };
-      const native = new Native(`${prefix}${this.#name}`);
-      const dispatch = captured((type: string, data: unknown) => {
+      this.#dispatchScoped = captured((type: 'message' | 'messageerror', data: unknown) => {
         if (this.#closed) return;
         this.dispatchEvent(new MessageEvent(type, { data }));
       });
-      native.onmessage = (ev: MessageEvent) => dispatch('message', ev.data);
-      native.onmessageerror = (ev: MessageEvent) => dispatch('messageerror', ev.data);
+      const native = new Native(`${prefix}${this.#name}`);
+      native.onmessage = (ev: MessageEvent) => {
+        const raw: unknown = ev.data;
+        if (record(raw) && Reflect.get(raw, BC_ENVELOPE_KEY) === threadOrigin) return;
+        const payload =
+          record(raw) && typeof Reflect.get(raw, BC_ENVELOPE_KEY) === 'string'
+            ? Reflect.get(raw, 'data')
+            : raw;
+        this._enqueue('message', payload);
+      };
+      native.onmessageerror = (ev: MessageEvent) => {
+        this._enqueue('messageerror', ev.data);
+      };
       this.#native = native;
       this.#held = true;
+      allChannels.push(this);
+      let group = byName.get(this.#name);
+      if (!group) {
+        group = new Set();
+        byName.set(this.#name, group);
+      }
+      group.add(this);
+      broadcastChannelReceivers.set(this, () => {
+        if (this.#closed) return undefined;
+        const idx = this.#queue.findIndex((item) => item.type === 'message');
+        if (idx < 0) return undefined;
+        const [item] = this.#queue.splice(idx, 1);
+        return { message: item.data };
+      });
       retain();
+    }
+
+    _enqueue(type: 'message' | 'messageerror', data: unknown): void {
+      if (this.#closed) return;
+      this.#queue.push({ type, data });
+      if (
+        this.#msgListenerCount > 0 ||
+        (type === 'messageerror' && this.#onmessageerror !== null)
+      ) {
+        scheduleFlush();
+      }
+    }
+
+    _flushQueue(): void {
+      if (this.#closed || this.#queue.length === 0) return;
+      if (this.#msgListenerCount === 0 && this.#onmessageerror === null) return;
+      let remaining = this.#queue.length;
+      while (!this.#closed && remaining-- > 0 && this.#queue.length > 0) {
+        const next = this.#queue[0];
+        if (next.type === 'message' && this.#msgListenerCount === 0) break;
+        this.#queue.shift();
+        this.#dispatchScoped(next.type, next.data);
+      }
+      if (
+        !this.#closed &&
+        this.#queue.length > 0 &&
+        (this.#msgListenerCount > 0 || this.#onmessageerror !== null)
+      ) {
+        scheduleFlush();
+      }
+    }
+
+    override addEventListener(
+      type: string,
+      callback: EventListenerOrEventListenerObject | null,
+      options?: AddEventListenerOptions | boolean,
+    ): void {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      super.addEventListener(type, callback, options);
+      if (type === 'message' && callback !== null) {
+        this.#msgListenerCount++;
+        if (this.#queue.length > 0) scheduleFlush();
+      }
+    }
+
+    override removeEventListener(
+      type: string,
+      callback: EventListenerOrEventListenerObject | null,
+      options?: EventListenerOptions | boolean,
+    ): void {
+      if (!(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      super.removeEventListener(type, callback, options);
+      if (type === 'message' && callback !== null && this.#msgListenerCount > 0) {
+        this.#msgListenerCount--;
+      }
     }
 
     get name(): string {
@@ -742,8 +914,20 @@ export function createScopedBroadcastChannel(
       if (this.#closed || !this.#native) {
         throw new DOMException('BroadcastChannel is closed.', 'InvalidStateError');
       }
+      assertBroadcastCloneable(message);
       assertCloneableGraph(message);
-      this.#native.postMessage(message);
+      const cloned: unknown = hostStructuredClone(message);
+      this.#native.postMessage({ [BC_ENVELOPE_KEY]: threadOrigin, data: cloned });
+      const group = byName.get(this.#name);
+      if (group) {
+        let first = true;
+        for (const peer of group) {
+          if (peer === this || peer.#closed) continue;
+          const payload = first ? cloned : hostStructuredClone(cloned);
+          first = false;
+          peer._enqueue('message', payload);
+        }
+      }
     }
 
     close(): void {
@@ -756,6 +940,14 @@ export function createScopedBroadcastChannel(
       }
       if (this.#closed) return;
       this.#closed = true;
+      this.#queue.length = 0;
+      const idx = allChannels.indexOf(this);
+      if (idx >= 0) allChannels.splice(idx, 1);
+      const group = byName.get(this.#name);
+      if (group) {
+        group.delete(this);
+        if (group.size === 0) byName.delete(this.#name);
+      }
       if (this.#native) {
         this.#native.onmessage = null;
         this.#native.onmessageerror = null;
@@ -796,6 +988,14 @@ export function createScopedBroadcastChannel(
         release();
       }
       return this;
+    }
+
+    [Symbol.for('nodejs.util.inspect.custom')](
+      _depth: number,
+      opts: Record<string, unknown>,
+      customInspect: (val: unknown, options?: unknown) => string,
+    ): string {
+      return `BroadcastChannel ${customInspect({ name: this.#name, active: !this.#closed }, opts)}`;
     }
   }
   Object.defineProperty(ScopedBroadcastChannel, 'name', {

@@ -17,6 +17,7 @@ import {
   assertTransferableAllowed,
   isNativeMessagePort,
   isThreadPort,
+  markMovedThreadPort,
   matchCustomClone,
   registerStructuredClonePortHandler,
   registerThreadPortClosedCheck,
@@ -139,6 +140,16 @@ export interface PreparedThreadTransfer {
 const threadPortControls = new WeakMap<object, ThreadPortControl>();
 const liveRemotePorts = new Set<() => void>();
 const PORT_TOKEN_KEY = `__inbrowserPortToken_${Math.random().toString(36).slice(2)}`;
+let threadPortCtor: unknown;
+let threadPortWarn: ((message: string) => void) | undefined;
+
+export function setThreadPortConstructor(ctor: unknown): void {
+  threadPortCtor = ctor;
+}
+
+export function setThreadPortWarn(fn: ((message: string) => void) | undefined): void {
+  threadPortWarn = fn;
+}
 
 interface PortLiveness {
   readonly scope: string;
@@ -360,18 +371,51 @@ function normalizeTransferList(transfer: unknown, forPostMessage: boolean): unkn
         'Optional transferList argument must be an iterable',
       );
     }
-    if (Array.isArray(transfer) || typeof Reflect.get(transfer, Symbol.iterator) === 'function') {
+    if (Array.isArray(transfer)) {
+      const out: unknown[] = [];
+      for (let i = 0; i < transfer.length; i++) {
+        if (out.length >= 65536) throw fault('E2BIG', 'Transfer list exceeds limit');
+        out.push(transfer[i]);
+      }
+      return out;
+    }
+    if (typeof Reflect.get(transfer, Symbol.iterator) === 'function') {
       // Invariant: iterable protocol checked above.
       return collectIterable(transfer as Iterable<unknown>);
     }
     const inner: unknown = Reflect.get(transfer, 'transfer');
-    if (inner === undefined || inner === null) return [];
-    if (
-      typeof inner === 'object' &&
-      (Array.isArray(inner) || typeof Reflect.get(inner, Symbol.iterator) === 'function')
-    ) {
-      // Invariant: iterable protocol checked above.
-      return collectIterable(inner as Iterable<unknown>);
+    if (inner === undefined) return [];
+    if (Array.isArray(inner)) {
+      const out: unknown[] = [];
+      for (let i = 0; i < inner.length; i++) {
+        if (out.length >= 65536) throw fault('E2BIG', 'Transfer list exceeds limit');
+        out.push(inner[i]);
+      }
+      return out;
+    }
+    if (typeof inner === 'object' && inner !== null) {
+      const iterMethod: unknown = Reflect.get(inner, Symbol.iterator);
+      if (typeof iterMethod === 'function') {
+        const iterator: unknown = Reflect.apply(iterMethod, inner, []);
+        if (
+          typeof iterator === 'object' &&
+          iterator !== null &&
+          typeof Reflect.get(iterator, 'next') === 'function'
+        ) {
+          const out: unknown[] = [];
+          const nextFn = Reflect.get(iterator, 'next') as () => unknown;
+          for (;;) {
+            const step = Reflect.apply(nextFn, iterator, []);
+            if (typeof step !== 'object' || step === null) {
+              throw new TypeError('Iterator result is not an object');
+            }
+            if (Reflect.get(step, 'done')) break;
+            if (out.length >= 65536) throw fault('E2BIG', 'Transfer list exceeds limit');
+            out.push(Reflect.get(step, 'value'));
+          }
+          return out;
+        }
+      }
     }
     throw nodeError(
       TypeError,
@@ -999,6 +1043,7 @@ export function createThreadPort(
   let refed = false;
   let held = false;
   let draining = false;
+  let currentMessagePorts: MessagePort[] = [];
   let asyncDrainTimer: ReturnType<typeof setTimeout> | undefined;
   let peerCloseTimer: ReturnType<typeof setTimeout> | undefined;
   let peerCloseHeld = false;
@@ -1305,19 +1350,27 @@ export function createThreadPort(
     if (draining || !ready || closed) return;
     draining = true;
     try {
-      while (ready && incoming.length > 0) {
+      let remaining = incoming.length;
+      while (ready && remaining-- > 0 && incoming.length > 0) {
         const next = incoming.shift();
         if (!next) break;
         sendAckFor(next);
         deliverNested(next);
         try {
+          currentMessagePorts =
+            next.nestedPorts.length > 0 || next.rawNativePorts.length > 0
+              ? ([...next.nestedPorts, ...next.rawNativePorts] as MessagePort[])
+              : [];
           target.emit('message', next.value);
         } catch (error) {
           if (ready && !closed && incoming.length > 0) scheduleAsyncDrain();
           if (offerUncaught(error)) return;
           throw error;
+        } finally {
+          currentMessagePorts = [];
         }
       }
+      if (ready && !closed && incoming.length > 0) scheduleAsyncDrain();
     } finally {
       draining = false;
       if (closed && incoming.length > 0) {
@@ -1540,11 +1593,18 @@ export function createThreadPort(
         throw fault('E2BIG', 'Thread delivery queue exceeds limit');
       const next = id + 1;
       if (localPeer) {
+        const hadLocalPeer = true;
+        const wasPeerClosed = peerClosed;
         const staged = prepared.commitLocal(wrapRetain, wrapRelease);
         // Re-read localPeer: transferring this channel's own peer into the message
         // relocates or drops the peer control during commitLocal.
         const peer = localPeer;
         if (closed || peerClosed || !peer) {
+          if (hadLocalPeer && !wasPeerClosed && (peerClosed || !peer) && threadPortWarn) {
+            threadPortWarn(
+              'The target port was posted to itself, and the communication channel was lost',
+            );
+          }
           for (const np of staged.nestedPorts) threadPortControls.get(np)?.closeForDrop();
           for (const raw of staged.rawNativePorts) {
             try {
@@ -1672,7 +1732,12 @@ export function createThreadPort(
           let ev: unknown;
           if (typeof MessageEvent === 'function') {
             try {
-              const msgEv = new MessageEvent(eventType, { data: args[0] });
+              const msgEv = new MessageEvent(eventType, {
+                data: args[0],
+                ...(eventType === 'message' && currentMessagePorts.length > 0
+                  ? { ports: currentMessagePorts }
+                  : {}),
+              });
               Object.defineProperties(msgEv, {
                 target: { configurable: true, value: api },
                 currentTarget: { configurable: true, value: api },
@@ -1684,7 +1749,7 @@ export function createThreadPort(
           }
           invoke(ev ?? { type: eventType, data: args[0], target: api, currentTarget: api });
         } else {
-          invoke({ type: eventType, target: api, currentTarget: api });
+          invoke({ type: eventType, detail: args[0], target: api, currentTarget: api });
         }
       };
       let cleanup: (() => void) | undefined;
@@ -1735,6 +1800,16 @@ export function createThreadPort(
       Reflect.apply(onMessageErrorHandler, api, [event]);
   };
   Object.defineProperties(api, {
+    ...(threadPortCtor !== undefined
+      ? {
+          constructor: {
+            configurable: true,
+            writable: true,
+            enumerable: false,
+            value: threadPortCtor,
+          },
+        }
+      : {}),
     onmessage: {
       configurable: true,
       enumerable: true,
@@ -2101,9 +2176,13 @@ function createInertClosedPort(): object {
 registerThreadPortMover((portApi) => {
   const control = threadPortControls.get(portApi);
   if (!control || control.isDetachedOrClosed()) {
-    return createInertClosedPort();
+    const inert = createInertClosedPort();
+    markMovedThreadPort(inert);
+    return inert;
   }
-  return control.moveLocal(false).api;
+  const moved = control.moveLocal(false).api;
+  markMovedThreadPort(moved);
+  return moved;
 });
 
 registerStructuredClonePortHandler((value, transfer, delegate) => {

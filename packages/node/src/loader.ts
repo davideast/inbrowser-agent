@@ -2622,6 +2622,13 @@ export function createLoader(
       } catch (error) {
         if (loadTracked && evaluations.get(identity) === entry.promise)
           evaluations.delete(identity);
+        if (
+          (resolved.format === 'module' || moduleFormats.get(identity) === 'module') &&
+          error instanceof ReferenceError &&
+          error.message === 'require is not defined'
+        ) {
+          error.message = 'require is not defined in ES module scope, you can use import instead';
+        }
         throw error;
       } finally {
         if (published) transport.unpublish?.([start.pathname, wrapper.pathname]);

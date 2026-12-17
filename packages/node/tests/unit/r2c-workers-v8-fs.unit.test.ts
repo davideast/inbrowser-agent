@@ -255,7 +255,12 @@ describe('Lane R2c: Workers, V8, PerfHooks & FS', () => {
           stackSizeMb: expect.any(Number),
         });
 
-        expect(main.wt.MessagePort).toBe(globalThis.MessagePort);
+        expect((main.wt.MessagePort as { name: string; prototype: unknown }).name).toBe(
+          'MessagePort',
+        );
+        expect((main.wt.MessagePort as { prototype: unknown }).prototype).toBe(
+          globalThis.MessagePort.prototype,
+        );
         expect(main.wt.BroadcastChannel).toBe(globalThis.BroadcastChannel);
         expect(typeof Reflect.get(globalThis.MessagePort.prototype, 'ref')).toBe('function');
         expect(typeof Reflect.get(globalThis.MessagePort.prototype, 'unref')).toBe('function');

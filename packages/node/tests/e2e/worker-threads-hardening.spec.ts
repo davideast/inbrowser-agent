@@ -363,7 +363,8 @@ test('global channels, marks/structuredClone, scoped BC and locks, environmentDa
           moved.postMessage('moved-ok');
           assert.deepEqual(receiveMessageOnPort(mvCh.port2), { message: 'moved-ok' });
           const inert = moveMessagePortToContext(mvCh.port1, ctx);
-          assert.ok(inert instanceof wt.MessagePort);
+          assert.equal(inert instanceof wt.MessagePort, false);
+          assert.equal(inert instanceof globalThis.MessagePort, true);
           moved.close();
           mvCh.port2.close();
 
@@ -730,4 +731,142 @@ test('MessageEvent accepts ThreadPorts, moveMessagePortToContext checks closed p
   expect(result.err).toBe('');
   expect(result.exit).toBe(0);
   expect(result.out).toBe('WT_PARITY_OK');
+});
+
+test('worker parity: postMessageToThread relay, BroadcastChannel order, MessageEvent ports, and worker unsupported ops', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/worker-msg.mjs': `
+          import assert from 'node:assert/strict';
+          import { BroadcastChannel, MessageChannel, Worker, postMessageToThread, receiveMessageOnPort, threadId } from 'node:worker_threads';
+          import { inspect } from 'node:util';
+          import { once } from 'node:events';
+
+          // BroadcastChannel creation-order delivery, receiveMessageOnPort, inspect.
+          const c1 = new BroadcastChannel('bc-order');
+          const c2 = new BroadcastChannel('bc-order');
+          const c3 = new BroadcastChannel('bc-order');
+          const seen = [];
+          await new Promise((resolve) => {
+            const onMsg = (ev) => {
+              seen.push(ev.data);
+              if (seen.length === 6) resolve();
+            };
+            c1.onmessage = onMsg;
+            c2.onmessage = onMsg;
+            c3.onmessage = onMsg;
+            c1.postMessage('from c1');
+            c3.postMessage('from c3');
+            c2.postMessage('done');
+          });
+          assert.deepStrictEqual(seen, ['from c3', 'done', 'from c1', 'from c3', 'from c1', 'done']);
+          c1.close();
+          c2.close();
+          c3.close();
+
+          const r1 = new BroadcastChannel('bc-recv');
+          const r2 = new BroadcastChannel('bc-recv');
+          r1.postMessage('queued');
+          assert.strictEqual(receiveMessageOnPort(r2).message, 'queued');
+          assert.strictEqual(receiveMessageOnPort(r2), undefined);
+          assert.strictEqual(inspect(r1), "BroadcastChannel { name: 'bc-recv', active: true }");
+          r1.close();
+          assert.strictEqual(inspect(r1), "BroadcastChannel { name: 'bc-recv', active: false }");
+          r2.close();
+
+          // MessageEvent#ports and transfer-target warning.
+          const mc1 = new MessageChannel();
+          const mc2 = new MessageChannel();
+          mc1.port1.postMessage({ port: mc2.port2 }, [mc2.port2]);
+          const ev = await new Promise((resolve) => {
+            mc1.port2.addEventListener('message', resolve);
+          });
+          assert.strictEqual(ev.ports.length, 1);
+          mc1.port1.close();
+          mc2.port1.close();
+
+          const wPromise = new Promise((resolve) => {
+            process.once('warning', (w) => resolve(w.message));
+          });
+          const selfCh = new MessageChannel();
+          const ab = new ArrayBuffer(8);
+          selfCh.port2.onmessage = () => {};
+          selfCh.port2.postMessage(null, [selfCh.port1, ab]);
+          assert.strictEqual(ab.byteLength, 0);
+          assert.match(await wPromise, /target port was posted to itself/);
+
+          // Worker-side postMessageToThread relay with MessagePort transfer.
+          const echoWorker = new Worker(\`
+            const { parentPort } = require('node:worker_threads');
+            process.on('workerMessage', ({ replyPort, payload }, source) => {
+              replyPort.postMessage({ payload, source });
+              replyPort.close();
+            });
+            parentPort.postMessage('ready');
+          \`, { eval: true });
+          const relay = new MessageChannel();
+          await postMessageToThread(echoWorker.threadId, { replyPort: relay.port2, payload: 'hi' }, [relay.port2]);
+          const [reply] = await once(relay.port1, 'message');
+          assert.deepStrictEqual(reply, { payload: 'hi', source: threadId });
+          relay.port1.close();
+          await echoWorker.terminate();
+
+          // Handler throw -> ERR_WORKER_MESSAGING_ERRORED.
+          const throwWorker = new Worker(\`
+            process.on('workerMessage', () => { throw new Error('boom'); });
+          \`, { eval: true });
+          await assert.rejects(
+            () => postMessageToThread(throwWorker.threadId, 'x'),
+            { name: 'Error', code: 'ERR_WORKER_MESSAGING_ERRORED' },
+          );
+          await throwWorker.terminate();
+
+          // Blocked worker -> ERR_WORKER_MESSAGING_TIMEOUT.
+          const sab = new SharedArrayBuffer(4);
+          const view = new Int32Array(sab);
+          const blockWorker = new Worker(\`
+            const { workerData } = require('node:worker_threads');
+            Atomics.wait(new Int32Array(workerData.sab), 0, 0);
+          \`, { eval: true, workerData: { sab } });
+          await assert.rejects(
+            () => postMessageToThread(blockWorker.threadId, 0, 150),
+            { name: 'Error', code: 'ERR_WORKER_MESSAGING_TIMEOUT' },
+          );
+          Atomics.store(view, 0, 1);
+          Atomics.notify(view, 0);
+          await once(blockWorker, 'exit');
+
+          // Worker unsupported operations.
+          const opsWorker = new Worker(\`
+            const assert = require('node:assert/strict');
+            const { parentPort } = require('node:worker_threads');
+            assert.throws(() => process.umask(0o600), { code: 'ERR_WORKER_UNSUPPORTED_OPERATION' });
+            assert.throws(() => process.execve('/bin/node', [], {}), { name: 'TypeError', code: 'ERR_WORKER_UNSUPPORTED_OPERATION' });
+            assert.throws(() => process.chdir('/'), { code: 'ERR_WORKER_UNSUPPORTED_OPERATION' });
+            assert.throws(() => process.abort(), { code: 'ERR_WORKER_UNSUPPORTED_OPERATION' });
+            parentPort.postMessage('OPS_OK');
+          \`, { eval: true });
+          const [opsMsg] = await once(opsWorker, 'message');
+          assert.strictEqual(opsMsg, 'OPS_OK');
+          await once(opsWorker, 'exit');
+
+          console.log('WORKER_PARITY_E2E_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/worker-msg.mjs']);
+      return { exit: await proc.exit, out: proc.stdoutText.trim(), err: proc.stderrText.trim() };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.out).toBe('WORKER_PARITY_E2E_OK');
+  expect(result.exit).toBe(0);
+  expect(result.err).toContain('The target port was posted to itself');
 });
