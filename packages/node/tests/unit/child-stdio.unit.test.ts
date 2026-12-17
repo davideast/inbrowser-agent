@@ -58,6 +58,7 @@ describe('normalizeStdio', () => {
   it('expands the string shorthands', () => {
     expect(normalizeStdio('inherit', inspect)).toEqual({
       slots: [0, 1, 2],
+      pipes: [null, null, null],
       ipc: false,
       entries: 3,
     });
@@ -68,6 +69,7 @@ describe('normalizeStdio', () => {
   it('pads short arrays with pipes and defaults extra entries to ignore', () => {
     expect(normalizeStdio([], inspect)).toEqual({
       slots: ['pipe', 'pipe', 'pipe'],
+      pipes: [null, null, null],
       ipc: false,
       entries: 3,
     });
@@ -75,6 +77,7 @@ describe('normalizeStdio', () => {
     // A hole reads as undefined.
     expect(normalizeStdio(['inherit', , null, undefined, null, 'ipc'], inspect)).toEqual({
       slots: ['inherit', 'pipe', 'pipe'],
+      pipes: [null, null, null],
       ipc: true,
       entries: 6,
     });
@@ -112,10 +115,20 @@ describe('normalizeStdio', () => {
     });
   });
 
-  it('rejects shapes the transport cannot carry with ENOSYS, after Node-level errors', () => {
+  it('accepts ipc in standard slots and rejects shapes the transport cannot carry with ENOSYS, after Node-level errors', () => {
+    expect(normalizeStdio(['ipc'], inspect)).toEqual({
+      slots: ['ignore', 'pipe', 'pipe'],
+      pipes: [null, null, null],
+      ipc: true,
+      entries: 3,
+    });
+    expect(normalizeStdio(['pipe', 'ipc', 'pipe'], inspect)).toEqual({
+      slots: ['pipe', 'ignore', 'pipe'],
+      pipes: [null, null, null],
+      ipc: true,
+      entries: 3,
+    });
     for (const stdio of [
-      ['ipc'],
-      ['pipe', 'ipc', 'pipe'],
       ['pipe', 'pipe', 'pipe', 'pipe', 'ipc'],
       ['pipe', 'pipe', 'pipe', 'inherit'],
       ['pipe', 'pipe', 'pipe', 5],

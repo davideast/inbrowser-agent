@@ -1302,3 +1302,130 @@ test('process env cloning, active resources/requests, kill(0) startup, sourceMap
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toBe('PROCESS_PARITY_OK');
 });
+
+test('child_process stdio ipc slots, handle-stream piping, kill validation, and missing cwd error parity', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const { BrowserContainer } = (await import('/runtime' + '.js')) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/work/ipc-echo.cjs': `
+          'use strict';
+          process.on('message', (msg) => process.send(msg));
+        `,
+        '/work/ipc-send.cjs': `
+          'use strict';
+          process.send('from-stdout-ipc');
+        `,
+        '/work/child-parity.cjs': `
+          'use strict';
+          const assert = require('node:assert');
+          const { spawn, ChildProcess } = require('node:child_process');
+          const { once } = require('node:events');
+
+          (async () => {
+            // 1. ChildProcess.kill signal validation
+            const k = new ChildProcess();
+            k.spawn({
+              file: process.execPath,
+              args: ['--interactive'],
+              cwd: process.cwd(),
+              stdio: 'pipe',
+            });
+            assert.throws(() => k.kill('NOPE'), { name: 'TypeError', code: 'ERR_UNKNOWN_SIGNAL' });
+            assert.throws(() => k.kill(999), { name: 'TypeError', code: 'ERR_UNKNOWN_SIGNAL' });
+            assert.throws(() => k.kill('SIGWINCH'), { code: 'ENOSYS' });
+            assert.strictEqual(k.kill(0), true);
+            assert.strictEqual(k.kill(), true);
+            await once(k, 'close');
+
+            // 2. Missing cwd emits error and close without exit, leaving pid undefined
+            const bad = spawn('pwd', { cwd: 'does-not-exist' });
+            assert.strictEqual(bad.pid, undefined);
+            let badExited = false;
+            bad.on('exit', () => {
+              badExited = true;
+            });
+            const [badErr] = await once(bad, 'error');
+            assert.strictEqual(badErr.code, 'ENOENT');
+            assert.strictEqual(badExited, false);
+
+            // 3. stdio: ['ipc', 'inherit', 'inherit'] with advanced serialization
+            const ipcIn = spawn(process.execPath, ['/work/ipc-echo.cjs'], {
+              stdio: ['ipc', 'inherit', 'inherit'],
+              serialization: 'advanced',
+            });
+            assert.strictEqual(ipcIn.stdin, null);
+            assert.strictEqual(ipcIn.stdio.length, 3);
+            const circ = { ok: true };
+            circ.self = circ;
+            ipcIn.send({ map: new Map([['k', 1]]), big: 42n, circ });
+            const [echoed] = await once(ipcIn, 'message');
+            assert.strictEqual(echoed.map.get('k'), 1);
+            assert.strictEqual(echoed.big, 42n);
+            assert.strictEqual(echoed.circ.self, echoed.circ);
+            ipcIn.disconnect();
+            const [ipcInCode] = await once(ipcIn, 'exit');
+            assert.strictEqual(ipcInCode, 0);
+
+            // 4. stdio: ['inherit', 'ipc', 'inherit'] child-to-parent IPC
+            const ipcOut = spawn(process.execPath, ['/work/ipc-send.cjs'], {
+              stdio: ['inherit', 'ipc', 'inherit'],
+            });
+            assert.strictEqual(ipcOut.stdout, null);
+            const [sent] = await once(ipcOut, 'message');
+            assert.strictEqual(sent, 'from-stdout-ipc');
+            const [ipcOutCode] = await once(ipcOut, 'exit');
+            assert.strictEqual(ipcOutCode, 0);
+
+            // 5. Merging two child stdouts into a third child's stdin (end: false)
+            const sink = spawn('cat', { stdio: ['pipe', 'pipe', 'inherit'] });
+            sink.stdout.setEncoding('utf8');
+            const src1 = spawn('cat', { stdio: ['pipe', sink.stdin, 'inherit'] });
+            const src2 = spawn('cat', { stdio: ['pipe', sink.stdin, 'inherit'] });
+            assert.strictEqual(src1.stdout, null);
+            assert.strictEqual(src1.stdio[1], null);
+            src1.stdin.end('one\\n');
+            const [chunk1] = await once(sink.stdout, 'data');
+            assert.strictEqual(chunk1, 'one\\n');
+            src2.stdin.end('two\\n');
+            const [chunk2] = await once(sink.stdout, 'data');
+            assert.strictEqual(chunk2, 'two\\n');
+            sink.stdin.end('three\\n');
+            const [chunk3] = await once(sink.stdout, 'data');
+            assert.strictEqual(chunk3, 'three\\n');
+
+            // 6. Piping a readable child stdout directly into another child's stdin
+            const upstream = spawn('cat', { stdio: ['pipe', 'pipe', 'inherit'] });
+            const downstream = spawn('cat', { stdio: [upstream.stdout, 'pipe', 'inherit'] });
+            assert.strictEqual(downstream.stdin, null);
+            downstream.stdout.setEncoding('utf8');
+            upstream.stdin.end('chained\\n');
+            const [chained] = await once(downstream.stdout, 'data');
+            assert.strictEqual(chained, 'chained\\n');
+
+            console.log('CHILD_PARITY_OK');
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+        `,
+      });
+      const proc = await container.spawn('node', ['/work/child-parity.cjs']);
+      return {
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.stderr).toBe('');
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toBe('CHILD_PARITY_OK');
+});

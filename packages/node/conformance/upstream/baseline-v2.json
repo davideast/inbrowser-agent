@@ -1,7 +1,7 @@
 {
   "upstreamVersion": "v24.23.0",
   "total": 636,
-  "ok": 469,
+  "ok": 476,
   "flaky": ["test-performance-many-marks.js", "test-worker-message-port-message-before-close.js"],
   "passing": [
     "test-atomics-wake.js",
@@ -472,6 +472,13 @@
     "test-process-getactiveresources-track-multiple-timers.js",
     "test-process-kill-null.js",
     "test-process-setsourcemapsenabled.js",
-    "test-process-threadCpuUsage-main-thread.js"
+    "test-process-threadCpuUsage-main-thread.js",
+    "test-child-process-advanced-serialization.js",
+    "test-child-process-constructor.js",
+    "test-child-process-cwd.js",
+    "test-child-process-stdin-ipc.js",
+    "test-child-process-stdio-merge-stdouts-into-cat.js",
+    "test-child-process-stdout-ipc.js",
+    "test-stdio-pipe-redirect.js"
   ]
 }

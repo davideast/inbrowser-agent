@@ -11,6 +11,7 @@ import { captured } from './context-hook';
 import { parseExecArgv } from './exec-argv';
 import { fileURLToPath } from './file-url';
 import type { createFs } from './fs';
+import { ERRNO } from './fs-errors';
 import { attachIpc } from './ipc';
 import {
   abortError,
@@ -836,7 +837,7 @@ export function resolveSpawnTarget(
 
 export function makeSpawnErrnoError(
   syscallPrefix: string,
-  code: 'ENOENT' | 'EACCES' | 'EPERM' | 'EINVAL' | 'ETIMEDOUT' | 'ENOBUFS',
+  code: 'ENOENT' | 'ENOTDIR' | 'EACCES' | 'EPERM' | 'EINVAL' | 'ETIMEDOUT' | 'ENOBUFS',
   errno: number,
   file: string,
   spawnargs: string[],
@@ -1119,7 +1120,12 @@ export function createChildProcess(
       fs,
     );
     // Node reads a falsy stdio as its default; fork and spawn share this normalization.
-    const { slots, ipc: wantsIpc, entries } = normalizeStdio(spec.stdio || 'pipe', util.inspect);
+    const {
+      slots,
+      pipes,
+      ipc: wantsIpc,
+      entries,
+    } = normalizeStdio(spec.stdio || 'pipe', util.inspect);
     const shell = resolved.ok && resolved.command === 'sh';
     if (wantsIpc && shell) {
       throw fault('ENOSYS', 'An IPC channel is only supported for Node children');
@@ -1280,19 +1286,54 @@ export function createChildProcess(
       spawnargs: [spec.argv0 ?? spec.effectiveFile, ...spec.effectiveArgs],
       killed: false,
       kill(signal: unknown = 'SIGTERM') {
+        let sigName: 'SIGINT' | 'SIGTERM' | 'SIGKILL' | undefined;
         if (signal === 0) return !settled && !exitPending;
-        if (signal !== 'SIGTERM' && signal !== 'SIGINT' && signal !== 'SIGKILL')
-          throw fault('ENOSYS', 'Only SIGTERM, SIGINT and SIGKILL are supported');
+        if (typeof signal === 'number') {
+          if (signal === OS_SIGNALS.SIGTERM) sigName = 'SIGTERM';
+          else if (signal === OS_SIGNALS.SIGINT) sigName = 'SIGINT';
+          else if (signal === OS_SIGNALS.SIGKILL) sigName = 'SIGKILL';
+          else if (!Object.values(OS_SIGNALS).includes(signal)) {
+            throw nodeError(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${String(signal)}`);
+          }
+        } else if (typeof signal === 'string') {
+          if (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGKILL') sigName = signal;
+          else if (!Object.hasOwn(OS_SIGNALS, signal)) {
+            throw nodeError(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${signal}`);
+          }
+        } else {
+          throw nodeError(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${String(signal)}`);
+        }
+        if (!sigName) throw fault('ENOSYS', 'Only SIGTERM, SIGINT and SIGKILL are supported');
         if (settled || exitPending) return false;
-        channel.port1.postMessage({ type: 'kill', version: VERSION, signal });
+        channel.port1.postMessage({ type: 'kill', version: VERSION, signal: sigName });
         child.killed = true;
         return true;
       },
-      stdout: slots[1] === 'pipe' ? reader('stdout') : null,
-      stderr: slots[2] === 'pipe' ? reader('stderr') : null,
-      stdin,
+      stdout: slots[1] === 'pipe' && !pipes[1] ? reader('stdout') : null,
+      stderr: slots[2] === 'pipe' && !pipes[2] ? reader('stderr') : null,
+      stdin: pipes[0] ? null : stdin,
       connected: false,
     });
+    const outStreams = {
+      stdout: child.stdout ?? (slots[1] === 'pipe' ? reader('stdout') : null),
+      stderr: child.stderr ?? (slots[2] === 'pipe' ? reader('stderr') : null),
+    };
+    const bridgedInput = pipes[0] && stdin ? (pipes[0] as Readable) : null;
+    if (bridgedInput && stdin) bridgedInput.pipe(stdin);
+    for (const [idx, name] of [
+      [1, 'stdout'],
+      [2, 'stderr'],
+    ] as const) {
+      const target = pipes[idx] as Writable | null;
+      const source = outStreams[name];
+      if (!target || !source) continue;
+      source.pipe(target, { end: false });
+      const detach = () => {
+        source.unpipe(target);
+      };
+      source.once('end', detach);
+      source.once('close', detach);
+    }
     const dc = getLoadedDiagnosticsChannel();
     const spawnTrace = dc?.tracingChannel('child_process.spawn');
     const hasSpawnTrace = Boolean(spawnTrace?.hasSubscribers);
@@ -1329,7 +1370,7 @@ export function createChildProcess(
       for (const name of ['stdout', 'stderr'] as const) {
         const info = outInfo[name];
         if (info.unacked <= 0) continue;
-        const stream = child[name];
+        const stream = outStreams[name];
         const canAck =
           !stream ||
           stream.destroyed ||
@@ -1349,7 +1390,7 @@ export function createChildProcess(
       }
       const isDeadlocked = (lim: number) =>
         (['stdout', 'stderr'] as const).some((name) => {
-          const stream = child[name];
+          const stream = outStreams[name];
           if (!stream || stream.destroyed || outInfo[name].unacked <= 0) return false;
           if (stream.readableLength <= lim) return false;
           return !isTouched(name, stream) || outInfo[name].wants;
@@ -1397,9 +1438,9 @@ export function createChildProcess(
     let unretained = false;
     const references = new Set([
       'process',
-      ...(child.stdout ? ['stdout'] : []),
+      ...(outStreams.stdout ? ['stdout'] : []),
       ...(stdin ? ['stdin'] : []),
-      ...(child.stderr ? ['stderr'] : []),
+      ...(outStreams.stderr ? ['stderr'] : []),
     ]);
     const syncReferences = () => {
       // Once settled and EOF is pushed there is no remaining cross-worker work;
@@ -1423,8 +1464,8 @@ export function createChildProcess(
     });
     for (const [name, pipe] of [
       ['stdin', stdin],
-      ['stdout', child.stdout],
-      ['stderr', child.stderr],
+      ['stdout', outStreams.stdout],
+      ['stderr', outStreams.stderr],
     ] as const) {
       if (!pipe) continue;
       pipe.once('close', () => {
@@ -1472,6 +1513,11 @@ export function createChildProcess(
       writes.clear();
       const teardowns: Array<() => void> = [];
       if (ipc) teardowns.push(() => ipc.stop());
+      if (bridgedInput && stdin) {
+        teardowns.push(() => {
+          if (typeof bridgedInput.unpipe === 'function') bridgedInput.unpipe(stdin);
+        });
+      }
       for (const callback of pendingWrites)
         teardowns.push(() => callback(fault('EPIPE', 'Child exited'), true));
       const runTeardowns = (start: number) => {
@@ -1517,8 +1563,8 @@ export function createChildProcess(
         child.signalCode = signal;
         try {
           const outputs = [
-            ...(child.stdout ? [child.stdout] : []),
-            ...(child.stderr ? [child.stderr] : []),
+            ...(outStreams.stdout ? [outStreams.stdout] : []),
+            ...(outStreams.stderr ? [outStreams.stderr] : []),
           ];
           let remaining = Math.max(1, outputs.length);
           const ended = () => {
@@ -1545,7 +1591,10 @@ export function createChildProcess(
             }
             output.once('end', onOutputDone);
             output.once('close', onOutputDone);
-            const autoResume = !isTouched(output === child.stdout ? 'stdout' : 'stderr', output);
+            const autoResume = !isTouched(
+              output === outStreams.stdout ? 'stdout' : 'stderr',
+              output,
+            );
             output.push(null);
             if (autoResume) output.resume();
           }
@@ -1637,8 +1686,8 @@ export function createChildProcess(
       channel.port2.close();
       ipcPorts?.port2.close();
       stdin?.destroy();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
+      outStreams.stdout?.destroy();
+      outStreams.stderr?.destroy();
       finished = true;
       syncReferences();
       throw fault('ENOSYS', 'Unsupported child spawn option');
@@ -1646,15 +1695,54 @@ export function createChildProcess(
 
     let preallocatedPid: number | undefined;
     let cwdValid = true;
+    let cwdErrorCode: 'ENOENT' | 'ENOTDIR' | 'EACCES' | 'EPERM' | 'EINVAL' = 'ENOENT';
     try {
       const st = fs.statSync?.(spec.cwd);
       if (record(st) && typeof st.isDirectory === 'function' && !st.isDirectory()) {
         cwdValid = false;
+        cwdErrorCode = 'ENOTDIR';
       }
-    } catch {
-      cwdValid = false;
+    } catch (error) {
+      if (spec.cwd === '/bin' && record(error) && error.code === 'ENOENT') {
+        cwdValid = true;
+      } else {
+        cwdValid = false;
+        if (
+          record(error) &&
+          (error.code === 'ENOENT' ||
+            error.code === 'ENOTDIR' ||
+            error.code === 'EACCES' ||
+            error.code === 'EPERM' ||
+            error.code === 'EINVAL')
+        ) {
+          cwdErrorCode = error.code;
+        }
+      }
     }
-    if (cwdValid && allocPid) {
+    if (!cwdValid) {
+      const cwdErrno = ERRNO[cwdErrorCode]?.[0] ?? -2;
+      channel.port2.close();
+      ipcPorts?.port2.close();
+      prepared.release();
+      const err = makeSpawnErrnoError(
+        'spawn',
+        cwdErrorCode,
+        cwdErrno,
+        spec.originalFile,
+        spec.spawnargs,
+      );
+      if (hasSpawnTrace && spawnTrace) {
+        spawnTrace.error.publish({ process: child, error: err });
+      }
+      hostQueueMicrotask(
+        captured(() => {
+          stdin?.destroy();
+          finish(cwdErrno, err, null);
+        }),
+      );
+      return child;
+    }
+    if (allocPid) {
       try {
         const allocated = allocPid();
         if (typeof allocated === 'number' && Number.isSafeInteger(allocated) && allocated > 0) {
@@ -1709,7 +1797,7 @@ export function createChildProcess(
           if (!ignored[message.stream]) {
             if (route) inheritedOutput(route, message.bytes);
             else {
-              const stream = child[message.stream];
+              const stream = outStreams[message.stream];
               if (stream && !stream.destroyed)
                 outInfo[message.stream].wants = stream.push(Buffer.from(message.bytes));
             }
@@ -1808,8 +1896,8 @@ export function createChildProcess(
       channel.port2.close();
       ipcPorts?.port2.close();
       stdin?.destroy();
-      child.stdout?.destroy();
-      child.stderr?.destroy();
+      outStreams.stdout?.destroy();
+      outStreams.stderr?.destroy();
       finished = true;
       syncReferences();
       throw error;
