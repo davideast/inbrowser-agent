@@ -1545,3 +1545,101 @@ test('os immutability, buffer btoa/atob identity, messaging tags/inspect, struct
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toBe('OS_AND_GLOBALS_PARITY_OK');
 });
+
+test('IncomingMessage _addHeaderLines merge, duplexPair destroy, outOfRange separators, console diagnostics channels, and ReadableStream.from parity', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const { BrowserContainer } = (await import('/runtime' + '.js')) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/work/tail-parity.cjs': `
+          'use strict';
+          const assert = require('node:assert');
+          const { IncomingMessage } = require('node:http');
+          const { duplexPair } = require('node:stream');
+          const fs = require('node:fs');
+          const { channel } = require('node:diagnostics_channel');
+
+          // 1. IncomingMessage._addHeaderLines merges into existing headers
+          const im = new IncomingMessage();
+          im.headers = { key1: 'value1' };
+          im._addHeaderLines(['key2', 'value2'], 2);
+          assert.deepStrictEqual(im.headers, { key1: 'value1', key2: 'value2' });
+
+          // 2. duplexPair destroys peer without forwarding error
+          const [sideA, sideB] = duplexPair();
+          let sideAErr;
+          let sideBErr = false;
+          let sideBClosed = false;
+          sideA.on('error', (err) => {
+            sideAErr = err.message;
+          });
+          sideB.on('error', () => {
+            sideBErr = true;
+          });
+          sideB.on('close', () => {
+            sideBClosed = true;
+          });
+          sideA.resume();
+          sideB.resume();
+          sideA.destroy(new Error('pair-boom'));
+
+          // 3. outOfRange uses numeric separators for integers > 2**32
+          assert.throws(
+            () => fs.createWriteStream('/work/unused.txt', { start: Number.MAX_SAFE_INTEGER + 1 }),
+            {
+              code: 'ERR_OUT_OF_RANGE',
+              message:
+                'The value of "start" is out of range. It must be >= 0 && <= 9007199254740991. Received 9_007_199_254_740_992',
+            },
+          );
+
+          // 4. ReadableStream.from iterator validation
+          assert.throws(
+            () => ReadableStream.from({ [Symbol.iterator]: () => 42 }),
+            { name: 'TypeError', code: 'ERR_INVALID_STATE' },
+          );
+          ReadableStream.from({ [Symbol.iterator]: () => function iterFn() {} });
+
+          // 5. console.* publishes mutable args to diagnostics_channel before formatting
+          const seen = [];
+          for (const method of ['log', 'info', 'debug', 'warn', 'error']) {
+            const payload = { ok: false };
+            channel('console.' + method).subscribe((args) => {
+              seen.push(method);
+              args[0].ok = true;
+            });
+            console[method](payload);
+            assert.strictEqual(payload.ok, true);
+          }
+          assert.deepStrictEqual(seen, ['log', 'info', 'debug', 'warn', 'error']);
+
+          setImmediate(() => {
+            assert.strictEqual(sideAErr, 'pair-boom');
+            assert.strictEqual(sideBErr, false);
+            assert.strictEqual(sideA.destroyed, true);
+            assert.strictEqual(sideB.destroyed, true);
+            assert.strictEqual(sideBClosed, true);
+            process.stdout.write('TAIL_PARITY_OK\\n');
+          });
+        `,
+      });
+      const proc = await container.spawn('node', ['/work/tail-parity.cjs']);
+      return {
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toContain('TAIL_PARITY_OK');
+  expect(res.stdout).toContain('{ ok: true }');
+  expect(res.stderr).toContain('{ ok: true }');
+});

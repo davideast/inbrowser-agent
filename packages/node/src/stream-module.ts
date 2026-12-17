@@ -46,6 +46,14 @@ class DuplexSide extends stream.Duplex {
     other.on('end', callback);
     other.push(null);
   }
+
+  _destroy(error: Error | null, callback: (err?: Error | null) => void) {
+    const other = this.#otherSide;
+    if (other && !other.destroyed) {
+      other.destroy();
+    }
+    callback(error);
+  }
 }
 
 function duplexPair(options?: ConstructorParameters<typeof stream.Duplex>[0]) {

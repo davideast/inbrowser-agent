@@ -174,8 +174,8 @@ function from(iterable: unknown): ReadableStream<unknown> {
     if (typeof syncMethod !== 'function') throw notIterable(iterable);
     iterator = Reflect.apply(syncMethod, iterable, []);
   }
-  if (!record(iterator) || typeof iterator.next !== 'function') {
-    throw new TypeError('Iterator result is not an object');
+  if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) {
+    throw invalidState('The iterator method must return an object');
   }
   // Invariant: iterator is verified above as an object with a callable next method.
   const iter = iterator as IteratorLike;

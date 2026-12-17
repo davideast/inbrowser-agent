@@ -1,7 +1,7 @@
 {
   "upstreamVersion": "v24.23.0",
   "total": 636,
-  "ok": 484,
+  "ok": 489,
   "flaky": ["test-performance-many-marks.js", "test-worker-message-port-message-before-close.js"],
   "passing": [
     "test-atomics-wake.js",
@@ -487,6 +487,11 @@
     "test-os-eol.js",
     "test-queue-microtask.js",
     "test-require-node-prefix.js",
-    "test-structuredClone-global.js"
+    "test-structuredClone-global.js",
+    "test-console-diagnostics-channels.js",
+    "test-duplex-error.js",
+    "test-file-write-stream3.js",
+    "test-set-incoming-message-header.js",
+    "test-webstream-readable-from.js"
   ]
 }

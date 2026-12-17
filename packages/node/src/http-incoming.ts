@@ -300,8 +300,16 @@ export class IncomingMessage extends Readable {
     for (let i = 0; i < limit; i++) {
       this.rawHeaders.push(headers[i]);
     }
-    this.#headers = undefined;
-    this.#headersDistinct = undefined;
+    if (this.#headers) {
+      for (let i = 0; i + 1 < limit; i += 2) {
+        foldHeaderLine(headers[i], headers[i + 1], this.#headers);
+      }
+    }
+    if (this.#headersDistinct) {
+      for (let i = 0; i + 1 < limit; i += 2) {
+        foldHeaderLineDistinct(headers[i], headers[i + 1], this.#headersDistinct);
+      }
+    }
   }
 
   _addHeaderLine(
