@@ -7,8 +7,6 @@ import {
   BUFFER_MAX_STRING_LENGTH,
   SlowBuffer as BaseSlowBuffer,
   type SlowBufferConstructor,
-  atob,
-  btoa,
   getInspectMaxBytes,
   installBufferStatics,
   resolveObjectURL,
@@ -86,8 +84,8 @@ export function createBufferBuiltin(deps: BufferBuiltinDeps = {}) {
     isAscii,
     kMaxLength: BUFFER_MAX_LENGTH,
     kStringMaxLength: BUFFER_MAX_STRING_LENGTH,
-    btoa,
-    atob,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
     // Invariant: Object.defineProperties below defines constants, INSPECT_MAX_BYTES, Blob, resolveObjectURL, and File.
   } as {
     Buffer: typeof BaseBuffer;
@@ -97,8 +95,8 @@ export function createBufferBuiltin(deps: BufferBuiltinDeps = {}) {
     isAscii: typeof isAscii;
     kMaxLength: number;
     kStringMaxLength: number;
-    btoa: typeof btoa;
-    atob: typeof atob;
+    btoa: typeof globalThis.btoa;
+    atob: typeof globalThis.atob;
     readonly constants: { readonly MAX_LENGTH: number; readonly MAX_STRING_LENGTH: number };
     INSPECT_MAX_BYTES: number;
     Blob: typeof globalThis.Blob;

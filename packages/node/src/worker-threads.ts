@@ -1664,6 +1664,12 @@ export function createWorkerThreads(
     configurable: true,
     value: 'MessageChannel',
   });
+  Object.defineProperty(GuestMessageChannel.prototype, Symbol.toStringTag, {
+    configurable: true,
+    enumerable: false,
+    value: 'MessageChannel',
+    writable: false,
+  });
   const MessageChannelCtor = GuestMessageChannel as unknown as new () => {
     readonly port1: ReturnType<typeof createThreadMessageChannel>['port1'];
     readonly port2: ReturnType<typeof createThreadMessageChannel>['port2'];

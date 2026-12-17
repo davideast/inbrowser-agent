@@ -1267,7 +1267,11 @@ export function createLoader(
           }
         }
       }
-      return builtins[resolvedFilename.slice(5)];
+      const bare = resolvedFilename.slice(5);
+      if (!request.startsWith('node:') && Object.hasOwn(cache, bare) && cache[bare]) {
+        return cache[bare].exports;
+      }
+      return builtins[bare];
     }
 
     if (relCacheKey !== undefined && resolvedFilename.startsWith('/')) {

@@ -74,6 +74,7 @@ import { runInteractiveShell } from './interactive-shell';
 import { createLoader, detectModuleSyntax, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
 import {
+  nodeError as nodeArgError,
   invalidArgType as nodeInvalidArgType,
   validateNumber,
   validateObject,
@@ -126,6 +127,23 @@ import { NativeMessageChannel, registerCustomCloneHook } from './worker-threads-
 installBufferOutputEncodings();
 installWhatwgEncoding();
 installGuestWhatwg();
+const rawUrlPattern: unknown = Reflect.get(globalThis, 'URLPattern');
+if (typeof rawUrlPattern === 'function') {
+  Object.defineProperty(globalThis, 'URLPattern', {
+    configurable: true,
+    writable: true,
+    enumerable: false,
+    value: new Proxy(rawUrlPattern as new (...args: unknown[]) => object, {
+      apply() {
+        throw nodeArgError(
+          TypeError,
+          'ERR_CONSTRUCT_CALL_REQUIRED',
+          'Cannot call constructor as function',
+        );
+      },
+    }),
+  });
+}
 
 // Preserve host timers before the loader installs guest globals in this realm.
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
@@ -1621,6 +1639,25 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   });
   let rejectionMode = startup.unhandledRejections ?? 'throw';
   uncaught = lifecycle.uncaught;
+  if (!asyncContext) {
+    Object.defineProperty(globalThis, 'queueMicrotask', {
+      configurable: true,
+      writable: true,
+      enumerable: true,
+      value: function queueMicrotask(callback: unknown): void {
+        if (typeof callback !== 'function') {
+          throw nodeInvalidArgType('callback', 'Function', callback);
+        }
+        hostQueueMicrotask(() => {
+          try {
+            Reflect.apply(callback, undefined, []);
+          } catch (error) {
+            uncaught(error, 'uncaughtException');
+          }
+        });
+      },
+    });
+  }
   rejected = (reason, promise) => {
     lifecycle.rejected(reason, promise);
     // An `unhandledRejection` handler (or `throw`-mode fatal avoided by capture)

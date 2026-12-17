@@ -1571,6 +1571,12 @@ export function createThreadPort(
   };
   target.on('newListener', onNewListener);
   target.on('removeListener', onRemoveListener);
+  Object.defineProperty(target, Symbol.toStringTag, {
+    value: 'MessagePort',
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
   if (!lazy) attach();
 
   const api = Object.assign(target, {
