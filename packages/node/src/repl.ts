@@ -1022,7 +1022,10 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
           if (typeof runThis !== 'function') {
             throw new Error('vm.runInThisContext is unavailable');
           }
-          evaluated = Reflect.apply(runThis, vmRecord, [prepared.script, { filename: file }]);
+          evaluated = Reflect.apply(runThis, vmRecord, [
+            prepared.script,
+            { filename: file, displayErrors: false },
+          ]);
         } else {
           const runCtx = vmRecord.runInContext;
           if (typeof runCtx !== 'function') {
@@ -1031,7 +1034,7 @@ export function createReplBuiltin(deps: ReplDeps): Record<string, unknown> {
           evaluated = Reflect.apply(runCtx, vmRecord, [
             prepared.script,
             context,
-            { filename: file },
+            { filename: file, displayErrors: false },
           ]);
         }
       } catch (execErr) {

@@ -7,6 +7,7 @@ import {
   type VmContextSource,
   addedDeclarations,
   checkVmSource,
+  extractSourceMapURL,
   localizeAddedVars,
   parseVmScript,
   prepareVmContextSource,
@@ -50,6 +51,7 @@ export interface ScopeHolder {
   scope: object;
   source(): string;
   df(name: string, fn: unknown): undefined;
+  dl(name: string, value: unknown, isConst: boolean): undefined;
   uv(...names: string[]): undefined;
   tof(name: string, thunk: () => string): string;
   sr(setter: (value: unknown) => unknown): { v: unknown };
@@ -246,6 +248,7 @@ interface ContextRecord {
   uninitVars: Set<string>;
   nonDeletable: Set<string>;
   deletedBuiltins: Set<string>;
+  lexical: Map<string, { value: unknown; isConst: boolean; initialized: boolean }>;
   global?: object;
   ctxEval?: (value: unknown) => unknown;
   ctxFunction?: FunctionConstructor;
@@ -255,13 +258,60 @@ interface ContextRecord {
 interface EvalPlan {
   source: string;
   label: string;
+  filename?: string;
+  lineOffset?: number;
+  columnOffset?: number;
+  displayErrors?: boolean;
   rewriteVars: boolean;
   rewriteFns: boolean;
+  rewriteLexical?: boolean;
   hoistVars: readonly string[];
   hoistFns: readonly string[];
+  hoistLexicals?: readonly string[];
   nonDeletable: boolean;
   isEval: boolean;
   declared: ReadonlySet<string>;
+}
+
+function decorateVmError(
+  error: unknown,
+  rawSource: string,
+  filename: string | undefined,
+  lineOffset = 0,
+  columnOffset = 0,
+  displayErrors = true,
+): unknown {
+  if (!displayErrors || !filename || !(error instanceof Error) || typeof error.stack !== 'string') {
+    return error;
+  }
+  if (error.stack.startsWith(`${filename}:`)) return error;
+  const encoded = encodeURI(filename);
+  const needle = error.stack.includes(`${filename}:`)
+    ? filename
+    : error.stack.includes(`${encoded}:`)
+      ? encoded
+      : undefined;
+  if (!needle) return error;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const frameRe = new RegExp(`(${escaped}):(\\d+):(\\d+)`);
+  const match = frameRe.exec(error.stack);
+  if (!match) return error;
+  const rawLine = Number.parseInt(match[2], 10);
+  const rawCol = Number.parseInt(match[3], 10);
+  if (!Number.isFinite(rawLine) || rawLine < 1 || !Number.isFinite(rawCol) || rawCol < 1) {
+    return error;
+  }
+  const lines = rawSource.split(/\r?\n/);
+  const srcLine = lines[rawLine - 1] ?? '';
+  const adjLine = rawLine + lineOffset;
+  const adjCol = rawLine === 1 ? rawCol + columnOffset : rawCol;
+  const updatedStack = error.stack.replace(frameRe, `${filename}:${adjLine}:${adjCol}`);
+  const throwMatch = /^(\s*)throw\b/.exec(srcLine);
+  const caretCol =
+    throwMatch && rawCol > throwMatch[1].length + 1 ? throwMatch[1].length : rawCol - 1;
+  const caret = `${' '.repeat(Math.max(0, caretCol))}^`;
+  error.stack = `${filename}:${adjLine}\n${srcLine}\n${caret}\n\n${updatedStack}`;
+  return error;
 }
 
 export function createVm(host: VmHost) {
@@ -328,6 +378,7 @@ export function createVm(host: VmHost) {
       uninitVars: new Set(),
       nonDeletable: new Set(),
       deletedBuiltins: new Set(),
+      lexical: new Map(),
     };
   }
 
@@ -458,6 +509,8 @@ export function createVm(host: VmHost) {
     global: object,
     key: PropertyKey,
     value: unknown,
+    strict = false,
+    fromGlobalProxy = false,
   ): boolean {
     if (typeof key === 'string' && NON_WRITABLE.has(key)) return false;
     const desc = findDescriptor(context, key);
@@ -465,6 +518,17 @@ export function createVm(host: VmHost) {
       if (typeof desc.set !== 'function') return false;
       if (typeof key === 'string') rec.uninitVars.delete(key);
       Reflect.apply(desc.set, global, [value]);
+      return true;
+    }
+    if (desc && desc.writable === false) {
+      if (fromGlobalProxy) {
+        throw new TypeError(`Cannot redefine property: ${String(key)}`);
+      }
+      if (strict) {
+        throw new TypeError(
+          `Cannot assign to read only property '${String(key)}' of object '[object Object]'`,
+        );
+      }
       return true;
     }
     const ok = Reflect.set(context, key, value);
@@ -517,7 +581,10 @@ export function createVm(host: VmHost) {
     };
     const global: object = new Proxy(shadow, {
       get(_target, key) {
-        if (key in context) return Reflect.get(context, key, global);
+        if (key in context) {
+          const val: unknown = Reflect.get(context, key, global);
+          return val === context ? global : val;
+        }
         if (typeof key === 'string') {
           if (key === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) return global;
           if (rec.uninitVars.has(key)) return undefined;
@@ -526,7 +593,7 @@ export function createVm(host: VmHost) {
         if (key in Object.prototype) return Reflect.get(Object.prototype, key, global);
         return undefined;
       },
-      set: (_target, key, value) => setOnContext(context, rec, global, key, value),
+      set: (_target, key, value) => setOnContext(context, rec, global, key, value, false, true),
       has: (_target, key) => resolvable(context, rec, key),
       deleteProperty: (_target, key) => deleteOnContext(context, rec, key),
       ownKeys() {
@@ -593,6 +660,8 @@ export function createVm(host: VmHost) {
         if (ok) {
           if (typeof key === 'string') rec.uninitVars.delete(key);
           syncShadow(key);
+        } else {
+          throw new TypeError(`Cannot redefine property: ${String(key)}`);
         }
         return ok;
       },
@@ -677,19 +746,33 @@ export function createVm(host: VmHost) {
     const key = host.holderName;
     if (plan.source.includes(key)) throw fault('ENOSYS', 'Reserved identifier in VM source');
     if (plan.hoistFns.length > 0) checkHoistFns(context, plan.hoistFns, plan.isEval);
+    const hoistLexicals = plan.hoistLexicals ?? [];
+    if (hoistLexicals.length > 0) {
+      const seenLex = new Set<string>();
+      for (const name of hoistLexicals) {
+        if (seenLex.has(name) || rec.lexical.has(name)) {
+          throw new SyntaxError(`Identifier '${name}' has already been declared`);
+        }
+        seenLex.add(name);
+      }
+    }
     let source = plan.source;
-    if (plan.rewriteVars || plan.rewriteFns) {
+    if (plan.rewriteVars || plan.rewriteFns || plan.rewriteLexical) {
       source = rewriteTopDeclarations(
         source,
         parseVmScript(source),
         plan.rewriteVars,
         plan.rewriteFns,
         key,
+        plan.rewriteLexical === true,
       );
     }
     const rewritten = compileAndRewrite(source, plan.declared, false, true, false, true);
     const finalSource = rewritten + plan.label;
     applyHoistVars(context, rec, plan.hoistVars, plan.hoistFns, plan.nonDeletable);
+    for (const name of hoistLexicals) {
+      rec.lexical.set(name, { value: undefined, isConst: false, initialized: false });
+    }
 
     let entering = true;
     let nextEvalNative = false;
@@ -718,7 +801,16 @@ export function createVm(host: VmHost) {
           }
           // Bare `undefined` ignores sandbox shadowing in v24 (unlike globalThis.undefined).
           if (name === 'undefined') return undefined;
-          if (name in context) return Reflect.get(context, name, global);
+          const lex = rec.lexical.get(name);
+          if (lex) {
+            if (!lex.initialized)
+              throw new ReferenceError(`Cannot access '${name}' before initialization`);
+            return lex.value;
+          }
+          if (name in context) {
+            const val: unknown = Reflect.get(context, name, global);
+            return val === context ? global : val;
+          }
           if (name === 'globalThis' && !rec.deletedBuiltins.has('globalThis')) return global;
           if (rec.uninitVars.has(name)) return undefined;
           if (hasBuiltin(rec, name)) return builtinValue(context, rec, name);
@@ -730,185 +822,230 @@ export function createVm(host: VmHost) {
           probeTypeof = undefined;
           const strict = pendingStrictSet;
           pendingStrictSet = false;
+          if (typeof name === 'string') {
+            const lex = rec.lexical.get(name);
+            if (lex) {
+              if (!lex.initialized)
+                throw new ReferenceError(`Cannot access '${name}' before initialization`);
+              if (lex.isConst) throw new TypeError('Assignment to constant variable.');
+              lex.value = value;
+              return true;
+            }
+          }
           if (strict && !resolvable(context, rec, name)) throw refErr(String(name));
-          return setOnContext(context, rec, global, name, value);
+          return setOnContext(context, rec, global, name, value, strict, false);
         },
         deleteProperty(_target, name) {
           probeTypeof = undefined;
+          if (typeof name === 'string' && rec.lexical.has(name)) return false;
           return deleteOnContext(context, rec, name);
         },
       },
     );
     scopes.add(scope);
 
-    return host.evaluateInScope(global, {
-      scope,
-      source() {
-        entering = false;
-        return finalSource;
-      },
-      df(name, fn) {
-        if (typeof fn === 'function')
-          Object.defineProperty(
-            fn,
-            'name',
-            Object.assign(Object.create(null) as PropertyDescriptor, {
+    try {
+      return host.evaluateInScope(global, {
+        scope,
+        source() {
+          entering = false;
+          return finalSource;
+        },
+        df(name, fn) {
+          if (typeof fn === 'function')
+            Object.defineProperty(
+              fn,
+              'name',
+              Object.assign(Object.create(null) as PropertyDescriptor, {
+                configurable: true,
+                value: name,
+              }),
+            );
+          rec.uninitVars.delete(name);
+          const existing = Object.getOwnPropertyDescriptor(context, name);
+          if (existing && !existing.configurable) Reflect.set(context, name, fn);
+          else
+            Object.defineProperty(context, name, {
+              value: fn,
+              writable: true,
+              enumerable: true,
               configurable: true,
-              value: name,
-            }),
-          );
-        rec.uninitVars.delete(name);
-        const existing = Object.getOwnPropertyDescriptor(context, name);
-        if (existing && !existing.configurable) Reflect.set(context, name, fn);
-        else
-          Object.defineProperty(context, name, {
-            value: fn,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        return undefined;
-      },
-      uv(...names) {
-        for (const name of names) if (!resolvable(context, rec, name)) rec.uninitVars.add(name);
-        return undefined;
-      },
-      tof(name, thunk) {
-        probeTypeof = name;
-        try {
-          return thunk();
-        } finally {
-          probeTypeof = undefined;
-        }
-      },
-      sr(setter) {
-        return {
-          get v(): unknown {
-            return undefined;
-          },
-          set v(val: unknown) {
-            pendingStrictSet = true;
-            try {
-              setter(val);
-            } finally {
-              pendingStrictSet = false;
+            });
+          return undefined;
+        },
+        dl(name, value, isConst) {
+          rec.lexical.set(name, { value, isConst, initialized: true });
+          return undefined;
+        },
+        uv(...names) {
+          for (const name of names) if (!resolvable(context, rec, name)) rec.uninitVars.add(name);
+          return undefined;
+        },
+        tof(name, thunk) {
+          probeTypeof = name;
+          try {
+            return thunk();
+          } finally {
+            probeTypeof = undefined;
+          }
+        },
+        sr(setter) {
+          return {
+            get v(): unknown {
+              return undefined;
+            },
+            set v(val: unknown) {
+              pendingStrictSet = true;
+              try {
+                setter(val);
+              } finally {
+                pendingStrictSet = false;
+              }
+            },
+          };
+        },
+        nm(value, name) {
+          if (typeof value === 'function' && value.name === '')
+            Object.defineProperty(
+              value,
+              'name',
+              Object.assign(Object.create(null) as PropertyDescriptor, {
+                configurable: true,
+                value: name,
+              }),
+            );
+          return value;
+        },
+        th(value) {
+          if (
+            value === null ||
+            value === undefined ||
+            value === realGlobal ||
+            (isObject(value) && scopes.has(value))
+          )
+            return global;
+          return value;
+        },
+        st(value) {
+          return isObject(value) && scopes.has(value) ? undefined : value;
+        },
+        ds(callee, args) {
+          evalStack.push({ callee, args });
+          if (callee === ctxEval) {
+            nextEvalNative = true;
+            return true;
+          }
+          return callee === host.nativeEval;
+        },
+        dp(st, ts, iw, top) {
+          const frame = evalStack.pop();
+          const first = frame?.args[0];
+          if (nextEvalNative) {
+            // Local/with-bound `eval` was ctxEval so scope didn't swap in nativeEval.
+            nextEvalNative = false;
+            return first;
+          }
+          if (!rec.codeGeneration.strings) throw new EvalError(CODEGEN_MSG);
+          if (typeof first !== 'string') return first;
+          if (first.includes(key)) throw fault('ENOSYS', 'Reserved identifier in VM source');
+          const program = parseVmScript(first);
+          rejectImports(program);
+          const innerStrict = st || strictBody(program.body);
+          let src = first;
+          let declared: ReadonlySet<string> = new Set<string>();
+          let uvPrefix = '';
+          if (top && !innerStrict) {
+            const decls = scriptDeclarations(program);
+            if (decls.nested)
+              throw fault('ENOSYS', 'VM context scripts with block-level function declarations');
+            declared = new Set([...decls.vars, ...decls.functions]);
+            if (decls.functions.length > 0) {
+              checkHoistFns(context, decls.functions, true);
+              src = rewriteTopDeclarations(src, program, false, true, key);
             }
-          },
-        };
-      },
-      nm(value, name) {
-        if (typeof value === 'function' && value.name === '')
-          Object.defineProperty(
-            value,
-            'name',
-            Object.assign(Object.create(null) as PropertyDescriptor, {
-              configurable: true,
-              value: name,
-            }),
-          );
-        return value;
-      },
-      th(value) {
-        if (
-          value === null ||
-          value === undefined ||
-          value === realGlobal ||
-          (isObject(value) && scopes.has(value))
-        )
-          return global;
-        return value;
-      },
-      st(value) {
-        return isObject(value) && scopes.has(value) ? undefined : value;
-      },
-      ds(callee, args) {
-        evalStack.push({ callee, args });
-        if (callee === ctxEval) {
-          nextEvalNative = true;
-          return true;
-        }
-        return callee === host.nativeEval;
-      },
-      dp(st, ts, iw, top) {
-        const frame = evalStack.pop();
-        const first = frame?.args[0];
-        if (nextEvalNative) {
-          // Local/with-bound `eval` was ctxEval so scope didn't swap in nativeEval.
-          nextEvalNative = false;
-          return first;
-        }
-        if (!rec.codeGeneration.strings) throw new EvalError(CODEGEN_MSG);
-        if (typeof first !== 'string') return first;
-        if (first.includes(key)) throw fault('ENOSYS', 'Reserved identifier in VM source');
-        const program = parseVmScript(first);
-        rejectImports(program);
-        const innerStrict = st || strictBody(program.body);
-        let src = first;
-        let declared: ReadonlySet<string> = new Set<string>();
-        let uvPrefix = '';
-        if (top && !innerStrict) {
-          const decls = scriptDeclarations(program);
-          if (decls.nested)
-            throw fault('ENOSYS', 'VM context scripts with block-level function declarations');
-          declared = new Set([...decls.vars, ...decls.functions]);
-          if (decls.functions.length > 0) {
-            checkHoistFns(context, decls.functions, true);
-            src = rewriteTopDeclarations(src, program, false, true, key);
+            if (decls.vars.length > 0) {
+              const uniq = [...new Set(decls.vars)];
+              uvPrefix = `void ${key}.uv(${uniq.map((n) => JSON.stringify(n)).join(',')});`;
+            }
+          } else if (/\b(?:async|await)\b/.test(first)) {
+            const decls = scriptDeclarations(program);
+            declared = new Set([...decls.vars, ...decls.functions]);
           }
-          if (decls.vars.length > 0) {
-            const uniq = [...new Set(decls.vars)];
-            uvPrefix = `void ${key}.uv(${uniq.map((n) => JSON.stringify(n)).join(',')});`;
-          }
-        } else if (/\b(?:async|await)\b/.test(first)) {
-          const decls = scriptDeclarations(program);
-          declared = new Set([...decls.vars, ...decls.functions]);
-        }
-        return uvPrefix + compileAndRewrite(src, declared, innerStrict, ts, iw, top);
-      },
-      dni() {
-        const frame = evalStack.pop();
-        const callee = frame?.callee;
-        if (typeof callee !== 'function') throw new TypeError('eval is not a function');
-        return Reflect.apply(callee, undefined, frame?.args ?? []);
-      },
-      dnp() {
-        return evalStack.pop()?.args ?? [];
-      },
-    });
+          return uvPrefix + compileAndRewrite(src, declared, innerStrict, ts, iw, top);
+        },
+        dni() {
+          const frame = evalStack.pop();
+          const callee = frame?.callee;
+          if (typeof callee !== 'function') throw new TypeError('eval is not a function');
+          return Reflect.apply(callee, undefined, frame?.args ?? []);
+        },
+        dnp() {
+          return evalStack.pop()?.args ?? [];
+        },
+      });
+    } catch (error) {
+      throw decorateVmError(
+        error,
+        plan.source,
+        plan.filename,
+        plan.lineOffset,
+        plan.columnOffset,
+        plan.displayErrors,
+      );
+    }
   }
 
-  function evaluateContext(context: object, prepared: VmContextSource): unknown {
+  function evaluateContext(
+    context: object,
+    prepared: VmContextSource,
+    displayErrors = true,
+  ): unknown {
     return evaluateIn(context, {
       source: prepared.source,
       label: prepared.label,
+      filename: prepared.filename,
+      lineOffset: prepared.lineOffset,
+      columnOffset: prepared.columnOffset,
+      displayErrors,
       rewriteVars: prepared.strict && prepared.vars.length > 0,
       rewriteFns: prepared.functions.length > 0,
+      rewriteLexical: prepared.lexicals.length > 0,
       hoistVars: prepared.vars,
       hoistFns: prepared.functions,
+      hoistLexicals: prepared.lexicals,
       nonDeletable: true,
       isEval: false,
       declared: prepared.declared,
     });
   }
 
-  function evaluatePreparedHere(prepared: PreparedThisSource): unknown {
+  function evaluatePreparedHere(prepared: PreparedThisSource, displayErrors = true): unknown {
     let compiled = host.compile(prepared.source);
     if (compiled !== prepared.source) {
       const added = addedDeclarations(compiled, prepared.declared);
       if (added.size > 0) compiled = localizeAddedVars(compiled, added);
     }
-    if (prepared.strict) {
-      for (const name of prepared.vars) {
-        if (!Object.hasOwn(realGlobal, name))
-          Object.defineProperty(realGlobal, name, {
-            value: undefined,
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-      }
+    for (const name of prepared.vars) {
+      if (!Object.hasOwn(realGlobal, name))
+        Object.defineProperty(realGlobal, name, {
+          value: undefined,
+          writable: true,
+          enumerable: true,
+          configurable: false,
+        });
     }
-    return host.evaluate(compiled + prepared.label);
+    try {
+      return host.evaluate(compiled + prepared.label);
+    } catch (error) {
+      throw decorateVmError(
+        error,
+        prepared.source,
+        prepared.filename,
+        prepared.lineOffset,
+        prepared.columnOffset,
+        displayErrors,
+      );
+    }
   }
 
   /** Run options other than undefined/no-op defaults and displayErrors are not implemented. */
@@ -917,17 +1054,41 @@ export function createVm(host: VmHost) {
     validateObject(options, 'options');
     return options;
   }
-  function rejectRunOptions(options: Record<string, unknown>): void {
+  function rejectRunOptions(options: Record<string, unknown>): boolean {
     const proto = Object.getPrototypeOf(options);
     if (proto !== Object.prototype && proto !== null)
       throw fault('ENOSYS', 'VM options with custom prototypes are not implemented');
+    let displayErrors = true;
     for (const key of Reflect.ownKeys(options)) {
       const val: unknown = Reflect.get(options, key);
       if (typeof key === 'string' && val === undefined) continue;
-      if (key === 'displayErrors' && typeof val === 'boolean') continue;
-      if (key === 'breakOnSigint' && val === false) continue;
+      if (key === 'displayErrors') {
+        if (typeof val !== 'boolean')
+          throw invalidType('options.displayErrors', 'of type boolean', val);
+        displayErrors = val;
+        continue;
+      }
+      if (key === 'breakOnSigint') {
+        if (typeof val !== 'boolean')
+          throw invalidType('options.breakOnSigint', 'of type boolean', val);
+        if (val === false) continue;
+        throw fault('ENOSYS', `Unsupported VM option ${String(key)}`);
+      }
+      if (key === 'timeout') {
+        if (typeof val !== 'number') throw invalidType('options.timeout', 'of type number', val);
+        if (!Number.isInteger(val) || val <= 0) {
+          throw Object.assign(
+            new RangeError(
+              `The value of "options.timeout" is out of range. It must be an integer >= 1. Received ${String(val)}`,
+            ),
+            { code: 'ERR_OUT_OF_RANGE' },
+          );
+        }
+        throw fault('ENOSYS', `Unsupported VM option ${String(key)}`);
+      }
       throw fault('ENOSYS', `Unsupported VM option ${String(key)}`);
     }
+    return displayErrors;
   }
 
   const NEW_CONTEXT = {
@@ -954,34 +1115,42 @@ export function createVm(host: VmHost) {
   // Template coercion invokes ToString directly so Symbols throw TypeError like v24.
   const coerce = (code: unknown): string => (typeof code === 'string' ? code : `${code as string}`);
 
+  interface ScriptState {
+    code: string;
+    snap: SnapshotScriptOptions;
+    thisPrepared?: PreparedThisSource;
+    context?: VmContextSource;
+  }
+  const scriptStates = new WeakMap<Script, ScriptState>();
+
   class Script {
-    readonly #code: string;
-    readonly #snap: SnapshotScriptOptions;
-    #thisPrepared: PreparedThisSource | undefined;
-    #context: VmContextSource | undefined;
     readonly cachedDataRejected = undefined;
-    readonly sourceMapURL = undefined;
+    readonly sourceMapURL: string | undefined;
     constructor(code: unknown, options?: unknown) {
-      this.#code = coerce(code);
-      this.#snap = checkVmSource(this.#code, options);
+      const coerced = coerce(code);
+      const snap = checkVmSource(coerced, options);
+      scriptStates.set(this, { code: coerced, snap });
+      this.sourceMapURL = extractSourceMapURL(coerced);
     }
     runInThisContext(options?: unknown): unknown {
-      rejectRunOptions(runOptions(options));
-      this.#thisPrepared ??= prepareVmThisSource(this.#code, undefined, this.#snap);
-      return evaluatePreparedHere(this.#thisPrepared);
+      const state = scriptStates.get(this);
+      if (!state) throw invalidType('this', 'an instance of Script', this);
+      const displayErrors = rejectRunOptions(runOptions(options));
+      state.thisPrepared ??= prepareVmThisSource(state.code, undefined, state.snap);
+      return evaluatePreparedHere(state.thisPrepared, displayErrors);
     }
     runInContext(contextifiedObject: unknown, options?: unknown): unknown {
+      const state = scriptStates.get(this);
+      if (!state) throw invalidType('this', 'an instance of Script', this);
       const context = requireContext(contextifiedObject);
-      rejectRunOptions(runOptions(options));
-      this.#context ??= prepareVmContextSource(this.#code, undefined, this.#snap);
-      return evaluateContext(context, this.#context);
+      const displayErrors = rejectRunOptions(runOptions(options));
+      state.context ??= prepareVmContextSource(state.code, undefined, state.snap);
+      return evaluateContext(context, state.context, displayErrors);
     }
     runInNewContext(contextObject?: unknown, options?: unknown): unknown {
       const { context, script } = splitNewContext(runOptions(options));
       const created = contextify(contextObject, context, NEW_CONTEXT);
-      rejectRunOptions(typeof script === 'object' ? script : {});
-      this.#context ??= prepareVmContextSource(this.#code, undefined, this.#snap);
-      return evaluateContext(created, this.#context);
+      return this.runInContext(created, script);
     }
     createCachedData(): never {
       throw fault('ENOSYS', 'VM code cache data is not implemented');
@@ -1068,16 +1237,31 @@ export function createVm(host: VmHost) {
     return contexts.has(object);
   }
   function runInThisContext(code: unknown, options?: unknown): unknown {
-    return evaluatePreparedHere(prepareVmThisSource(coerce(code), options));
+    const opts = typeof options === 'object' && options !== null ? options : undefined;
+    const displayErrors =
+      opts && typeof Reflect.get(opts, 'displayErrors') === 'boolean'
+        ? Boolean(Reflect.get(opts, 'displayErrors'))
+        : true;
+    return evaluatePreparedHere(prepareVmThisSource(coerce(code), options), displayErrors);
   }
   function runInContext(code: unknown, contextifiedObject: unknown, options?: unknown): unknown {
     const context = requireContext(contextifiedObject);
-    return evaluateContext(context, prepareVmContextSource(coerce(code), options));
+    const opts = typeof options === 'object' && options !== null ? options : undefined;
+    const displayErrors =
+      opts && typeof Reflect.get(opts, 'displayErrors') === 'boolean'
+        ? Boolean(Reflect.get(opts, 'displayErrors'))
+        : true;
+    return evaluateContext(context, prepareVmContextSource(coerce(code), options), displayErrors);
   }
   function runInNewContext(code: unknown, contextObject?: unknown, options?: unknown): unknown {
     const { context, script } = splitNewContext(options);
     const created = contextify(contextObject, context, NEW_CONTEXT);
-    return evaluateContext(created, prepareVmContextSource(coerce(code), script));
+    const opts = typeof script === 'object' && script !== null ? script : undefined;
+    const displayErrors =
+      opts && typeof Reflect.get(opts, 'displayErrors') === 'boolean'
+        ? Boolean(Reflect.get(opts, 'displayErrors'))
+        : true;
+    return evaluateContext(created, prepareVmContextSource(coerce(code), script), displayErrors);
   }
 
   return {

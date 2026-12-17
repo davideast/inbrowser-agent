@@ -21,6 +21,8 @@ function isNode(value: unknown): value is AstNode {
 export interface SnapshotScriptOptions {
   filename: string;
   label: string;
+  lineOffset: number;
+  columnOffset: number;
 }
 
 /** Validates script options and snapshots derived label so post-construction mutations have no effect. */
@@ -43,15 +45,36 @@ export function snapshotScriptOptions(options: unknown): SnapshotScriptOptions {
     const val: unknown = Reflect.get(obj, key);
     if (typeof key === 'string' && val === undefined) continue;
     if (key === 'displayErrors' && typeof val === 'boolean') continue;
+    if (key === 'displayErrors')
+      throw invalidType('The "options.displayErrors" property must be of type boolean');
     if (key === 'breakOnSigint' && val === false) continue;
+    if (key === 'breakOnSigint' && typeof val !== 'boolean')
+      throw invalidType('The "options.breakOnSigint" property must be of type boolean');
     if (key === 'produceCachedData' && val === false) continue;
+    if (key === 'produceCachedData' && typeof val !== 'boolean')
+      throw invalidType('The "options.produceCachedData" property must be of type boolean');
+    if (key === 'cachedData' && !ArrayBuffer.isView(val))
+      throw invalidType(
+        'The "options.cachedData" property must be an instance of Buffer, TypedArray, or DataView',
+      );
     throw fault('ENOSYS', `Unsupported VM option ${String(key)}`);
   }
   const filename = snap.filename === undefined ? 'evalmachine.<anonymous>' : snap.filename;
   if (typeof filename !== 'string') throw invalidType('VM filename must be a string');
   const label = sourceLabel(filename);
-  checkOffsets(snap);
-  return { filename, label };
+  const { lineOffset, columnOffset } = checkOffsets(snap);
+  return { filename, label, lineOffset, columnOffset };
+}
+
+export function extractSourceMapURL(code: string): string | undefined {
+  let last: string | undefined;
+  const re = /(?:^|\r|\n|\u2028|\u2029)\/\/[#@][ \t]+sourceMappingURL=([^\s]+)/g;
+  for (;;) {
+    const match = re.exec(code);
+    if (!match) break;
+    last = match[1];
+  }
+  return last;
 }
 
 export function parseVmScript(code: string): VmProgram {
@@ -76,15 +99,21 @@ function parseVmSource(
   return { program, label };
 }
 
-function checkOffsets(options: Record<string, unknown>): void {
-  for (const key of ['lineOffset', 'columnOffset']) {
+function checkOffsets(options: Record<string, unknown>): {
+  lineOffset: number;
+  columnOffset: number;
+} {
+  const out = { lineOffset: 0, columnOffset: 0 };
+  for (const key of ['lineOffset', 'columnOffset'] as const) {
     const value = options[key] === undefined ? 0 : options[key];
     if (typeof value !== 'number') throw invalidType(`VM ${key} must be a number`);
     if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647)
       throw Object.assign(new RangeError(`VM ${key} must be a signed 32-bit integer`), {
         code: 'ERR_OUT_OF_RANGE',
       });
+    out[key] = value;
   }
+  return out;
 }
 
 /** The sourceURL comment that names guest source in browser stacks. */
@@ -139,6 +168,9 @@ function rejectLexicalTopLevel(program: VmProgram, kind: string): void {
 export interface PreparedThisSource {
   source: string;
   label: string;
+  filename: string;
+  lineOffset: number;
+  columnOffset: number;
   strict: boolean;
   vars: string[];
   declared: Set<string>;
@@ -149,19 +181,28 @@ export function prepareVmThisSource(
   options: unknown = {},
   preSnap?: SnapshotScriptOptions,
 ): PreparedThisSource {
-  const { program, label } = parseVmSource(code, options, preSnap);
+  const snap = preSnap ?? snapshotScriptOptions(options);
+  const { program, label } = parseVmSource(code, options, snap);
   rejectLexicalTopLevel(program, 'runInThisContext');
   rejectImports(program);
   const strict = strictBody(program.body);
   let source = String(code);
   const decls = scriptDeclarations(program);
   const declared = new Set([...decls.vars, ...decls.functions]);
-  let vars: string[] = [];
+  const vars = [...declared];
   if (strict && declared.size > 0) {
-    vars = [...declared];
     source = rewriteTopDeclarations(source, program, true, true, undefined);
   }
-  return { source, label, strict, vars, declared };
+  return {
+    source,
+    label,
+    filename: snap.filename,
+    lineOffset: snap.lineOffset,
+    columnOffset: snap.columnOffset,
+    strict,
+    vars,
+    declared,
+  };
 }
 
 export function prepareVmSource(code: unknown, options: unknown = {}): string {
@@ -266,6 +307,7 @@ export function rewriteTopDeclarations(
   rewriteVars: boolean,
   rewriteFns: boolean,
   holderKey: string | undefined,
+  rewriteLexical = false,
 ): string {
   const edits: SpanEdit[] = [];
   const fnHoists: string[] = [];
@@ -295,6 +337,63 @@ export function rewriteTopDeclarations(
           : `void (${name} = ${anon});`,
       );
       edits.push({ start: st.start, end: st.end, text: ';' });
+    }
+  }
+
+  if (rewriteLexical && holderKey) {
+    for (const st of program.body) {
+      if (st.type === 'ClassDeclaration') {
+        const id = (st as unknown as Record<string, unknown>).id;
+        if (!isNode(id) || typeof id.name !== 'string') continue;
+        const name = id.name;
+        const expr = source.slice(st.start, st.end);
+        edits.push({
+          start: st.start,
+          end: st.end,
+          text: `void ${holderKey}.dl(${JSON.stringify(name)}, (${expr}), false);`,
+        });
+      } else if (st.type === 'VariableDeclaration' && st.kind !== 'var') {
+        const isConst = st.kind === 'const';
+        const decls = (st as unknown as { declarations?: AstNode[] }).declarations ?? [];
+        const parts: string[] = [];
+        let hasPattern = false;
+        for (const d of decls) {
+          const id = d.id as AstNode | undefined;
+          if (!id) continue;
+          if (id.type !== 'Identifier') {
+            hasPattern = true;
+            break;
+          }
+        }
+        if (!hasPattern) {
+          for (const d of decls) {
+            const id = d.id as AstNode | undefined;
+            const init = d.init as AstNode | null | undefined;
+            if (!id || typeof (id as unknown as Record<string, unknown>).name !== 'string')
+              continue;
+            const name = String((id as unknown as Record<string, unknown>).name);
+            const initSrc = init ? `(${source.slice(init.start, init.end)})` : 'undefined';
+            parts.push(`${holderKey}.dl(${JSON.stringify(name)}, ${initSrc}, ${isConst})`);
+          }
+          edits.push({
+            start: st.start,
+            end: st.end,
+            text: parts.length > 0 ? `void (${parts.join(', ')});` : ';',
+          });
+        } else {
+          const names: string[] = [];
+          for (const d of decls) bindingNames(d.id, names);
+          const declSrc = source.slice(st.start, st.end);
+          const defines = names
+            .map((name) => `${holderKey}.dl(${JSON.stringify(name)}, ${name}, ${isConst})`)
+            .join(', ');
+          edits.push({
+            start: st.start,
+            end: st.end,
+            text: `{ ${declSrc}${declSrc.endsWith(';') ? '' : ';'} void (${defines}); }`,
+          });
+        }
+      }
     }
   }
 
@@ -395,39 +494,63 @@ export interface VmContextSource {
   /** Raw source text (without sourceURL), ready for hoist-rewrite + compile. */
   source: string;
   label: string;
+  filename: string;
+  lineOffset: number;
+  columnOffset: number;
   strict: boolean;
   /** Top-level function declarations. */
   functions: string[];
   /** Top-level var declarations. */
   vars: string[];
+  /** Top-level let/const/class declarations persisted per context. */
+  lexicals: string[];
   /** Every var-scoped name the guest declared, so compiler-added ones can be told apart. */
   declared: Set<string>;
 }
 
 /**
- * The context-evaluation policy: var and function declarations (sloppy or strict),
- * control flow and expressions. Persistent let/const/class bindings and sloppy
- * block-level function hoisting reject with ENOSYS before any effect.
+ * The context-evaluation policy: var, function, and persistent let/const/class
+ * declarations (sloppy or strict), control flow and expressions. Sloppy
+ * block-level function hoisting rejects with ENOSYS before any effect.
  */
 export function prepareVmContextSource(
   code: unknown,
   options: unknown = {},
   preSnap?: SnapshotScriptOptions,
 ): VmContextSource {
-  const { program, label } = parseVmSource(code, options, preSnap);
-  rejectLexicalTopLevel(program, 'context');
+  const snap = preSnap ?? snapshotScriptOptions(options);
+  const { program, label } = parseVmSource(code, options, snap);
   const strict = strictBody(program.body);
   const { vars, functions, nested } = scriptDeclarations(program);
   if (nested && !strict)
     throw fault('ENOSYS', 'VM context scripts with block-level function declarations');
   rejectImports(program);
+  const lexicals: string[] = [];
+  for (const statement of program.body) {
+    if (statement.type === 'ClassDeclaration') {
+      const id = (statement as unknown as Record<string, unknown>).id;
+      if (isNode(id) && typeof id.name === 'string') lexicals.push(id.name);
+    } else if (
+      statement.type === 'VariableDeclaration' &&
+      statement.kind !== 'var' &&
+      Array.isArray(statement.declarations)
+    ) {
+      for (const declaration of statement.declarations) {
+        if (record(declaration)) bindingNames(declaration.id, lexicals);
+      }
+    }
+  }
   return {
     source: String(code),
     label,
+    filename: snap.filename,
+    lineOffset: snap.lineOffset,
+    columnOffset: snap.columnOffset,
     strict,
     functions,
     vars,
-    declared: new Set([...vars, ...functions]),
+    lexicals,
+    declared: new Set([...vars, ...functions, ...lexicals]),
   };
 }
 

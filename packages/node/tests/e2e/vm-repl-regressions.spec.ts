@@ -782,3 +782,65 @@ test('interactive CLI REPL (-i/--interactive), replDefaults, uncaught handling, 
   expect(result.code).toBe(0);
   expect(result.stdout).toBe('REPL_DOMAIN_OK');
 });
+
+test('vm parity: persistent lexical bindings, sourceMapURL, global identity, non-writable errors, and stack formatting', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/vm-parity.cjs': `
+          const assert = require('node:assert/strict');
+          const vm = require('node:vm');
+
+          const sandbox = {};
+          const ctx = vm.createContext(sandbox);
+          vm.runInContext('let x = 2; const y = 5; class Item { constructor(v) { this.v = v; } }', ctx);
+          assert.strictEqual(sandbox.x, undefined);
+          assert.strictEqual(sandbox.y, undefined);
+          assert.strictEqual(sandbox.Item, undefined);
+          assert.strictEqual(vm.runInContext('x += 3; new Item(x * y).v', ctx), 25);
+          assert.throws(() => vm.runInContext('y = 9', ctx), TypeError);
+          assert.throws(() => vm.runInContext('let x = 1', ctx), SyntaxError);
+
+          ctx.window = ctx;
+          assert.strictEqual(vm.runInContext('window === this', ctx), true);
+          assert.notStrictEqual(vm.runInContext('window', ctx), ctx);
+
+          Object.defineProperty(ctx, 'ro', { value: 7, writable: false, configurable: false });
+          assert.throws(() => vm.runInContext('"use strict"; ro = 1', ctx), /Cannot assign to read only property 'ro'/);
+          assert.throws(
+            () => vm.runInContext('"use strict"; Object.defineProperty(this, "ro", { value: 2 })', ctx),
+            /Cannot redefine property: ro/,
+          );
+
+          assert.strictEqual(new vm.Script('1\\n//# sourceMappingURL=app.js.map').sourceMapURL, 'app.js.map');
+          assert.strictEqual(new vm.Script('// sourceMappingURL=ignored.map').sourceMapURL, undefined);
+          assert.throws(
+            () => new vm.Script('void 0').runInNewContext.call('bad'),
+            /^TypeError: this\\.runInContext is not a function$/,
+          );
+
+          assert.throws(
+            () => vm.runInContext(' throw new Error()', ctx, { filename: 'expected.js', lineOffset: 32, columnOffset: 123 }),
+            (err) => /^ \\^/m.test(err.stack) && /expected\\.js:33:131/.test(err.stack),
+          );
+
+          assert.strictEqual(vm.runInThisContext('var _vmNd = 1; delete _vmNd; typeof _vmNd;'), 'number');
+          console.log('VM_PARITY_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/vm-parity.cjs']);
+      return { code: await proc.exit, stdout: proc.stdoutText.trim(), stderr: proc.stderrText };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.stderr).toBe('');
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe('VM_PARITY_OK');
+});
