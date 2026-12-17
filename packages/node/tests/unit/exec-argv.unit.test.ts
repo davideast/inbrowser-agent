@@ -245,6 +245,7 @@ describe('splitNodeCliArgv and cliEvalFlags', () => {
     ).toEqual({
       source: '2 + 3',
       print: true,
+      interactive: false,
       inputType: 'commonjs-typescript',
       stripTypes: false,
       disableWarnings: ['ExperimentalWarning'],

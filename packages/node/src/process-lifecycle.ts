@@ -170,6 +170,9 @@ export function createLifecycle(host: LifecycleHost) {
   const { process } = host;
   // The capture callback takes an error and nothing else.
   let capture: ((error: unknown) => unknown) | null = null;
+  let domainCapture: ((error: unknown) => unknown) | null = null;
+  let domainLoadStack: string | undefined;
+  let clearDomainFn: (() => void) | undefined;
   // `exit` has been emitted, or is being emitted: process.exit() and a fatal
   // error do not emit it a second time.
   let exiting = false;
@@ -226,7 +229,20 @@ export function createLifecycle(host: LifecycleHost) {
         if (capture) {
           capture(error);
           delivered = true;
-        } else delivered = process.emit('uncaughtException', error, origin);
+        } else if (domainCapture) {
+          domainCapture(error);
+          delivered = true;
+        } else {
+          clearDomainFn?.();
+          if (!host.isThread && host.abortOnUncaught?.() && host.abort) {
+            try {
+              host.report(error);
+            } finally {
+              host.abort();
+            }
+          }
+          delivered = process.emit('uncaughtException', error, origin);
+        }
       } catch (inner) {
         if (!host.isThread && host.abortOnUncaught?.() && host.abort) {
           try {
@@ -433,7 +449,8 @@ export function createLifecycle(host: LifecycleHost) {
      * the guest has a capture callback or an `uncaughtException` listener.
      */
     offer(error: unknown): boolean {
-      if (!capture && process.listenerCount('uncaughtException') === 0) return false;
+      if (!capture && !domainCapture && process.listenerCount('uncaughtException') === 0)
+        return false;
       uncaught(error, 'uncaughtException');
       return true;
     },
@@ -444,6 +461,16 @@ export function createLifecycle(host: LifecycleHost) {
     /** Loop work happened, so the next drain emits `beforeExit` again. */
     worked: wake,
     setUncaughtExceptionCaptureCallback(fn: unknown): void {
+      if (domainLoadStack !== undefined) {
+        const err = Object.assign(
+          new Error(
+            'The `domain` module is in use, which is mutually exclusive with calling process.setUncaughtExceptionCaptureCallback()',
+          ),
+          { code: 'ERR_DOMAIN_CANNOT_SET_UNCAUGHT_EXCEPTION_CAPTURE' },
+        );
+        err.stack = `${err.stack ?? err.message}\n${'-'.repeat(40)}\n${domainLoadStack}`;
+        throw err;
+      }
       if (fn === null) {
         capture = null;
         return;
@@ -465,6 +492,13 @@ export function createLifecycle(host: LifecycleHost) {
       // Checked callable above; Node calls it with the error alone.
       capture = fn as (error: unknown) => unknown;
     },
-    hasUncaughtExceptionCaptureCallback: () => capture !== null,
+    markDomainLoaded(stack: string, clearFn: () => void): void {
+      domainLoadStack = stack;
+      clearDomainFn = clearFn;
+    },
+    setDomainUncaughtExceptionCapture(fn: ((error: unknown) => unknown) | null): void {
+      domainCapture = fn;
+    },
+    hasUncaughtExceptionCaptureCallback: () => capture !== null || domainCapture !== null,
   };
 }

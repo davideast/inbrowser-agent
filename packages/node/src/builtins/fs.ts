@@ -38,6 +38,7 @@ export interface FsBuiltinsDeps {
   setInterval?: (fn: (...args: unknown[]) => void, delay?: unknown, ...args: unknown[]) => unknown;
   clearInterval?: (timer: unknown) => void;
   setImmediate?: (fn: (...args: unknown[]) => void, ...args: unknown[]) => unknown;
+  wrapDomainCallback?: (cb: (...args: unknown[]) => void) => (...args: unknown[]) => void;
 }
 
 const EXCLUDED_FS_CONSTANTS = new Set(['SEEK_SET', 'SEEK_CUR', 'SEEK_END']);
@@ -54,6 +55,7 @@ export function createFsBuiltins({
   process: guestProcess,
   setInterval,
   clearInterval,
+  wrapDomainCallback,
 }: FsBuiltinsDeps) {
   const emitWarning = (message: string, type?: string, code?: string): void => {
     if (!guestProcess) return;
@@ -67,6 +69,12 @@ export function createFsBuiltins({
   };
   const setEmit = Reflect.get(fs, 'setEmitWarning');
   if (typeof setEmit === 'function') Reflect.apply(setEmit, fs, [emitWarning]);
+  if (wrapDomainCallback) {
+    const setDomainWrap = Reflect.get(fs, 'setDomainCallbackWrapper');
+    if (typeof setDomainWrap === 'function') {
+      Reflect.apply(setDomainWrap, fs, [wrapDomainCallback]);
+    }
+  }
 
   const deprecate = createDeprecate(() =>
     guestProcess && typeof Reflect.get(guestProcess, 'emitWarning') === 'function'

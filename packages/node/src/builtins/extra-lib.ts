@@ -21,6 +21,8 @@ export interface ExtraLibBuiltinsDeps {
   asyncHooks: Record<string, unknown>;
   vm: unknown;
   module: unknown;
+  markDomainLoaded?: (stack: string, clearFn: () => void) => void;
+  setDomainCapture?: (fn: ((err: unknown) => void) | null) => void;
 }
 
 function emitProcessWarning(proc: EventEmitter, message: string, type: string, code: string): void {
@@ -44,6 +46,8 @@ export function registerExtraLibBuiltins(
       domainInstance = createDomainBuiltin({
         process: deps.process,
         events: deps.events,
+        markDomainLoaded: deps.markDomainLoaded,
+        setDomainCapture: deps.setDomainCapture,
       });
     }
     return domainInstance;

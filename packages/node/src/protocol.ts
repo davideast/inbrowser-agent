@@ -204,16 +204,18 @@ class FrameWriter {
       try {
         const keys = Object.keys(value);
         const kept: Array<[string, unknown]> = [];
-        for (const key of keys) {
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i]!;
           const item = value[key];
           if (item !== undefined && typeof item !== 'function' && typeof item !== 'symbol')
             kept.push([key, item]);
         }
         this.writeU8(TAG_OBJECT);
         this.writeU32(kept.length);
-        for (const [key, item] of kept) {
-          this.writeStringValue(key);
-          this.writeValue(item);
+        for (let i = 0; i < kept.length; i++) {
+          const entry = kept[i]!;
+          this.writeStringValue(entry[0]);
+          this.writeValue(entry[1]);
         }
       } finally {
         this.active.delete(value);

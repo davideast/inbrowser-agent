@@ -1031,7 +1031,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           try {
             if (dom) dom.enter();
             if (args === undefined) invoke();
-            else invoke(...args);
+            else Reflect.apply(invoke, undefined, args);
             if (dom) dom.exit();
           } catch (error) {
             uncaught(error, 'uncaughtException');
@@ -1110,7 +1110,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         const cb = entry.invoke;
         if (entry.dom) entry.dom.enter();
         if (entry.args === undefined) cb();
-        else cb(...entry.args);
+        else Reflect.apply(cb, undefined, entry.args);
         if (entry.dom) entry.dom.exit();
       } catch (error) {
         if (nextTickHead < nextTickQueue.length && !nextTickScheduled && !exitPosted) {
@@ -1494,7 +1494,11 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     try {
       shimNextTick(() => {
         try {
-          invoke(...args);
+          if (args.length > 0) {
+            Reflect.apply(invoke, undefined, args);
+          } else {
+            invoke();
+          }
         } finally {
           releaseHandle();
         }
@@ -2517,6 +2521,19 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   };
   const fsBuiltins = createFsBuiltins({
     fs,
+    wrapDomainCallback: (cb: (...args: unknown[]) => void) => {
+      const dom = (process as { domain?: unknown }).domain != null ? captureDomain() : undefined;
+      if (!dom) return cb;
+      return function domainFsCallback(this: unknown, ...args: unknown[]) {
+        try {
+          dom.enter();
+          Reflect.apply(cb, this, args);
+          dom.exit();
+        } catch (error) {
+          uncaught(error, 'uncaughtException');
+        }
+      };
+    },
     sys,
     port: boot.port,
     cwd: () => cwd,
@@ -3000,6 +3017,14 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
     }
     const testRunnerMode = !boot.thread && hasExecArgvFlag(startup.argv, '--test');
+    const interactiveReplMode =
+      boot.command === 'node' && !boot.thread && !testRunnerMode && cliEval.interactive;
+    if (interactiveReplMode && cliEval.inputType !== undefined) {
+      diagnostic('Cannot specify --input-type for REPL\n');
+      postExit(9);
+      self.close();
+      return;
+    }
     let rawEvalSource = testRunnerMode
       ? '// child_process\n'
       : record(boot.thread)
@@ -3011,6 +3036,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       boot.command === 'node' &&
       !boot.thread &&
       !testRunnerMode &&
+      !interactiveReplMode &&
       rawEvalSource === undefined &&
       (argv.length === 0 || argv[0] === '-')
     ) {
@@ -3020,7 +3046,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       );
     }
     const entry = argv[0];
-    if (!testRunnerMode && rawEvalSource === undefined && typeof entry !== 'string')
+    if (
+      !testRunnerMode &&
+      !interactiveReplMode &&
+      rawEvalSource === undefined &&
+      typeof entry !== 'string'
+    )
       throw fault('EINVAL', 'Missing process entry');
     if (boot.command === 'sh') process.argv = ['/bin/node', ...argv];
     // Node validates NODE_OPTIONS even when a command-line flag takes precedence.
@@ -3063,8 +3094,11 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       ? path.resolve(cwd, '[test-runner].cjs')
       : evalSource !== undefined
         ? path.resolve(cwd, evalIsEsm ? '[eval1]' : bootThreadRec ? '[worker eval]' : '[eval]')
-        : path.resolve(cwd, entry);
-    const wasmEntry = evalSource === undefined && isWasmBinary(fs, resolvedEntry);
+        : interactiveReplMode && typeof entry !== 'string'
+          ? path.resolve(cwd, '[repl]')
+          : path.resolve(cwd, entry);
+    const wasmEntry =
+      evalSource === undefined && !interactiveReplMode && isWasmBinary(fs, resolvedEntry);
     const syncHelperReady = !wasmEntry
       ? prepareSyncChild?.(resolvedEntry, startup.preloads, cwd, evalSource)
       : undefined;
@@ -3313,6 +3347,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       cwd: () => cwd,
       setTimeout: guestSetTimeout,
       clearTimeout: guestClearTimeout,
+      markDomainLoaded: (stack, clearFn) => lifecycle.markDomainLoaded(stack, clearFn),
+      setDomainCapture: (fn) => lifecycle.setDomainUncaughtExceptionCapture(fn),
       setImmediate: guestTimers.setImmediate,
       retain: retainHandle,
       release: releaseHandle,
@@ -3385,36 +3421,64 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     try {
       // A CommonJS entry's throw is raised in the turn it happens; returning
       // from `uncaught` means a listener took it and the process goes on.
-      await loader.run(
-        resolvedEntry,
-        cwd,
-        (error) => {
-          cjsFailed = true;
-          uncaught(error, 'uncaughtException');
-        },
-        evalSource !== undefined
-          ? {
-              isEval: true,
-              forceEsm: evalIsEsm,
-              ...(evalPrint
-                ? {
-                    evalPrint: true,
-                    onEvalPrint: (value: unknown) => {
-                      const util = getUtilBuiltins().util;
-                      const inspectFn = util?.inspect;
-                      const text =
-                        typeof value === 'string'
-                          ? value
-                          : typeof inspectFn === 'function'
-                            ? String(inspectFn(value, { colors: terminalFds[1] === true }))
-                            : String(value);
-                      output('stdout', `${text}\n`);
-                    },
-                  }
-                : {}),
-            }
-          : undefined,
-      );
+      if (!interactiveReplMode || evalSource !== undefined || typeof entry === 'string') {
+        await loader.run(
+          resolvedEntry,
+          cwd,
+          (error) => {
+            cjsFailed = true;
+            uncaught(error, 'uncaughtException');
+          },
+          evalSource !== undefined
+            ? {
+                isEval: true,
+                forceEsm: evalIsEsm,
+                ...(evalPrint
+                  ? {
+                      evalPrint: true,
+                      onEvalPrint: (value: unknown) => {
+                        const util = getUtilBuiltins().util;
+                        const inspectFn = util?.inspect;
+                        const text =
+                          typeof value === 'string'
+                            ? value
+                            : typeof inspectFn === 'function'
+                              ? String(inspectFn(value, { colors: terminalFds[1] === true }))
+                              : String(value);
+                        output('stdout', `${text}\n`);
+                      },
+                    }
+                  : {}),
+              }
+            : undefined,
+        );
+      }
+      if (interactiveReplMode) {
+        Object.defineProperty(globalThis, 'console', {
+          value: consoleBuiltin,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+        const replMod = loaderBuiltins.repl;
+        const startFn = record(replMod) ? replMod.start : undefined;
+        if (typeof startFn === 'function') {
+          output(
+            'stdout',
+            `Welcome to Node.js ${String(process.version)}.\nType ".help" for more information.\n`,
+          );
+          Reflect.apply(startFn, replMod, [
+            {
+              prompt: '> ',
+              input: process.stdin,
+              output: process.stdout,
+              terminal: terminalFds[0] === true && terminalFds[1] === true,
+              useGlobal: true,
+              ignoreUndefined: false,
+            },
+          ]);
+        }
+      }
       if (testRunnerMode && !cjsFailed) {
         const modBuiltin = loaderBuiltins.module;
         if (typeof modBuiltin === 'function' || record(modBuiltin)) {
