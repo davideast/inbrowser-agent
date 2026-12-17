@@ -162,7 +162,7 @@ function defineNullProtoGroup<T extends Record<string, number>>(entries: T): T {
     });
   }
   // Invariant: every property key and numeric value from `entries` has been defined on `group`.
-  return group as T;
+  return Object.freeze(group) as T;
 }
 
 function createOsConstants() {
@@ -212,7 +212,7 @@ export function createConstantsBuiltin({
 
 export function createOsBuiltin({ process, advisoryFreeMemory }: OsBuiltinDeps) {
   // Browser-reported capacity is advisory, as is Node's native scheduler hint.
-  return {
+  const os = {
     // Node v22.18.0 Linux x64 POSIX constants inventory (null-prototype groups).
     constants: createOsConstants(),
     availableParallelism: () => navigator.hardwareConcurrency,
@@ -276,4 +276,11 @@ export function createOsBuiltin({ process, advisoryFreeMemory }: OsBuiltinDeps) 
       return value.length > 1 && value.endsWith('/') ? value.slice(0, -1) : value;
     },
   };
+  Object.defineProperty(os, 'EOL', {
+    value: '\n',
+    writable: false,
+    enumerable: true,
+    configurable: true,
+  });
+  return os;
 }

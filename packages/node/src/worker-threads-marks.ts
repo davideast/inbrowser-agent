@@ -491,6 +491,31 @@ export function ensureChannelPrototypes(): void {
     }
   }
 
+  for (const [ctor, tag] of [
+    [globalThis.MessageChannel, 'MessageChannel'],
+    [globalThis.MessagePort, 'MessagePort'],
+    [NativeBroadcastChannel, 'BroadcastChannel'],
+  ] as const) {
+    if (typeof ctor !== 'function') continue;
+    const proto = ctor.prototype as object | undefined;
+    if (!proto) continue;
+    const desc = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag);
+    if (
+      !desc ||
+      desc.value !== tag ||
+      desc.writable !== false ||
+      desc.enumerable !== false ||
+      desc.configurable !== true
+    ) {
+      Object.defineProperty(proto, Symbol.toStringTag, {
+        value: tag,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  }
+
   if (channelSupportInstalled) return;
   channelSupportInstalled = true;
 
@@ -518,7 +543,19 @@ export function installStructuredCloneMarks(): void {
   const wrapped = {
     structuredClone(this: unknown, value: unknown, options?: unknown): unknown {
       if (arguments.length === 0) {
-        return Reflect.apply(baseClone, this, []);
+        throw nodeError(TypeError, 'ERR_MISSING_ARGS', 'The "value" argument must be specified');
+      }
+      if (
+        options !== undefined &&
+        options !== null &&
+        typeof options !== 'object' &&
+        typeof options !== 'function'
+      ) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_ARG_TYPE',
+          "Failed to execute 'structuredClone': Options cannot be converted to a dictionary",
+        );
       }
       let transfer: unknown[] | undefined;
       let nextOptions = options;
@@ -527,14 +564,18 @@ export function installStructuredCloneMarks(): void {
         if (raw !== undefined) {
           if (
             raw !== null &&
-            typeof raw === 'object' &&
+            (typeof raw === 'object' || typeof raw === 'function') &&
             typeof Reflect.get(raw, Symbol.iterator) === 'function'
           ) {
             // Invariant: narrowed to iterable object above.
             transfer = Array.from(raw as Iterable<unknown>);
             nextOptions = { transfer };
           } else {
-            nextOptions = { transfer: raw };
+            throw nodeError(
+              TypeError,
+              'ERR_INVALID_ARG_TYPE',
+              "Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.",
+            );
           }
         }
       }
@@ -991,10 +1032,18 @@ export function createScopedBroadcastChannel(
     }
 
     [Symbol.for('nodejs.util.inspect.custom')](
-      _depth: number,
+      depth: number | null,
       opts: Record<string, unknown>,
       customInspect: (val: unknown, options?: unknown) => string,
     ): string {
+      if (!this || typeof this !== 'object' || !(#name in this)) {
+        throw nodeError(
+          TypeError,
+          'ERR_INVALID_THIS',
+          'Value of "this" must be of type BroadcastChannel',
+        );
+      }
+      if (depth !== null && depth < 0) return 'BroadcastChannel';
       return `BroadcastChannel ${customInspect({ name: this.#name, active: !this.#closed }, opts)}`;
     }
   }

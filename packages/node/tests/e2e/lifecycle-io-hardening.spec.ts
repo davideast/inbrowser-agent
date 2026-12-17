@@ -1429,3 +1429,119 @@ test('child_process stdio ipc slots, handle-stream piping, kill validation, and 
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toBe('CHILD_PARITY_OK');
 });
+
+test('os immutability, buffer btoa/atob identity, messaging tags/inspect, structuredClone, queueMicrotask, require cache, and URLPattern parity', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const { BrowserContainer } = (await import('/runtime' + '.js')) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/work/os-globals-parity.cjs': `
+          'use strict';
+          const assert = require('node:assert');
+          const os = require('node:os');
+          const buffer = require('node:buffer');
+          const fs = require('node:fs');
+          const { inspect } = require('node:util');
+          const { StringDecoder } = require('node:string_decoder');
+
+          // 1. os.EOL non-writable but configurable, and os.constants.signals immutable
+          assert.strictEqual(os.EOL, '\\n');
+          assert.throws(() => { os.EOL = 123; }, TypeError);
+          Object.defineProperty(os, 'EOL', {
+            configurable: true,
+            enumerable: true,
+            writable: false,
+            value: 'custom',
+          });
+          assert.strictEqual(os.EOL, 'custom');
+          assert.throws(() => { os.constants.signals.FOOBAR = 1337; }, TypeError);
+
+          // 2. buffer.atob / btoa identity with globalThis
+          assert.strictEqual(buffer.atob, globalThis.atob);
+          assert.strictEqual(buffer.btoa, globalThis.btoa);
+          assert.throws(() => buffer.atob(), TypeError);
+          assert.throws(() => buffer.btoa(), TypeError);
+
+          // 3. BroadcastChannel inspect + messaging Symbol.toStringTag descriptors
+          for (const cls of [MessageChannel, MessagePort, BroadcastChannel]) {
+            assert.strictEqual(cls.prototype[Symbol.toStringTag], cls.name);
+            assert.deepStrictEqual(
+              Object.getOwnPropertyDescriptor(cls.prototype, Symbol.toStringTag),
+              { configurable: true, enumerable: false, value: cls.name, writable: false },
+            );
+          }
+          const ch = new MessageChannel();
+          assert.strictEqual(Object.prototype.toString.call(ch), '[object MessageChannel]');
+          assert.strictEqual(Object.prototype.toString.call(ch.port1), '[object MessagePort]');
+          ch.port1.close();
+          ch.port2.close();
+          const bc = new BroadcastChannel('parity');
+          assert.strictEqual(Object.prototype.toString.call(bc), '[object BroadcastChannel]');
+          assert.throws(() => bc[inspect.custom].call(), { code: 'ERR_INVALID_THIS' });
+          assert.strictEqual(inspect(bc, { depth: -1 }), 'BroadcastChannel');
+          assert.strictEqual(inspect(bc), "BroadcastChannel { name: 'parity', active: true }");
+          bc.close();
+
+          // 4. structuredClone argument validation
+          assert.throws(() => structuredClone(), { code: 'ERR_MISSING_ARGS' });
+          assert.throws(() => structuredClone(undefined, ''), { code: 'ERR_INVALID_ARG_TYPE' });
+          assert.throws(() => structuredClone(undefined, { transfer: null }), {
+            code: 'ERR_INVALID_ARG_TYPE',
+          });
+          assert.strictEqual(structuredClone(undefined, null), undefined);
+
+          // 5. require('fs') honors require.cache while require('node:fs') bypasses it
+          const fakeFs = {};
+          require.cache.fs = { exports: fakeFs };
+          assert.strictEqual(require('fs'), fakeFs);
+          assert.strictEqual(require('node:fs'), fs);
+          delete require.cache.fs;
+
+          // 6. StringDecoder.prototype.write ERR_INVALID_THIS and URLPattern call guard
+          assert.throws(() => StringDecoder.prototype.write(Buffer.from('abc')), {
+            code: 'ERR_INVALID_THIS',
+          });
+          if (typeof URLPattern === 'function') {
+            assert.throws(() => URLPattern(), {
+              name: 'TypeError',
+              code: 'ERR_CONSTRUCT_CALL_REQUIRED',
+            });
+          }
+
+          // 7. queueMicrotask validation, zero-arg invocation, and uncaughtException routing
+          for (const bad of [undefined, null, 0, 'x = 5']) {
+            assert.throws(() => queueMicrotask(bad), { code: 'ERR_INVALID_ARG_TYPE' });
+          }
+          const uncaught = [];
+          process.on('uncaughtException', (err) => uncaught.push(err.message));
+          queueMicrotask(function () {
+            assert.strictEqual(arguments.length, 0);
+          }, 'ignored');
+          queueMicrotask(() => {
+            throw new Error('qm-boom');
+          });
+          process.on('exit', () => {
+            assert.deepStrictEqual(uncaught, ['qm-boom']);
+          });
+          console.log('OS_AND_GLOBALS_PARITY_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/work/os-globals-parity.cjs']);
+      return {
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.stderr).toBe('');
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toBe('OS_AND_GLOBALS_PARITY_OK');
+});
