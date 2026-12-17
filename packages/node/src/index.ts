@@ -568,6 +568,10 @@ export class BrowserContainer {
     string,
     Array<(target: NonNullable<ReturnType<typeof this.processes.get>> | undefined) => void>
   >();
+  private pendingSpawns = new Map<
+    number,
+    { pendingKill: boolean; pendingSignals: Array<'SIGINT' | 'SIGTERM'> }
+  >();
   private finishing = new Map<number, { parent?: number; promise: Promise<void> }>();
   private startingByParent = new Map<number, Set<Promise<unknown>>>();
   private allStarting = new Set<Promise<unknown>>();
@@ -2569,6 +2573,20 @@ export class BrowserContainer {
               (targetPid) => {
                 void this.finish(targetPid, 137, 'SIGKILL');
               },
+              (targetPid, signal) => {
+                const pending = this.pendingSpawns.get(targetPid);
+                if (!pending) return undefined;
+                if (signal === 0) return 0;
+                if (signal === 9) {
+                  pending.pendingKill = true;
+                  return 0;
+                }
+                if (signal === 2 || signal === 15) {
+                  pending.pendingSignals.push(signal === 2 ? 'SIGINT' : 'SIGTERM');
+                  return 0;
+                }
+                return -38;
+              },
             );
             return;
           }
@@ -3037,6 +3055,18 @@ export class BrowserContainer {
           throw asCloneFault(error);
         }
         if (bridge) bridge.postMessage({ type: 'spawned', version: VERSION, pid });
+        const pendingSpawn = this.pendingSpawns.get(pid);
+        if (pendingSpawn) {
+          this.pendingSpawns.delete(pid);
+          if (pendingSpawn.pendingKill) {
+            void this.finish(pid, 137, 'SIGKILL');
+          } else {
+            for (const sigName of pendingSpawn.pendingSignals) {
+              signalFlow(flow, sigName);
+              worker.postMessage({ type: 'signal', version: VERSION, signal: sigName });
+            }
+          }
+        }
         return handle;
       } catch (error) {
         abortFlow(flow);
@@ -3068,6 +3098,7 @@ export class BrowserContainer {
         throw error;
       } finally {
         runDone = true;
+        this.pendingSpawns.delete(pid);
         if (!registered) {
           this.startingProcesses--;
           if (thread?.scope !== undefined && thread.threadId !== undefined) {
@@ -3350,6 +3381,16 @@ export class BrowserContainer {
         if (!this.pendingThreads.has(key)) this.pendingThreads.set(key, []);
       }
     }
+    const reservedPid = typeof message.pid === 'number' ? message.pid : undefined;
+    const trackPendingSpawn =
+      reservedPid !== undefined &&
+      !threadPayload &&
+      !this.processes.has(reservedPid) &&
+      !this.finishing.has(reservedPid) &&
+      !this.pendingSpawns.has(reservedPid);
+    if (trackPendingSpawn) {
+      this.pendingSpawns.set(reservedPid, { pendingKill: false, pendingSignals: [] });
+    }
     void this.spawnProcess(
       message.command,
       Array.from(message.args),
@@ -3368,8 +3409,9 @@ export class BrowserContainer {
       message.execArgv,
       isOutputPipes(message.outputPipes) ? message.outputPipes : outputPipes,
       isStdioBindings(message.stdio) ? message.stdio : [null, 'inherit', 'inherit'],
-      typeof message.pid === 'number' ? message.pid : undefined,
+      reservedPid,
     ).catch((error: unknown) => {
+      if (trackPendingSpawn) this.pendingSpawns.delete(reservedPid);
       if (message.ipcPort instanceof MessagePort) message.ipcPort.close();
       closeSpawnThreadPorts();
       try {

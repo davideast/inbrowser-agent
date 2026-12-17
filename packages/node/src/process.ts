@@ -73,7 +73,11 @@ import { createInspector } from './inspector';
 import { runInteractiveShell } from './interactive-shell';
 import { createLoader, detectModuleSyntax, isMutatingFsSyscall } from './loader';
 import { retainNativeReads } from './native-read-retention';
-import { validateNumber, validateObject } from './node-errors';
+import {
+  invalidArgType as nodeInvalidArgType,
+  validateNumber,
+  validateObject,
+} from './node-errors';
 import { installNullProtoCtorTracking } from './node-internal/internal-binding';
 import { setGuestProcess } from './node-internal/process-ref';
 import { installGuestWhatwg } from './node-internal/url';
@@ -117,7 +121,7 @@ import { createWasiClass, isWasmBinary } from './wasi';
 import { createWebCompressionStreams } from './web-compression-stream';
 import { installWhatwgEncoding } from './whatwg-encoding';
 import { serializeThreadError } from './worker-threads';
-import { NativeMessageChannel } from './worker-threads-marks';
+import { NativeMessageChannel, registerCustomCloneHook } from './worker-threads-marks';
 
 installBufferOutputEncodings();
 installWhatwgEncoding();
@@ -145,7 +149,7 @@ function createProcessEnvProxy(initial: unknown): Record<string, string | undefi
   }
   const definePropErr = (message: string) =>
     Object.assign(new TypeError(message), { code: 'ERR_INVALID_OBJECT_DEFINE_PROPERTY' });
-  return new Proxy(backing, {
+  const proxy = new Proxy(backing, {
     get(target, prop) {
       if (typeof prop === 'symbol') return undefined;
       if (Object.hasOwn(target, prop)) return Reflect.get(target, prop, target);
@@ -157,6 +161,7 @@ function createProcessEnvProxy(initial: unknown): Record<string, string | undefi
         throw new TypeError('Cannot convert a Symbol value to a string');
       if (typeof value === 'symbol')
         throw new TypeError('Cannot convert a Symbol value to a string');
+      if (prop === '') return true;
       return Reflect.defineProperty(target, prop, {
         value: String(value),
         writable: true,
@@ -193,6 +198,25 @@ function createProcessEnvProxy(initial: unknown): Record<string, string | undefi
       });
     },
   });
+  registerCustomCloneHook((value) => {
+    if (value !== proxy) return undefined;
+    const snapshot: Record<string, string> = {};
+    let sizeBytes = 32;
+    for (const key of Object.keys(backing)) {
+      const val = backing[key];
+      if (val !== undefined) {
+        Reflect.defineProperty(snapshot, key, {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        sizeBytes += key.length * 2 + val.length * 2 + 16;
+      }
+    }
+    return { sizeBytes, clone: () => snapshot };
+  });
+  return proxy;
 }
 
 // process.hrtime has no syscall: it derives a monotonic nanosecond count from
@@ -501,6 +525,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }
     return true;
   };
+  const activeRequests = new Set<object>();
   const fs = createFs(
     sys,
     () => cwd,
@@ -526,6 +551,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       },
       isAsyncStdin: (fd) => fd === 0 && !fileStdio.includes(0) && !closedStdio.has(0),
       asyncRead: (buf, off, len, cb) => input.read(buf, off, len, null, cb),
+      onRequestStart: (req) => {
+        activeRequests.add(req);
+      },
+      onRequestEnd: (req) => {
+        activeRequests.delete(req);
+      },
     },
   );
   const output = (name: 'stdout' | 'stderr', value: unknown) => {
@@ -923,6 +954,37 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
       const user = Math.max(0, Math.round(performance.now() * 1000));
       return prevValue ? { user: user - prevUser, system: 0 - prevSystem } : { user, system: 0 };
+    },
+    threadCpuUsage: (prevValue?: unknown) => {
+      const valid = (value: unknown): value is number =>
+        typeof value === 'number' && Number.isFinite(value) && value >= 0;
+      let prevUser = 0;
+      let prevSystem = 0;
+      if (prevValue != null) {
+        validateObject(prevValue, 'prevValue');
+        const userPrev = prevValue.user;
+        if (!valid(userPrev)) {
+          validateNumber(userPrev, 'prevValue.user');
+          throw Object.assign(
+            new RangeError(`The property 'prevValue.user' is invalid. Received ${userPrev}`),
+            { code: 'ERR_INVALID_ARG_VALUE' },
+          );
+        }
+        const systemPrev = prevValue.system;
+        if (systemPrev !== undefined && !valid(systemPrev)) {
+          validateNumber(systemPrev, 'prevValue.system');
+          throw Object.assign(
+            new RangeError(`The property 'prevValue.system' is invalid. Received ${systemPrev}`),
+            { code: 'ERR_INVALID_ARG_VALUE' },
+          );
+        }
+        prevUser = userPrev;
+        prevSystem = systemPrev ?? 0;
+      }
+      const user = Math.max(0, Math.round(performance.now() * 1000));
+      return prevValue != null
+        ? { user: user - prevUser, system: 0 - prevSystem }
+        : { user, system: 0 };
     },
     resourceUsage: () => ({
       userCPUTime: Math.max(0, Math.round(performance.now() * 1000)),
@@ -1341,6 +1403,31 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     },
     // NODE_OPTIONS is read for this flag only (nodeOptionsRejectionMode).
     allowedNodeEnvironmentFlags: allowedFlags(['--unhandled-rejections']),
+    _getActiveRequests: () => Array.from(activeRequests),
+    getActiveResourcesInfo: () => {
+      const info: string[] = [];
+      const timerCount = timers.size + (firingTimeout && !firingTimeout._destroyed ? 1 : 0);
+      for (let i = 0; i < timerCount; i++) info.push('Timeout');
+      let immCount = pendingImmediates.length + parkedImmediates.length;
+      if (activeBatch) immCount += batchRemaining(activeBatch);
+      for (let i = sealedHead; i < sealedBatches.length; i++) {
+        immCount += batchRemaining(sealedBatches[i]!);
+      }
+      for (let i = 0; i < immCount; i++) info.push('Immediate');
+      for (let i = 0; i < activeRequests.size; i++) info.push('FSReqCallback');
+      return info;
+    },
+    get sourceMapsEnabled() {
+      return false;
+    },
+    setSourceMapsEnabled: (enabled: unknown) => {
+      if (typeof enabled !== 'boolean') {
+        throw nodeInvalidArgType('enabled', 'boolean', enabled);
+      }
+      if (enabled) {
+        throw fault('ENOSYS', 'Source maps are not supported in this runtime');
+      }
+    },
     // No Node internal binding or builtin module source is loaded in this runtime.
     moduleLoadList: [],
     // No `domain` module exists here, so no domain is ever active.

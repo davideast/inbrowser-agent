@@ -1,7 +1,7 @@
 {
   "upstreamVersion": "v24.23.0",
   "total": 636,
-  "ok": 461,
+  "ok": 469,
   "flaky": ["test-performance-many-marks.js", "test-worker-message-port-message-before-close.js"],
   "passing": [
     "test-atomics-wake.js",
@@ -464,6 +464,14 @@
     "test-worker-vm-context-terminate.js",
     "test-worker-workerdata-messageport.js",
     "test-worker.js",
-    "test-worker-message-port-message-before-close.js"
+    "test-worker-message-port-message-before-close.js",
+    "test-process-env.js",
+    "test-process-getactiverequests.js",
+    "test-process-getactiveresources-track-interval-lifetime.js",
+    "test-process-getactiveresources-track-timer-lifetime.js",
+    "test-process-getactiveresources-track-multiple-timers.js",
+    "test-process-kill-null.js",
+    "test-process-setsourcemapsenabled.js",
+    "test-process-threadCpuUsage-main-thread.js"
   ]
 }

@@ -98,4 +98,40 @@ describe('process.kill parsing and host handling', () => {
     expect(probe(2, 9)).toBe(0);
     expect(onSigkill).toHaveBeenCalledWith(2);
   });
+
+  it('delegates missing targets to onPending while keeping live thread targets as ESRCH', () => {
+    const onSigkill = vi.fn();
+    const onPending = vi.fn((pid: number, sig: number) => {
+      if (pid === 77) return sig === 0 || sig === 9 || sig === 2 || sig === 15 ? 0 : -38;
+      return undefined;
+    });
+    const processes = new Map([
+      [
+        3,
+        {
+          flow: new Int32Array(new SharedArrayBuffer(32)),
+          worker: { postMessage: () => {} },
+          threadScope: 'worker-1',
+        },
+      ],
+    ]);
+
+    const probe = (targetPid: number, signal: number): number => {
+      const shared = new SharedArrayBuffer(8);
+      answerProcessKill(targetPid, signal, shared, processes, onSigkill, onPending);
+      const view = new Int32Array(shared, 0, 2);
+      expect(view[0]).toBe(1);
+      return view[1];
+    };
+
+    expect(probe(77, 0)).toBe(0);
+    expect(probe(77, 2)).toBe(0);
+    expect(probe(77, 9)).toBe(0);
+    expect(probe(77, 1)).toBe(-38);
+    expect(probe(88, 0)).toBe(-3);
+    expect(probe(3, 0)).toBe(-3);
+    expect(onPending).toHaveBeenCalledTimes(5);
+    expect(onPending).not.toHaveBeenCalledWith(3, expect.anything());
+    expect(onSigkill).not.toHaveBeenCalled();
+  });
 });
