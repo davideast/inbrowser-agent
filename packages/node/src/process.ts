@@ -219,8 +219,13 @@ const hrtimeTuple = (nanoseconds: bigint): [number, number] => {
   return [Number(seconds), Number(remainder)];
 };
 
+const earlyThreadMessages: Array<Record<string, unknown>> = [];
 self.onmessage = async (event: MessageEvent<unknown>) => {
   const boot = event.data;
+  if (record(boot) && boot.type === 'thread-message' && boot.version === VERSION) {
+    earlyThreadMessages.push(boot);
+    return;
+  }
   if (record(boot) && boot.type === 'sync-wait-helper' && boot.version === VERSION) {
     installSyncWaitHelper();
     self.postMessage({ type: 'sync-wait-ready', version: VERSION });
@@ -965,8 +970,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       { bigint: (): bigint => hrtimeNs() },
     ),
     umask: (mask?: unknown) => {
-      if (mask !== undefined)
+      if (mask !== undefined) {
+        if (boot.thread) {
+          throw Object.assign(
+            new TypeError('Setting process.umask() is not supported in workers'),
+            { code: 'ERR_WORKER_UNSUPPORTED_OPERATION' },
+          );
+        }
         throw fault('ENOSYS', 'Changing the virtual creation mask is unsupported');
+      }
       // The canonical virtual filesystem applies creation modes without a mask.
       return 0;
     },
@@ -1338,13 +1350,18 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     unref: (maybeRefable: unknown) => refable(maybeRefable, 'unref'),
     // Ends the process at once by SIGABRT (status 134): no `exit` listener runs.
     // No core file or native stack exists to write in a browser Worker.
-    abort: (): never => {
-      if (boot.thread)
-        throw Object.assign(new TypeError('process.abort() is not supported in workers'), {
-          code: 'ERR_WORKER_UNSUPPORTED_OPERATION',
-        });
-      return terminate(134, 'SIGABRT');
-    },
+    abort: boot.thread
+      ? Object.assign(
+          (): never => {
+            throw Object.assign(new TypeError('process.abort() is not supported in workers'), {
+              code: 'ERR_WORKER_UNSUPPORTED_OPERATION',
+            });
+          },
+          { disabled: true },
+        )
+      : (): never => terminate(134, 'SIGABRT'),
+    _fatalException: (error: unknown, fromPromise?: unknown) =>
+      lifecycle.fatalException(error, fromPromise),
     loadEnvFile: (path: unknown = undefined) => {
       let target = '.env';
       if (path != null) {
@@ -1379,6 +1396,58 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     },
   });
   installIdentity(process, resolvedArgv0);
+  if (boot.thread) {
+    const workerUnsupportedMethod = (name: string) =>
+      Object.assign(
+        () => {
+          throw Object.assign(new TypeError(`process.${name}() is not supported in workers`), {
+            code: 'ERR_WORKER_UNSUPPORTED_OPERATION',
+          });
+        },
+        { disabled: true },
+      );
+    const workerUnsupportedNames = [
+      'chdir',
+      'setuid',
+      'seteuid',
+      'setgid',
+      'setegid',
+      'setgroups',
+      'initgroups',
+    ];
+    if (process.env.NODE_CHANNEL_FD) {
+      workerUnsupportedNames.push('send', 'disconnect');
+      for (const prop of ['channel', 'connected']) {
+        Object.defineProperty(process, prop, {
+          enumerable: true,
+          configurable: true,
+          get() {
+            throw Object.assign(new TypeError(`process.${prop} is not supported in workers`), {
+              code: 'ERR_WORKER_UNSUPPORTED_OPERATION',
+            });
+          },
+        });
+      }
+    }
+    for (const name of workerUnsupportedNames) {
+      Object.defineProperty(process, name, {
+        value: workerUnsupportedMethod(name),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    Object.defineProperty(process, 'execve', {
+      value: () => {
+        throw Object.assign(new TypeError('Calling process.execve is not supported in workers'), {
+          code: 'ERR_WORKER_UNSUPPORTED_OPERATION',
+        });
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
   const diagnosticReport = createReport({
     process,
     // The worker thread's logical id (or 0 on the main thread).
@@ -2398,9 +2467,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       clearInterval: guestTimers.clearInterval,
     }),
   );
+  let pendingThreadMessages: Array<Record<string, unknown>> = earlyThreadMessages.splice(0);
   self.onmessage = (event: MessageEvent<unknown>) => {
     fsVersion++;
     const message = event.data;
+    if (record(message) && message.type === 'thread-message' && message.version === VERSION) {
+      if (evaluating) pendingThreadMessages.push(message);
+      else threads.handleThreadMessage(message);
+      return;
+    }
     if (record(message) && message.type === 'terminal-resize' && message.version === VERSION) {
       if (!terminal) return;
       try {
@@ -2563,6 +2638,16 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     scope: processScope,
     tidSab: threadIdSab,
     installGlobals: true,
+    emitWorker: (worker) => {
+      process.emit('worker', worker);
+    },
+    emitWarning: (msg, type, code) => {
+      warnings.emitWarning(msg, type, code);
+    },
+    emitWorkerMessage: (value, sourceTid) => {
+      process.emit('workerMessage', value, sourceTid);
+    },
+    hasWorkerMessageListeners: () => process.listenerCount('workerMessage') > 0,
     isVmContext: (obj) => (vmIsContext ? vmIsContext(obj) : false),
     context:
       bootThreadRec && bootThreadRec.port instanceof MessagePort && typeof boot.pid === 'number'
@@ -3504,6 +3589,11 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       threads.ready();
     } catch (error) {
       uncaught(error, 'uncaughtException');
+    }
+    if (pendingThreadMessages.length > 0) {
+      const queued = pendingThreadMessages;
+      pendingThreadMessages = [];
+      for (const msg of queued) threads.handleThreadMessage(msg);
     }
     idle();
   } catch (error) {

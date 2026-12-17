@@ -217,11 +217,52 @@ export function createLifecycle(host: LifecycleHost) {
     process._exiting = true;
   }
 
+  function fatalException(error: unknown, fromPromise?: unknown): boolean {
+    const origin: ExceptionOrigin = fromPromise ? 'unhandledRejection' : 'uncaughtException';
+    process.emit('uncaughtExceptionMonitor', error, origin);
+    if (capture) {
+      capture(error);
+      return true;
+    }
+    if (domainCapture) {
+      domainCapture(error);
+      return true;
+    }
+    clearDomainFn?.();
+    if (!process.emit('uncaughtException', error, origin)) {
+      if (!exiting) {
+        beginExit();
+        exitCode = 1;
+        try {
+          process.emit('exit', 1);
+        } catch {
+          // Node discards a throw from `exit` while it is already failing.
+        }
+      }
+      return false;
+    }
+    return true;
+  }
+
   /**
    * Node's fatal exception path. Returns when a capture callback or an
    * `uncaughtException` listener took the error; otherwise the process ends here.
    */
   function uncaught(error: unknown, origin: ExceptionOrigin): void {
+    if (
+      '_fatalException' in process &&
+      typeof Reflect.get(process, '_fatalException') !== 'function'
+    ) {
+      try {
+        const text =
+          error instanceof Error && typeof error.stack === 'string' && error.stack
+            ? error.stack
+            : printable(error);
+        host.diagnostic(`${text}\n`);
+      } finally {
+        host.terminate(6);
+      }
+    }
     let delivered = false;
     const deliver = () => {
       try {
@@ -442,6 +483,7 @@ export function createLifecycle(host: LifecycleHost) {
     exit,
     drain,
     uncaught,
+    fatalException,
     rejected,
     handled,
     /**

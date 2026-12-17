@@ -4,7 +4,7 @@ import path from 'path-browserify';
 import { Readable } from 'readable-stream/lib/stream.js';
 import { getLoadedDiagnosticsChannel } from './builtins/diagnostics-channel';
 import { captured } from './context-hook';
-import { parseExecArgv } from './exec-argv';
+import { nodeOptionTokens, parseExecArgv } from './exec-argv';
 import { fileURLToPath } from './file-url';
 import { determineSpecificType, invalidArgType, nodeError, validateInteger } from './node-errors';
 import { VERSION, fault, record } from './protocol';
@@ -16,6 +16,8 @@ import {
   ensureLivenessChannel,
   markThreadDead,
   prepareThreadTransfer,
+  setThreadPortConstructor,
+  setThreadPortWarn,
   wrapReceivedThreadPorts,
 } from './thread-port';
 import { offerUncaught } from './uncaught-hook';
@@ -26,7 +28,9 @@ import {
   installGlobalMessageEvent,
   installStructuredCloneMarks,
   isMarkedAsUntransferable,
+  isMovedThreadPort,
   isNativeMessagePort,
+  isThreadPort,
   markAsUncloneable,
   markAsUntransferable,
   moveMessagePortToContext,
@@ -92,6 +96,8 @@ export function serializeThreadError(value: unknown): string | undefined {
       return s.length <= 1024 ? ['bi', s] : cap(`${s}n`);
     }
     if (typeof v === 'symbol') {
+      const regKey = Symbol.keyFor(v);
+      if (regKey !== undefined) return ['symf', cap(regKey)];
       const d = v.description;
       return ['sym', typeof d === 'string' ? cap(d) : null];
     }
@@ -308,6 +314,7 @@ function deserializeThreadError(text: string): { ok: true; value: unknown } | { 
       }
       if (err.name !== name) err.name = name;
       if (typeof node[4] === 'string') err.stack = node[4];
+      else if (node[4] === null) err.stack = undefined;
       objs.push(err);
     } else {
       return { ok: false };
@@ -336,6 +343,7 @@ function deserializeThreadError(text: string): { ok: true; value: unknown } | { 
       return Number(v[1]);
     if (v[0] === 'bi' && v.length === 2 && typeof v[1] === 'string' && /^-?\d+$/.test(v[1]))
       return BigInt(v[1]);
+    if (v[0] === 'symf' && v.length === 2 && typeof v[1] === 'string') return Symbol.for(v[1]);
     if (v[0] === 'sym' && v.length === 2 && (v[1] === null || typeof v[1] === 'string'))
       return v[1] === null ? Symbol() : Symbol(v[1]);
     if (
@@ -558,6 +566,10 @@ export interface CreateWorkerThreadsExtras {
   tidSab?: SharedArrayBuffer;
   isVmContext?: (obj: object) => boolean;
   installGlobals?: boolean;
+  emitWorker?: (worker: object) => void;
+  emitWarning?: (message: string, type?: string, code?: string) => void;
+  emitWorkerMessage?: (value: unknown, sourceTid: number) => void;
+  hasWorkerMessageListeners?: () => boolean;
 }
 
 export function createWorkerThreads(
@@ -569,6 +581,7 @@ export function createWorkerThreads(
   extras: CreateWorkerThreadsExtras = {},
 ) {
   ensureChannelPrototypes();
+  setThreadPortWarn(extras.emitWarning ? (msg) => extras.emitWarning?.(msg) : undefined);
   const environmentData = new Map<unknown, unknown>();
   if (context?.environmentData instanceof Map) {
     for (const [key, val] of context.environmentData) environmentData.set(key, val);
@@ -611,42 +624,221 @@ export function createWorkerThreads(
     return environmentData.get(key);
   }
 
-  async function postMessageToThread(
+  function postMessageToThread(
     threadId: unknown,
-    _value: unknown,
+    value: unknown,
     transferList?: unknown,
     timeout?: unknown,
   ): Promise<void> {
     if (typeof threadId !== 'number') {
-      throw nodeError(
-        TypeError,
-        'ERR_INVALID_ARG_TYPE',
-        'The "threadId" argument must be of type number.',
+      return Promise.reject(
+        nodeError(
+          TypeError,
+          'ERR_INVALID_ARG_TYPE',
+          'The "threadId" argument must be of type number.',
+        ),
       );
     }
     if (!Number.isSafeInteger(threadId) || threadId < 0) {
-      throw nodeError(RangeError, 'ERR_OUT_OF_RANGE', 'The value of "threadId" is out of range.');
+      return Promise.reject(
+        nodeError(RangeError, 'ERR_OUT_OF_RANGE', 'The value of "threadId" is out of range.'),
+      );
     }
-    let resolvedTimeout = timeout;
+    let resolvedTransfer: unknown = transferList;
+    let resolvedTimeout: unknown = timeout;
     if (typeof transferList === 'number' && resolvedTimeout === undefined) {
       resolvedTimeout = transferList;
+      resolvedTransfer = undefined;
     }
     if (resolvedTimeout !== undefined) {
-      validateInteger(resolvedTimeout, 'timeout', 0);
+      try {
+        validateInteger(resolvedTimeout, 'timeout', 0);
+      } catch (err) {
+        return Promise.reject(err);
+      }
     }
     const selfThreadId = context?.id ?? 0;
     if (threadId === selfThreadId) {
-      throw nodeError(
-        Error,
-        'ERR_WORKER_MESSAGING_SAME_THREAD',
-        'Cannot post message to the same thread',
+      return Promise.reject(
+        nodeError(
+          Error,
+          'ERR_WORKER_MESSAGING_SAME_THREAD',
+          'Cannot post message to the same thread',
+        ),
       );
     }
-    throw nodeError(
-      Error,
-      'ERR_WORKER_MESSAGING_FAILED',
-      'Cannot find the destination thread or listener',
+    const hostSelf: unknown = Reflect.get(globalThis, 'self');
+    const hostPost: unknown = record(hostSelf) ? hostSelf.postMessage : undefined;
+    if (typeof hostPost !== 'function') {
+      return Promise.reject(
+        nodeError(
+          Error,
+          'ERR_WORKER_MESSAGING_FAILED',
+          'Cannot find the destination thread or listener',
+        ),
+      );
+    }
+    let prepared: ReturnType<typeof prepareThreadTransfer>;
+    try {
+      prepared = prepareThreadTransfer(value, resolvedTransfer, undefined, true);
+      if (prepared.size > runtimePolicyLimits().child.threadMessageBytes) {
+        prepared.discard();
+        return Promise.reject(fault('E2BIG', 'Thread message exceeds limit'));
+      }
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const { wireValue, nativeTransfer, threadPorts, portStates, transferBuffers } = prepared.commit(
+      threadId,
+      true,
     );
+    const reply = new NativeMessageChannel();
+    retain();
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          hostClearTimeout(timer);
+          timer = undefined;
+        }
+        reply.port1.onmessage = null;
+        try {
+          reply.port1.close();
+        } catch {
+          // Best effort.
+        }
+        release();
+        if (err) reject(err);
+        else resolve();
+      };
+      reply.port1.onmessage = captured((ev: MessageEvent<unknown>) => {
+        const data = ev.data;
+        if (!record(data) || data.version !== VERSION) return;
+        if (data.type === 'ok') {
+          done();
+        } else if (data.type === 'error') {
+          const code =
+            data.code === 'ERR_WORKER_MESSAGING_ERRORED'
+              ? 'ERR_WORKER_MESSAGING_ERRORED'
+              : data.code === 'ERR_WORKER_MESSAGING_TIMEOUT'
+                ? 'ERR_WORKER_MESSAGING_TIMEOUT'
+                : 'ERR_WORKER_MESSAGING_FAILED';
+          const msg =
+            code === 'ERR_WORKER_MESSAGING_ERRORED'
+              ? 'The target thread threw an error while handling the message'
+              : code === 'ERR_WORKER_MESSAGING_TIMEOUT'
+                ? 'Posting message to thread timed out'
+                : 'Cannot find the destination thread or listener';
+          done(nodeError(Error, code, msg));
+        }
+      });
+      if (typeof resolvedTimeout === 'number') {
+        timer = hostSetTimeout(
+          captured(() => {
+            done(
+              nodeError(
+                Error,
+                'ERR_WORKER_MESSAGING_TIMEOUT',
+                'Posting message to thread timed out',
+              ),
+            );
+          }),
+          resolvedTimeout,
+        );
+      }
+      try {
+        Reflect.apply(hostPost, hostSelf, [
+          {
+            type: 'thread-message',
+            version: VERSION,
+            targetTid: threadId,
+            sourceTid: selfThreadId,
+            value: wireValue,
+            replyPort: reply.port2,
+            ...(threadPorts.length ? { threadPorts, portStates } : {}),
+            ...(transferBuffers.length ? { transferBuffers } : {}),
+          },
+          [reply.port2, ...nativeTransfer],
+        ]);
+      } catch (err) {
+        reply.port2.close();
+        for (const tp of threadPorts) {
+          try {
+            tp.postMessage({ version: VERSION, type: 'close' });
+            tp.close();
+          } catch {
+            // Peer gone.
+          }
+        }
+        for (const item of nativeTransfer) {
+          if (isNativeMessagePort(item)) {
+            try {
+              item.close();
+            } catch {
+              // Best effort.
+            }
+          }
+        }
+        done(err instanceof Error ? err : fault('EIO', String(err)));
+      }
+    });
+  }
+
+  function handleThreadMessage(message: Record<string, unknown>): void {
+    const replyPort = message.replyPort;
+    if (!(replyPort instanceof MessagePort)) return;
+    const rawPorts = Array.isArray(message.threadPorts)
+      ? message.threadPorts.filter((item): item is MessagePort => item instanceof MessagePort)
+      : undefined;
+    const closeTransferred = () => {
+      if (!rawPorts) return;
+      for (const p of rawPorts) {
+        try {
+          p.postMessage({ version: VERSION, type: 'close' });
+          p.close();
+        } catch {
+          // Best effort.
+        }
+      }
+    };
+    const sendReply = (payload: Record<string, unknown>) => {
+      try {
+        replyPort.postMessage({ version: VERSION, ...payload });
+      } catch {
+        // Sender gone or timed out.
+      } finally {
+        try {
+          replyPort.close();
+        } catch {
+          // Best effort.
+        }
+      }
+    };
+    if (!extras.hasWorkerMessageListeners?.()) {
+      closeTransferred();
+      sendReply({ type: 'error', code: 'ERR_WORKER_MESSAGING_FAILED' });
+      return;
+    }
+    const sourceTid =
+      typeof message.sourceTid === 'number' && Number.isSafeInteger(message.sourceTid)
+        ? message.sourceTid
+        : 0;
+    const wrapped = wrapReceivedThreadPorts(
+      message.value,
+      rawPorts,
+      retain,
+      release,
+      message.portStates,
+    );
+    try {
+      extras.emitWorkerMessage?.(wrapped, sourceTid);
+      sendReply({ type: 'ok' });
+    } catch {
+      sendReply({ type: 'error', code: 'ERR_WORKER_MESSAGING_ERRORED' });
+    }
   }
 
   type ControlItem =
@@ -697,7 +889,18 @@ export function createWorkerThreads(
       if (options.execArgv && !Array.isArray(options.execArgv)) {
         throw invalidArgType('options.execArgv', 'Array', options.execArgv);
       }
-      const execArgv = parseExecArgv(options.execArgv || inherited.execArgv).argv;
+      const rawExecArgv = (options.execArgv || inherited.execArgv) as unknown[];
+      let execArgv: string[];
+      try {
+        execArgv = parseExecArgv(rawExecArgv).argv;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw nodeError(
+          Error,
+          'ERR_WORKER_INVALID_EXEC_ARGV',
+          `Initiated Worker with invalid execArgv flags: ${msg}`,
+        );
+      }
       const isEval = Boolean(options.eval);
       let isDataUrl = false;
       let evalSource: string | undefined;
@@ -736,10 +939,15 @@ export function createWorkerThreads(
           !filename.startsWith('./') &&
           !filename.startsWith('../')
         ) {
+          const hint = filename.startsWith('file://')
+            ? ' Wrap file:// URLs with `new URL`.'
+            : filename.startsWith('data:')
+              ? ' Wrap data: URLs with `new URL`.'
+              : '';
           throw nodeError(
             TypeError,
             'ERR_WORKER_PATH',
-            `The worker script or module filename must be an absolute path or a relative path starting with './' or '../'. Received ${JSON.stringify(filename)}`,
+            `The worker script or module filename must be an absolute path or a relative path starting with './' or '../'.${hint} Received ${JSON.stringify(filename)}`,
           );
         }
         if (filename.includes('\0'))
@@ -785,6 +993,26 @@ export function createWorkerThreads(
         for (const [key, value] of Object.entries(inherited.env)) {
           if (key === '__proto__' || value === undefined) continue;
           env[key] = `${value as string}`;
+        }
+      }
+      if (typeof env.NODE_OPTIONS === 'string' && env.NODE_OPTIONS.trim().length > 0) {
+        const tokens = nodeOptionTokens(env.NODE_OPTIONS);
+        if (!Array.isArray(tokens)) {
+          throw nodeError(
+            Error,
+            'ERR_WORKER_INVALID_EXEC_ARGV',
+            `Initiated Worker with invalid NODE_OPTIONS: ${tokens.problem}`,
+          );
+        }
+        try {
+          parseExecArgv(tokens);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw nodeError(
+            Error,
+            'ERR_WORKER_INVALID_EXEC_ARGV',
+            `Initiated Worker with invalid execArgv flags: ${msg}`,
+          );
         }
       }
       const workerLimits = parseWorkerResourceLimits(options.resourceLimits);
@@ -1010,6 +1238,8 @@ export function createWorkerThreads(
             }
           }
           if (!fatalErr) {
+            this.removeAllListeners('message');
+            this.removeAllListeners('messageerror');
             try {
               this.emit('exit', code);
             } catch (err) {
@@ -1292,6 +1522,7 @@ export function createWorkerThreads(
           const ch = dc.channel('worker_threads');
           if (ch.hasSubscribers) ch.publish({ worker: this });
         }
+        extras.emitWorker?.(this);
       } catch (error) {
         spawnFailed = true;
         markThreadDead(assignedTid);
@@ -1369,8 +1600,19 @@ export function createWorkerThreads(
       return this;
     }
 
-    terminate() {
-      return this.#terminate();
+    terminate(callback?: unknown) {
+      const promise = this.#terminate();
+      if (typeof callback === 'function') {
+        extras.emitWarning?.(
+          'Passing a callback to worker.terminate() is deprecated. It returns a Promise instead.',
+          'DeprecationWarning',
+          'DEP0132',
+        );
+        void promise.then((code) => {
+          (callback as (err: null, exitCode: number | undefined) => void)(null, code);
+        });
+      }
+      return promise;
     }
 
     postMessage(value: unknown, transfer?: unknown) {
@@ -1385,19 +1627,47 @@ export function createWorkerThreads(
     }
   }
 
-  class GuestMessageChannel {
-    readonly port1: ReturnType<typeof createThreadMessageChannel>['port1'];
-    readonly port2: ReturnType<typeof createThreadMessageChannel>['port2'];
-    constructor() {
-      const pair = createThreadMessageChannel(retain, release);
-      this.port1 = pair.port1;
-      this.port2 = pair.port2;
+  function GuestMessagePort(): never {
+    throw nodeError(TypeError, 'ERR_CONSTRUCT_CALL_INVALID', 'Constructor cannot be called');
+  }
+  Object.defineProperty(GuestMessagePort, 'name', {
+    configurable: true,
+    value: 'MessagePort',
+  });
+  if (typeof globalThis.MessagePort === 'function') {
+    GuestMessagePort.prototype = globalThis.MessagePort.prototype;
+  }
+  Object.defineProperty(GuestMessagePort, Symbol.hasInstance, {
+    configurable: true,
+    value(value: unknown): boolean {
+      return (isNativeMessagePort(value) || isThreadPort(value)) && !isMovedThreadPort(value);
+    },
+  });
+  setThreadPortConstructor(GuestMessagePort);
+
+  function GuestMessageChannel(this: {
+    port1: ReturnType<typeof createThreadMessageChannel>['port1'];
+    port2: ReturnType<typeof createThreadMessageChannel>['port2'];
+  }) {
+    if (!new.target) {
+      throw nodeError(
+        TypeError,
+        'ERR_CONSTRUCT_CALL_REQUIRED',
+        'Cannot call constructor without `new`',
+      );
     }
+    const pair = createThreadMessageChannel(retain, release);
+    this.port1 = pair.port1;
+    this.port2 = pair.port2;
   }
   Object.defineProperty(GuestMessageChannel, 'name', {
     configurable: true,
     value: 'MessageChannel',
   });
+  const MessageChannelCtor = GuestMessageChannel as unknown as new () => {
+    readonly port1: ReturnType<typeof createThreadMessageChannel>['port1'];
+    readonly port2: ReturnType<typeof createThreadMessageChannel>['port2'];
+  };
 
   const movePort = <T>(port: T, sandbox: unknown): T =>
     moveMessagePortToContext(port, sandbox, isVmContext);
@@ -1406,8 +1676,8 @@ export function createWorkerThreads(
     module: {
       isInternalThread: false,
       isMainThread: !context,
-      MessagePort: globalThis.MessagePort,
-      MessageChannel: GuestMessageChannel,
+      MessagePort: GuestMessagePort,
+      MessageChannel: MessageChannelCtor,
       BroadcastChannel: broadcastCtor,
       markAsUncloneable,
       markAsUntransferable,
@@ -1431,13 +1701,14 @@ export function createWorkerThreads(
       // calls start()/receiveMessageOnPort(); forcing ready here would drop early
       // messages for deferred listeners.
     },
+    handleThreadMessage,
     sentCount: () => parent?.sentCount() ?? 0,
     installGlobalChannels() {
       if (!extras.installGlobals) return;
       Object.defineProperty(globalThis, 'MessageChannel', {
         configurable: true,
         writable: true,
-        value: GuestMessageChannel,
+        value: MessageChannelCtor,
       });
       if (broadcastCtor) {
         Object.defineProperty(globalThis, 'BroadcastChannel', {
