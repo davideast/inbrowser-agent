@@ -1149,3 +1149,156 @@ test('POSIX builtins, argv0 forwarding, Symbol.dispose, advanced serialization, 
   expect(res.exitCode).toBe(0);
   expect(res.stdout).toBe('POSIX_AND_CHILD_PARITY_OK');
 });
+
+test('process env cloning, active resources/requests, kill(0) startup, sourceMapsEnabled, and threadCpuUsage parity', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const res = await page.evaluate(async () => {
+    const { BrowserContainer } = (await import('/runtime' + '.js')) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/work/process-parity.cjs': `
+          'use strict';
+          const assert = require('node:assert');
+          const fs = require('node:fs');
+          const { spawn } = require('node:child_process');
+
+          // 1. structuredClone(process.env) and strict empty env key ignore
+          process.env.PARITY_KEY = 'hello';
+          process.env[''] = 'ignored';
+          assert.strictEqual(process.env[''], undefined);
+          assert.strictEqual(Object.hasOwn(process.env, ''), false);
+          const clonedEnv = structuredClone(process.env);
+          assert.strictEqual(Object.getPrototypeOf(clonedEnv), Object.prototype);
+          assert.strictEqual(clonedEnv.PARITY_KEY, 'hello');
+          assert.deepEqual(clonedEnv, process.env);
+          const nestedClone = structuredClone({ env: process.env });
+          assert.strictEqual(nestedClone.env.PARITY_KEY, 'hello');
+          clonedEnv.PARITY_KEY = 'mutated';
+          assert.strictEqual(process.env.PARITY_KEY, 'hello');
+
+          // 2. process._getActiveRequests() and FSReqCallback resource tracking
+          const pendingOpens = [];
+          for (let i = 0; i < 4; i++) {
+            pendingOpens.push(new Promise((resolve, reject) => {
+              fs.open(__filename, 'r', (err, fd) => {
+                if (err) return reject(err);
+                fs.close(fd, (closeErr) => (closeErr ? reject(closeErr) : resolve()));
+              });
+            }));
+          }
+          assert.strictEqual(process._getActiveRequests().length, 4);
+          assert.strictEqual(
+            process.getActiveResourcesInfo().filter((name) => name === 'FSReqCallback').length,
+            4,
+          );
+
+          // 3. process.getActiveResourcesInfo() tracks Timeout and Immediate lifetimes
+          const timeoutCheck = new Promise((resolve) => {
+            const t = setTimeout(() => {
+              assert.strictEqual(
+                process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length >= 1,
+                true,
+              );
+              clearTimeout(t);
+              assert.strictEqual(
+                process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length,
+                0,
+              );
+              resolve();
+            }, 0);
+            assert.strictEqual(
+              process.getActiveResourcesInfo().filter((name) => name === 'Timeout').length,
+              1,
+            );
+          });
+          const immediateCheck = new Promise((resolve) => {
+            const im = setImmediate(() => {
+              assert.strictEqual(
+                process.getActiveResourcesInfo().filter((name) => name === 'Immediate').length,
+                0,
+              );
+              clearImmediate(im);
+              resolve();
+            });
+            assert.strictEqual(
+              process.getActiveResourcesInfo().filter((name) => name === 'Immediate').length,
+              1,
+            );
+          });
+
+          // 4. process.sourceMapsEnabled and process.setSourceMapsEnabled validation
+          assert.strictEqual(process.sourceMapsEnabled, false);
+          process.setSourceMapsEnabled(false);
+          for (const bad of [undefined, null, 1, {}, () => {}]) {
+            assert.throws(() => process.setSourceMapsEnabled(bad), {
+              name: 'TypeError',
+              code: 'ERR_INVALID_ARG_TYPE',
+            });
+          }
+          assert.throws(() => process.setSourceMapsEnabled(true), { code: 'ENOSYS' });
+
+          // 5. process.threadCpuUsage validation and monotonic readings
+          const first = process.threadCpuUsage();
+          const second = process.threadCpuUsage(first);
+          assert.ok(Number.isFinite(first.user) && first.user >= 0 && first.system === 0);
+          assert.ok(Number.isFinite(second.user) && second.user >= 0 && second.system === 0);
+          assert.ok(Number.isFinite(process.threadCpuUsage(null).user));
+          assert.throws(() => process.threadCpuUsage(123), {
+            name: 'TypeError',
+            code: 'ERR_INVALID_ARG_TYPE',
+          });
+          assert.throws(() => process.threadCpuUsage([]), {
+            name: 'TypeError',
+            code: 'ERR_INVALID_ARG_TYPE',
+          });
+          assert.throws(() => process.threadCpuUsage({ user: -1 }), {
+            name: 'RangeError',
+            code: 'ERR_INVALID_ARG_VALUE',
+          });
+          assert.throws(() => process.threadCpuUsage({ user: 0, system: 'bad' }), {
+            name: 'TypeError',
+            code: 'ERR_INVALID_ARG_TYPE',
+          });
+
+          // 6. Immediate process.kill(child.pid, 0) succeeds before spawn event, ESRCH after exit
+          const cat = spawn('cat');
+          assert.strictEqual(process.kill(cat.pid, 0), true);
+          const exitCheck = new Promise((resolve, reject) => {
+            cat.on('exit', () => {
+              try {
+                assert.throws(() => process.kill(cat.pid, 0), { code: 'ESRCH' });
+                resolve();
+              } catch (err) {
+                reject(err);
+              }
+            });
+            cat.stdout.on('data', () => {
+              process.kill(cat.pid, 'SIGKILL');
+            });
+            cat.stdin.write('ping');
+          });
+
+          Promise.all([...pendingOpens, timeoutCheck, immediateCheck, exitCheck]).then(() => {
+            assert.strictEqual(process._getActiveRequests().length, 0);
+            console.log('PROCESS_PARITY_OK');
+          });
+        `,
+      });
+      const proc = await container.spawn('node', ['/work/process-parity.cjs']);
+      return {
+        exitCode: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  expect(res.stderr).toBe('');
+  expect(res.exitCode).toBe(0);
+  expect(res.stdout).toBe('PROCESS_PARITY_OK');
+});

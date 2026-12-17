@@ -41,6 +41,8 @@ export interface FsStdioHooks {
     callback: (error: Error | null, bytesRead: number, buffer: ArrayBufferView) => void,
     // biome-ignore lint/suspicious/noConfusingVoidType: allow void implementers that ignore cancel
   ) => (() => void) | undefined | void;
+  onRequestStart?: (request: object) => void;
+  onRequestEnd?: (request: object) => void;
 }
 
 type VoidCb = (err: unknown) => void;
@@ -290,9 +292,13 @@ export function createFs(
     }
   };
 
+  class FSReqCallback {}
   const queueVoid = (cb: VoidCb, run: () => void): void => {
+    const req = new FSReqCallback();
+    stdioHooks?.onRequestStart?.(req);
     worked();
     queueMicrotask(() => {
+      stdioHooks?.onRequestEnd?.(req);
       try {
         run();
       } catch (error) {
@@ -303,8 +309,11 @@ export function createFs(
     });
   };
   const queueValue = (cb: ValueCb, run: () => unknown): void => {
+    const req = new FSReqCallback();
+    stdioHooks?.onRequestStart?.(req);
     worked();
     queueMicrotask(() => {
+      stdioHooks?.onRequestEnd?.(req);
       let result: unknown;
       try {
         result = run();

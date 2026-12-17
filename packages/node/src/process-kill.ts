@@ -22,6 +22,7 @@ export function answerProcessKill(
   shared: unknown,
   processes: ReadonlyMap<number, ProcessKillTarget>,
   onSigkill: (pid: number) => void,
+  onPending?: (targetPid: number, signal: number) => number | undefined,
 ): void {
   if (!(shared instanceof SharedArrayBuffer) || shared.byteLength !== KILL_SHARED_BYTES) return;
   const control = new Int32Array(shared, 0, 2);
@@ -35,7 +36,10 @@ export function answerProcessKill(
     signal <= 31
   ) {
     const target = targetPid > 0 ? processes.get(targetPid) : undefined;
-    if (!target || target.threadScope !== undefined) {
+    if (!target) {
+      const pendingStatus = targetPid > 0 ? onPending?.(targetPid, signal) : undefined;
+      status = pendingStatus ?? ERRNO_ESRCH;
+    } else if (target.threadScope !== undefined) {
       status = ERRNO_ESRCH;
     } else if (signal === 0) {
       status = 0;
