@@ -19,6 +19,7 @@ Eight packages under `packages/`:
 - **TypeScript** with shared `tsconfig.base.json`. Per-package `tsconfig.json` extends the base.
 - **Biome** for lint + format. One tool; configured at the root (`biome.json`).
 - **Pre-release.** No backwards-compat shims, no `Legacy*` aliases, no schemaVersion migrations for in-flight APIs or artifacts: pick the cleanest shape and update consumers in lockstep. Scoped exception: persisted per-origin browser stores (e.g. `@inbrowser/node` IndexedDB/OPFS caches) may do version-gated self-healing upgrades so reloads on existing browser profiles do not wedge.
+- **Priorities** live in `PRIORITIES.md` at the repo root. Check it before proposing or starting new work; tasks outside the active cycle must clear its prioritization filter.
 - **Skills** live in `.agents/skills/` at the repo root (dev-facing) and in `packages/<name>/skills/` (bundled into the npm artifact via the package's `files` field).
 
 ## Don't
