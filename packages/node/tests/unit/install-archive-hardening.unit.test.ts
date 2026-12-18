@@ -345,13 +345,33 @@ describe('bin placement and location / install graph hardening', () => {
       /Bundled/,
     );
 
-    const devOpt = makeFs(
+    const mixedOpt = makeFs(
       {},
       {
         lockfileVersion: 3,
         packages: {
           '': {},
           'node_modules/ok': { version: '1.0.0', resolved: url, integrity },
+          'node_modules/pure-opt': {
+            version: '1.0.0',
+            resolved: url,
+            integrity,
+            optional: true,
+          },
+          'node_modules/fsevents': {
+            version: '1.0.0',
+            resolved: url,
+            integrity,
+            optional: true,
+            os: ['darwin'],
+            hasInstallScript: true,
+          },
+          'node_modules/fsevents/node_modules/nested-helper': {
+            version: '1.0.0',
+            resolved: url,
+            integrity,
+            optional: true,
+          },
           'node_modules/ok/node_modules/native-win': {
             version: '1.0.0',
             resolved: url,
@@ -359,17 +379,55 @@ describe('bin placement and location / install graph hardening', () => {
             devOptional: true,
             os: ['win32'],
           },
+          'node_modules/ok/node_modules/native-cpu': {
+            version: '1.0.0',
+            resolved: url,
+            integrity,
+            optional: true,
+            cpu: ['x64'],
+          },
         },
       },
     );
-    await expectCode(
-      installLocked(devOpt.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
-      'ENOSYS',
-    );
-    await installLocked(devOpt.fs, '/app', new AbortController().signal, true, {
+    // Default install skips optional/devOptional platform-specific or scripted entries
+    // (and their subtrees) while still installing pure-JS optional dependencies.
+    await installLocked(mixedOpt.fs, '/app', new AbortController().signal, false, {
       cacheStore: null,
     });
-    expect(Object.keys(devOpt.mounted[0]!)).toEqual(['/app/node_modules/ok/package.json']);
+    expect(Object.keys(mixedOpt.mounted[0]!).sort()).toEqual([
+      '/app/node_modules/ok/package.json',
+      '/app/node_modules/pure-opt/package.json',
+    ]);
+
+    // omitOptional: true omits pure-JS optional dependencies too.
+    await installLocked(mixedOpt.fs, '/app', new AbortController().signal, true, {
+      cacheStore: null,
+    });
+    expect(Object.keys(mixedOpt.mounted[1]!)).toEqual(['/app/node_modules/ok/package.json']);
+
+    // Required (non-optional) platform-specific, scripted, and linked packages still reject ENOSYS.
+    for (const [label, extra] of [
+      ['required-os', { os: ['linux'] }],
+      ['required-cpu', { cpu: ['x64'] }],
+      ['required-script', { hasInstallScript: true }],
+      ['required-link', { link: true }],
+      ['optional-link', { optional: true, link: true }],
+    ] as const) {
+      const reqBad = makeFs(
+        {},
+        {
+          lockfileVersion: 3,
+          packages: {
+            '': {},
+            [`node_modules/${label}`]: { version: '1.0.0', resolved: url, integrity, ...extra },
+          },
+        },
+      );
+      await expectCode(
+        installLocked(reqBad.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+        'ENOSYS',
+      );
+    }
   });
 });
 

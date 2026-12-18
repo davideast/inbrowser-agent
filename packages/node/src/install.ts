@@ -544,22 +544,23 @@ export async function installLocked(
       continue;
     }
     if (!isObj(entry)) throw fault('EINVAL', 'Invalid locked package entry');
-    if (
-      omitOptional &&
-      (own(entry, 'optional') === true ||
-        (own(entry, 'devOptional') === true &&
-          (own(entry, 'os') || own(entry, 'cpu') || own(entry, 'hasInstallScript'))))
-    ) {
+    const isOptional = own(entry, 'optional') === true;
+    const isDevOptional = own(entry, 'devOptional') === true;
+    const isPlatformOrScripted = Boolean(
+      own(entry, 'os') || own(entry, 'cpu') || own(entry, 'hasInstallScript'),
+    );
+    if (omitOptional && isOptional) {
       omittedLocations.add(location);
       continue;
     }
     if (own(entry, 'inBundle')) throw fault('ENOSYS', 'Bundled dependencies are not supported');
-    if (
-      own(entry, 'link') ||
-      own(entry, 'hasInstallScript') ||
-      own(entry, 'os') ||
-      own(entry, 'cpu')
-    )
+    if (own(entry, 'link'))
+      throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
+    if ((isOptional || isDevOptional) && isPlatformOrScripted) {
+      omittedLocations.add(location);
+      continue;
+    }
+    if (isPlatformOrScripted)
       throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
     const version = own(entry, 'version');
     const resolved = own(entry, 'resolved');

@@ -1135,3 +1135,149 @@ test('reinstall prunes stale packages/bins atomically, rejects symlink ancestors
     afterCode: 'EPIPE',
   });
 });
+
+test('default install prunes optional platform-specific and scripted packages while keeping pure-JS optional deps and rejecting required native deps', async ({
+  page,
+}) => {
+  const coreTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'core-pkg', version: '1.0.0' }),
+      'package/index.js': 'module.exports = "core-ok";\n',
+    }),
+  );
+  const pureOptTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'pure-opt', version: '1.0.0' }),
+      'package/index.js': 'module.exports = "pure-opt-ok";\n',
+    }),
+  );
+  const coreIntegrity = `sha512-${createHash('sha512').update(coreTgz).digest('base64')}`;
+  const pureOptIntegrity = `sha512-${createHash('sha512').update(pureOptTgz).digest('base64')}`;
+  const coreUrl = 'https://registry.npmjs.org/core-pkg/-/core-pkg-1.0.0.tgz';
+  const pureOptUrl = 'https://registry.npmjs.org/pure-opt/-/pure-opt-1.0.0.tgz';
+  const skippedUrl = 'https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz';
+
+  const requestedUrls: string[] = [];
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const url = route.request().url();
+    requestedUrls.push(url);
+    if (url === coreUrl) {
+      await route.fulfill({ status: 200, contentType: 'application/gzip', body: coreTgz });
+      return;
+    }
+    if (url === pureOptUrl) {
+      await route.fulfill({ status: 200, contentType: 'application/gzip', body: pureOptTgz });
+      return;
+    }
+    await route.fulfill({ status: 404, body: 'unexpected fetch' });
+  });
+
+  const manifestText = JSON.stringify({
+    name: 'opt-default-app',
+    version: '1.0.0',
+    dependencies: { 'core-pkg': '1.0.0' },
+    optionalDependencies: { 'pure-opt': '1.0.0', fsevents: '2.3.3' },
+  });
+  const lockText = JSON.stringify({
+    name: 'opt-default-app',
+    version: '1.0.0',
+    lockfileVersion: 3,
+    packages: {
+      '': {
+        dependencies: { 'core-pkg': '1.0.0' },
+        optionalDependencies: { 'pure-opt': '1.0.0', fsevents: '2.3.3' },
+      },
+      'node_modules/core-pkg': { version: '1.0.0', resolved: coreUrl, integrity: coreIntegrity },
+      'node_modules/pure-opt': {
+        version: '1.0.0',
+        resolved: pureOptUrl,
+        integrity: pureOptIntegrity,
+        optional: true,
+      },
+      'node_modules/fsevents': {
+        version: '2.3.3',
+        resolved: skippedUrl,
+        integrity: coreIntegrity,
+        optional: true,
+        os: ['darwin'],
+        hasInstallScript: true,
+      },
+      'node_modules/fsevents/node_modules/nested-native': {
+        version: '1.0.0',
+        resolved: skippedUrl,
+        integrity: coreIntegrity,
+        optional: true,
+      },
+      'node_modules/@napi-rs/lzma-linux-x64-gnu': {
+        version: '1.0.0',
+        resolved: skippedUrl,
+        integrity: coreIntegrity,
+        devOptional: true,
+        os: ['linux'],
+        cpu: ['x64'],
+      },
+    },
+  });
+  const requiredNativeManifest = JSON.stringify({
+    name: 'req-native-app',
+    version: '1.0.0',
+    dependencies: { 'native-only': '1.0.0' },
+  });
+  const requiredNativeLock = JSON.stringify({
+    name: 'req-native-app',
+    version: '1.0.0',
+    lockfileVersion: 3,
+    packages: {
+      '': { dependencies: { 'native-only': '1.0.0' } },
+      'node_modules/native-only': {
+        version: '1.0.0',
+        resolved: skippedUrl,
+        integrity: coreIntegrity,
+        os: ['linux'],
+        cpu: ['x64'],
+      },
+    },
+  });
+
+  await page.goto('/');
+  const result = await page.evaluate(
+    async ({ manifestText, lockText, requiredNativeManifest, requiredNativeLock }) => {
+      const runtimeUrl = '/runtime.js';
+      const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+      const container = await BrowserContainer.boot();
+      try {
+        await container.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        await container.install({ cwd: '/app', cacheStore: null });
+        const defaultDirs = (await container.fs.readdir('/app/node_modules')).sort();
+
+        await container.install({ cwd: '/app', omitOptional: true, cacheStore: null });
+        const omitDirs = (await container.fs.readdir('/app/node_modules')).sort();
+
+        await container.mount({
+          '/req/package.json': requiredNativeManifest,
+          '/req/package-lock.json': requiredNativeLock,
+        });
+        let reqCode = 'none';
+        try {
+          await container.install({ cwd: '/req', cacheStore: null });
+        } catch (err) {
+          reqCode = (err as { code?: string }).code ?? 'unknown';
+        }
+        return { defaultDirs, omitDirs, reqCode };
+      } finally {
+        await container.teardown().catch(() => {});
+      }
+    },
+    { manifestText, lockText, requiredNativeManifest, requiredNativeLock },
+  );
+
+  expect(result).toEqual({
+    defaultDirs: ['core-pkg', 'pure-opt'],
+    omitDirs: ['core-pkg'],
+    reqCode: 'ENOSYS',
+  });
+  expect(requestedUrls).not.toContain(skippedUrl);
+});
