@@ -416,6 +416,7 @@ bun --filter '@inbrowser/agent' run test
 | [`examples/sandbox-basic`](examples/sandbox-basic) | Script-only sandbox flow: standard tools, chronological events, checkpoints, restore |
 | [`examples/workspace-browser`](examples/workspace-browser) | Browser IDE-style workspace demo for files, preview compilation, terminal, packages, git, snapshots, and events |
 | [`examples/sandbox-browser`](examples/sandbox-browser) | Browser sandbox manager for tools, events, checkpoints, files, shell, and preview |
+| [`examples/coding-agent-browser`](examples/coding-agent-browser) | Full-stack browser coding agent combining `@inbrowser/agent`, `@inbrowser/sandbox/node`, `@inbrowser/node` (`node:sqlite` + `node:http` + `node:test`), and `@inbrowser/driver` (`ui_observe`, `ui_act`, `ui_capture`) |
 | [`examples/local-llm-poc`](examples/local-llm-poc) | On-device model in the browser: preset selection, load progress, WebGPU/WASM |
 | [`examples/resumable-hono-youtube-briefcast`](examples/resumable-hono-youtube-briefcast) | Multi-step media workflow using `@inbrowser/resumable`'s durable log on a Hono server |
 
