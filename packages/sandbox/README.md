@@ -50,7 +50,8 @@ when a host needs a common tool, checkpoint, event, or runtime adapter layer.
   status, package install, and preview compilation.
 - Checkpoint creation, restore, history queries, and pruning over any sandbox
   file system that supports snapshots.
-- A `createWorkspaceSandbox` adapter for `@inbrowser/workspace`.
+- A `createWorkspaceSandbox` adapter for `@inbrowser/workspace` (`@inbrowser/sandbox/workspace`).
+- A `createNodeSandbox` adapter for `@inbrowser/node` `BrowserContainer` and `SandboxContainer` (`@inbrowser/sandbox/node`) with zero runtime dependency on `@inbrowser/node`.
 - A remote bridge subpath for adapting WebSocket-backed host/container runtimes
   into the same sandbox contract.
 - Host-only remote bridge subpaths for decision-less local container bridges,

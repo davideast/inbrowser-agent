@@ -5,6 +5,11 @@ import { fileURLToPath } from 'node:url';
 
 const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
 const root = path.join(pkgRoot, 'dist');
+const siblingPkgDist = {
+  sandbox: path.resolve(pkgRoot, '..', 'sandbox', 'dist'),
+  agent: path.resolve(pkgRoot, '..', 'agent', 'dist'),
+  model: path.resolve(pkgRoot, '..', 'model', 'dist'),
+};
 const mime = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -16,6 +21,22 @@ const mime = {
 const workerCsp = "worker-src 'self' blob:; object-src 'none'; base-uri 'none'";
 const hostHtml =
   '<!doctype html><meta charset="utf-8"><title>@inbrowser/node E2E</title><body></body>\n';
+const agentSandboxHtml = `<!doctype html>
+<meta charset="utf-8">
+<title>@inbrowser/sandbox/node E2E</title>
+<script type="importmap">
+{
+  "imports": {
+    "@inbrowser/sandbox": "/__pkg__/sandbox/index.js",
+    "@inbrowser/sandbox/node": "/__pkg__/sandbox/node.js",
+    "@inbrowser/agent": "/__pkg__/agent/index.js",
+    "@inbrowser/agent/sandbox": "/__pkg__/agent/sandbox/index.js",
+    "@inbrowser/model": "/__pkg__/model/index.js"
+  }
+}
+</script>
+<body></body>
+`;
 
 const server = http.createServer(async (req, res) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -25,6 +46,23 @@ const server = http.createServer(async (req, res) => {
     const pathname = decodeURIComponent(new URL(req.url ?? '/', 'http://localhost').pathname);
     if (pathname === '/' || pathname === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(hostHtml);
+      return;
+    }
+    if (pathname === '/agent-sandbox-e2e.html') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(agentSandboxHtml);
+      return;
+    }
+    const pkgMatch = /^\/__pkg__\/(sandbox|agent|model)\/(.+)$/.exec(pathname);
+    if (pkgMatch) {
+      const base = siblingPkgDist[pkgMatch[1]];
+      const filename = path.resolve(base, pkgMatch[2]);
+      if (!filename.startsWith(base + path.sep)) {
+        res.writeHead(403).end();
+        return;
+      }
+      const data = await readFile(filename);
+      res.setHeader('Content-Type', mime[path.extname(filename)] || 'application/octet-stream');
+      res.end(data);
       return;
     }
     if (pathname === '/kernel.js' || pathname === '/process.js') {

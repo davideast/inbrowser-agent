@@ -4,9 +4,10 @@
 absorbs the useful Piebox-shaped ideas into the inbrowser package suite without
 turning every layer into the same thing.
 
-The default browser runtime is `@inbrowser/workspace`. Other runtimes, such as
-`@inbrowser/node` or WebContainers, can adapt into the same sandbox contract when
-they can provide a file system and command runner.
+The default lightweight browser runtime is `@inbrowser/workspace`
+(`@inbrowser/sandbox/workspace`). Full Node.js container runtimes in the
+browser use `@inbrowser/node` (`@inbrowser/sandbox/node`), and remote Linux
+containers adapt through `@inbrowser/sandbox/remote`.
 
 For a concrete investigation of remote Linux container runtimes, see
 [Remote Container Bridge](./remote-container-bridge.md).
@@ -17,7 +18,7 @@ The package provides:
 - standard file, search, shell, git, and preview tools
 - checkpoint management
 - event normalization
-- a workspace adapter
+- a workspace adapter (`@inbrowser/sandbox/workspace`) and a `@inbrowser/node` adapter (`@inbrowser/sandbox/node`)
 
 ## Why This Layer Exists
 
@@ -44,7 +45,7 @@ file-system package itself.
   owns browser files, shell, git, packages, and compile-and-mount preview
 
 runtime substrate
-  OPFS/memory today; @inbrowser/node or WebContainers can adapt later
+  OPFS/memory (@inbrowser/workspace), Web Worker Node containers (@inbrowser/node), or remote hosts
 ```
 
 ## Runtime Independence
