@@ -6,7 +6,9 @@ This page describes the public surface of `@inbrowser/sandbox`.
 
 | Import path | Exports |
 | --- | --- |
-| `@inbrowser/sandbox` | Sandbox contracts, workspace adapter, standard tools, runtime adapter, checkpoints, and path helpers |
+| `@inbrowser/sandbox` | Sandbox contracts, standard tools, runtime adapter, checkpoints, and path helpers |
+| `@inbrowser/sandbox/workspace` | `createWorkspaceSandbox` adapter for `@inbrowser/workspace` |
+| `@inbrowser/sandbox/node` | `createNodeSandbox`, `nodeSandboxTools`, `previewPortTool`, and structural `NodeContainerLike` types for `@inbrowser/node` |
 | `@inbrowser/sandbox/remote` | Remote bridge contracts, `createRemoteSandbox`, generic bridge connection helpers, and WebSocket transport |
 | `@inbrowser/sandbox/remote/host` | Host-side `startRemoteContainerBridge`, provider/host contracts, and auto-resolution types |
 | `@inbrowser/sandbox/remote/node` | Node bridge host server and Node command runner for local WebSocket container providers |
@@ -64,6 +66,38 @@ function createWorkspaceSandbox(options: CreateWorkspaceSandboxOptions): Promise
 Adapts a `BrowserWorkspace` from `@inbrowser/workspace` into a sandbox. The
 adapter creates a workspace shell, git service, package service, and optional
 preview service, then passes them to `createSandbox`.
+
+## `createNodeSandbox` (`@inbrowser/sandbox/node`)
+
+```ts
+import { createNodeSandbox } from '@inbrowser/sandbox/node';
+
+function createNodeSandbox<TContainer extends NodeContainerLike>(
+  options: CreateNodeSandboxOptions<TContainer>,
+): Promise<NodeSandbox<TContainer>>;
+```
+
+Adapts a `BrowserContainer` or 3-origin `SandboxContainer` from `@inbrowser/node`
+into a `NodeSandbox` (which extends `Sandbox`) using structural interfaces with
+zero runtime dependency on `@inbrowser/node`.
+
+- **Filesystem & watch:** maps `container.fs` into `SandboxFileSystem`, enforces
+  `cwd` scoping, and bridges recursive `container.fs.watch` events while
+  deduplicating host-initiated writes.
+- **Runtime:** runs `sh -c <command>` via `container.spawn`, forwards `cwd`,
+  `env`, truncation flags, and `AbortSignal` cancellation (`proc.kill()`).
+- **Checkpoints:** captures lossless native `container.snapshot()` entries
+  (preserving binary files, modes, and symlinks) scoped to `cwd`, pauses
+  `hostWatch` around `container.restore()`, and falls back to surgical in-place
+  `container.fs` writes if `container.restore()` reports `EBUSY` while a
+  background process is running.
+- **Previews & ports:** exposes `exposePort(port, options?)`,
+  `unexposePort(port)`, `listPorts()`, `services.preview`, and the
+  `preview_port` agent tool (installed by `nodeSandboxTools()`), emitting
+  structured `{ type: 'port', port }` `SandboxEvent` entries.
+- **Lifecycle:** `destroy()` cancels watchers, kills sandbox-spawned processes,
+  calls `unpreview()` on exposed ports, and optionally tears down/disposes the
+  container when `teardownOnDestroy: true`.
 
 ## `standardSandboxTools`
 

@@ -33,7 +33,7 @@ jobs:
             exit 0
           fi
 
-          if printf '%s\n' "$CHANGED" | grep -Eq '^(packages/node/|package\.json$|bun\.lock$|tsconfig\.base\.json$|\.github/workflows/ci\.yml$)'; then
+          if printf '%s\n' "$CHANGED" | grep -Eq '^(packages/node/|packages/sandbox/|packages/agent/|package\.json$|bun\.lock$|tsconfig\.base\.json$|\.github/workflows/ci\.yml$)'; then
             echo "node=true" >> "$GITHUB_OUTPUT"
           else
             echo "node=false" >> "$GITHUB_OUTPUT"
@@ -87,7 +87,7 @@ jobs:
         with:
           bun-version: latest
       - run: bun install --frozen-lockfile
-      - run: bun run build:node
+      - run: bun run build:model && bun run build:workspace && bun run build:sandbox && bun run build:agent && bun run build:node
       - name: Install Playwright Chromium
         working-directory: packages/node
         run: |

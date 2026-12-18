@@ -21,7 +21,11 @@ export function joinSandboxPath(base: string, path: string): string {
 export function assertInsideSandbox(path: string, root: string): string {
   const normalized = normalizeSandboxPath(path);
   const normalizedRoot = normalizeSandboxPath(root);
-  if (normalized === normalizedRoot || normalized.startsWith(`${normalizedRoot}/`)) {
+  if (
+    normalizedRoot === '/' ||
+    normalized === normalizedRoot ||
+    normalized.startsWith(`${normalizedRoot}/`)
+  ) {
     return normalized;
   }
   throw new Error(`Path escapes sandbox root: ${path}`);

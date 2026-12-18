@@ -115,6 +115,8 @@ const SPECS: PackSpec[] = [
       'package/dist/index.d.ts',
       'package/dist/workspace.js',
       'package/dist/workspace.d.ts',
+      'package/dist/node.js',
+      'package/dist/node.d.ts',
       'package/README.md',
       'package/AGENTS.md',
       'package/docs/overview.md',
@@ -373,6 +375,7 @@ import { createSandboxAgentTools } from '@inbrowser/agent/sandbox';
 import type { ContextWindowTraceHostContext } from '@inbrowser/agent/usage';
 import { emptyModelUsage, withRetry, type ModelRequest } from '@inbrowser/model';
 import { createSandbox, standardSandboxTools, type Sandbox } from '@inbrowser/sandbox';
+import { createNodeSandbox, nodeSandboxTools, previewPortTool, type NodeSandbox } from '@inbrowser/sandbox/node';
 
 export const surface = {
   createAgentSession,
@@ -383,12 +386,16 @@ export const surface = {
   withRetry,
   createSandbox,
   standardSandboxTools,
+  createNodeSandbox,
+  nodeSandboxTools,
+  previewPortTool,
 };
 export type CheckTypes = {
   client: ModelClient;
   effort: ReasoningEffort;
   req: ModelRequest;
   sandbox: Sandbox;
+  nodeSandbox: NodeSandbox;
   ctx: ContextWindowTraceHostContext;
 };
 `,
@@ -742,6 +749,41 @@ const dispatchRead = await sandboxTools.execute(
 assert.equal(dispatchRead.ok, true);
 console.log('  ✓ workspace+sandbox: memory workspace, tools, checkpoints, and agent bridge work');
 
+// === @inbrowser/sandbox/node ===
+import { createNodeSandbox, nodeSandboxTools, previewPortTool } from '@inbrowser/sandbox/node';
+assert.equal(typeof createNodeSandbox, 'function');
+assert.equal(typeof nodeSandboxTools, 'function');
+assert.equal(typeof previewPortTool, 'function');
+assert.equal(sandboxRoot.createNodeSandbox, undefined, 'createNodeSandbox belongs on /node subpath');
+const fakeFiles = new Map([['/app', { dir: true }]]);
+const fakeNodeSandbox = await createNodeSandbox({
+  container: {
+    id: 'smoke-node',
+    fs: {
+      async readFile(p) { return fakeFiles.get(p)?.data ?? ''; },
+      async writeFile(p, d) { fakeFiles.set(p, { dir: false, data: typeof d === 'string' ? d : new TextDecoder().decode(d) }); },
+      async readdir() { return []; },
+      async stat(p) { return { type: fakeFiles.get(p)?.dir ? 'directory' : 'file', mode: 0o644, size: 0 }; },
+      async lstat(p) { return { type: fakeFiles.get(p)?.dir ? 'directory' : 'file', mode: 0o644, size: 0 }; },
+      async mkdir(p) { fakeFiles.set(p, { dir: true }); },
+      async rename() {},
+      async rm(p) { fakeFiles.delete(p); },
+    },
+    async spawn() {
+      return { pid: 1, exit: Promise.resolve(0), stdoutText: 'ok', stderrText: '', stdoutTruncatedBytes: 0, stderrTruncatedBytes: 0, async kill() {} };
+    },
+    async preview(port) { return \`/__preview__/smoke-node/\${port}/\`; },
+    unpreview() {},
+  },
+  cwd: '/app',
+  watch: false,
+});
+const nodePort = await fakeNodeSandbox.tools.run('preview_port', { port: 3000 });
+assert.equal(nodePort.ok, true);
+assert.equal(nodePort.data.port, 3000);
+fakeNodeSandbox.destroy();
+console.log('  \\u2713 sandbox/node: createNodeSandbox, preview_port, and structural container seam work');
+
 // === @inbrowser/model/local ===
 // Import shape only — createEngine() needs the optional
 // @huggingface/transformers peer and a real model to do useful inference.
@@ -955,10 +997,12 @@ console.log('  ✓ driver: core, preload bundle, and agent tool registration res
   await Bun.write(
     join(SCRATCH, 'cross-ecosystem-check.ts'),
     `import { createToolRegistry, type ToolHandler } from '@inbrowser/agent';
+import { createSandboxAgentTools } from '@inbrowser/agent/sandbox';
 import { connectContainerPreview, type PageDriver } from '@inbrowser/driver';
 import { createDriverTools } from '@inbrowser/driver/tools';
 import type { BrowserContainer, SandboxContainer } from '@inbrowser/node';
 import type { SandboxTool } from '@inbrowser/sandbox';
+import { createNodeSandbox } from '@inbrowser/sandbox/node';
 
 export async function verifyEcosystemSeams(
   browserContainer: BrowserContainer,
@@ -967,12 +1011,16 @@ export async function verifyEcosystemSeams(
 ): Promise<{ agentTools: ToolHandler[]; sandboxTools: SandboxTool[] }> {
   await connectContainerPreview(browserContainer, 3000);
   await connectContainerPreview(sandboxContainer, 3000);
+  const browserSandbox = await createNodeSandbox({ container: browserContainer });
+  const isolatedSandbox = await createNodeSandbox({ container: sandboxContainer });
+  const nodeAgentTools = createSandboxAgentTools(browserSandbox);
+  const isolatedAgentTools = createSandboxAgentTools(isolatedSandbox);
   const tools = createDriverTools(driver);
   const registry = createToolRegistry();
-  for (const tool of tools) {
+  for (const tool of [...tools, ...nodeAgentTools.list(), ...isolatedAgentTools.list()]) {
     registry.register(tool);
   }
-  const agentTools: ToolHandler[] = [...tools];
+  const agentTools: ToolHandler[] = [...tools, ...nodeAgentTools.list()];
   const sandboxTools: SandboxTool[] = [...tools];
   return { agentTools, sandboxTools };
 }
@@ -1066,7 +1114,7 @@ async function browserBundle(): Promise<void> {
   const agentConsumerEntry = join(AGENT_INSTALL_SCRATCH, 'agent-browser-entry.mjs');
   await Bun.write(
     agentConsumerEntry,
-    "export * from '@inbrowser/agent';\nexport { createSandboxAgentTools } from '@inbrowser/agent/sandbox';\nexport { createSandbox, standardSandboxTools } from '@inbrowser/sandbox';\n",
+    "export * from '@inbrowser/agent';\nexport { createSandboxAgentTools } from '@inbrowser/agent/sandbox';\nexport { createSandbox, standardSandboxTools } from '@inbrowser/sandbox';\nexport { createNodeSandbox, nodeSandboxTools, previewPortTool } from '@inbrowser/sandbox/node';\n",
   );
   const agentOut = join(AGENT_INSTALL_SCRATCH, 'agent-browser-bundle');
   await $`bun build --target=browser --outdir=${agentOut} ${agentConsumerEntry}`.cwd(
@@ -1076,6 +1124,7 @@ async function browserBundle(): Promise<void> {
     const output = await Bun.file(join(agentOut, file)).text();
     for (const forbidden of [
       '@inbrowser/workspace',
+      '@inbrowser/node',
       'esbuild-wasm',
       'just-bash',
       '@modelcontextprotocol/sdk',
