@@ -85,7 +85,7 @@ const portDriver = await connectPort(hostPort);
 
 When `puppeteer-core` is installed, `connectPuppeteerDriver` provides the identical `PageDriver` contract backed by Chrome DevTools Protocol (`trustedInput: true`, native CDP screenshots/screencast):
 
-Run this example in Node. Set `BROWSER_CDP_URL` to the browser-level WebSocket endpoint. Use the endpoint from a local Chrome debugger (such as `ws://127.0.0.1:9222/devtools/browser/...`) or the complete endpoint issued by a [hosted Chrome session](https://cloudbrowser.tv/virtual-browser#virtual-browser-automation). Keep any endpoint credentials in the environment and out of logs.
+Run this example in Node. Set `BROWSER_CDP_URL` to the browser-level WebSocket endpoint. Use the endpoint from a local Chrome debugger (such as `ws://127.0.0.1:9222/devtools/browser/...`) or the complete endpoint issued by a hosted Chrome provider. Keep any endpoint credentials in the environment and out of logs.
 
 Set `PREVIEW_URL` to a page the connected browser can reach. With a remote browser, `localhost` refers to the browser's host. The driver looks for an open tab whose URL equals or starts with `targetUrl`. If it finds none, it navigates a blank tab or opens one.
 
