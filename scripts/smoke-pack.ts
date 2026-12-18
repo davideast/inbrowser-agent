@@ -781,6 +781,8 @@ const fakeNodeSandbox = await createNodeSandbox({
 const nodePort = await fakeNodeSandbox.tools.run('preview_port', { port: 3000 });
 assert.equal(nodePort.ok, true);
 assert.equal(nodePort.data.port, 3000);
+assert.equal(fakeNodeSandbox.capabilities.packages, false);
+assert.equal(fakeNodeSandbox.tools.get('package_install'), undefined);
 fakeNodeSandbox.destroy();
 console.log('  \\u2713 sandbox/node: createNodeSandbox, preview_port, and structural container seam work');
 

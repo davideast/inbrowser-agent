@@ -14,7 +14,6 @@ import type {
   SandboxExposedPort,
   SandboxFileEvent,
   SandboxFileSystem,
-  SandboxPackageService,
   SandboxPreviewService,
   SandboxRuntime,
   SandboxServices,
@@ -140,9 +139,15 @@ export interface CreateNodeSandboxOptions<
   teardownOnDestroy?: boolean;
   /** Default preview configuration used by `services.preview` and `exposePort()`. */
   preview?: NodeSandboxPreviewConfig;
-  /** Default install options forwarded to `container.install()`. */
+  /** Default install options forwarded to `sandbox.install()` / `container.install()`. */
   install?: NodeSandboxInstallConfig;
   capabilities?: Partial<RuntimeCapabilities>;
+  /**
+   * Optional sandbox services (e.g. a real `packages` resolver or `git` service).
+   * `services.packages` is omitted by default because `container.install()` only
+   * materializes an existing lockfile; supply `services.packages` to enable
+   * `capabilities.packages` and the `package_install` tool.
+   */
   services?: Partial<SandboxServices>;
   tools?: readonly SandboxTool[];
 }
@@ -229,8 +234,26 @@ export function previewPortTool(): SandboxTool {
   };
 }
 
-export function nodeSandboxTools(): readonly SandboxTool[] {
-  return [...standardSandboxTools(), previewPortTool()];
+export interface NodeSandboxToolsOptions {
+  /** Include the `package_install` tool (requires `services.packages`). Defaults to `false`. */
+  packages?: boolean;
+  /** Include the `git_status` tool (requires `services.git`). Defaults to `false`. */
+  git?: boolean;
+  /** Include `preview_compile` and `preview_port` tools (requires preview support). Defaults to `true`. */
+  preview?: boolean;
+}
+
+export function nodeSandboxTools(options: NodeSandboxToolsOptions = {}): readonly SandboxTool[] {
+  const includePackages = options.packages === true;
+  const includeGit = options.git === true;
+  const includePreview = options.preview !== false;
+  const base = standardSandboxTools().filter((tool) => {
+    if (tool.name === 'package_install') return includePackages;
+    if (tool.name === 'git_status') return includeGit;
+    if (tool.name === 'preview_compile') return includePreview;
+    return true;
+  });
+  return includePreview ? [...base, previewPortTool()] : base;
 }
 
 export async function createNodeSandbox<TContainer extends NodeContainerLike>(
@@ -651,20 +674,12 @@ export async function createNodeSandbox<TContainer extends NodeContainerLike>(
     await container.install(forwarded);
   }
 
-  const defaultPackagesService: SandboxPackageService | undefined =
-    typeof container.install === 'function'
-      ? {
-          async install(spec) {
-            await installPackages();
-            return {
-              installed: true,
-              cwd,
-              name: spec.name,
-              ...(spec.version !== undefined ? { version: spec.version } : {}),
-            };
-          },
-        }
-      : undefined;
+  // `container.install()` runs lockfile installation (`package-lock.json` v3)
+  // rather than resolving arbitrary `{ name, version }` specs. Leave
+  // `services.packages` unset by default so `capabilities.packages` and agent
+  // tools stay honest unless the caller provides a real package resolver via
+  // `options.services.packages`. Callers needing lockfile installation can call
+  // `sandbox.install()` directly.
 
   const defaultPreviewService: SandboxPreviewService | undefined =
     typeof container.preview === 'function'
@@ -682,7 +697,6 @@ export async function createNodeSandbox<TContainer extends NodeContainerLike>(
       : undefined;
 
   const services: SandboxServices = {
-    ...(defaultPackagesService ? { packages: defaultPackagesService } : {}),
     ...(defaultPreviewService ? { preview: defaultPreviewService } : {}),
     ...options.services,
   };
@@ -703,7 +717,13 @@ export async function createNodeSandbox<TContainer extends NodeContainerLike>(
       ...options.capabilities,
     },
     services,
-    tools: options.tools ?? nodeSandboxTools(),
+    tools:
+      options.tools ??
+      nodeSandboxTools({
+        packages: Boolean(services.packages),
+        git: Boolean(services.git),
+        preview: Boolean(services.preview),
+      }),
   });
 
   attached.sandbox = baseSandbox;

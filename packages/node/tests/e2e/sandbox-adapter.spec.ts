@@ -8,17 +8,24 @@ test('drives createAgentSession + @inbrowser/sandbox/node over BrowserContainer 
 
   const result = await page.evaluate(async () => {
     const runtimeUrl = '/runtime.js';
+    const sandboxRootUrl = '/__pkg__/sandbox/index.js';
     const sandboxUrl = '/__pkg__/sandbox/node.js';
     const agentUrl = '/__pkg__/agent/index.js';
     const agentSandboxUrl = '/__pkg__/agent/sandbox/index.js';
 
-    const [{ BrowserContainer }, { createNodeSandbox }, agentMod, agentSandboxMod] =
-      await Promise.all([
-        import(runtimeUrl) as Promise<typeof RuntimeModule>,
-        import(sandboxUrl),
-        import(agentUrl),
-        import(agentSandboxUrl),
-      ]);
+    const [
+      { BrowserContainer },
+      { standardSandboxTools },
+      { createNodeSandbox },
+      agentMod,
+      agentSandboxMod,
+    ] = await Promise.all([
+      import(runtimeUrl) as Promise<typeof RuntimeModule>,
+      import(sandboxRootUrl),
+      import(sandboxUrl),
+      import(agentUrl),
+      import(agentSandboxUrl),
+    ]);
 
     const container = await BrowserContainer.boot();
     // Write a marker outside sandbox cwd to verify scoped checkpoint restore leaves it untouched.
@@ -36,6 +43,9 @@ test('drives createAgentSession + @inbrowser/sandbox/node over BrowserContainer 
     });
 
     const sandboxTools = agentSandboxMod.createSandboxAgentTools(sandbox);
+    const exposedToolNames = sandboxTools.list().map((tool: { name: string }) => tool.name);
+    const defaultCapabilitiesPackages = sandbox.capabilities.packages;
+    const defaultHasPackagesService = sandbox.services.packages !== undefined;
     const registry = agentMod.createToolRegistry();
     for (const tool of sandboxTools.list()) {
       registry.register(tool);
@@ -205,6 +215,28 @@ test('drives createAgentSession + @inbrowser/sandbox/node over BrowserContainer 
       const liveRestoredMath = await sandbox.fs.promises.readFile('math.mjs', 'utf8');
       const respAfterRestore = await fetch(previewUrl);
 
+      // Verify package_install fails cleanly on a lockfile-less BrowserContainer even when
+      // standardSandboxTools() is explicitly passed without a configured services.packages resolver.
+      const standardSandbox = await createNodeSandbox({
+        container,
+        cwd: '/app',
+        watch: false,
+        tools: standardSandboxTools(),
+      });
+      const pkgInstallWithoutService = await standardSandbox.tools.run('package_install', {
+        name: 'zod',
+        version: '^3.0.0',
+      });
+      let locklessInstallErrorCode = '';
+      try {
+        await standardSandbox.install();
+      } catch (err) {
+        locklessInstallErrorCode =
+          (err as { code?: string; message?: string })?.code ??
+          (err instanceof Error ? err.message : String(err));
+      }
+      standardSandbox.destroy();
+
       sandbox.destroy();
       const serverExit = await Promise.race([
         serverProc.exit,
@@ -212,6 +244,11 @@ test('drives createAgentSession + @inbrowser/sandbox/node over BrowserContainer 
       ]);
 
       return {
+        exposedToolNames,
+        defaultCapabilitiesPackages,
+        defaultHasPackagesService,
+        pkgInstallWithoutService,
+        locklessInstallErrorCode,
         turn1Text: turn1.text,
         failedBashOk: failedBash?.ok ?? null,
         restoredMath,
@@ -232,6 +269,14 @@ test('drives createAgentSession + @inbrowser/sandbox/node over BrowserContainer 
     }
   });
 
+  expect(result.defaultCapabilitiesPackages).toBe(false);
+  expect(result.defaultHasPackagesService).toBe(false);
+  expect(result.exposedToolNames).not.toContain('package_install');
+  expect(result.exposedToolNames).not.toContain('git_status');
+  expect(result.exposedToolNames).toContain('preview_port');
+  expect(result.pkgInstallWithoutService.ok).toBe(false);
+  expect(result.pkgInstallWithoutService.summary).toContain('packages service is not available');
+  expect(result.locklessInstallErrorCode).toContain('ENOENT');
   expect(result.turn1Text).toBe('scaffolded');
   expect(result.failedBashOk).toBe(false);
   expect(result.restoredMath).toContain('a + b');
