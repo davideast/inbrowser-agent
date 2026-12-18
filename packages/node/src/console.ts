@@ -1,4 +1,5 @@
 import { Buffer } from 'buffer';
+import { getLoadedDiagnosticsChannel } from './builtins/diagnostics-channel';
 import {
   invalidArgType,
   invalidArgValue,
@@ -450,22 +451,34 @@ function bindConsoleState(
   });
 }
 
+function publishConsoleChannel(name: string, args: unknown[]): void {
+  const dc = getLoadedDiagnosticsChannel();
+  if (!dc) return;
+  const ch = dc.channel(name);
+  if (ch.hasSubscribers) ch.publish(args);
+}
+
 // Shorthand methods ensure constructible === false on Console.prototype, except `trace`
 // which Node defines as `function trace(...args)` (constructible === true).
 const consoleMethods = {
   log(this: ConsoleInstance, ...args: unknown[]) {
+    publishConsoleChannel('console.log', args);
     writeToConsole(this, true, formatWithOptions(getInspectOptions(this, this._stdout), ...args));
   },
   info(this: ConsoleInstance, ...args: unknown[]) {
+    publishConsoleChannel('console.info', args);
     writeToConsole(this, true, formatWithOptions(getInspectOptions(this, this._stdout), ...args));
   },
   debug(this: ConsoleInstance, ...args: unknown[]) {
+    publishConsoleChannel('console.debug', args);
     writeToConsole(this, true, formatWithOptions(getInspectOptions(this, this._stdout), ...args));
   },
   warn(this: ConsoleInstance, ...args: unknown[]) {
+    publishConsoleChannel('console.warn', args);
     writeToConsole(this, false, formatWithOptions(getInspectOptions(this, this._stderr), ...args));
   },
   error(this: ConsoleInstance, ...args: unknown[]) {
+    publishConsoleChannel('console.error', args);
     writeToConsole(this, false, formatWithOptions(getInspectOptions(this, this._stderr), ...args));
   },
   dir(this: ConsoleInstance, object: unknown, options?: unknown) {

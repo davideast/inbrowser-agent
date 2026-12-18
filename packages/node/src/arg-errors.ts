@@ -70,10 +70,28 @@ export function invalidArgValue(name: string, value: unknown, reason = 'is inval
   );
 }
 
+function addNumericalSeparator(value: string): string {
+  let result = '';
+  let i = value.length;
+  const start = value[0] === '-' ? 1 : 0;
+  for (; i >= start + 4; i -= 3) result = `_${value.slice(i - 3, i)}${result}`;
+  return `${value.slice(0, i)}${result}`;
+}
+
 export function outOfRange(name: string, range: string, value: unknown): RangeError {
+  let received: string;
+  if (typeof value === 'number' && Number.isInteger(value) && Math.abs(value) > 2 ** 32) {
+    received = addNumericalSeparator(String(value));
+  } else if (typeof value === 'bigint') {
+    received = String(value);
+    if (value > 2n ** 32n || value < -(2n ** 32n)) received = addNumericalSeparator(received);
+    received += 'n';
+  } else {
+    received = inspect(value);
+  }
   return withNodeCode(
     new RangeError(
-      `The value of "${name}" is out of range. It must be ${range}. Received ${inspect(value)}`,
+      `The value of "${name}" is out of range. It must be ${range}. Received ${received}`,
     ),
     'ERR_OUT_OF_RANGE',
   );
