@@ -341,11 +341,65 @@ async function runOne(browser, baseUrl, workload, opts, fetchCached) {
                 } finally {
                   frame.remove();
                 }
+              } else if (kind === 'vite-dev') {
+                const rHtml = await fetch(`${previewUrl}/`);
+                const html = await rHtml.text();
+                if (
+                  rHtml.status !== 200 ||
+                  !html.includes('/@vite/client') ||
+                  !html.includes('/src/main.ts')
+                ) {
+                  throw new Error(`GET / -> ${rHtml.status} ${html.slice(0, 240)}`);
+                }
+                const rMain = await fetch(`${previewUrl}/src/main.ts`);
+                const mainJs = await rMain.text();
+                if (
+                  rMain.status !== 200 ||
+                  !mainJs.includes('add(20, 22)') ||
+                  mainJs.includes(': number')
+                ) {
+                  throw new Error(`GET /src/main.ts -> ${rMain.status} ${mainJs.slice(0, 240)}`);
+                }
+                const rMath = await fetch(`${previewUrl}/src/math.ts`);
+                const mathJs = await rMath.text();
+                if (
+                  rMath.status !== 200 ||
+                  !mathJs.includes('function add') ||
+                  mathJs.includes(': number')
+                ) {
+                  throw new Error(`GET /src/math.ts -> ${rMath.status} ${mathJs.slice(0, 240)}`);
+                }
               }
               try {
                 await container.unpreview(port);
               } catch {
                 // ignore teardown/unpreview race
+              }
+              if (!exitedEarly) {
+                proc.kill();
+                await proc.exit.catch(() => {});
+                exitedEarly = true;
+              }
+              if (wl.testEntry) {
+                const testProc = await container.spawn('node', [`/app/${wl.testEntry}`], {
+                  cwd: '/app',
+                });
+                const testCode = await testProc.exit;
+                const testOk = testCode === 0 && testProc.stdoutText.includes('COMPAT_OK');
+                if (!testOk) {
+                  return {
+                    status: 'fail',
+                    phase: 'test',
+                    exitCode: testCode,
+                    error: (testProc.stderrText || testProc.stdoutText || `exit=${testCode}`)
+                      .trim()
+                      .slice(0, 600),
+                    installMs,
+                    runMs: Math.round(performance.now() - tr0),
+                    usedOmitOptional,
+                    defaultInstallError,
+                  };
+                }
               }
               runMs = Math.round(performance.now() - tr0);
               return {
