@@ -85,17 +85,29 @@ const portDriver = await connectPort(hostPort);
 
 When `puppeteer-core` is installed, `connectPuppeteerDriver` provides the identical `PageDriver` contract backed by Chrome DevTools Protocol (`trustedInput: true`, native CDP screenshots/screencast):
 
+Run this example in Node. Set `BROWSER_CDP_URL` to the browser-level WebSocket endpoint. Use the endpoint from a local Chrome debugger (such as `ws://127.0.0.1:9222/devtools/browser/...`) or the complete endpoint issued by a hosted Chrome provider. Keep any endpoint credentials in the environment and out of logs.
+
+Set `PREVIEW_URL` to a page the connected browser can reach. With a remote browser, `localhost` refers to the browser's host. The driver looks for an open tab whose URL equals or starts with `targetUrl`. If it finds none, it navigates a blank tab or opens one.
+
 ```ts
 import { connectPuppeteerDriver } from '@inbrowser/driver/puppeteer';
 
-const driver = await connectPuppeteerDriver({
-  browserWSEndpoint: 'ws://127.0.0.1:9222/devtools/browser/...',
-  targetUrl: 'http://localhost:3000/',
-});
+const browserWSEndpoint = process.env.BROWSER_CDP_URL;
+const targetUrl = process.env.PREVIEW_URL;
+if (!browserWSEndpoint || !targetUrl) {
+  throw new Error('Set BROWSER_CDP_URL and PREVIEW_URL');
+}
 
-const snap = await driver.observe();
-driver.dispose();
+const driver = await connectPuppeteerDriver({ browserWSEndpoint, targetUrl });
+try {
+  const snapshot = await driver.observe();
+  console.log(snapshot.title);
+} finally {
+  driver.dispose();
+}
 ```
+
+`dispose()` disconnects the driver and leaves the tab and browser open. Manage their lifetime separately when the run is done.
 
 ## Development & Verification
 
