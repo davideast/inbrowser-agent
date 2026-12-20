@@ -16,7 +16,8 @@ import {
   previewPortTool,
 } from '../src/node.js';
 import { assertInsideSandbox, dirname, normalizeSandboxPath } from '../src/path.js';
-import type { SandboxEvent, SandboxSnapshot } from '../src/types.js';
+import { standardSandboxTools } from '../src/tools.js';
+import type { SandboxEvent, SandboxPackageService, SandboxSnapshot } from '../src/types.js';
 
 interface FakeFsNode {
   type: 'file' | 'directory' | 'symlink';
@@ -380,8 +381,11 @@ describe('@inbrowser/sandbox/node', () => {
     expect(sandbox.capabilities.fs).toBe(true);
     expect(sandbox.capabilities.shell).toBe(true);
     expect(sandbox.capabilities.preview).toBe(true);
-    expect(sandbox.capabilities.packages).toBe(true);
+    expect(sandbox.capabilities.packages).toBe(false);
     expect(sandbox.capabilities.git).toBe(false);
+    expect(sandbox.services.packages).toBeUndefined();
+    expect(sandbox.tools.get('package_install')).toBeUndefined();
+    expect(sandbox.tools.get('git_status')).toBeUndefined();
 
     const write = await sandbox.tools.run('write', {
       path: 'src/app.ts',
@@ -652,12 +656,20 @@ describe('@inbrowser/sandbox/node', () => {
     expect(harness.unpreviewCalls).toContain(3000);
     expect(sandbox.listPorts().map((p) => p.port)).toEqual([4173]);
 
-    // Packages service & install() helper forward configured install options.
-    const pkgResult = await sandbox.tools.run('package_install', {
+    // Default sandbox omits package_install (no fake resolver) and leaves install() for lockfiles.
+    expect(sandbox.capabilities.packages).toBe(false);
+    expect(sandbox.services.packages).toBeUndefined();
+    expect(sandbox.tools.get('package_install')).toBeUndefined();
+    const missingPkgTool = await sandbox.tools.run('package_install', {
       name: 'zod',
       version: '^3.0.0',
     });
-    expect(pkgResult.ok).toBe(true);
+    expect(missingPkgTool.ok).toBe(false);
+    expect(missingPkgTool.summary).toContain('Unknown sandbox tool: package_install');
+    expect(harness.installCalls).toHaveLength(0);
+
+    // Explicit sandbox.install() forwards configured lockfile install options to container.install().
+    await sandbox.install();
     expect(harness.installCalls[0]).toEqual({
       cwd: '/app',
       omitOptional: true,
@@ -684,6 +696,120 @@ describe('@inbrowser/sandbox/node', () => {
 
     sandbox.destroy();
     expect(harness.unpreviewCalls).toContain(4173);
+  });
+
+  test('gates package_install and capabilities.packages on a real services.packages resolver', async () => {
+    // 1. Lockfile-less container with explicit standardSandboxTools() and no package service:
+    // package_install must fail explicitly without invoking container.install() or claiming success.
+    const locklessHarness = createFakeContainer();
+    locklessHarness.container.install = async (opts) => {
+      locklessHarness.installCalls.push(opts);
+      if (!locklessHarness.nodes.has(`${opts.cwd}/package-lock.json`)) {
+        throw Object.assign(new Error(`ENOENT: ${opts.cwd}/package-lock.json`), {
+          code: 'ENOENT',
+        });
+      }
+    };
+    const locklessSandbox = await createNodeSandbox({
+      container: locklessHarness.container,
+      cwd: '/app',
+      tools: standardSandboxTools(),
+    });
+    expect(locklessSandbox.capabilities.packages).toBe(false);
+    expect(locklessSandbox.services.packages).toBeUndefined();
+
+    const unavailableResult = await locklessSandbox.tools.run('package_install', {
+      name: 'zod',
+      version: '^3.0.0',
+    });
+    expect(unavailableResult.ok).toBe(false);
+    expect(unavailableResult.summary).toContain('packages service is not available');
+    expect(locklessHarness.installCalls).toHaveLength(0);
+    expect(locklessHarness.nodes.has('/app/node_modules/zod/package.json')).toBe(false);
+
+    // Direct sandbox.install() still propagates real lockfile ENOENT errors honestly.
+    await expect(locklessSandbox.install()).rejects.toThrow('ENOENT');
+    expect(locklessHarness.installCalls).toHaveLength(1);
+    locklessSandbox.destroy();
+
+    // 2. When a real services.packages resolver is provided, capabilities.packages is true,
+    // package_install is registered automatically, and resolved packages land in node_modules.
+    const resolvedHarness = createFakeContainer();
+    const registry: Record<string, { version: string; main: string }> = {
+      zod: { version: '3.24.2', main: 'index.js' },
+    };
+    const installedSpecs: Array<{ name: string; version?: string }> = [];
+    const realPackageService: SandboxPackageService = {
+      async install(spec) {
+        installedSpecs.push({ name: spec.name, version: spec.version });
+        const pkg = registry[spec.name];
+        if (!pkg) {
+          throw new Error(`Package not found in registry: ${spec.name}`);
+        }
+        const pkgDir = `/app/node_modules/${spec.name}`;
+        await resolvedHarness.container.fs.mkdir(pkgDir, { recursive: true });
+        await resolvedHarness.container.fs.writeFile(
+          `${pkgDir}/package.json`,
+          JSON.stringify({ name: spec.name, version: pkg.version, main: pkg.main }),
+        );
+        return { name: spec.name, version: pkg.version, path: pkgDir };
+      },
+    };
+
+    const resolvedSandbox = await createNodeSandbox({
+      container: resolvedHarness.container,
+      cwd: '/app',
+      services: { packages: realPackageService },
+    });
+    expect(resolvedSandbox.capabilities.packages).toBe(true);
+    expect(resolvedSandbox.tools.get('package_install')).toBeDefined();
+
+    const okInstall = await resolvedSandbox.tools.run('package_install', {
+      name: 'zod',
+      version: '^3.24.0',
+    });
+    expect(okInstall.ok).toBe(true);
+    expect(installedSpecs[0]).toEqual({ name: 'zod', version: '^3.24.0' });
+    const installedManifest = JSON.parse(
+      await resolvedSandbox.fs.promises.readFile('node_modules/zod/package.json', 'utf8'),
+    ) as { name: string; version: string };
+    expect(installedManifest).toEqual({ name: 'zod', version: '3.24.2', main: 'index.js' });
+
+    const failedInstall = await resolvedSandbox.tools.run('package_install', {
+      name: 'nonexistent-pkg',
+    });
+    expect(failedInstall.ok).toBe(false);
+    expect(failedInstall.summary).toContain('Package not found in registry: nonexistent-pkg');
+    expect(resolvedHarness.nodes.has('/app/node_modules/nonexistent-pkg/package.json')).toBe(false);
+    resolvedSandbox.destroy();
+
+    // 3. Headless container without preview omits preview tools, and nodeSandboxTools honors toggles.
+    const headlessHarness = createFakeContainer();
+    delete headlessHarness.container.preview;
+    const headlessSandbox = await createNodeSandbox({
+      container: headlessHarness.container,
+      cwd: '/app',
+    });
+    expect(headlessSandbox.capabilities.preview).toBe(false);
+    expect(headlessSandbox.tools.get('preview_port')).toBeUndefined();
+    expect(headlessSandbox.tools.get('preview_compile')).toBeUndefined();
+    headlessSandbox.destroy();
+
+    expect(nodeSandboxTools().map((t) => t.name)).not.toContain('package_install');
+    expect(nodeSandboxTools().map((t) => t.name)).not.toContain('git_status');
+    expect(
+      nodeSandboxTools({ packages: true, git: true, preview: false }).map((t) => t.name),
+    ).toEqual([
+      'read',
+      'write',
+      'edit',
+      'ls',
+      'grep',
+      'find',
+      'bash',
+      'git_status',
+      'package_install',
+    ]);
   });
 
   test('pauses host watch around container.restore and falls back cleanly on EBUSY', async () => {

@@ -95,6 +95,13 @@ zero runtime dependency on `@inbrowser/node`.
   `unexposePort(port)`, `listPorts()`, `services.preview`, and the
   `preview_port` agent tool (installed by `nodeSandboxTools()`), emitting
   structured `{ type: 'port', port }` `SandboxEvent` entries.
+- **Packages & lockfile install:** exposes `sandbox.install(options?)` for
+  lockfile installation (`container.install()`, requiring a v3
+  `package-lock.json`). Because `@inbrowser/node` does not resolve arbitrary
+  `{ name, version }` specs on its own, `services.packages` is unset,
+  `capabilities.packages` is `false`, and `package_install` is omitted from the
+  default tool list unless the caller configures a real `SandboxPackageService`
+  via `options.services.packages`.
 - **Lifecycle:** `destroy()` cancels watchers, kills sandbox-spawned processes,
   calls `unpreview()` on exposed ports, and optionally tears down/disposes the
   container when `teardownOnDestroy: true`.
