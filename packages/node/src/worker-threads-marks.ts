@@ -73,73 +73,106 @@ export function registerCustomCloneHook(hook: CustomCloneHook): void {
 }
 
 export function matchCustomClone(value: unknown): CustomCloneEntry | undefined {
-  if (customCloneHooks.length === 0 || value === null || typeof value !== 'object') {
+  const len = customCloneHooks.length;
+  if (len === 0 || value === null || typeof value !== 'object') {
     return undefined;
   }
-  for (const hook of customCloneHooks) {
-    const entry = hook(value);
+  for (let i = 0; i < len; i++) {
+    const entry = customCloneHooks[i](value);
     if (entry) return entry;
   }
   return undefined;
 }
 
-function extractCustomClones(root: unknown): {
+function isCustomCloneLeaf(value: object): boolean {
+  return (
+    ArrayBuffer.isView(value) ||
+    value instanceof ArrayBuffer ||
+    value instanceof Date ||
+    value instanceof RegExp ||
+    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)
+  );
+}
+
+interface ExtractedCustomClones {
   value: unknown;
-  clones: Map<number, CustomCloneEntry>;
+  clones: Map<number, CustomCloneEntry> | null;
   markerKey: string;
-} {
-  const clones = new Map<number, CustomCloneEntry>();
-  const markerKey = `__ibClone_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
-  if (customCloneHooks.length === 0) return { value: root, clones, markerKey };
+}
+
+function extractCustomClones(root: unknown): ExtractedCustomClones {
+  if (customCloneHooks.length === 0 || root === null || typeof root !== 'object') {
+    return { value: root, clones: null, markerKey: '' };
+  }
+  if (isCustomCloneLeaf(root)) {
+    return { value: root, clones: null, markerKey: '' };
+  }
+  let clones: Map<number, CustomCloneEntry> | null = null;
+  let markerKey = '';
+  let nextId = 0;
+  const recordClone = (entry: CustomCloneEntry): Record<string, number> => {
+    if (clones === null) {
+      clones = new Map<number, CustomCloneEntry>();
+      markerKey = `__ibClone_${Math.random().toString(36).slice(2)}_${Date.now().toString(36)}`;
+    }
+    const id = nextId++;
+    clones.set(id, entry);
+    return { [markerKey]: id };
+  };
   const direct = matchCustomClone(root);
   if (direct) {
-    clones.set(0, direct);
-    return { value: { [markerKey]: 0 }, clones, markerKey };
+    return { value: recordClone(direct), clones, markerKey };
   }
-  const seen = new Set<object>();
-  let nextId = 0;
+  let seen: Set<object> | null = null;
   const walk = (node: unknown): unknown => {
     if (node === null || typeof node !== 'object') return node;
+    if (isCustomCloneLeaf(node)) return node;
     const matched = matchCustomClone(node);
-    if (matched) {
-      const id = nextId++;
-      clones.set(id, matched);
-      return { [markerKey]: id };
+    if (matched) return recordClone(matched);
+    if (seen === null) {
+      seen = new Set<object>();
+    } else if (seen.has(node)) {
+      return node;
     }
-    if (seen.has(node)) return node;
     seen.add(node);
     if (Array.isArray(node)) {
-      let changed = false;
-      const out = node.map((item) => {
+      let out: unknown[] | null = null;
+      for (let i = 0; i < node.length; i++) {
+        const item = node[i];
         const next = walk(item);
-        if (next !== item) changed = true;
-        return next;
-      });
-      return changed ? out : node;
+        if (next !== item) {
+          if (out === null) out = node.slice();
+          out[i] = next;
+        }
+      }
+      return out ?? node;
     }
     if (Object.getPrototypeOf(node) === Object.prototype) {
-      let changed = false;
-      const out: Record<string, unknown> = {};
-      for (const key of Object.keys(node)) {
-        const val: unknown = Reflect.get(node, key);
+      let out: Record<string, unknown> | null = null;
+      const keys = Object.keys(node);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const val = (node as Record<string, unknown>)[key];
         const next = walk(val);
-        if (next !== val) changed = true;
-        out[key] = next;
+        if (next !== val) {
+          if (out === null) out = { ...(node as Record<string, unknown>) };
+          out[key] = next;
+        }
       }
-      return changed ? out : node;
+      return out ?? node;
     }
     return node;
   };
   const rewritten = walk(root);
-  return { value: clones.size > 0 ? rewritten : root, clones, markerKey };
+  return { value: clones !== null ? rewritten : root, clones, markerKey };
 }
 
 function restoreCustomClones(
   root: unknown,
-  clones: Map<number, CustomCloneEntry>,
+  clones: Map<number, CustomCloneEntry> | null,
   markerKey: string,
 ): unknown {
-  if (clones.size === 0) return root;
+  if (clones === null || clones.size === 0) return root;
   const seen = new Set<object>();
   const walk = (node: unknown): unknown => {
     if (node === null || typeof node !== 'object') return node;

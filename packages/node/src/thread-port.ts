@@ -29,6 +29,39 @@ const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const noop = () => {};
 
+// Shared lazy MessageChannel macrotask queue for MessagePort drains so chained
+// port deliveries avoid Chromium's 4 ms nested setTimeout(0) clamp while keeping
+// per-turn fairness and microtask interleaving.
+let drainQueue: Array<() => void> = [];
+let drainChannel: MessageChannel | null = null;
+let drainPosted = false;
+
+const flushDrainQueue = () => {
+  drainPosted = false;
+  if (drainQueue.length === 0) return;
+  const batch = drainQueue;
+  drainQueue = [];
+  for (let i = 0; i < batch.length; i++) {
+    batch[i]();
+  }
+};
+
+const enqueueAsyncDrain = (fn: () => void) => {
+  drainQueue.push(fn);
+  if (drainPosted) return;
+  if (drainChannel === null && typeof NativeMessageChannel === 'function') {
+    const ch = new NativeMessageChannel();
+    ch.port1.onmessage = flushDrainQueue;
+    drainChannel = ch;
+  }
+  drainPosted = true;
+  if (drainChannel !== null) {
+    drainChannel.port2.postMessage(undefined);
+  } else {
+    hostSetTimeout(flushDrainQueue, 0);
+  }
+};
+
 interface MovedThreadPort {
   api: object;
   control: ThreadPortControl;
@@ -1044,7 +1077,7 @@ export function createThreadPort(
   let held = false;
   let draining = false;
   let currentMessagePorts: MessagePort[] = [];
-  let asyncDrainTimer: ReturnType<typeof setTimeout> | undefined;
+  let asyncDrainPending = false;
   let peerCloseTimer: ReturnType<typeof setTimeout> | undefined;
   let peerCloseHeld = false;
   let deadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1254,10 +1287,7 @@ export function createThreadPort(
     unregisterDeadWatcher();
     clearPeerCloseTimer();
     clearAbortCleanups();
-    if (asyncDrainTimer !== undefined) {
-      hostClearTimeout(asyncDrainTimer);
-      asyncDrainTimer = undefined;
-    }
+    asyncDrainPending = false;
     const peer = localPeer;
     localPeer = undefined;
     if (peer) {
@@ -1339,11 +1369,13 @@ export function createThreadPort(
   };
 
   const scheduleAsyncDrain = () => {
-    if (asyncDrainTimer !== undefined || closed || !ready || incoming.length === 0) return;
-    asyncDrainTimer = hostSetTimeout(() => {
-      asyncDrainTimer = undefined;
+    if (asyncDrainPending || closed || !ready || incoming.length === 0) return;
+    asyncDrainPending = true;
+    enqueueAsyncDrain(() => {
+      if (!asyncDrainPending) return;
+      asyncDrainPending = false;
       drain();
-    }, 0);
+    });
   };
 
   const drain = captured(() => {
@@ -1870,10 +1902,7 @@ export function createThreadPort(
     unregisterDeadWatcher();
     clearPeerCloseTimer();
     clearAbortCleanups();
-    if (asyncDrainTimer !== undefined) {
-      hostClearTimeout(asyncDrainTimer);
-      asyncDrainTimer = undefined;
-    }
+    asyncDrainPending = false;
     detached = true;
     closed = true;
     if (attached) {
