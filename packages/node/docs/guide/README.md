@@ -98,6 +98,18 @@ When embedding a cross-origin per-origin preview URL into your page, `sandbox="a
 
 `install()` caches verified registry tarballs by SHA-512 SRI integrity digest across runs of `16`-way `url+integrity`-deduplicated downloads. By default it uses IndexedDB (`'indexeddb'`, v3 `tarballs` + `tarball-meta` stores with cumulative LRU eviction bounded by `max(snapshot.packageCacheBytes, install.archiveBytes)` and `4 * install.lockedPackages`; a v2 upgrade clears stale metadata-less blobs but keeps named `packages` data). Pass `packageCacheBackend: 'opfs'` at boot or `cacheBackend: 'opfs'` per install to store tarballs under `inbrowser-node/package-cache/v1/tarballs/t-<sha256>.bin` in the Origin Private File System using host-thread async `createWritable()` and `getFile().arrayBuffer()` (per-batch bounded and clearable via `clearPackageCache`, but without persistent cross-session LRU since OPFS writes have no transactional metadata join). Pass `'auto'` (or instantiate `createAutoPackageCacheStore()`) to probe OPFS lazily once per session and fall back cleanly to IndexedDB in browsers without host-thread `createWritable()` (such as Safari), non-secure origins, or restricted private contexts. Root exports also provide `createIndexedDbPackageCacheStore`, `createOpfsPackageCacheStore`, `createAutoPackageCacheStore`, `resolvePackageCacheStore`, and `clearPackageCache`. Every cached read is still checked against `resources.install.archiveBytes` and re-verified with SHA-512 before hardened tar extraction; oversized or tampered entries are evicted and refetched automatically.
 
+### Default backend rationale (`indexeddb` vs `opfs`)
+
+Measured with `node packages/node/benchmarks/bench-install.mjs --trials 5` (headless Chromium, 24 locked entries, 18 unique tarballs / 129,094 compressed bytes, 484 files, 4 bins, 15 ms simulated latency; 18 HTTP requests cold, 0 warm on all backends):
+
+| Backend | Cold install (median) | Warm install (median) | Total (median) | vs `indexeddb` total |
+| --- | ---: | ---: | ---: | ---: |
+| `indexeddb` (default) | 133.89 ms | 45.47 ms | 179.23 ms | baseline |
+| `opfs` | 151.65 ms | 71.88 ms | 224.41 ms | +25.2% slower |
+| `auto` (resolves to OPFS in Chromium) | 146.32 ms | 68.53 ms | 217.28 ms | +21.2% slower |
+
+`'indexeddb'` remains the default because host-thread async OPFS (`createWritable()` / `getFile().arrayBuffer()` per tarball) is slower than batched IndexedDB v3 transactions for both cold (+13.3%) and warm (+58.1%) installs, lacks transactional cross-session LRU metadata eviction, and is unavailable on Safari main threads without fallback. Use `'opfs'` only when a host specifically wants tarball storage outside IndexedDB; revisit this default only if OPFS moves behind a worker `createSyncAccessHandle()` pool or packed-blob layout that beats IndexedDB in `bench:install`.
+
 ## Runtime modes
 
 - **Default mode**: Runs guest CJS and ESM directly on the browser JS engine with no lowering pass for JS (TS `*.ts`/`*.mts`/`*.cts` are type-stripped per v24 unflagged `strip`) and import-specifier rewriting plus stub serving for ESM. `AsyncLocalStorage` activation rejects explicitly so concurrent requests never silently mix state.
