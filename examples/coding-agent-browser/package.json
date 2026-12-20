@@ -1,0 +1,22 @@
+{
+  "name": "coding-agent-browser",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5178",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 5178"
+  },
+  "dependencies": {
+    "@inbrowser/agent": "workspace:*",
+    "@inbrowser/driver": "workspace:*",
+    "@inbrowser/model": "workspace:*",
+    "@inbrowser/node": "workspace:*",
+    "@inbrowser/sandbox": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0",
+    "vite": "^7.0.0"
+  }
+}
