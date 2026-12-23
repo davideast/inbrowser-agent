@@ -1440,10 +1440,6 @@ function buildStat(node: KNode, bigint: boolean): Record<string, unknown> {
   const mtimeMs = safeMs(node._mtime);
   const ctimeMs = safeMs(node._ctime);
   const birthtimeMs = safeMs(node._birthtime ?? node._ctime);
-  const atime = new Date(atimeMs);
-  const mtime = new Date(mtimeMs);
-  const ctime = new Date(ctimeMs);
-  const birthtime = new Date(birthtimeMs);
   const nlink = Math.max(0, node._nlink);
   if (bigint) {
     const aMs = BigInt(atimeMs);
@@ -1469,10 +1465,6 @@ function buildStat(node: KNode, bigint: boolean): Record<string, unknown> {
       mtimeNs: mMs * 1_000_000n,
       ctimeNs: cMs * 1_000_000n,
       birthtimeNs: bMs * 1_000_000n,
-      atime,
-      mtime,
-      ctime,
-      birthtime,
     };
   }
   return {
@@ -1490,10 +1482,6 @@ function buildStat(node: KNode, bigint: boolean): Record<string, unknown> {
     mtimeMs,
     ctimeMs,
     birthtimeMs,
-    atime,
-    mtime,
-    ctime,
-    birthtime,
   };
 }
 
@@ -3477,6 +3465,7 @@ function attach(
   stdio: unknown,
   terminal: unknown,
   flow: unknown,
+  sabRequests?: unknown,
 ) {
   if (
     !Number.isSafeInteger(pid) ||
@@ -3585,6 +3574,7 @@ function attach(
     shared,
     (op, args) => syscall(pid, op, args),
     guestMaxPayloadBytes,
+    { sabRequests: sabRequests === true },
   );
   processes.set(pid, {
     port,
@@ -4097,6 +4087,7 @@ self.onmessage = (event: MessageEvent<unknown>) => {
         request.stdio,
         request.terminal,
         request.flow,
+        request.sabRequests,
       );
     else if (request.op === 'remove' && typeof request.pid === 'number') removeProcess(request.pid);
     else if (request.op === 'mount' && record(request.files)) executeAtomicMount(request.files);

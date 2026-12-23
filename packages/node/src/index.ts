@@ -2340,6 +2340,7 @@ export class BrowserContainer {
             descriptorParent: parent,
             stdio,
             flow: flowBuf,
+            sabRequests: true,
           },
           [channel.port1],
         ).catch((error: unknown) => {

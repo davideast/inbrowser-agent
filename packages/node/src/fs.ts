@@ -826,8 +826,9 @@ export function createFs(
   ): unknown => {
     const noEntry = !opts.throwIfNoEntry;
     let stat: unknown;
+    const reqArgs = !opts.bigint && opts.throwIfNoEntry ? [abs] : [abs, opts];
     try {
-      stat = callWithPath(name, [abs, opts], given);
+      stat = callWithPath(name, reqArgs, given);
     } catch (error) {
       const code = record(error) ? error.code : undefined;
       if (noEntry && (code === 'ENOENT' || (code === 'ENOTDIR' && name === 'statSync')))
@@ -1675,8 +1676,18 @@ export function createFs(
     }
     const flag = validateFlags(opts.flag, 'r');
     const given = normalizeGiven(filename, 'path', 'open');
-    const fd = callWithPath('openSync', [absolutize(given), flag, 0o666], given) as number;
-    return readFileFromFd(fd, true, opts.encoding);
+    const raw = callWithPath(
+      'readFileSync',
+      flag === 'r' ? [absolutize(given)] : [absolutize(given), { flag }],
+      given,
+    );
+    if (!(raw instanceof Uint8Array)) throw fault('EPROTO', 'Invalid read result');
+    const encoding = opts.encoding;
+    if (encoding === 'buffer') throw unknownBufferEncoding();
+    const bytes = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    return typeof encoding === 'string' && encoding.length > 0 && Buffer.isEncoding(encoding)
+      ? bytes.toString(encoding)
+      : bytes;
   };
 
   methods.readFile = (filename, options, callback) => {

@@ -107,7 +107,13 @@ describe('Node v24.23.0 fs and http parity polish', () => {
     let closed = 0;
     const sys = {
       call: (op: string) => {
-        if (op === 'fs.openSync') return 7;
+        if (op === 'fs.readFileSync') {
+          throw Object.assign(new Error('EISDIR: illegal operation on a directory, read'), {
+            code: 'EISDIR',
+            errno: -21,
+            syscall: 'read',
+          });
+        }
         if (op === 'fs.fstatSync') return { mode: 0o040755, size: 4096 };
         if (op === 'fs.closeSync') {
           closed++;
@@ -117,16 +123,18 @@ describe('Node v24.23.0 fs and http parity polish', () => {
       },
     } as unknown as Syscalls;
     const fs = createFs(sys, () => '/work');
-    let caught: (Error & { code?: string; syscall?: string }) | undefined;
-    try {
-      fs.readFileSync('/work/dir');
-    } catch (err) {
-      caught = err as Error & { code?: string; syscall?: string };
+    for (const target of ['/work/dir', 7]) {
+      let caught: (Error & { code?: string; syscall?: string }) | undefined;
+      try {
+        fs.readFileSync(target);
+      } catch (err) {
+        caught = err as Error & { code?: string; syscall?: string };
+      }
+      expect(caught?.code).toBe('EISDIR');
+      expect(caught?.syscall).toBe('read');
+      expect(caught && 'path' in caught).toBe(false);
     }
-    expect(caught?.code).toBe('EISDIR');
-    expect(caught?.syscall).toBe('read');
-    expect(caught && 'path' in caught).toBe(false);
-    expect(closed).toBe(1);
+    expect(closed).toBe(0);
   });
 
   it('http.isValidHeaderName, http.isValidHeaderValue, and WebSocket/event globals match Node 24', () => {
