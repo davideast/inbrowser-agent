@@ -8,7 +8,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-0.11.0}"
+VERSION="${1:-0.12.0}"
 OUT_DIR=".release/v${VERSION}"
 
 # Optional extra args select a subset of package dirs to pack. Each entry may

@@ -1,6 +1,6 @@
 {
   "name": "@inbrowser/sandbox",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Runtime-agnostic sandbox orchestration for the inbrowser stack: typed tools, runtime adapters (@inbrowser/sandbox/workspace, @inbrowser/sandbox/node), checkpoints, and artifacts.",
   "type": "module",
   "main": "./dist/index.js",
