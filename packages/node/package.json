@@ -46,7 +46,8 @@
     "conformance:compat": "node conformance/compat/run-compat.mjs",
     "bench:install": "node benchmarks/bench-install.mjs",
     "bench:runtime": "node benchmarks/bench-runtime.mjs",
-    "bench:size": "node benchmarks/bench-size.mjs"
+    "bench:size": "node benchmarks/bench-size.mjs",
+    "smoke:browsers": "node scripts/cross-browser-smoke.mjs"
   },
   "peerDependencies": {
     "esbuild-wasm": "0.28.2"
