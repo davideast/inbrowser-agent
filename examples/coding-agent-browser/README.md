@@ -26,3 +26,23 @@ Open `http://127.0.0.1:5178/` and click **Run autonomous bug-fix demo** (works o
 5. Re-runs `node --test tasks.test.mjs` and confirms all tests pass.
 6. Restarts the preview server via `restart_preview`, re-attaches `@inbrowser/driver`, clicks **Complete** via `ui_act`, verifies the live UI updates to `Open tasks: 1 / 2`, and captures an after-fix PNG screenshot.
 7. Clicking **Restore checkpoint** rolls back `/app` and restarts the preview to the pre-edit state.
+
+## 3-origin isolated mode (recommended for untrusted prompts or code)
+
+By default the demo boots a same-origin `BrowserContainer` so `vite dev` works with zero extra servers. For untrusted BYOK prompts or user-authored code, pass a cross-origin sandbox host URL via query string:
+
+```text
+https://app.example.com/?sandbox=https://sandbox.example-usercontent.com/sandbox.html
+```
+
+In 3-origin mode the controller boots `SandboxContainer.boot(sandboxUrl)` and sets `sandbox="allow-scripts allow-same-origin allow-forms"` on the preview iframe. Host the three tiers on mutually distinct origins (use a separate eTLD+1 for sandbox and preview origins to prevent same-site cookie tossing):
+
+| Tier | Example origin | Required files | Required headers |
+| --- | --- | --- | --- |
+| App host | `https://app.example.com` | Built `examples/coding-agent-browser/dist/` | `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp` |
+| Sandbox host | `https://sandbox.example-usercontent.com` | `@inbrowser/node/assets/*` plus `sandbox.html` calling `installSandboxHost({ allowedParentOrigins: ['https://app.example.com'], bootOptions: { preview: { origin: 'https://{container}-{port}.preview.example-usercontent.com', embedderPolicy: 'require-corp' } } })` | `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: cross-origin`; add `Content-Security-Policy: worker-src 'self' blob:; object-src 'none'; base-uri 'none'` on `kernel.js` / `process.js` |
+| Wildcard preview | `https://{container}-{port}.preview.example-usercontent.com` | `@inbrowser/node/preview-origin/*` (`/__inbrowser_preview_sw.js`, `/__inbrowser__/bridge.html`, and `503` fallback `/__inbrowser__/unavailable.html`) | `Cross-Origin-Embedder-Policy: require-corp`, `Cross-Origin-Resource-Policy: cross-origin`, `Cache-Control: no-store` |
+
+Never derive `allowedParentOrigins` or privileged `bootOptions` from `location.search` or `document.referrer` inside production `sandbox.html`; hardcode them or serve them from trusted sandbox-origin config. Add `connect-src` CSP rules on the sandbox host if you want to restrict outbound raw `fetch()` from guest Workers.
+
+On the preview iframe, `allow-same-origin` is safe because the preview URL is cross-origin relative to both the app and sandbox origins, and it is required so `__inbrowser_preview_sw.js` can control navigations and subresources while denying top-level navigation, popups, and modals.

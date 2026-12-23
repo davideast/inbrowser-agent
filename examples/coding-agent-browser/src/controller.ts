@@ -11,7 +11,7 @@ import { createSandboxAgentTools } from '@inbrowser/agent/sandbox';
 import { type CaptureResult, type PageDriver, connectContainerPreview } from '@inbrowser/driver';
 import { createDriverTools } from '@inbrowser/driver/tools';
 import type { ModelClient } from '@inbrowser/model';
-import { BrowserContainer, type ContainerProcess } from '@inbrowser/node';
+import { BrowserContainer, type ContainerProcess, SandboxContainer } from '@inbrowser/node';
 import type { SandboxCheckpoint, SandboxEvent } from '@inbrowser/sandbox';
 import { type NodeSandbox, createNodeSandbox } from '@inbrowser/sandbox/node';
 import { createScriptedBugfixModelClient } from './demo-model.js';
@@ -45,17 +45,28 @@ export interface AgentTurnSummary {
   readonly captures: readonly CapturedFrame[];
 }
 
+export type CodingAgentContainer = BrowserContainer | SandboxContainer;
+
+export type CodingAgentIsolationMode = 'browser' | 'sandbox';
+
 export interface CodingAgentControllerOptions {
   readonly iframe: HTMLIFrameElement;
   readonly assetBaseURL?: string;
+  /**
+   * Optional cross-origin sandbox host URL (e.g. `https://sandbox.example.com/sandbox.html`).
+   * When provided, boots a 3-origin `SandboxContainer` and applies
+   * `sandbox="allow-scripts allow-same-origin allow-forms"` to the preview iframe.
+   */
+  readonly sandboxUrl?: string;
   readonly onTimeline?: (entry: TimelineEntry) => void;
   readonly onCapture?: (frame: CapturedFrame) => void;
   readonly onStateChange?: () => void;
 }
 
 export interface CodingAgentController {
-  readonly container: BrowserContainer;
-  readonly sandbox: NodeSandbox<BrowserContainer>;
+  readonly mode: CodingAgentIsolationMode;
+  readonly container: CodingAgentContainer;
+  readonly sandbox: NodeSandbox<CodingAgentContainer>;
   readonly previewUrl: string;
   readonly timeline: readonly TimelineEntry[];
   readonly captures: readonly CapturedFrame[];
@@ -128,12 +139,24 @@ export async function createCodingAgentController(
     options.onStateChange?.();
   }
 
-  record('host', 'boot', 'Booting @inbrowser/node BrowserContainer...');
-  const container = await BrowserContainer.boot({
-    assetBaseURL: options.assetBaseURL ?? '/',
-  });
+  const sandboxUrl = options.sandboxUrl?.trim() || undefined;
+  const mode: CodingAgentIsolationMode = sandboxUrl ? 'sandbox' : 'browser';
+  if (sandboxUrl) {
+    // Distinct preview origins allow `allow-same-origin` for preview SW control
+    // without granting access to the parent app or sandbox origins.
+    options.iframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
+    record('host', 'boot', `Booting 3-origin SandboxContainer from ${sandboxUrl}...`);
+  } else {
+    options.iframe.removeAttribute('sandbox');
+    record('host', 'boot', 'Booting @inbrowser/node BrowserContainer...');
+  }
+  const container: CodingAgentContainer = sandboxUrl
+    ? await SandboxContainer.boot(sandboxUrl)
+    : await BrowserContainer.boot({
+        assetBaseURL: options.assetBaseURL ?? '/',
+      });
   await container.mount(createStarterAppFiles());
-  const sandbox = await createNodeSandbox({
+  const sandbox = await createNodeSandbox<CodingAgentContainer>({
     container,
     cwd: '/app',
     preview: { port: STARTER_APP_PORT },
@@ -354,6 +377,7 @@ export async function createCodingAgentController(
   }
 
   return {
+    mode,
     container,
     sandbox,
     get previewUrl() {
