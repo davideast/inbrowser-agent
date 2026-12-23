@@ -61,7 +61,7 @@
   },
   "devDependencies": {
     "@inbrowser/workspace": "workspace:*",
-    "@types/bun": "latest",
+    "@types/bun": "1.3.14",
     "@types/node": "^20.0.0",
     "@types/ws": "^8.18.1",
     "typescript": "^5.7.0",
