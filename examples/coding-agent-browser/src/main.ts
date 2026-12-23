@@ -25,6 +25,7 @@ root.innerHTML = `
   <div class="shell">
     <header class="topbar">
       <h1>@inbrowser Full-Stack Coding Agent</h1>
+      <span id="isolation-mode" class="badge" data-testid="isolation-mode">same-origin</span>
       <span id="status" class="badge" data-state="booting" data-testid="status">Booting container...</span>
     </header>
     <main class="workspace">
@@ -78,6 +79,7 @@ root.innerHTML = `
   </div>
 `;
 
+const isolationModeEl = document.getElementById('isolation-mode') as HTMLSpanElement;
 const statusEl = document.getElementById('status') as HTMLSpanElement;
 const runDemoBtn = document.getElementById('run-demo') as HTMLButtonElement;
 const restoreCpBtn = document.getElementById('restore-cp') as HTMLButtonElement;
@@ -242,15 +244,20 @@ providerEl.addEventListener('change', () => {
     providerEl.value === 'gemini' ? 'gemini-2.5-flash' : 'anthropic/claude-3.5-sonnet';
 });
 
+const sandboxUrl = new URLSearchParams(window.location.search).get('sandbox')?.trim() || undefined;
 const ready = (async () => {
   try {
     controller = await createCodingAgentController({
       iframe: previewFrame,
       assetBaseURL: '/',
+      ...(sandboxUrl ? { sandboxUrl } : {}),
       onTimeline: () => renderTimeline(),
       onCapture: () => renderCaptures(),
       onStateChange: () => syncButtons(),
     });
+    isolationModeEl.textContent =
+      controller.mode === 'sandbox' ? '3-origin sandbox' : 'same-origin';
+    isolationModeEl.dataset.mode = controller.mode;
     previewUrlEl.textContent = controller.previewUrl;
     await renderFiles();
     setStatus('ready', 'Ready');
