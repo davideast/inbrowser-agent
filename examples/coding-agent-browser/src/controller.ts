@@ -36,6 +36,7 @@ export interface CapturedFrame {
 
 export interface AgentTurnSummary {
   readonly text: string;
+  readonly error?: string;
   readonly toolResults: ReadonlyArray<{
     readonly name: string;
     readonly ok: boolean;
@@ -43,6 +44,68 @@ export interface AgentTurnSummary {
   }>;
   readonly checkpoints: readonly SandboxCheckpoint[];
   readonly captures: readonly CapturedFrame[];
+}
+
+export interface ConsumedSessionTurn {
+  readonly text: string;
+  readonly error?: string;
+  readonly toolResults: ReadonlyArray<{
+    readonly name: string;
+    readonly ok: boolean;
+    readonly summary: string;
+  }>;
+}
+
+export async function consumeSessionEvents(
+  events: AsyncIterable<SessionEvent>,
+  hooks: {
+    readonly onRecord?: (kind: string, summary: string, ok?: boolean) => void;
+    readonly onCaptureResult?: (data: unknown) => void;
+  } = {},
+): Promise<ConsumedSessionTurn> {
+  const namesByCallId = new Map<string, string>();
+  const toolResults: Array<{ name: string; ok: boolean; summary: string }> = [];
+  const errors: string[] = [];
+  let text = '';
+
+  for await (const ev of events) {
+    if (ev.kind === 'text') {
+      text += ev.chunk;
+    } else if (ev.kind === 'tool_started') {
+      namesByCallId.set(ev.callId, ev.name);
+      hooks.onRecord?.('tool_started', `${ev.name}(${JSON.stringify(ev.args)})`);
+    } else if (ev.kind === 'tool_finished') {
+      const name = namesByCallId.get(ev.callId) ?? ev.callId;
+      toolResults.push({
+        name,
+        ok: ev.result.ok,
+        summary: ev.result.summary,
+      });
+      hooks.onRecord?.(
+        'tool_finished',
+        `${name}: ${ev.result.summary.slice(0, 140)}`,
+        ev.result.ok,
+      );
+      if (name === 'ui_capture' && ev.result.ok && ev.result.data) {
+        hooks.onCaptureResult?.(ev.result.data);
+      }
+    } else if (ev.kind === 'error') {
+      const formatted = ev.code ? `${ev.code}: ${ev.message}` : ev.message;
+      errors.push(formatted);
+      hooks.onRecord?.('error', formatted, false);
+    }
+  }
+
+  if (text) {
+    hooks.onRecord?.('answer', text);
+  }
+
+  const error = errors.length > 0 ? errors.join('\n') : undefined;
+  return {
+    text,
+    ...(error !== undefined ? { error } : {}),
+    toolResults,
+  };
 }
 
 export type CodingAgentContainer = BrowserContainer | SandboxContainer;
@@ -319,35 +382,13 @@ export async function createCodingAgentController(
       history: [],
     });
 
-    const namesByCallId = new Map<string, string>();
-    const toolResults: Array<{ name: string; ok: boolean; summary: string }> = [];
-    let text = '';
-
     record('agent', 'prompt', prompt);
-    for await (const ev of session.submit(
-      prompt,
-      new AbortController().signal,
-    ) as AsyncIterable<SessionEvent>) {
-      if (ev.kind === 'text') {
-        text += ev.chunk;
-      } else if (ev.kind === 'tool_started') {
-        namesByCallId.set(ev.callId, ev.name);
-        record('agent', 'tool_started', `${ev.name}(${JSON.stringify(ev.args)})`);
-      } else if (ev.kind === 'tool_finished') {
-        const name = namesByCallId.get(ev.callId) ?? ev.callId;
-        toolResults.push({
-          name,
-          ok: ev.result.ok,
-          summary: ev.result.summary,
-        });
-        record(
-          'agent',
-          'tool_finished',
-          `${name}: ${ev.result.summary.slice(0, 140)}`,
-          ev.result.ok,
-        );
-        if (name === 'ui_capture' && ev.result.ok && ev.result.data) {
-          const cap = ev.result.data as CaptureResult;
+    const turn = await consumeSessionEvents(
+      session.submit(prompt, new AbortController().signal) as AsyncIterable<SessionEvent>,
+      {
+        onRecord: (kind, summary, ok) => record('agent', kind, summary, ok),
+        onCaptureResult: (data) => {
+          const cap = data as CaptureResult;
           if (cap.bytes instanceof Uint8Array && cap.bytes.byteLength > 0) {
             const frame: CapturedFrame = {
               label: `Capture #${captures.length + 1} (${cap.width}x${cap.height})`,
@@ -360,17 +401,12 @@ export async function createCodingAgentController(
             options.onCapture?.(frame);
             options.onStateChange?.();
           }
-        }
-      }
-    }
-
-    if (text) {
-      record('agent', 'answer', text);
-    }
+        },
+      },
+    );
 
     return {
-      text,
-      toolResults,
+      ...turn,
       checkpoints: sandbox.checkpoints.list(),
       captures: [...captures],
     };

@@ -179,13 +179,30 @@ function createByokClient(): ModelClient {
   return openrouterModelClient({ apiKey, model: model || 'anthropic/claude-3.5-sonnet' });
 }
 
-async function withBusy(label: string, fn: () => Promise<void>): Promise<void> {
+type BusyResult = { readonly state: string; readonly text: string } | undefined;
+
+function applyTurnSummary(turn: AgentTurnSummary): BusyResult {
+  lastTurn = turn;
+  if (controller) previewUrlEl.textContent = controller.previewUrl;
+  if (turn.error) {
+    answerEl.textContent = turn.text ? `${turn.text}\n\nError: ${turn.error}` : turn.error;
+    return { state: 'error', text: `Error: ${turn.error}` };
+  }
+  answerEl.textContent = turn.text;
+  return undefined;
+}
+
+async function withBusy(label: string, fn: () => Promise<BusyResult>): Promise<void> {
   busy = true;
   setStatus('running', label);
   syncButtons();
   try {
-    await fn();
-    setStatus('ready', 'Ready');
+    const outcome = await fn();
+    if (outcome) {
+      setStatus(outcome.state, outcome.text);
+    } else {
+      setStatus('ready', 'Ready');
+    }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     setStatus('error', `Error: ${message}`);
@@ -201,29 +218,29 @@ async function withBusy(label: string, fn: () => Promise<void>): Promise<void> {
 
 runDemoBtn.addEventListener('click', () => {
   void withBusy('Running autonomous bug-fix loop...', async () => {
-    if (!controller) return;
-    lastTurn = await controller.runDemoBugfix();
-    answerEl.textContent = lastTurn.text;
-    previewUrlEl.textContent = controller.previewUrl;
+    if (!controller) return undefined;
+    return applyTurnSummary(await controller.runDemoBugfix());
   });
 });
 
 restoreCpBtn.addEventListener('click', () => {
   void withBusy('Restoring latest checkpoint...', async () => {
-    if (!controller) return;
+    if (!controller) return undefined;
     const restored = await controller.restoreLatestCheckpoint();
     answerEl.textContent = restored
       ? 'Restored checkpoint and restarted preview.'
       : 'No checkpoint available.';
     previewUrlEl.textContent = controller.previewUrl;
+    return undefined;
   });
 });
 
 restartSrvBtn.addEventListener('click', () => {
   void withBusy('Restarting preview server...', async () => {
-    if (!controller) return;
+    if (!controller) return undefined;
     const url = await controller.restartPreview();
     previewUrlEl.textContent = url;
+    return undefined;
   });
 });
 
@@ -231,11 +248,9 @@ runPromptBtn.addEventListener('click', () => {
   const text = promptEl.value.trim();
   if (!text) return;
   void withBusy('Running agent prompt...', async () => {
-    if (!controller) return;
+    if (!controller) return undefined;
     const client = createByokClient();
-    lastTurn = await controller.runPrompt(text, client);
-    answerEl.textContent = lastTurn.text;
-    previewUrlEl.textContent = controller.previewUrl;
+    return applyTurnSummary(await controller.runPrompt(text, client));
   });
 });
 
