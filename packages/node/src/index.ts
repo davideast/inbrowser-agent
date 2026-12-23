@@ -1207,7 +1207,6 @@ export class BrowserContainer {
         () =>
           navigator.serviceWorker
             .register(scriptURL, {
-              type: 'module',
               scope: '/',
             })
             .catch((cause: unknown) => {

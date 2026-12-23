@@ -214,9 +214,9 @@ async function runBuild() {
     },
   };
 
-  // Bundle all 6 ESM entries together with chunk splitting so shared code
+  // Bundle the 5 ESM entries together with chunk splitting so shared code
   // (buffer, base64-js, ieee754, process/browser.js, protocol, errors,
-  // resource-policy, snapshot, sw/service-worker) is emitted once.
+  // resource-policy, snapshot, service-worker) is emitted once.
   const esmResult = await build({
     ...sharedBundleOptions,
     splitting: true,
@@ -225,10 +225,22 @@ async function runBuild() {
       runtime: 'src/index.ts',
       kernel: 'src/kernel.ts',
       'context-compiler-worker': 'src/context-compiler-worker.ts',
-      sw: 'src/sw.ts',
       'service-worker': 'src/service-worker.ts',
       process: 'src/process.ts',
     },
+    plugins: [memfsShimPlugin, deadDepShimsPlugin, nodeInternalPlugin],
+    alias: PROCESS_BUNDLE_ALIAS,
+  });
+
+  // Bundle standalone sw.js as a classic self-contained IIFE script so
+  // browsers that reject module service workers (e.g. Firefox) can register it.
+  const { outdir: _esmOutdir, ...classicSwBase } = sharedBundleOptions;
+  const swResult = await build({
+    ...classicSwBase,
+    format: 'iife',
+    splitting: false,
+    entryPoints: ['src/sw.ts'],
+    outfile: 'dist/sw.js',
     plugins: [memfsShimPlugin, deadDepShimsPlugin, nodeInternalPlugin],
     alias: PROCESS_BUNDLE_ALIAS,
   });
@@ -315,6 +327,7 @@ async function runBuild() {
   const noticeInputs = Object.fromEntries(
     Object.entries({
       ...esmResult.metafile.inputs,
+      ...swResult.metafile.inputs,
       ...preview.metafile.inputs,
       ...originSocket.metafile.inputs,
       ...previewWorker.metafile.inputs,
