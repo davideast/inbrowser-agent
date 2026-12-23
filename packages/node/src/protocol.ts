@@ -68,15 +68,19 @@ class FrameWriter {
   private buf = new Uint8Array(256);
   private view = new DataView(this.buf.buffer);
   private pos = 0;
-  private readonly active = new Set<object>();
+  private active: Set<object> | null = null;
 
   constructor() {
-    this.ensure(4);
     this.buf[0] = FRAME_MAGIC_0;
     this.buf[1] = FRAME_MAGIC_1;
     this.buf[2] = FRAME_MAGIC_2;
     this.buf[3] = FRAME_VERSION;
     this.pos = 4;
+  }
+
+  private getActive(): Set<object> {
+    if (this.active === null) this.active = new Set();
+    return this.active;
   }
 
   private ensure(extra: number): void {
@@ -122,11 +126,34 @@ class FrameWriter {
   }
 
   writeStringValue(text: string): void {
+    const len = text.length;
+    if (len <= 256) {
+      let ascii = true;
+      for (let i = 0; i < len; i++) {
+        if (text.charCodeAt(i) >= 0x80) {
+          ascii = false;
+          break;
+        }
+      }
+      if (ascii) {
+        this.ensure(5 + len);
+        const buf = this.buf;
+        let p = this.pos;
+        buf[p++] = TAG_STRING;
+        buf[p++] = len & 0xff;
+        buf[p++] = (len >>> 8) & 0xff;
+        buf[p++] = (len >>> 16) & 0xff;
+        buf[p++] = (len >>> 24) & 0xff;
+        for (let i = 0; i < len; i++) buf[p++] = text.charCodeAt(i);
+        this.pos = p;
+        return;
+      }
+    }
     if (hasLoneSurrogate(text)) {
       this.writeU8(TAG_UTF16_STRING);
-      this.writeU32(text.length);
-      this.ensure(text.length * 2);
-      for (let i = 0; i < text.length; i++) {
+      this.writeU32(len);
+      this.ensure(len * 2);
+      for (let i = 0; i < len; i++) {
         this.view.setUint16(this.pos, text.charCodeAt(i), true);
         this.pos += 2;
       }
@@ -184,8 +211,9 @@ class FrameWriter {
       return;
     }
     if (Array.isArray(value)) {
-      if (this.active.has(value)) throw new TypeError('Converting circular structure to binary');
-      this.active.add(value);
+      const active = this.getActive();
+      if (active.has(value)) throw new TypeError('Converting circular structure to binary');
+      active.add(value);
       try {
         this.writeU8(TAG_ARRAY);
         this.writeU32(value.length);
@@ -194,31 +222,32 @@ class FrameWriter {
           else this.writeValue(value[i]);
         }
       } finally {
-        this.active.delete(value);
+        active.delete(value);
       }
       return;
     }
     if (record(value)) {
-      if (this.active.has(value)) throw new TypeError('Converting circular structure to binary');
-      this.active.add(value);
+      const active = this.getActive();
+      if (active.has(value)) throw new TypeError('Converting circular structure to binary');
+      active.add(value);
       try {
         const keys = Object.keys(value);
-        const kept: Array<[string, unknown]> = [];
+        this.writeU8(TAG_OBJECT);
+        const countPos = this.pos;
+        this.writeU32(0);
+        let written = 0;
         for (let i = 0; i < keys.length; i++) {
           const key = keys[i]!;
           const item = value[key];
-          if (item !== undefined && typeof item !== 'function' && typeof item !== 'symbol')
-            kept.push([key, item]);
+          if (item !== undefined && typeof item !== 'function' && typeof item !== 'symbol') {
+            this.writeStringValue(key);
+            this.writeValue(item);
+            written++;
+          }
         }
-        this.writeU8(TAG_OBJECT);
-        this.writeU32(kept.length);
-        for (let i = 0; i < kept.length; i++) {
-          const entry = kept[i]!;
-          this.writeStringValue(entry[0]);
-          this.writeValue(entry[1]);
-        }
+        this.view.setUint32(countPos, written, true);
       } finally {
-        this.active.delete(value);
+        active.delete(value);
       }
       return;
     }
@@ -279,6 +308,21 @@ export function decode(bytes: Uint8Array): unknown {
     if (tag === TAG_STRING) {
       const len = readU32();
       requireBytes(len);
+      if (len <= 64) {
+        let ascii = true;
+        for (let i = 0; i < len; i++) {
+          if (bytes[pos + i]! >= 0x80) {
+            ascii = false;
+            break;
+          }
+        }
+        if (ascii) {
+          let out = '';
+          const end = pos + len;
+          while (pos < end) out += String.fromCharCode(bytes[pos++]!);
+          return out;
+        }
+      }
       const text = decoder.decode(bytes.subarray(pos, pos + len));
       pos += len;
       return text;
@@ -391,12 +435,30 @@ export function decode(bytes: Uint8Array): unknown {
 const STATUS_WAITING = 0;
 const STATUS_COMPLETE = 1;
 const STATUS_MORE = 2;
+const STATUS_REQUEST = 3;
+const STATUS_READY = 5;
+const SAB_SPIN_LIMIT = 8192;
+const SAB_SYNC_SLICE_MS = 8;
+
+type WaitAsyncFn = (
+  typedArray: Int32Array,
+  index: number,
+  value: number,
+  timeout?: number,
+) => { async: false; value: 'not-equal' | 'timed-out' } | { async: true; value: Promise<string> };
+
+function getWaitAsync(): WaitAsyncFn | undefined {
+  const fn = (Atomics as { waitAsync?: unknown }).waitAsync;
+  return typeof fn === 'function' ? (fn as WaitAsyncFn) : undefined;
+}
 
 export class Syscalls {
   private readonly control: Int32Array;
   private readonly payload: Uint8Array;
   private sequence = 0;
   private poisoned = false;
+  private sabChecked = false;
+  private sabRequestsEnabled = false;
   constructor(
     private port: MessagePort,
     shared: SharedArrayBuffer,
@@ -409,16 +471,22 @@ export class Syscalls {
     this.payload = new Uint8Array(shared, HEADER_BYTES);
   }
 
-  private waitForTurn(deadline: number): number {
+  private waitForTurn(deadline: number, expected = STATUS_WAITING, spin = false): number {
+    if (spin) {
+      for (let i = 0; i < SAB_SPIN_LIMIT; i++) {
+        const status = Atomics.load(this.control, 0);
+        if (status !== expected) return status;
+      }
+    }
     for (;;) {
       const status = Atomics.load(this.control, 0);
-      if (status !== STATUS_WAITING) return status;
+      if (status !== expected) return status;
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
         this.poisoned = true;
         throw fault('ETIMEDOUT', 'Kernel did not complete syscall');
       }
-      Atomics.wait(this.control, 0, STATUS_WAITING, remaining);
+      Atomics.wait(this.control, 0, expected, remaining);
     }
   }
 
@@ -457,38 +525,57 @@ export class Syscalls {
         actual: request.length,
       });
 
-    const deadline = Date.now() + this.callTimeoutMs;
-    Atomics.store(this.control, 0, STATUS_WAITING);
-    let posted = false;
-    try {
-      if (request.length <= CAPACITY) {
-        this.port.postMessage(request);
-        posted = true;
-      } else {
-        for (let offset = 0; offset < request.length; offset += CAPACITY) {
-          const end = Math.min(request.length, offset + CAPACITY);
-          this.port.postMessage({
-            v5Chunk: 'req',
-            sequence,
-            totalBytes: request.length,
-            offset,
-            data: request.slice(offset, end),
-          });
-          posted = true;
-        }
-      }
-    } catch (error) {
-      if (posted) {
-        this.poisoned = true;
-      } else {
-        this.sequence--;
-      }
-      if (error instanceof RangeError && error.message.includes('Maximum call stack size exceeded'))
-        throw new RangeError('Maximum call stack size exceeded');
-      throw error;
+    if (!this.sabChecked) {
+      this.sabChecked = true;
+      this.sabRequestsEnabled = Atomics.load(this.control, 0) === STATUS_READY;
     }
 
-    const firstStatus = this.waitForTurn(deadline);
+    const deadline = Date.now() + this.callTimeoutMs;
+    const useSabRequest = this.sabRequestsEnabled && request.length <= CAPACITY;
+    let firstStatus: number;
+    if (useSabRequest) {
+      this.payload.set(request, 0);
+      Atomics.store(this.control, 1, request.length);
+      Atomics.store(this.control, 2, sequence);
+      Atomics.store(this.control, 3, request.length);
+      Atomics.store(this.control, 0, STATUS_REQUEST);
+      Atomics.notify(this.control, 0);
+      firstStatus = this.waitForTurn(deadline, STATUS_REQUEST, true);
+    } else {
+      Atomics.store(this.control, 0, STATUS_WAITING);
+      let posted = false;
+      try {
+        if (request.length <= CAPACITY) {
+          this.port.postMessage(request);
+          posted = true;
+        } else {
+          for (let offset = 0; offset < request.length; offset += CAPACITY) {
+            const end = Math.min(request.length, offset + CAPACITY);
+            this.port.postMessage({
+              v5Chunk: 'req',
+              sequence,
+              totalBytes: request.length,
+              offset,
+              data: request.slice(offset, end),
+            });
+            posted = true;
+          }
+        }
+      } catch (error) {
+        if (posted) {
+          this.poisoned = true;
+        } else {
+          this.sequence--;
+        }
+        if (
+          error instanceof RangeError &&
+          error.message.includes('Maximum call stack size exceeded')
+        )
+          throw new RangeError('Maximum call stack size exceeded');
+        throw error;
+      }
+      firstStatus = this.waitForTurn(deadline);
+    }
     const firstSize = Atomics.load(this.control, 1);
     const firstSeq = Atomics.load(this.control, 2);
     const rawTotal = Atomics.load(this.control, 3);
@@ -550,13 +637,22 @@ export interface SyscallResponder {
   dispose(): void;
 }
 
+export interface SyscallResponderOptions {
+  sabRequests?: boolean;
+}
+
 export function createSyscallResponder(
   shared: SharedArrayBuffer,
   handler: (op: string, args: unknown[]) => unknown,
   getMaxPayloadBytes: () => number = () => DEFAULT_MAX_SYSCALL_BYTES,
+  options?: SyscallResponderOptions,
 ): SyscallResponder {
   const control = new Int32Array(shared, 0, 4);
   const payload = new Uint8Array(shared, HEADER_BYTES);
+  const waitAsync = options?.sabRequests === true ? getWaitAsync() : undefined;
+  let disposed = false;
+  let waitArmed = false;
+  let yieldTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingRequest: {
     sequence: number;
     totalBytes: number;
@@ -634,6 +730,79 @@ export function createSyscallResponder(
     }
     sendReplyBytes(sequence, encodedReply, maxBytes);
   };
+
+  const processSabRequest = (): void => {
+    const maxBytes = Math.min(getMaxPayloadBytes(), 0x7fffffff);
+    const size = Atomics.load(control, 1);
+    const seq = Atomics.load(control, 2);
+    const total = Atomics.load(control, 3);
+    pendingRequest = null;
+    rejectedRequest = null;
+    pendingReply = null;
+    if (size < 0 || size > CAPACITY || total !== size) {
+      sendReplyBytes(
+        Number.isInteger(seq) ? seq : -1,
+        encode({ ok: false, error: errorRecord(fault('EPROTO', 'Invalid syscall request')) }),
+        maxBytes,
+      );
+      return;
+    }
+    executeFrame(payload.slice(0, size), maxBytes, Number.isInteger(seq) ? seq : -1);
+  };
+
+  const scheduleArmWait = (): void => {
+    if (!waitAsync || disposed || waitArmed || yieldTimer !== undefined) return;
+    yieldTimer = setTimeout(() => {
+      yieldTimer = undefined;
+      armWait();
+    }, 0);
+  };
+
+  const armWait = (): void => {
+    if (!waitAsync || disposed || waitArmed || yieldTimer !== undefined) return;
+    const sliceStart = Date.now();
+    let syncFlips = 0;
+    for (;;) {
+      if (disposed) return;
+      const status = Atomics.load(control, 0);
+      if (status === STATUS_REQUEST) {
+        if (++syncFlips > 16 && Date.now() - sliceStart >= SAB_SYNC_SLICE_MS) {
+          scheduleArmWait();
+          return;
+        }
+        try {
+          processSabRequest();
+        } catch {
+          // Mirror port.onmessage: never crash the shared kernel Worker.
+        }
+        continue;
+      }
+      const result = waitAsync(control, 0, status);
+      if (!result.async) {
+        if (++syncFlips > 16 && Date.now() - sliceStart >= SAB_SYNC_SLICE_MS) {
+          scheduleArmWait();
+          return;
+        }
+        continue;
+      }
+      waitArmed = true;
+      result.value.then(
+        () => {
+          waitArmed = false;
+          armWait();
+        },
+        () => {
+          waitArmed = false;
+        },
+      );
+      return;
+    }
+  };
+
+  if (waitAsync) {
+    Atomics.store(control, 0, STATUS_READY);
+    armWait();
+  }
 
   return {
     handleMessage(data: unknown): void {
@@ -807,6 +976,11 @@ export function createSyscallResponder(
       );
     },
     dispose(): void {
+      disposed = true;
+      if (yieldTimer !== undefined) {
+        clearTimeout(yieldTimer);
+        yieldTimer = undefined;
+      }
       pendingRequest = null;
       rejectedRequest = null;
       pendingReply = null;

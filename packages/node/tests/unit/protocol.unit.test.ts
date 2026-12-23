@@ -545,3 +545,89 @@ describe('Syscalls multi-chunk >1 MiB SAB v5 transport', () => {
     expect(sys.call('healthy', [])).toBe('recovered');
   });
 });
+
+describe('Syscalls SAB waitAsync single-chunk request fast path', () => {
+  it('handshakes via STATUS_READY, handles single-chunk calls, falls back to MessagePort for > CAPACITY, rejects invalid header sizes, and stops on dispose', async () => {
+    const waitAsyncSupported = typeof (Atomics as { waitAsync?: unknown }).waitAsync === 'function';
+    if (!waitAsyncSupported) return;
+
+    const shared = new SharedArrayBuffer(HEADER_BYTES + CAPACITY);
+    const control = new Int32Array(shared, 0, 4);
+    const posted: unknown[] = [];
+    const responder = createSyscallResponder(
+      shared,
+      (op, args) => {
+        if (op === 'statLike') {
+          return { mode: 0o100644, size: 123, path: args[0] };
+        }
+        return args[0];
+      },
+      () => 4 * 1024 * 1024,
+      { sabRequests: true },
+    );
+
+    try {
+      // Responder advertises STATUS_READY (5).
+      expect(Atomics.load(control, 0)).toBe(5);
+
+      // Drive a single-chunk SAB request directly (async waitAsync completes on next microtask).
+      const req = encode({ version: VERSION, sequence: 1, op: 'statLike', args: ['/a/b.txt'] });
+      new Uint8Array(shared, HEADER_BYTES).set(req, 0);
+      Atomics.store(control, 1, req.byteLength);
+      Atomics.store(control, 2, 1);
+      Atomics.store(control, 3, req.byteLength);
+      Atomics.store(control, 0, 3);
+      Atomics.notify(control, 0);
+
+      for (let i = 0; i < 200 && Atomics.load(control, 0) === 3; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      expect(Atomics.load(control, 0)).toBe(1);
+      const size = Atomics.load(control, 1);
+      expect(Atomics.load(control, 2)).toBe(1);
+      const decoded = unwrap(decode(new Uint8Array(shared, HEADER_BYTES, size).slice()));
+      expect(decoded).toEqual({ mode: 0o100644, size: 123, path: '/a/b.txt' });
+
+      // Invalid header size (size > CAPACITY) yields EPROTO without crashing responder.
+      Atomics.store(control, 1, CAPACITY + 1);
+      Atomics.store(control, 2, 2);
+      Atomics.store(control, 3, CAPACITY + 1);
+      Atomics.store(control, 0, 3);
+      Atomics.notify(control, 0);
+      for (let i = 0; i < 200 && Atomics.load(control, 0) === 3; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      expect(Atomics.load(control, 0)).toBe(1);
+      const errSize = Atomics.load(control, 1);
+      expect(() =>
+        unwrap(decode(new Uint8Array(shared, HEADER_BYTES, errSize).slice())),
+      ).toThrowError(expect.objectContaining({ code: 'EPROTO' }));
+
+      // MessagePort multi-chunk requests still work on the same responder.
+      const big = new Uint8Array(CAPACITY + 128);
+      big[0] = 0x11;
+      big[big.length - 1] = 0x22;
+      const port = loopbackPort((data: unknown) => {
+        posted.push(data);
+        responder.handleMessage(data);
+      });
+      const sys = new Syscalls(port, shared, 200, 4 * 1024 * 1024);
+      const echoed = expectUint8Array(sys.call('echo', [big]));
+      expect(echoed.byteLength).toBe(big.byteLength);
+      expect(echoed[0]).toBe(0x11);
+      expect(echoed[echoed.length - 1]).toBe(0x22);
+      expect(posted.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      responder.dispose();
+    }
+
+    // After dispose(), further STATUS_REQUEST flips are ignored.
+    Atomics.store(control, 1, 0);
+    Atomics.store(control, 2, 9);
+    Atomics.store(control, 3, 0);
+    Atomics.store(control, 0, 3);
+    Atomics.notify(control, 0);
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 1));
+    expect(Atomics.load(control, 0)).toBe(3);
+  });
+});
