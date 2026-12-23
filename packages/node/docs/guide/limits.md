@@ -33,6 +33,6 @@ Measured with `bun run --cwd packages/node smoke:browsers` (`packages/node/scrip
 
 | Browser | Version | COI / SAB | OPFS `createWritable` | `boot` | `fs` | `spawn` | `install` (IDB) | `install` (`auto`) | `preview` | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Chromium | `145.0.7632.6` | yes / yes | yes | pass (187 ms) | pass (10 ms) | pass (288 ms) | pass (749 ms) | pass (48 ms) | pass (550 ms) | Full suite supported and CI-tested. |
-| Firefox | `146.0.1` | yes / yes | yes | fail (448 ms) | skipped | skipped | skipped | skipped | skipped | Classic Service Workers register, but `sw.js` uses ES module `import` syntax (`type: 'module'`), which fails script evaluation in Firefox 146. Unblocking Firefox requires bundling `sw.js` as a classic self-contained script. |
+| Chromium | `145.0.7632.6` | yes / yes | yes | pass (254 ms) | pass (14 ms) | pass (511 ms) | pass (924 ms) | pass (42 ms) | pass (495 ms) | Full suite supported and CI-tested. |
+| Firefox | `146.0.1` | yes / yes | yes | pass (991 ms) | pass (10 ms) | pass (1078 ms) | pass (2297 ms) | pass (236 ms) | pass (1073 ms) | Smoke matrix passes 6/6 with standalone classic IIFE `sw.js` (no `type: 'module'` SW registration). Full Playwright E2E suite runs on Chromium. |
 | WebKit | `26.0` | not run | not run | not run | not run | not run | not run | not run | not run | Launch blocked on this Linux host due to missing system libraries (`libicudata.so.76`, `libicui18n.so.76`, `libicuuc.so.76`, `libxml2.so.2`, `libevent-2.1.so.7`). Run `smoke:browsers -- --browsers webkit` on macOS or a host with Playwright WebKit system deps installed. |

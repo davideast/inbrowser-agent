@@ -224,7 +224,6 @@ test('rebinds cleanly across compatible host Service Worker controllerchange rep
     };
 
     await navigator.serviceWorker.register('/__host_sw__.js?rev=1', {
-      type: 'module',
       scope: '/',
     });
     await waitForControllerSuffix('/__host_sw__.js?rev=1');
@@ -252,12 +251,10 @@ test('rebinds cleanly across compatible host Service Worker controllerchange rep
 
       // Replace controller back-to-back with compatible runtime ServiceWorker instances
       await navigator.serviceWorker.register('/__host_sw__.js?rev=2', {
-        type: 'module',
         scope: '/',
       });
       await waitForControllerSuffix('/__host_sw__.js?rev=2');
       await navigator.serviceWorker.register('/__host_sw__.js?rev=3', {
-        type: 'module',
         scope: '/',
       });
       await waitForControllerSuffix('/__host_sw__.js?rev=3');
