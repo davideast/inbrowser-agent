@@ -23,6 +23,13 @@ import type {
   SandboxTool,
 } from './types.js';
 
+export {
+  type CreateNpmPackageServiceOptions,
+  type NpmDependencySection,
+  type NpmPackageInstallResult,
+  createNpmPackageService,
+} from './node-npm.js';
+
 export interface NodeFileStatLike {
   readonly type: 'file' | 'directory' | 'symlink';
   readonly mode: number;

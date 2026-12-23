@@ -1,5 +1,43 @@
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { expect, test } from '@playwright/test';
 import type * as RuntimeModule from '../../src/index';
+
+function buildTar(entries: Record<string, string>): Uint8Array {
+  const blocks: Uint8Array[] = [];
+  const enc = new TextEncoder();
+  for (const [name, content] of Object.entries(entries)) {
+    const data = enc.encode(content);
+    const header = new Uint8Array(512);
+    header.set(enc.encode(name), 0);
+    header.set(enc.encode('0000644\0'), 100);
+    header.set(enc.encode('0000000\0'), 108);
+    header.set(enc.encode('0000000\0'), 116);
+    header.set(enc.encode(`${data.length.toString(8).padStart(11, '0')}\0`), 124);
+    header.set(enc.encode(`${(1700000000).toString(8).padStart(11, '0')}\0`), 136);
+    header.fill(32, 148, 156);
+    header[156] = 48;
+    header.set(enc.encode('ustar\0'), 257);
+    header.set(enc.encode('00'), 263);
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += header[i]!;
+    header.set(enc.encode(`${checksum.toString(8).padStart(6, '0')}\0 `), 148);
+    blocks.push(header);
+    const padded = Math.ceil(data.length / 512) * 512;
+    const body = new Uint8Array(padded);
+    body.set(data, 0);
+    blocks.push(body);
+  }
+  blocks.push(new Uint8Array(1024));
+  const total = blocks.reduce((acc, b) => acc + b.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const b of blocks) {
+    out.set(b, offset);
+    offset += b.length;
+  }
+  return out;
+}
 
 test('drives createAgentSession + @inbrowser/sandbox/node over BrowserContainer (edit, test, checkpoint/restore, preview_port)', async ({
   page,
@@ -391,4 +429,185 @@ test('adapts 3-origin SandboxContainer into @inbrowser/sandbox/node with checkpo
   expect(result.exposedOk).toBe(true);
   expect(result.previewUrl).toMatch(/^http:\/\/.+\.localhost:\d+\/?$/);
   expect(result.previewHost.endsWith(result.expectedPortSuffix)).toBe(true);
+});
+
+test('installs npm packages by name on lockfile-less /app, imports in guest Node, and rolls back on SHA-512 failure', async ({
+  page,
+}) => {
+  const prefixTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({
+        name: 'demo-prefix',
+        version: '1.0.0',
+        type: 'module',
+        exports: './index.js',
+      }),
+      'package/index.js': 'export const PREFIX = "HI:";\n',
+    }),
+  );
+  const greeterTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({
+        name: 'demo-greeter',
+        version: '1.2.0',
+        type: 'module',
+        exports: './index.js',
+        dependencies: { 'demo-prefix': '^1.0.0' },
+      }),
+      'package/index.js':
+        'import { PREFIX } from "demo-prefix";\nexport function greet(name) { return PREFIX + name; }\n',
+    }),
+  );
+  const tamperedRealTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'tampered-pkg', version: '1.0.0' }),
+      'package/index.js': 'module.exports = "clean";\n',
+    }),
+  );
+  const tamperedBadTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'tampered-pkg', version: '1.0.0' }),
+      'package/index.js': 'module.exports = "tampered";\n',
+    }),
+  );
+  const sri = (bytes: Uint8Array) =>
+    `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+
+  const packuments: Record<string, unknown> = {
+    'demo-prefix': {
+      name: 'demo-prefix',
+      'dist-tags': { latest: '1.0.0' },
+      versions: {
+        '1.0.0': {
+          name: 'demo-prefix',
+          version: '1.0.0',
+          dist: {
+            tarball: 'https://registry.npmjs.org/demo-prefix/-/demo-prefix-1.0.0.tgz',
+            integrity: sri(prefixTgz),
+          },
+        },
+      },
+    },
+    'demo-greeter': {
+      name: 'demo-greeter',
+      'dist-tags': { latest: '1.2.0' },
+      versions: {
+        '1.2.0': {
+          name: 'demo-greeter',
+          version: '1.2.0',
+          dependencies: { 'demo-prefix': '^1.0.0' },
+          dist: {
+            tarball: 'https://registry.npmjs.org/demo-greeter/-/demo-greeter-1.2.0.tgz',
+            integrity: sri(greeterTgz),
+          },
+        },
+      },
+    },
+    'tampered-pkg': {
+      name: 'tampered-pkg',
+      'dist-tags': { latest: '1.0.0' },
+      versions: {
+        '1.0.0': {
+          name: 'tampered-pkg',
+          version: '1.0.0',
+          dist: {
+            tarball: 'https://registry.npmjs.org/tampered-pkg/-/tampered-pkg-1.0.0.tgz',
+            integrity: sri(tamperedRealTgz),
+          },
+        },
+      },
+    },
+  };
+  const tarballs: Record<string, Buffer> = {
+    '/demo-prefix/-/demo-prefix-1.0.0.tgz': prefixTgz,
+    '/demo-greeter/-/demo-greeter-1.2.0.tgz': greeterTgz,
+    '/tampered-pkg/-/tampered-pkg-1.0.0.tgz': tamperedBadTgz,
+  };
+
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (tarballs[pathname]) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/octet-stream',
+        body: tarballs[pathname],
+      });
+      return;
+    }
+    const name = decodeURIComponent(pathname.slice(1));
+    if (packuments[name]) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(packuments[name]),
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, body: 'Not Found' });
+  });
+
+  await page.goto('/agent-sandbox-e2e.html');
+
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const sandboxUrl = '/__pkg__/sandbox/node.js';
+    const [{ BrowserContainer }, { createNodeSandbox, createNpmPackageService }] =
+      await Promise.all([import(runtimeUrl) as Promise<typeof RuntimeModule>, import(sandboxUrl)]);
+
+    const container = await BrowserContainer.boot();
+    const packages = createNpmPackageService({ container, cwd: '/app' });
+    const sandbox = await createNodeSandbox({
+      container,
+      cwd: '/app',
+      services: { packages },
+    });
+
+    try {
+      const okInstall = await sandbox.tools.run('package_install', { name: 'demo-greeter' });
+      const pkgAfterOk = await sandbox.fs.promises.readFile('package.json', 'utf8');
+      const lockAfterOk = await sandbox.fs.promises.readFile('package-lock.json', 'utf8');
+      const guestRun = await sandbox.tools.run('bash', {
+        command: "node -e \"import('demo-greeter').then(m => console.log(m.greet('world')))\"",
+      });
+
+      const badInstall = await sandbox.tools.run('package_install', { name: 'tampered-pkg' });
+      const pkgAfterFail = await sandbox.fs.promises.readFile('package.json', 'utf8');
+      const lockAfterFail = await sandbox.fs.promises.readFile('package-lock.json', 'utf8');
+      let tamperedDirExists = true;
+      try {
+        await sandbox.fs.promises.stat('node_modules/tampered-pkg');
+      } catch {
+        tamperedDirExists = false;
+      }
+
+      return {
+        capabilitiesPackages: sandbox.capabilities.packages,
+        okInstall,
+        pkgAfterOk,
+        lockAfterOk,
+        guestRunOk: guestRun.ok,
+        guestStdout: (guestRun.data as { stdout: string }).stdout.trim(),
+        badInstallOk: badInstall.ok,
+        badInstallSummary: badInstall.summary,
+        pkgRolledBack: pkgAfterFail === pkgAfterOk,
+        lockRolledBack: lockAfterFail === lockAfterOk,
+        tamperedDirExists,
+      };
+    } finally {
+      sandbox.destroy();
+      await container.teardown();
+    }
+  });
+
+  expect(result.capabilitiesPackages).toBe(true);
+  expect(result.okInstall.ok).toBe(true);
+  expect(JSON.parse(result.pkgAfterOk).dependencies).toEqual({ 'demo-greeter': '^1.2.0' });
+  expect(JSON.parse(result.lockAfterOk).lockfileVersion).toBe(3);
+  expect(result.guestRunOk).toBe(true);
+  expect(result.guestStdout).toBe('HI:world');
+  expect(result.badInstallOk).toBe(false);
+  expect(result.badInstallSummary).toMatch(/integrity|SHA-512|hash|digest/i);
+  expect(result.pkgRolledBack).toBe(true);
+  expect(result.lockRolledBack).toBe(true);
+  expect(result.tamperedDirExists).toBe(false);
 });
