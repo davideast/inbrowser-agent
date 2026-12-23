@@ -375,7 +375,7 @@ import { createSandboxAgentTools } from '@inbrowser/agent/sandbox';
 import type { ContextWindowTraceHostContext } from '@inbrowser/agent/usage';
 import { emptyModelUsage, withRetry, type ModelRequest } from '@inbrowser/model';
 import { createSandbox, standardSandboxTools, type Sandbox } from '@inbrowser/sandbox';
-import { createNodeSandbox, nodeSandboxTools, previewPortTool, type NodeSandbox } from '@inbrowser/sandbox/node';
+import { createNodeSandbox, createNpmPackageService, nodeSandboxTools, previewPortTool, type NodeSandbox } from '@inbrowser/sandbox/node';
 
 export const surface = {
   createAgentSession,
@@ -387,6 +387,7 @@ export const surface = {
   createSandbox,
   standardSandboxTools,
   createNodeSandbox,
+  createNpmPackageService,
   nodeSandboxTools,
   previewPortTool,
 };
@@ -750,11 +751,13 @@ assert.equal(dispatchRead.ok, true);
 console.log('  ✓ workspace+sandbox: memory workspace, tools, checkpoints, and agent bridge work');
 
 // === @inbrowser/sandbox/node ===
-import { createNodeSandbox, nodeSandboxTools, previewPortTool } from '@inbrowser/sandbox/node';
+import { createNodeSandbox, createNpmPackageService, nodeSandboxTools, previewPortTool } from '@inbrowser/sandbox/node';
 assert.equal(typeof createNodeSandbox, 'function');
+assert.equal(typeof createNpmPackageService, 'function');
 assert.equal(typeof nodeSandboxTools, 'function');
 assert.equal(typeof previewPortTool, 'function');
 assert.equal(sandboxRoot.createNodeSandbox, undefined, 'createNodeSandbox belongs on /node subpath');
+assert.equal(sandboxRoot.createNpmPackageService, undefined, 'createNpmPackageService belongs on /node subpath');
 const fakeFiles = new Map([['/app', { dir: true }]]);
 const fakeNodeSandbox = await createNodeSandbox({
   container: {

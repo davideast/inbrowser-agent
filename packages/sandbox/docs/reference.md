@@ -101,7 +101,11 @@ zero runtime dependency on `@inbrowser/node`.
   `{ name, version }` specs on its own, `services.packages` is unset,
   `capabilities.packages` is `false`, and `package_install` is omitted from the
   default tool list unless the caller configures a real `SandboxPackageService`
-  via `options.services.packages`.
+  via `options.services.packages`. Pass `createNpmPackageService({ container, cwd })`
+  (exported from `@inbrowser/sandbox/node`, not `@inbrowser/sandbox` root) to
+  enable opt-in resolution from `https://registry.npmjs.org` with v3 lockfile
+  generation, strict SHA-512 enforcement, and rollback of `package.json` /
+  `package-lock.json` on failure.
 - **Lifecycle:** `destroy()` cancels watchers, kills sandbox-spawned processes,
   calls `unpreview()` on exposed ports, and optionally tears down/disposes the
   container when `teardownOnDestroy: true`.
