@@ -104,4 +104,72 @@ describe('provider tool-wire encoding (nested ToolSpec)', () => {
       properties: { query: { type: 'string' } },
     });
   });
+
+  it('gemini: preserves typed anyOf value schema in ui_act-shaped functionDeclarations', async () => {
+    const uiActTool: ToolSpec = {
+      type: 'function',
+      function: {
+        name: 'ui_act',
+        description: 'Execute UI steps',
+        parameters: {
+          type: 'object',
+          properties: {
+            rev: { type: 'integer' },
+            steps: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  kind: { type: 'string', enum: ['fill', 'setValue', 'select'] },
+                  value: {
+                    description:
+                      'Text string (fill), string/number (setValue), or option string/string[] (select).',
+                    anyOf: [
+                      { type: 'string' },
+                      { type: 'number' },
+                      { type: 'array', items: { type: 'string' } },
+                    ],
+                  },
+                },
+                required: ['kind'],
+              },
+            },
+          },
+          required: ['rev', 'steps'],
+        },
+      },
+    };
+    const req: ModelRequest = {
+      messages: [{ role: 'user', text: 'fill input' }],
+      tools: [uiActTool],
+      toolUseEnabled: true,
+    };
+    const body = JSON.parse(
+      await buildGeminiRequest({ apiKey: 'sk-test', model: 'gemini-2.5-flash' }, req).text(),
+    ) as {
+      tools?: {
+        functionDeclarations: {
+          name: string;
+          parameters: {
+            properties: {
+              steps: {
+                items: {
+                  properties: {
+                    value: { description?: string; anyOf?: unknown[] };
+                  };
+                };
+              };
+            };
+          };
+        }[];
+      }[];
+    };
+    const valueSchema =
+      body.tools?.[0]?.functionDeclarations[0]?.parameters.properties.steps.items.properties.value;
+    expect(valueSchema?.anyOf).toEqual([
+      { type: 'string' },
+      { type: 'number' },
+      { type: 'array', items: { type: 'string' } },
+    ]);
+  });
 });

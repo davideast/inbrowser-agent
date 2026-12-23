@@ -189,6 +189,41 @@ describe('@inbrowser/driver/tools — tool surface, schemas, and argument valida
     expect(UI_ACT_SCHEMA.required).toEqual(['rev', 'steps']);
     expect(UI_CAPTURE_SCHEMA.required).toEqual(['mode']);
     expect(UI_EVAL_SCHEMA.required).toEqual(['expression']);
+
+    // Every schema node across driver tools must declare type or anyOf for Gemini v1beta.
+    const isObj = (v: unknown): v is Record<string, unknown> =>
+      typeof v === 'object' && v !== null && !Array.isArray(v);
+    const assertTypedSchema = (node: unknown, path: string): void => {
+      if (!isObj(node)) return;
+      expect(
+        typeof node.type === 'string' || Array.isArray(node.anyOf),
+        `${path} must declare type or anyOf`,
+      ).toBe(true);
+      if (isObj(node.properties)) {
+        for (const [key, prop] of Object.entries(node.properties)) {
+          assertTypedSchema(prop, `${path}.properties.${key}`);
+        }
+      }
+      if (node.items) assertTypedSchema(node.items, `${path}.items`);
+      if (Array.isArray(node.anyOf)) {
+        node.anyOf.forEach((branch, index) => assertTypedSchema(branch, `${path}.anyOf[${index}]`));
+      }
+    };
+    for (const [name, schema] of [
+      ['ui_observe', UI_OBSERVE_SCHEMA],
+      ['ui_act', UI_ACT_SCHEMA],
+      ['ui_capture', UI_CAPTURE_SCHEMA],
+      ['ui_eval', UI_EVAL_SCHEMA],
+    ] as const) {
+      assertTypedSchema(schema, name);
+    }
+    const stepItems = UI_ACT_SCHEMA.properties?.steps?.items;
+    expect(isObj(stepItems)).toBe(true);
+    const stepProps = isObj(stepItems) ? stepItems.properties : undefined;
+    expect(isObj(stepProps)).toBe(true);
+    expect(isObj(stepProps) ? stepProps.value : undefined).toMatchObject({
+      anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'array', items: { type: 'string' } }],
+    });
   });
 
   it('defensively validates malformed LLM arguments and normalizes target refs and whitespace scopes', async () => {

@@ -114,6 +114,7 @@ const DRIVER_STEP_SCHEMA: DriverJsonSchema = {
     value: {
       description:
         'Text string (fill), string/number (setValue), or option string/string[] (select).',
+      anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'array', items: { type: 'string' } }],
     },
     submit: {
       type: 'boolean',
