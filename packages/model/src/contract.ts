@@ -10,10 +10,21 @@
  * never pulls in the on-device engine or `@huggingface/transformers`.
  */
 
+/** Binary image attachment carried on a user or tool-result message. */
+export interface ModelImageAttachment {
+  readonly mimeType: string;
+  /** Base64-encoded image bytes (without a `data:...;base64,` prefix). */
+  readonly data: string;
+  /** Optional caption or filename hint (e.g. "screenshot 800x600"). */
+  readonly label?: string;
+}
+
 /** A turn of the conversation handed to a model. */
 export interface ModelMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   text?: string;
+  /** Optional image attachments (user prompts or multimodal tool results). */
+  images?: readonly ModelImageAttachment[];
   /** Tool calls the assistant made (assistant turns). */
   toolCalls?: { id: string; name: string; args: unknown; signature?: string }[];
   /** The call this message answers (tool-result turns). */

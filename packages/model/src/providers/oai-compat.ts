@@ -37,9 +37,13 @@ interface OaiToolCall {
   function: { name: string; arguments: string };
 }
 
+type OaiContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 interface OaiMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content?: string | null;
+  content?: string | OaiContentPart[] | null;
   tool_calls?: OaiToolCall[];
   tool_call_id?: string;
   name?: string;
@@ -47,9 +51,25 @@ interface OaiMessage {
 
 export function toOaiMessages(messages: ModelMessage[]): OaiMessage[] {
   const out: OaiMessage[] = [];
-  for (const m of messages) {
-    if (m.role === 'system' || m.role === 'user') {
-      out.push({ role: m.role, content: m.text ?? '' });
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role === 'system') {
+      out.push({ role: 'system', content: m.text ?? '' });
+      continue;
+    }
+    if (m.role === 'user') {
+      if (m.images && m.images.length > 0) {
+        const parts: OaiContentPart[] = [{ type: 'text', text: m.text ?? '' }];
+        for (const img of m.images) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+          });
+        }
+        out.push({ role: 'user', content: parts });
+      } else {
+        out.push({ role: 'user', content: m.text ?? '' });
+      }
       continue;
     }
     if (m.role === 'assistant') {
@@ -71,12 +91,41 @@ export function toOaiMessages(messages: ModelMessage[]): OaiMessage[] {
       continue;
     }
     if (m.role === 'tool') {
-      out.push({
-        role: 'tool',
-        tool_call_id: m.toolCallId ?? '',
-        name: m.name ?? '',
-        content: m.resultJson ?? '',
-      });
+      // Emit all consecutive tool messages first (OpenAI requires every
+      // tool_call_id to be answered before any subsequent user message),
+      // then attach any tool-result images in a single follow-up user turn.
+      const imageParts: OaiContentPart[] = [];
+      const labels: string[] = [];
+      let toolMsg: ModelMessage | undefined = m;
+      while (toolMsg?.role === 'tool') {
+        out.push({
+          role: 'tool',
+          tool_call_id: toolMsg.toolCallId ?? '',
+          name: toolMsg.name ?? '',
+          content: toolMsg.resultJson ?? '',
+        });
+        for (const img of toolMsg.images ?? []) {
+          if (img.label) labels.push(img.label);
+          else if (toolMsg.name) labels.push(toolMsg.name);
+          imageParts.push({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+          });
+        }
+        i += 1;
+        toolMsg = messages[i];
+      }
+      i -= 1;
+      if (imageParts.length > 0) {
+        const caption =
+          labels.length > 0
+            ? `Tool image attachment(s): ${labels.join(', ')}`
+            : 'Tool image attachment(s)';
+        out.push({
+          role: 'user',
+          content: [{ type: 'text', text: caption }, ...imageParts],
+        });
+      }
     }
   }
   return out;

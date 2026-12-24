@@ -235,14 +235,60 @@ function pickReasoning(
   return null;
 }
 
+type OaiContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 function toOaiMessages(messages: ModelMessage[]): OaiMessage[] {
   const out: OaiMessage[] = [];
-  for (const m of messages) {
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
     if (m.role === 'tool') {
+      const imageParts: OaiContentPart[] = [];
+      const labels: string[] = [];
+      let toolMsg: ModelMessage | undefined = m;
+      while (toolMsg?.role === 'tool') {
+        out.push({
+          role: 'tool',
+          content: toolMsg.resultJson ?? '',
+          tool_call_id: toolMsg.toolCallId ?? '',
+        });
+        for (const img of toolMsg.images ?? []) {
+          if (img.label) labels.push(img.label);
+          else if (toolMsg.name) labels.push(toolMsg.name);
+          imageParts.push({
+            type: 'image_url',
+            image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+          });
+        }
+        i += 1;
+        toolMsg = messages[i];
+      }
+      i -= 1;
+      if (imageParts.length > 0) {
+        const caption =
+          labels.length > 0
+            ? `Tool image attachment(s): ${labels.join(', ')}`
+            : 'Tool image attachment(s)';
+        out.push({
+          role: 'user',
+          content: [{ type: 'text', text: caption }, ...imageParts],
+        });
+      }
+      continue;
+    }
+    if (m.role === 'user' && m.images && m.images.length > 0) {
       out.push({
-        role: 'tool',
-        content: m.resultJson ?? '',
-        tool_call_id: m.toolCallId ?? '',
+        role: 'user',
+        content: [
+          { type: 'text', text: m.text ?? '' },
+          ...m.images.map(
+            (img): OaiContentPart => ({
+              type: 'image_url',
+              image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+            }),
+          ),
+        ],
       });
       continue;
     }
@@ -261,7 +307,7 @@ function toOaiMessages(messages: ModelMessage[]): OaiMessage[] {
 
 interface OaiMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string;
+  content: string | OaiContentPart[];
   tool_call_id?: string;
   tool_calls?: Array<{
     id: string;

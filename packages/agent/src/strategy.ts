@@ -480,13 +480,7 @@ export function createReactLoopStrategy(options: ReactLoopOptions = {}): AgentSt
             const call = pendingToolCalls[i]!;
             const result = results[i]!;
             yield { kind: 'tool_result', id: call.id, result };
-            messages.push({
-              role: 'tool',
-              toolCallId: call.id,
-              name: call.name,
-              resultJson: JSON.stringify(safeSerializable(result)),
-              text: '',
-            });
+            messages.push(toToolResultMessage(call, result));
             successfulToolResultsThisRun += 1;
           }
         } else {
@@ -499,13 +493,7 @@ export function createReactLoopStrategy(options: ReactLoopOptions = {}): AgentSt
               input.toolContext(),
             );
             yield { kind: 'tool_result', id: call.id, result };
-            messages.push({
-              role: 'tool',
-              toolCallId: call.id,
-              name: call.name,
-              resultJson: JSON.stringify(safeSerializable(result)),
-              text: '',
-            });
+            messages.push(toToolResultMessage(call, result));
             successfulToolResultsThisRun += 1;
           }
         }
@@ -587,12 +575,79 @@ function safeParse(s: string): unknown {
   }
 }
 
-function safeSerializable(value: ToolResult): unknown {
-  // Strip non-serializable fields (functions, symbols) that might
-  // sneak into ToolResult.data. Most handlers return plain objects;
-  // this is belt-and-suspenders.
+function toToolResultMessage(call: { id: string; name: string }, result: ToolResult): ModelMessage {
+  const images =
+    Array.isArray(result.images) && result.images.length > 0 ? result.images : undefined;
+  return {
+    role: 'tool',
+    toolCallId: call.id,
+    name: call.name,
+    resultJson: JSON.stringify(serializeToolResultForModel(result)),
+    ...(images ? { images } : {}),
+    text: '',
+  };
+}
+
+function isBinaryBuffer(
+  value: unknown,
+): value is ArrayBufferView | ArrayBuffer | SharedArrayBuffer {
+  if (ArrayBuffer.isView(value)) return true;
+  if (value instanceof ArrayBuffer) return true;
+  if (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) return true;
+  return false;
+}
+
+/**
+ * Prepare a `ToolResult` for model-facing `resultJson`.
+ *
+ * - Strips host-only fields (`workspacePatch`, `runtimePatch`, `images`, `omitDataFromModel`).
+ * - Omits `data` altogether when `omitDataFromModel` is true (e.g. tools whose
+ *   `summary` already contains the compact model-facing representation).
+ * - Replaces binary buffers (`Uint8Array`, `ArrayBuffer`, etc.) with a compact
+ *   placeholder so raw bytes are never JSON-expanded into `{"0":137,"1":80,...}`.
+ */
+export function serializeToolResultForModel(value: ToolResult): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    ok: value.ok,
+    summary: value.summary,
+  };
+  if (value.omitDataFromModel || value.data === undefined) {
+    return base;
+  }
+  const seen = new WeakSet<object>();
+  const sanitize = (node: unknown): unknown => {
+    if (node === null || node === undefined) return node;
+    const t = typeof node;
+    if (t === 'string' || t === 'number' || t === 'boolean') return node;
+    if (t === 'bigint') return node.toString();
+    if (t === 'function' || t === 'symbol') return undefined;
+    if (isBinaryBuffer(node)) return `[binary ${node.byteLength} bytes]`;
+    if (typeof node === 'object') {
+      if (node instanceof Date) return node.toISOString();
+      if (seen.has(node)) return '[circular]';
+      seen.add(node);
+      if (Array.isArray(node)) {
+        const out = node.map((item) => {
+          const cleaned = sanitize(item);
+          return cleaned === undefined ? null : cleaned;
+        });
+        seen.delete(node);
+        return out;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node)) {
+        const cleaned = sanitize(v);
+        if (cleaned !== undefined) out[k] = cleaned;
+      }
+      seen.delete(node);
+      return out;
+    }
+    return undefined;
+  };
   try {
-    return JSON.parse(JSON.stringify(value));
+    const cleanedData = sanitize(value.data);
+    if (cleanedData !== undefined) base.data = cleanedData;
+    return base;
   } catch {
     return { ok: value.ok, summary: value.summary };
   }
