@@ -39,6 +39,7 @@ interface GeminiPart {
   text?: string;
   thought?: boolean;
   thoughtSignature?: string;
+  inlineData?: { mimeType: string; data: string };
   functionCall?: { name?: string; args?: Record<string, unknown> };
   functionResponse?: { name: string; response: { result: unknown } };
 }
@@ -68,13 +69,18 @@ function toGeminiBody(config: CloudProviderConfig, req: ModelRequest): GeminiBod
   const contents: GeminiContent[] = [];
   let systemText = '';
 
-  for (const m of req.messages) {
+  for (let i = 0; i < req.messages.length; i++) {
+    const m = req.messages[i]!;
     if (m.role === 'system') {
       systemText += (systemText ? '\n\n' : '') + (m.text ?? '');
       continue;
     }
     if (m.role === 'user') {
-      contents.push({ role: 'user', parts: [{ text: m.text ?? '' }] });
+      const parts: GeminiPart[] = [{ text: m.text ?? '' }];
+      for (const img of m.images ?? []) {
+        parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+      }
+      contents.push({ role: 'user', parts });
       continue;
     }
     if (m.role === 'assistant') {
@@ -97,23 +103,34 @@ function toGeminiBody(config: CloudProviderConfig, req: ModelRequest): GeminiBod
       continue;
     }
     if (m.role === 'tool') {
-      let parsed: unknown = null;
-      try {
-        if (m.resultJson) parsed = JSON.parse(m.resultJson);
-      } catch {
-        parsed = m.resultJson;
-      }
-      contents.push({
-        role: 'user',
-        parts: [
-          {
-            functionResponse: {
-              name: m.name ?? 'tool',
-              response: { result: parsed },
-            },
+      // Group consecutive tool responses into one user turn so parallel
+      // tool calls keep strict user/model alternation, and attach any
+      // images as sibling inlineData parts (accepted by both Gemini 2.5
+      // and Gemini 3 without hitting 2.5's functionResponse.parts limit).
+      const parts: GeminiPart[] = [];
+      const imageParts: GeminiPart[] = [];
+      let toolMsg: (typeof req.messages)[number] | undefined = m;
+      while (toolMsg?.role === 'tool') {
+        let parsed: unknown = null;
+        try {
+          if (toolMsg.resultJson) parsed = JSON.parse(toolMsg.resultJson);
+        } catch {
+          parsed = toolMsg.resultJson;
+        }
+        parts.push({
+          functionResponse: {
+            name: toolMsg.name ?? 'tool',
+            response: { result: parsed },
           },
-        ],
-      });
+        });
+        for (const img of toolMsg.images ?? []) {
+          imageParts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+        }
+        i += 1;
+        toolMsg = req.messages[i];
+      }
+      i -= 1;
+      contents.push({ role: 'user', parts: [...parts, ...imageParts] });
     }
   }
 

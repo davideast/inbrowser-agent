@@ -41,6 +41,7 @@ export type {
 export type {
   ModelClient,
   ModelErrorEvent,
+  ModelImageAttachment,
   ModelRequest,
   ModelEvent,
   ModelMessage,
@@ -66,6 +67,7 @@ export type {
   ToolHandler,
   AgentTools,
   ToolContext,
+  ToolImageAttachment,
   ToolResult,
   ToolCall,
   ToolRegistry,
@@ -187,7 +189,7 @@ export type {
   StrategyRunInput,
   StrategyEvent,
 } from './types/strategy.js';
-export { createReactLoopStrategy } from './strategy.js';
+export { createReactLoopStrategy, serializeToolResultForModel } from './strategy.js';
 
 export type { RetrievalStrategyOpts } from './retrieval.js';
 export { createRetrievalStrategy } from './retrieval.js';

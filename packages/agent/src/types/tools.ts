@@ -109,11 +109,28 @@ export interface StitchClient {
   context(): StitchContext;
 }
 
+export interface ToolImageAttachment {
+  readonly mimeType: string;
+  /** Base64-encoded image bytes (without a `data:...;base64,` prefix). */
+  readonly data: string;
+  readonly label?: string;
+}
+
 export interface ToolResult<D = unknown> {
   ok: boolean;
   /** One-line human-readable summary the model can quote back. */
   summary: string;
+  /**
+   * Structured result payload. Kept intact on host `tool_result`/`tool_finished`
+   * events; binary buffers inside `data` are never JSON-expanded into model
+   * prompts, and setting `omitDataFromModel: true` omits `data` from `resultJson`
+   * altogether when `summary` already carries the model-facing representation.
+   */
   data?: D;
+  /** Optional model-facing image attachments (e.g. screenshots from `ui_capture`). */
+  images?: readonly ToolImageAttachment[];
+  /** Omit `data` from model `resultJson` while keeping it on host events. */
+  omitDataFromModel?: boolean;
   /** Patches applied by the session to its own state. */
   workspacePatch?: Partial<Workspace>;
   runtimePatch?: Partial<RuntimeState>;

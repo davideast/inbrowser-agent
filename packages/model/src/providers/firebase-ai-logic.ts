@@ -48,6 +48,10 @@ interface FirebaseAiLogicPart {
   text?: string;
   thought?: boolean;
   thoughtSignature?: string;
+  inlineData?: {
+    mimeType: string;
+    data: string;
+  };
   functionCall?: {
     id?: string;
     name?: string;
@@ -383,7 +387,11 @@ function toFirebaseRequest(
     if (message.role === 'system') {
       systemInstruction += `${systemInstruction ? '\n\n' : ''}${message.text ?? ''}`;
     } else if (message.role === 'user') {
-      contents.push({ role: 'user', parts: [{ text: message.text ?? '' }] });
+      const parts: FirebaseAiLogicPart[] = [{ text: message.text ?? '' }];
+      for (const img of message.images ?? []) {
+        parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+      }
+      contents.push({ role: 'user', parts });
     } else if (message.role === 'assistant') {
       const parts: FirebaseAiLogicPart[] = [];
       if (message.text) parts.push({ text: message.text });
@@ -400,6 +408,7 @@ function toFirebaseRequest(
       if (parts.length > 0) contents.push({ role: 'model', parts });
     } else if (message.role === 'tool') {
       const parts: FirebaseAiLogicPart[] = [];
+      const imageParts: FirebaseAiLogicPart[] = [];
       let toolMessage = message;
       while (toolMessage?.role === 'tool') {
         parts.push({
@@ -411,11 +420,17 @@ function toFirebaseRequest(
             response: parseFunctionResponse(toolMessage.resultJson),
           },
         });
+        for (const img of toolMessage.images ?? []) {
+          imageParts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+        }
         index += 1;
         toolMessage = req.messages[index]!;
       }
       index -= 1;
       contents.push({ role: 'function', parts });
+      if (imageParts.length > 0) {
+        contents.push({ role: 'user', parts: imageParts });
+      }
     }
   }
 
