@@ -30,4 +30,4 @@ Eight packages under `packages/`:
 
 ## Status
 
-Pre-1.0. Under `@inbrowser/*`, `node` is at `0.10.0`, `driver` at `0.6.1`, `workspace` at `0.5.1`, and the remaining packages (`model`, `resumable`, `relay`, `sandbox`, `agent`) are at `0.5.0`, using `workspace:^` internal ranges rewritten to semver by `bun pm pack`.
+Pre-1.0. Under `@inbrowser/*`, `node` is at `0.12.0`, `sandbox` at `0.7.0`, `driver` at `0.6.1`, `workspace` at `0.5.1`, and the remaining packages (`model`, `resumable`, `relay`, `agent`) are at `0.5.0`, using `workspace:^` internal ranges rewritten to semver by `bun pm pack`.
