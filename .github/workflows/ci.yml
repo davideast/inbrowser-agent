@@ -60,6 +60,7 @@ jobs:
       - run: bun run build
       - run: bun run typecheck
       - run: bun run test
+      - run: bun run --cwd examples/coding-agent-browser test
       - run: bun run smoke
       - name: Bench size sanity for @inbrowser/node
         run: bun run --cwd packages/node bench:size > /dev/null

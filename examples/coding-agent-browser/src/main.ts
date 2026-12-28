@@ -259,13 +259,16 @@ providerEl.addEventListener('change', () => {
     providerEl.value === 'gemini' ? 'gemini-2.5-flash' : 'anthropic/claude-3.5-sonnet';
 });
 
-const sandboxUrl = new URLSearchParams(window.location.search).get('sandbox')?.trim() || undefined;
+const params = new URLSearchParams(window.location.search);
+const sandboxUrl = params.get('sandbox')?.trim() || undefined;
+const enableNpmPackages = params.get('npm') === '1' || params.get('npm') === 'true';
 const ready = (async () => {
   try {
     controller = await createCodingAgentController({
       iframe: previewFrame,
       assetBaseURL: '/',
       ...(sandboxUrl ? { sandboxUrl } : {}),
+      ...(enableNpmPackages ? { enableNpmPackages: true } : {}),
       onTimeline: () => renderTimeline(),
       onCapture: () => renderCaptures(),
       onStateChange: () => syncButtons(),

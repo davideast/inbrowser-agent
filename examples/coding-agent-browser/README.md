@@ -15,7 +15,7 @@ From the monorepo root (after `bun run build`):
 bun run --cwd examples/coding-agent-browser dev
 ```
 
-Open `http://127.0.0.1:5178/` and click **Run autonomous bug-fix demo** (works offline with zero API keys), or paste a BYOK OpenRouter or Gemini API key to send your own prompts.
+Open `http://127.0.0.1:5178/` and click **Run autonomous bug-fix demo** (works offline with zero API keys), or paste a BYOK OpenRouter or Gemini API key to send your own prompts. Add `?npm=1` to opt into `createNpmPackageService` (`package_install` against `https://registry.npmjs.org`).
 
 ## What the autonomous demo loop proves
 

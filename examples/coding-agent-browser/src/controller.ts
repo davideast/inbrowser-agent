@@ -13,7 +13,11 @@ import { createDriverTools } from '@inbrowser/driver/tools';
 import type { ModelClient } from '@inbrowser/model';
 import { BrowserContainer, type ContainerProcess, SandboxContainer } from '@inbrowser/node';
 import type { SandboxCheckpoint, SandboxEvent } from '@inbrowser/sandbox';
-import { type NodeSandbox, createNodeSandbox } from '@inbrowser/sandbox/node';
+import {
+  type NodeSandbox,
+  createNodeSandbox,
+  createNpmPackageService,
+} from '@inbrowser/sandbox/node';
 import { createScriptedBugfixModelClient } from './demo-model.js';
 import { STARTER_APP_PORT, createStarterAppFiles } from './template.js';
 
@@ -121,6 +125,13 @@ export interface CodingAgentControllerOptions {
    * `sandbox="allow-scripts allow-same-origin allow-forms"` to the preview iframe.
    */
   readonly sandboxUrl?: string;
+  /**
+   * Opt-in flag enabling `createNpmPackageService` (`package_install` tool)
+   * against `https://registry.npmjs.org`. Off by default so the demo runs offline.
+   */
+  readonly enableNpmPackages?: boolean;
+  /** Optional custom `fetch` passed to `createNpmPackageService`. */
+  readonly packagesFetch?: typeof globalThis.fetch;
   readonly onTimeline?: (entry: TimelineEntry) => void;
   readonly onCapture?: (frame: CapturedFrame) => void;
   readonly onStateChange?: () => void;
@@ -219,11 +230,22 @@ export async function createCodingAgentController(
         assetBaseURL: options.assetBaseURL ?? '/',
       });
   await container.mount(createStarterAppFiles());
+  const npmPackages = options.enableNpmPackages
+    ? createNpmPackageService({
+        container,
+        cwd: '/app',
+        ...(options.packagesFetch ? { fetch: options.packagesFetch } : {}),
+      })
+    : undefined;
   const sandbox = await createNodeSandbox<CodingAgentContainer>({
     container,
     cwd: '/app',
     preview: { port: STARTER_APP_PORT },
+    ...(npmPackages ? { services: { packages: npmPackages } } : {}),
   });
+  if (npmPackages) {
+    record('host', 'packages', 'Enabled opt-in npm package_install (registry.npmjs.org)');
+  }
 
   sandbox.on((ev: SandboxEvent) => {
     if (ev.type === 'file') {
@@ -376,7 +398,9 @@ export async function createCodingAgentController(
       systemPromptBuilder: () =>
         [
           'You are an in-browser coding agent debugging a full-stack Node.js + SQLite web app in /app.',
-          'Use bash (`node --test tasks.test.mjs`), read, edit, restart_preview, ui_observe, ui_act, and ui_capture to diagnose, fix, and verify the live UI.',
+          sandbox.capabilities.packages
+            ? 'Use bash (`node --test tasks.test.mjs`), read, edit, package_install, restart_preview, ui_observe, ui_act, and ui_capture to diagnose, fix, and verify the live UI.'
+            : 'Use bash (`node --test tasks.test.mjs`), read, edit, restart_preview, ui_observe, ui_act, and ui_capture to diagnose, fix, and verify the live UI.',
         ].join(' '),
       metrics: createMetricsCollector(),
       history: [],

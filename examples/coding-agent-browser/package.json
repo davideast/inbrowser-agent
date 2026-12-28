@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5178",
     "build": "tsc -p tsconfig.json --noEmit && vite build",
-    "preview": "vite preview --host 127.0.0.1 --port 5178"
+    "preview": "vite preview --host 127.0.0.1 --port 5178",
+    "test": "bun test"
   },
   "dependencies": {
     "@inbrowser/agent": "workspace:*",
