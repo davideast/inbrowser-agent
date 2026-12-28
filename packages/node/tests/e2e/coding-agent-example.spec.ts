@@ -1,9 +1,47 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { expect, test } from '@playwright/test';
+
+function buildTar(entries: Record<string, string>): Uint8Array {
+  const blocks: Uint8Array[] = [];
+  const enc = new TextEncoder();
+  for (const [name, content] of Object.entries(entries)) {
+    const data = enc.encode(content);
+    const header = new Uint8Array(512);
+    header.set(enc.encode(name), 0);
+    header.set(enc.encode('0000644\0'), 100);
+    header.set(enc.encode('0000000\0'), 108);
+    header.set(enc.encode('0000000\0'), 116);
+    header.set(enc.encode(`${data.length.toString(8).padStart(11, '0')}\0`), 124);
+    header.set(enc.encode(`${(1700000000).toString(8).padStart(11, '0')}\0`), 136);
+    header.fill(32, 148, 156);
+    header[156] = 48;
+    header.set(enc.encode('ustar\0'), 257);
+    header.set(enc.encode('00'), 263);
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += header[i]!;
+    header.set(enc.encode(`${checksum.toString(8).padStart(6, '0')}\0 `), 148);
+    blocks.push(header);
+    const padded = Math.ceil(data.length / 512) * 512;
+    const body = new Uint8Array(padded);
+    body.set(data, 0);
+    blocks.push(body);
+  }
+  blocks.push(new Uint8Array(1024));
+  const total = blocks.reduce((acc, b) => acc + b.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const b of blocks) {
+    out.set(b, offset);
+    offset += b.length;
+  }
+  return out;
+}
 
 const repoRoot = fileURLToPath(new URL('../../../..', import.meta.url));
 const exampleDistDir = path.join(repoRoot, 'examples', 'coding-agent-browser', 'dist');
@@ -384,5 +422,326 @@ test('runs examples/coding-agent-browser across 3 mutually cross-origin tiers wi
     expect(pageErrors).toEqual([]);
   } finally {
     await env.close();
+  }
+});
+
+test('runs mocked-wire BYOK Gemini (with ?npm=1 package_install + multimodal ui_capture + 400 error) and OpenRouter (multimodal + 500 error)', async ({
+  context,
+  page,
+}) => {
+  test.setTimeout(60_000);
+  expect(
+    existsSync(path.join(exampleDistDir, 'index.html')),
+    'Build examples/coding-agent-browser before running this E2E test',
+  ).toBe(true);
+
+  const demoTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({
+        name: 'demo-hi',
+        version: '1.0.0',
+        main: 'index.js',
+      }),
+      'package/index.js': 'module.exports = (name) => "hi " + name;\n',
+    }),
+  );
+  const demoIntegrity = `sha512-${createHash('sha512').update(demoTgz).digest('base64')}`;
+
+  await context.route('https://registry.npmjs.org/**', async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/demo-hi') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          name: 'demo-hi',
+          'dist-tags': { latest: '1.0.0' },
+          versions: {
+            '1.0.0': {
+              name: 'demo-hi',
+              version: '1.0.0',
+              dist: {
+                tarball: 'https://registry.npmjs.org/demo-hi/-/demo-hi-1.0.0.tgz',
+                integrity: demoIntegrity,
+              },
+            },
+          },
+        }),
+      });
+      return;
+    }
+    if (pathname === '/demo-hi/-/demo-hi-1.0.0.tgz') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/octet-stream',
+        body: demoTgz,
+      });
+      return;
+    }
+    await route.fulfill({ status: 404, body: 'not found' });
+  });
+
+  const geminiBodies: Array<Record<string, unknown>> = [];
+  let geminiMode: 'success' | 'error' = 'success';
+  await context.route('https://generativelanguage.googleapis.com/**', async (route) => {
+    const raw = route.request().postData() ?? '{}';
+    geminiBodies.push(JSON.parse(raw) as Record<string, unknown>);
+    if (geminiMode === 'error') {
+      await route.fulfill({
+        status: 400,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { message: 'INVALID_ARGUMENT: simulated key error' } }),
+      });
+      return;
+    }
+    const body =
+      geminiBodies.length === 1
+        ? `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [
+                    { functionCall: { name: 'package_install', args: { name: 'demo-hi' } } },
+                    {
+                      functionCall: {
+                        name: 'ui_capture',
+                        args: { mode: 'screenshot', format: 'png' },
+                      },
+                    },
+                  ],
+                },
+                finishReason: 'STOP',
+              },
+            ],
+            usageMetadata: { promptTokenCount: 25, candidatesTokenCount: 8 },
+          })}\n\n`
+        : `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ text: 'Installed demo-hi and verified screenshot.' }],
+                },
+                finishReason: 'STOP',
+              },
+            ],
+            usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 7 },
+          })}\n\n`;
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body,
+    });
+  });
+
+  const openrouterBodies: Array<Record<string, unknown>> = [];
+  let openrouterMode: 'success' | 'error' = 'success';
+  await context.route('https://openrouter.ai/api/v1/chat/completions', async (route) => {
+    const raw = route.request().postData() ?? '{}';
+    openrouterBodies.push(JSON.parse(raw) as Record<string, unknown>);
+    if (openrouterMode === 'error') {
+      await route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: { message: 'simulated upstream outage' } }),
+      });
+      return;
+    }
+    const body =
+      openrouterBodies.length === 1
+        ? [
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'or_cap_1',
+                        type: 'function',
+                        function: {
+                          name: 'ui_capture',
+                          arguments: '{"mode":"screenshot","format":"png"}',
+                        },
+                      },
+                    ],
+                  },
+                  finish_reason: 'tool_calls',
+                },
+              ],
+              usage: { prompt_tokens: 20, completion_tokens: 6 },
+            })}`,
+            'data: [DONE]',
+          ].join('\n\n') + '\n\n'
+        : [
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: { content: 'OpenRouter saw the screenshot.' },
+                  finish_reason: 'stop',
+                },
+              ],
+              usage: { prompt_tokens: 35, completion_tokens: 5 },
+            })}`,
+            'data: [DONE]',
+          ].join('\n\n') + '\n\n';
+    await route.fulfill({
+      status: 200,
+      contentType: 'text/event-stream',
+      body,
+    });
+  });
+
+  const server = await startStaticServer(exampleDistDir);
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  try {
+    await page.goto(`${server.url}/?npm=1`);
+    await expect(page.getByTestId('status')).toHaveAttribute('data-state', 'ready', {
+      timeout: 25_000,
+    });
+
+    // 1. Gemini success: package_install + multimodal ui_capture screenshot.
+    await page.locator('#provider').selectOption('gemini');
+    await page.locator('#api-key').fill('fake-gemini-key');
+    await page.locator('#prompt').fill('Install demo-hi and capture a screenshot.');
+    await page.locator('#run-prompt').click();
+    await expect(page.getByTestId('status')).toHaveAttribute('data-state', 'ready', {
+      timeout: 25_000,
+    });
+    await expect(page.getByTestId('answer')).toHaveText(
+      'Installed demo-hi and verified screenshot.',
+    );
+    await expect(page.getByTestId('capture-count')).toHaveText('1');
+
+    expect(geminiBodies).toHaveLength(2);
+    const firstGeminiDecls = (
+      geminiBodies[0]!.tools as Array<{
+        functionDeclarations: Array<{
+          name: string;
+          parameters: {
+            properties?: {
+              steps?: {
+                items?: {
+                  properties?: {
+                    value?: { anyOf?: unknown[] };
+                  };
+                };
+              };
+            };
+          };
+        }>;
+      }>
+    )[0]!.functionDeclarations;
+    expect(firstGeminiDecls.map((d) => d.name)).toContain('package_install');
+    const uiActDecl = firstGeminiDecls.find((d) => d.name === 'ui_act');
+    expect(uiActDecl?.parameters.properties?.steps?.items?.properties?.value?.anyOf).toEqual([
+      { type: 'string' },
+      { type: 'number' },
+      { type: 'array', items: { type: 'string' } },
+    ]);
+
+    const secondGeminiJson = JSON.stringify(geminiBodies[1]);
+    expect(secondGeminiJson).not.toContain('"0":137');
+    const geminiContents = geminiBodies[1]!.contents as Array<{
+      role: string;
+      parts: Array<Record<string, unknown>>;
+    }>;
+    const geminiToolTurn = geminiContents[2]!;
+    expect(geminiToolTurn.role).toBe('user');
+    expect(
+      geminiToolTurn.parts.some(
+        (p) =>
+          p.inlineData !== undefined &&
+          (p.inlineData as { mimeType?: string }).mimeType === 'image/png',
+      ),
+    ).toBe(true);
+
+    const installedPkg = await page.evaluate(async () => {
+      const app = (
+        window as unknown as {
+          __codingAgentApp?: {
+            getController: () => {
+              sandbox: {
+                fs: { promises: { readFile: (p: string, enc: string) => Promise<string> } };
+              };
+            } | null;
+          };
+        }
+      ).__codingAgentApp;
+      return app
+        ?.getController()
+        ?.sandbox.fs.promises.readFile('/app/node_modules/demo-hi/package.json', 'utf8');
+    });
+    expect(JSON.parse(installedPkg ?? '{}')).toMatchObject({ name: 'demo-hi', version: '1.0.0' });
+
+    // 2. Gemini error path: HTTP 400 stays in error state and records timeline error.
+    geminiMode = 'error';
+    await page.locator('#prompt').fill('Trigger error');
+    await page.locator('#run-prompt').click();
+    await expect(page.getByTestId('status')).toHaveAttribute('data-state', 'error', {
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId('answer')).toContainText('INVALID_ARGUMENT: simulated key error');
+    await expect(page.getByTestId('timeline').locator('li[data-ok="false"]').last()).toContainText(
+      '[agent:error]',
+    );
+
+    // 3. OpenRouter success: multimodal ui_capture screenshot as follow-up user image_url.
+    await page.locator('#provider').selectOption('openrouter');
+    await page.locator('#api-key').fill('fake-openrouter-key');
+    await page.locator('#prompt').fill('Capture with OpenRouter');
+    await page.locator('#run-prompt').click();
+    await expect(page.getByTestId('status')).toHaveAttribute('data-state', 'ready', {
+      timeout: 20_000,
+    });
+    await expect(page.getByTestId('answer')).toHaveText('OpenRouter saw the screenshot.');
+
+    expect(openrouterBodies).toHaveLength(2);
+    const secondOrJson = JSON.stringify(openrouterBodies[1]);
+    expect(secondOrJson).not.toContain('"0":137');
+    const orMessages = openrouterBodies[1]!.messages as Array<{ role: string; content: unknown }>;
+    expect(orMessages[3]?.role).toBe('tool');
+    expect(typeof orMessages[3]?.content).toBe('string');
+    expect(orMessages[4]?.role).toBe('user');
+    const orUserParts = orMessages[4]?.content as Array<{
+      type: string;
+      image_url?: { url: string };
+    }>;
+    expect(
+      orUserParts.some(
+        (p) =>
+          p.type === 'image_url' && p.image_url?.url.startsWith('data:image/png;base64,') === true,
+      ),
+    ).toBe(true);
+
+    // 4. OpenRouter error path: HTTP 500 stays in error state and records timeline error.
+    openrouterMode = 'error';
+    await page.locator('#prompt').fill('Trigger OpenRouter error');
+    await page.locator('#run-prompt').click();
+    await expect(page.getByTestId('status')).toHaveAttribute('data-state', 'error', {
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId('answer')).toContainText('simulated upstream outage');
+    await expect(page.getByTestId('timeline').locator('li[data-ok="false"]').last()).toContainText(
+      '[agent:error]',
+    );
+
+    await page.evaluate(async () => {
+      const app = (
+        window as unknown as {
+          __codingAgentApp?: {
+            getController: () => { dispose: () => Promise<void> } | null;
+          };
+        }
+      ).__codingAgentApp;
+      await app?.getController()?.dispose();
+    });
+
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await server.close();
   }
 });
