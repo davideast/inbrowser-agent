@@ -29,10 +29,10 @@ What `@inbrowser/node` supports, how its browser adaptations work, and where it 
 
 ## Cross-browser baseline
 
-Measured with `bun run --cwd packages/node smoke:browsers` (`packages/node/scripts/cross-browser-smoke.mjs`, headless Playwright on Linux, `COOP: same-origin` + `COEP: require-corp`):
+Measured with `bun run --cwd packages/node smoke:browsers` (`packages/node/scripts/cross-browser-smoke.mjs`, headless Playwright on Linux, `COOP: same-origin` + `COEP: require-corp`). Firefox and WebKit timings are from the `browser-smoke` CI job (`ubuntu-24.04`, run `52397627792`):
 
 | Browser | Version | COI / SAB | OPFS `createWritable` | `boot` | `fs` | `spawn` | `install` (IDB) | `install` (`auto`) | `preview` | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Chromium | `145.0.7632.6` | yes / yes | yes | pass (254 ms) | pass (14 ms) | pass (511 ms) | pass (924 ms) | pass (42 ms) | pass (495 ms) | Full suite supported and CI-tested. |
-| Firefox | `146.0.1` | yes / yes | yes | pass (991 ms) | pass (10 ms) | pass (1078 ms) | pass (2297 ms) | pass (236 ms) | pass (1073 ms) | Smoke matrix passes 6/6 with standalone classic IIFE `sw.js` (no `type: 'module'` SW registration). Full Playwright E2E suite runs on Chromium. |
-| WebKit | `26.0` | not run | not run | not run | not run | not run | not run | not run | not run | Launch blocked on this Linux host due to missing system libraries (`libicudata.so.76`, `libicui18n.so.76`, `libicuuc.so.76`, `libxml2.so.2`, `libevent-2.1.so.7`). Run `smoke:browsers -- --browsers webkit` on macOS or a host with Playwright WebKit system deps installed. |
+| Firefox | `146.0.1` | yes / yes | yes | pass (190 ms) | pass (3 ms) | pass (216 ms) | pass (375 ms) | pass (17 ms) | pass (194 ms) | Smoke matrix passes 6/6 with standalone classic IIFE `sw.js` (no `type: 'module'` SW registration). Blocking gate in CI (`browser-smoke`). Full Playwright E2E suite runs on Chromium. |
+| WebKit | `26.0` | yes / yes | no | pass (91 ms) | pass (7 ms) | pass (162 ms) | pass (252 ms) | pass (6 ms) | pass (144 ms) | Smoke matrix passes 6/6 in CI (`browser-smoke`, informational) with `auto` falling back to IndexedDB because `OPFS createWritable` is unavailable. The smoke harness stubs the fixture tarball in page `fetch()` because WebKit routes Service-Worker-controlled fetches past Playwright `context.route`. Full Playwright E2E suite runs on Chromium. |
