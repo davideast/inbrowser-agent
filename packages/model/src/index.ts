@@ -27,6 +27,7 @@ export type {
   ModelClient,
   ModelErrorEvent,
   ModelEvent,
+  ModelImageAttachment,
   ModelMessage,
   ModelRequest,
   ModelUsage,

@@ -739,7 +739,21 @@ describe('@inbrowser/driver/tools — ui_capture, ui_eval, AbortSignal forwardin
     });
     expect(res.ok).toBe(true);
     expect(res.data).toBe(screenshotResult);
+    expect(res.omitDataFromModel).toBe(true);
+    expect(res.images).toEqual([
+      {
+        mimeType: 'image/webp',
+        data: Buffer.from(screenshotResult.bytes).toString('base64'),
+        label: 'screenshot 1280x720',
+      },
+    ]);
     expect(res.summary).toBe(shotYaml);
+
+    const stopRes = await captureTool.execute({ mode: 'stop_recording' });
+    expect(stopRes.ok).toBe(true);
+    expect(stopRes.data).toBe(recordingResult);
+    expect(stopRes.omitDataFromModel).toBe(true);
+    expect(stopRes.images).toBeUndefined();
   });
 
   it('enforces ui_eval capability checks, formats eval values + diagnostics safely, and truncates huge outputs', async () => {

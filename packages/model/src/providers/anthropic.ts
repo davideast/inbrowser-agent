@@ -36,15 +36,28 @@ const MAX_TOKENS = 8192;
 /** Construction config for the Anthropic provider. */
 export interface AnthropicConfig extends CloudProviderConfig {}
 
+interface AnthropicImageBlock {
+  type: 'image';
+  source: {
+    type: 'base64';
+    media_type: string;
+    data: string;
+  };
+}
+
+type AnthropicContentBlock =
+  | { type: 'text'; text: string }
+  | AnthropicImageBlock
+  | { type: 'tool_use'; id: string; name: string; input: unknown }
+  | {
+      type: 'tool_result';
+      tool_use_id: string;
+      content: string | Array<{ type: 'text'; text: string } | AnthropicImageBlock>;
+    };
+
 interface AnthropicMessage {
   role: 'user' | 'assistant';
-  content:
-    | string
-    | Array<
-        | { type: 'text'; text: string }
-        | { type: 'tool_use'; id: string; name: string; input: unknown }
-        | { type: 'tool_result'; tool_use_id: string; content: string }
-      >;
+  content: string | AnthropicContentBlock[];
 }
 
 interface AnthropicBody {
@@ -63,23 +76,35 @@ interface AnthropicBody {
   }>;
 }
 
-function toAnthropic(messages: ModelMessage[]): {
+export function toAnthropicMessages(messages: ModelMessage[]): {
   system: string;
   msgs: AnthropicMessage[];
 } {
   let system = '';
   const msgs: AnthropicMessage[] = [];
-  for (const m of messages) {
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
     if (m.role === 'system') {
       system += (system ? '\n\n' : '') + (m.text ?? '');
       continue;
     }
     if (m.role === 'user') {
-      msgs.push({ role: 'user', content: m.text ?? '' });
+      if (m.images && m.images.length > 0) {
+        const blocks: AnthropicContentBlock[] = [{ type: 'text', text: m.text ?? '' }];
+        for (const img of m.images) {
+          blocks.push({
+            type: 'image',
+            source: { type: 'base64', media_type: img.mimeType, data: img.data },
+          });
+        }
+        msgs.push({ role: 'user', content: blocks });
+      } else {
+        msgs.push({ role: 'user', content: m.text ?? '' });
+      }
       continue;
     }
     if (m.role === 'assistant') {
-      const blocks: Extract<AnthropicMessage['content'], unknown[]> = [];
+      const blocks: AnthropicContentBlock[] = [];
       if (m.text) blocks.push({ type: 'text', text: m.text });
       for (const c of m.toolCalls ?? []) {
         blocks.push({
@@ -96,16 +121,36 @@ function toAnthropic(messages: ModelMessage[]): {
       continue;
     }
     if (m.role === 'tool') {
-      msgs.push({
-        role: 'user',
-        content: [
-          {
+      const blocks: AnthropicContentBlock[] = [];
+      let toolMsg: ModelMessage | undefined = m;
+      while (toolMsg?.role === 'tool') {
+        const resultText = toolMsg.resultJson ?? '';
+        if (toolMsg.images && toolMsg.images.length > 0) {
+          blocks.push({
             type: 'tool_result',
-            tool_use_id: m.toolCallId ?? '',
-            content: m.resultJson ?? '',
-          },
-        ],
-      });
+            tool_use_id: toolMsg.toolCallId ?? '',
+            content: [
+              { type: 'text', text: resultText },
+              ...toolMsg.images.map(
+                (img): AnthropicImageBlock => ({
+                  type: 'image',
+                  source: { type: 'base64', media_type: img.mimeType, data: img.data },
+                }),
+              ),
+            ],
+          });
+        } else {
+          blocks.push({
+            type: 'tool_result',
+            tool_use_id: toolMsg.toolCallId ?? '',
+            content: resultText,
+          });
+        }
+        i += 1;
+        toolMsg = messages[i];
+      }
+      i -= 1;
+      msgs.push({ role: 'user', content: blocks });
     }
   }
   return { system, msgs };
@@ -136,7 +181,7 @@ export function anthropicModelClient(config: AnthropicConfig): ModelClient {
     id: `anthropic:${config.model}`,
     supportsTools: true,
     async *chat(req: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent> {
-      const { system, msgs } = toAnthropic(req.messages);
+      const { system, msgs } = toAnthropicMessages(req.messages);
       // Per-request temperature wins; otherwise fall back to the
       // construction-time default. Relay sets neither.
       const temperature = req.temperature ?? config.temperature;

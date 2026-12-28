@@ -48,6 +48,34 @@ export interface CreateDriverToolsOptions {
   readonly maxYamlChars?: number;
 }
 
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function encodeBase64(bytes: Uint8Array): string {
+  const len = bytes.byteLength;
+  if (len === 0) return '';
+  const chunks: string[] = [];
+  const step = 3 * 4096;
+  for (let start = 0; start < len; start += step) {
+    const end = Math.min(len, start + step);
+    let out = '';
+    for (let i = start; i < end; i += 3) {
+      const b0 = bytes[i] ?? 0;
+      const has1 = i + 1 < len;
+      const has2 = i + 2 < len;
+      const b1 = has1 ? (bytes[i + 1] ?? 0) : 0;
+      const b2 = has2 ? (bytes[i + 2] ?? 0) : 0;
+      const triple = (b0 << 16) | (b1 << 8) | b2;
+      out +=
+        BASE64_ALPHABET[(triple >>> 18) & 0x3f]! +
+        BASE64_ALPHABET[(triple >>> 12) & 0x3f]! +
+        (has1 ? BASE64_ALPHABET[(triple >>> 6) & 0x3f]! : '=') +
+        (has2 ? BASE64_ALPHABET[triple & 0x3f]! : '=');
+    }
+    chunks.push(out);
+  }
+  return chunks.join('');
+}
+
 export function createDriverTools(
   driver: PageDriver,
   options?: CreateDriverToolsOptions,
@@ -87,6 +115,7 @@ export function createDriverTools(
           ok: true,
           summary: formatObservationYaml(snapshot, maxYamlChars),
           data: snapshot,
+          omitDataFromModel: true,
         };
       } catch (err) {
         return { ok: false, summary: formatToolErrorYaml(err) };
@@ -117,6 +146,7 @@ export function createDriverTools(
           ok: result.interruptedReason === undefined,
           summary: formatActResultYaml(result, maxYamlChars),
           data: result,
+          omitDataFromModel: true,
         };
       } catch (err) {
         return { ok: false, summary: formatToolErrorYaml(err) };
@@ -141,10 +171,24 @@ export function createDriverTools(
           ...parsed.value,
           ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
         });
+        const images =
+          captureResult.bytes instanceof Uint8Array &&
+          captureResult.bytes.byteLength > 0 &&
+          captureResult.mimeType.startsWith('image/')
+            ? [
+                {
+                  mimeType: captureResult.mimeType,
+                  data: encodeBase64(captureResult.bytes),
+                  label: `screenshot ${captureResult.width}x${captureResult.height}`,
+                },
+              ]
+            : undefined;
         return {
           ok: true,
           summary: formatCaptureResultYaml(captureResult),
           data: captureResult,
+          ...(images ? { images } : {}),
+          omitDataFromModel: true,
         };
       } catch (err) {
         return { ok: false, summary: formatToolErrorYaml(err) };
@@ -189,6 +233,7 @@ export function createDriverTools(
           ok: true,
           summary: formatEvalResultYaml(evalResult, maxYamlChars),
           data: evalResult,
+          omitDataFromModel: true,
         };
       } catch (err) {
         return { ok: false, summary: formatToolErrorYaml(err) };

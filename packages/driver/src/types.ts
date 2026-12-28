@@ -330,10 +330,19 @@ export interface DriverToolExecutionContext {
   readonly signal?: AbortSignal;
 }
 
+export interface DriverToolImageAttachment {
+  readonly mimeType: string;
+  /** Base64-encoded image bytes (without a `data:...;base64,` prefix). */
+  readonly data: string;
+  readonly label?: string;
+}
+
 export interface DriverToolResult<D = unknown> {
   readonly ok: boolean;
   readonly summary: string;
   readonly data?: D;
+  readonly images?: readonly DriverToolImageAttachment[];
+  readonly omitDataFromModel?: boolean;
 }
 
 export interface DriverTool<A = unknown, D = unknown> {

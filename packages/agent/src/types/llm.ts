@@ -12,6 +12,7 @@ import type { ModelClient } from '@inbrowser/model';
 
 export type {
   ModelClient,
+  ModelImageAttachment,
   ModelRequest,
   ModelEvent,
   ModelMessage,
