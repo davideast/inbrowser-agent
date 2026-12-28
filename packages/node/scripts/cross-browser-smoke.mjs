@@ -182,7 +182,7 @@ async function runBrowser(name, baseUrl, fixture) {
     const context = await browser.newContext({ baseURL: baseUrl });
     const page = await context.newPage();
     page.setDefaultTimeout(20_000);
-    await page.route(fixture.url, async (route) => {
+    await context.route(fixture.url, async (route) => {
       await route.fulfill({
         status: 200,
         contentType: 'application/octet-stream',
