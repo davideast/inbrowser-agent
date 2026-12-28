@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -133,15 +133,24 @@ function startStaticServer(rootDir) {
   });
 }
 
-function parseBrowsers(argv) {
-  const idx = argv.indexOf('--browsers');
-  if (idx >= 0 && argv[idx + 1]) {
-    return argv[idx + 1]
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
+function parseArgs(argv) {
+  let browsers = ['chromium', 'firefox', 'webkit'];
+  let strict = false;
+  let jsonOut = null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--browsers' && argv[i + 1]) {
+      browsers = argv[++i]
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    } else if (arg === '--strict') {
+      strict = true;
+    } else if (arg === '--json-out' && argv[i + 1]) {
+      jsonOut = argv[++i];
+    }
   }
-  return ['chromium', 'firefox', 'webkit'];
+  return { browsers, strict, jsonOut };
 }
 
 const LAUNCHERS = { chromium, firefox, webkit };
@@ -349,7 +358,7 @@ async function main() {
   if (!existsSync(path.join(distDir, 'runtime.js'))) {
     throw new Error(`${distDir}/runtime.js missing. Build packages/node first.`);
   }
-  const browsers = parseBrowsers(process.argv.slice(2));
+  const { browsers, strict, jsonOut } = parseArgs(process.argv.slice(2));
   const fixture = makeFixture();
   const server = await startStaticServer(distDir);
   const rows = [];
@@ -360,7 +369,31 @@ async function main() {
   } finally {
     await server.close();
   }
-  console.log(JSON.stringify({ generatedAt: new Date().toISOString(), rows }, null, 2));
+  const report = JSON.stringify({ generatedAt: new Date().toISOString(), rows }, null, 2);
+  if (jsonOut) {
+    await writeFile(path.resolve(jsonOut), `${report}\n`, 'utf8');
+  }
+  console.log(report);
+  if (strict) {
+    const failures = [];
+    for (const row of rows) {
+      if (!row.launchOk) {
+        failures.push(`${row.browser}: launch failed (${row.launchError ?? 'unknown'})`);
+        continue;
+      }
+      if (row.runtimeError) {
+        failures.push(`${row.browser}: runtime error (${row.runtimeError})`);
+        continue;
+      }
+      for (const [name, check] of Object.entries(row.checks)) {
+        if (!check.ok) failures.push(`${row.browser}.${name}: ${check.error ?? 'failed'}`);
+      }
+    }
+    if (failures.length > 0) {
+      console.error(`Cross-browser smoke failed:\n- ${failures.join('\n- ')}`);
+      process.exitCode = 1;
+    }
+  }
 }
 
 main().catch((err) => {

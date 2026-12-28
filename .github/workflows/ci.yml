@@ -143,3 +143,43 @@ jobs:
           npx --no-install playwright install --with-deps chromium
       - run: bun run test:e2e:driver
 
+  browser-smoke:
+    needs: changes
+    if: needs.changes.outputs.node == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - run: bun run build:node
+      - name: Install Playwright Firefox and WebKit
+        working-directory: packages/node
+        run: |
+          # Remove unused Microsoft apt sources; they intermittently return 403 on apt-get update.
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -qF 'packages.microsoft.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          npx --no-install playwright install --with-deps firefox webkit
+      - name: Firefox smoke gate (blocking)
+        run: bun run --cwd packages/node smoke:browsers -- --browsers firefox --strict --json-out firefox-smoke.json
+      - name: WebKit smoke measurement (informational)
+        continue-on-error: true
+        run: bun run --cwd packages/node smoke:browsers -- --browsers webkit --strict --json-out webkit-smoke.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: cross-browser-smoke-reports
+          path: |
+            packages/node/firefox-smoke.json
+            packages/node/webkit-smoke.json
+          if-no-files-found: ignore
+          retention-days: 7
+
