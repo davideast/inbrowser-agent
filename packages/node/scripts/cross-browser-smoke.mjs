@@ -189,6 +189,34 @@ async function runBrowser(name, baseUrl, fixture) {
         body: fixture.tgz,
       });
     });
+    // WebKit routes fetch() from Service-Worker-controlled pages past
+    // Playwright's context.route, so stub the fixture URL in page fetch too.
+    await page.addInitScript(
+      ({ targetUrl, base64 }) => {
+        const origFetch = globalThis.fetch.bind(globalThis);
+        globalThis.fetch = async (input, init) => {
+          const url =
+            typeof input === 'string'
+              ? input
+              : input instanceof URL
+                ? input.href
+                : input && typeof input.url === 'string'
+                  ? input.url
+                  : '';
+          if (url === targetUrl) {
+            const bin = atob(base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+            return new Response(bytes, {
+              status: 200,
+              headers: { 'content-type': 'application/octet-stream' },
+            });
+          }
+          return origFetch(input, init);
+        };
+      },
+      { targetUrl: fixture.url, base64: fixture.tgz.toString('base64') },
+    );
     await page.goto('/');
 
     const result = await page.evaluate(
