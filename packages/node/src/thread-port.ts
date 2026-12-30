@@ -1103,21 +1103,49 @@ export function createThreadPort(
     abortCleanups.clear();
   };
   const incoming: IncomingEntry[] = [];
+  let incomingBytes = 0;
+  let incomingTransferBytes = 0;
+  const pushIncoming = (entry: IncomingEntry) => {
+    incoming.push(entry);
+    incomingBytes += entry.size;
+    incomingTransferBytes += entry.transferSize;
+  };
+  const shiftIncoming = (): IncomingEntry | undefined => {
+    const next = incoming.shift();
+    if (next) {
+      incomingBytes -= next.size;
+      incomingTransferBytes -= next.transferSize;
+    }
+    return next;
+  };
+  const takeIncoming = (): IncomingEntry[] => {
+    incomingBytes = 0;
+    incomingTransferBytes = 0;
+    return incoming.splice(0);
+  };
   const pending = new Map<number, PendingEntry>();
+  let pendingBytes = 0;
+  let pendingTransferBytes = 0;
+  const setPending = (msgId: number, size: number, transferSize: number) => {
+    const prev = pending.get(msgId);
+    if (prev) {
+      pendingBytes -= prev.size;
+      pendingTransferBytes -= prev.transferSize;
+    }
+    pending.set(msgId, { size, transferSize });
+    pendingBytes += size;
+    pendingTransferBytes += transferSize;
+  };
+  const clearPending = () => {
+    pending.clear();
+    pendingBytes = 0;
+    pendingTransferBytes = 0;
+  };
   if (options.initialPending) {
     for (const entry of options.initialPending) {
-      pending.set(entry.id, { size: entry.size, transferSize: entry.transferSize });
+      setPending(entry.id, entry.size, entry.transferSize);
     }
   }
-  const totals = (iterable: Iterable<PendingEntry>) => {
-    let tb = 0;
-    let tx = 0;
-    for (const entry of iterable) {
-      tb += entry.size;
-      tx += entry.transferSize;
-    }
-    return { bytes: tb, transferBytes: tx };
-  };
   const domListeners = new WeakMap<
     object,
     Array<{ type: string; wrapper: (...args: unknown[]) => void; cleanup?: () => void }>
@@ -1214,7 +1242,7 @@ export function createThreadPort(
           if (closed || peerClosed || !currentLiveness || peerTid === undefined) return;
           if (!currentLiveness.dead.has(peerTid)) return;
           peerClosed = true;
-          pending.clear();
+          clearPending();
           unregisterLive();
           unregisterDeadWatcher();
           maybeFinishPeerClose();
@@ -1258,13 +1286,17 @@ export function createThreadPort(
   };
 
   const ackSent = (msgId: number) => {
+    const prev = pending.get(msgId);
+    if (!prev) return;
     pending.delete(msgId);
+    pendingBytes -= prev.size;
+    pendingTransferBytes -= prev.transferSize;
   };
 
   const onNativeClose = () => {
     if (closed || peerClosed) return;
     peerClosed = true;
-    pending.clear();
+    clearPending();
     unregisterLive();
     unregisterDeadWatcher();
     maybeFinishPeerClose();
@@ -1308,8 +1340,8 @@ export function createThreadPort(
         // Peer gone.
       }
     }
-    const dropped = draining ? [] : incoming.splice(0);
-    pending.clear();
+    const dropped = draining ? [] : takeIncoming();
+    clearPending();
     if (attached) {
       port.onmessage = null;
       try {
@@ -1393,7 +1425,7 @@ export function createThreadPort(
     try {
       let remaining = incoming.length;
       while (ready && remaining-- > 0 && incoming.length > 0) {
-        const next = incoming.shift();
+        const next = shiftIncoming();
         if (!next) break;
         sendAckFor(next);
         deliverNested(next);
@@ -1415,7 +1447,7 @@ export function createThreadPort(
     } finally {
       draining = false;
       if (closed && incoming.length > 0) {
-        dropIncomingEntries(incoming.splice(0));
+        dropIncomingEntries(takeIncoming());
       }
       maybeFinishPeerClose();
     }
@@ -1488,11 +1520,10 @@ export function createThreadPort(
         stop();
         return;
       }
-      const inc = totals(incoming);
       if (
         incoming.length >= MESSAGES ||
-        inc.bytes + measured.bytes > QUEUED ||
-        inc.transferBytes + measured.transferBytes > TRANSFER_QUEUED
+        incomingBytes + measured.bytes > QUEUED ||
+        incomingTransferBytes + measured.transferBytes > TRANSFER_QUEUED
       ) {
         closeRawPorts();
         stop();
@@ -1539,7 +1570,7 @@ export function createThreadPort(
         }
       }
       for (const np of nestedSet) threadPortControls.get(np)?.markInTransit(true);
-      incoming.push({
+      pushIncoming({
         id: message.id,
         value,
         size: measured.bytes,
@@ -1561,7 +1592,7 @@ export function createThreadPort(
       setPeerTidInternal(message.tid, message.settled === true);
     } else if (message.type === 'close') {
       peerClosed = true;
-      pending.clear();
+      clearPending();
       unregisterLive();
       unregisterDeadWatcher();
       maybeFinishPeerClose();
@@ -1630,12 +1661,11 @@ export function createThreadPort(
         prepared.discard();
         return;
       }
-      const out = totals(pending.values());
       if (
         prepared.size > LIMIT ||
         pending.size >= MESSAGES ||
-        out.bytes + prepared.size > QUEUED ||
-        out.transferBytes + prepared.transferSize > TRANSFER_QUEUED
+        pendingBytes + prepared.size > QUEUED ||
+        pendingTransferBytes + prepared.transferSize > TRANSFER_QUEUED
       )
         throw fault('E2BIG', 'Thread delivery queue exceeds limit');
       const next = id + 1;
@@ -1665,7 +1695,7 @@ export function createThreadPort(
         for (const np of staged.nestedPorts) threadPortControls.get(np)?.markInTransit(true);
         id = next;
         sentCounter.value++;
-        pending.set(next, { size: prepared.size, transferSize: prepared.transferSize });
+        setPending(next, prepared.size, prepared.transferSize);
         peer.enqueueLocal({
           id: next,
           value: staged.value,
@@ -1714,7 +1744,7 @@ export function createThreadPort(
       }
       id = next;
       sentCounter.value++;
-      pending.set(next, { size: prepared.size, transferSize: prepared.transferSize });
+      setPending(next, prepared.size, prepared.transferSize);
     },
     start() {
       if (closed) return;
@@ -1978,12 +2008,12 @@ export function createThreadPort(
           }
         }
       }
-      const savedIncoming = incoming.splice(0);
+      const savedIncoming = takeIncoming();
       const savedPending: Array<{ id: number; size: number; transferSize: number }> = [];
       for (const [pid, entry] of pending) {
         savedPending.push({ id: pid, size: entry.size, transferSize: entry.transferSize });
       }
-      pending.clear();
+      clearPending();
       const state: SerializedPortState = {
         id,
         lastId,
@@ -2045,12 +2075,12 @@ export function createThreadPort(
       }
       const savedPeer = localPeer;
       localPeer = undefined;
-      const savedIncoming = incoming.splice(0);
+      const savedIncoming = takeIncoming();
       const savedPending: Array<{ id: number; size: number; transferSize: number }> = [];
       for (const [pid, entry] of pending) {
         savedPending.push({ id: pid, size: entry.size, transferSize: entry.transferSize });
       }
-      pending.clear();
+      clearPending();
       const savedId = id;
       const savedLastId = lastId;
       const savedPeerClosed = peerClosed;
@@ -2096,13 +2126,13 @@ export function createThreadPort(
         return;
       }
       lastId = Math.max(lastId, entry.id);
-      incoming.push(entry);
+      pushIncoming(entry);
       scheduleAsyncDrain();
     },
     pushHydrated(entry) {
       if (closed) return;
       lastId = Math.max(lastId, entry.id);
-      incoming.push(entry);
+      pushIncoming(entry);
     },
     finishHydrate(announceOwner = false) {
       if (closed) return;
@@ -2132,7 +2162,7 @@ export function createThreadPort(
     notifyPeerClose() {
       if (closed || peerClosed) return;
       peerClosed = true;
-      pending.clear();
+      clearPending();
       for (const entry of incoming) entry.needsAck = false;
       unregisterLive();
       unregisterDeadWatcher();
@@ -2158,7 +2188,7 @@ export function createThreadPort(
 
   registerThreadPortReceiver(api, () => {
     if (closed || incoming.length === 0) return undefined;
-    const next = incoming.shift();
+    const next = shiftIncoming();
     if (!next) return undefined;
     sendAckFor(next);
     deliverNested(next);

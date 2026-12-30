@@ -469,3 +469,59 @@ test('exposes passthrough AsyncResource and EventEmitterAsyncResource in default
     createHook: 'ENOSYS',
   });
 });
+
+test('preserves constructing AsyncLocalStorage for Response AsyncIterable bodies', async ({
+  context,
+  page,
+}) => {
+  const contextCompilerWasmURL = await resolveContextCompilerWasmURL(context);
+  await page.goto('/');
+  const result = await page.evaluate(async (wasmURL) => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
+    });
+    try {
+      await container.mount({
+        '/check.mjs': `
+          import { AsyncLocalStorage } from 'node:async_hooks';
+          const als = new AsyncLocalStorage();
+          const r1 = als.run('ctor', () => new Response({
+            async *[Symbol.asyncIterator]() {
+              yield String(als.getStore());
+              await Promise.resolve();
+              yield ':' + String(als.getStore());
+            },
+          }));
+          const inOther = await als.run('read', () => r1.text());
+          const r2 = als.run('ctor', () => new Response({
+            [Symbol.asyncIterator]() {
+              let i = 0;
+              return {
+                async next() {
+                  return i++ ? { done: true } : { value: String(als.getStore()), done: false };
+                },
+              };
+            },
+          }));
+          const outside = await r2.text();
+          console.log(JSON.stringify({ inOther, outside, ct: r1.headers.get('content-type') }));
+        `,
+      });
+      const proc = await container.spawn('node', ['/check.mjs']);
+      const exitCode = await proc.exit;
+      return { exitCode, stdout: proc.stdoutText.trim(), stderr: proc.stderrText };
+    } finally {
+      await container.teardown();
+    }
+  }, contextCompilerWasmURL);
+
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    inOther: 'ctor:ctor',
+    outside: 'ctor',
+    ct: null,
+  });
+});

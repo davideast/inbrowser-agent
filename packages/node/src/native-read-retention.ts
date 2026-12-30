@@ -4,6 +4,7 @@
 // settles. Node keeps its loop alive for these reads. Each read here holds the process
 // until it settles, as the WebCrypto operations in process.ts do.
 
+import { getGuestBuffer } from './buffer-encoding';
 import { captured } from './context-hook';
 
 /** `retain` holds the process and returns the function that releases it. */
@@ -112,6 +113,103 @@ async function readStreamBody(stream: ReadableStream<unknown>): Promise<Uint8Arr
 
 type Body = { readonly body: ReadableStream<unknown> | null; readonly bodyUsed: boolean };
 
+const utf8Encoder = new TextEncoder();
+
+function isStandardBodyInit(value: object): boolean {
+  return (
+    value instanceof ReadableStream ||
+    value instanceof Blob ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value) ||
+    (typeof FormData === 'function' && value instanceof FormData) ||
+    (typeof URLSearchParams === 'function' && value instanceof URLSearchParams)
+  );
+}
+
+/**
+ * Converts a non-standard AsyncIterable BodyInit into a byte ReadableStream,
+ * matching Node (undici) for `new Response(body)` and `new Request(url, { body })`.
+ * Returns null for values that are not AsyncIterable or that already match a
+ * standard Fetch BodyInit type (which takes precedence over Symbol.asyncIterator).
+ */
+export function asyncIterableBodyToStream(
+  value: unknown,
+): ReadableStream<Uint8Array<ArrayBuffer>> | null {
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return null;
+  if (isStandardBodyInit(value)) return null;
+  const getIterator: unknown = (value as { [Symbol.asyncIterator]?: unknown })[
+    Symbol.asyncIterator
+  ];
+  if (getIterator === undefined || getIterator === null) return null;
+  if (typeof getIterator !== 'function') {
+    // Match Node (undici): non-nullish, non-callable Symbol.asyncIterator
+    // produces a stream body that rejects with TypeError when pulled.
+    return new ReadableStream({
+      type: 'bytes',
+      pull() {
+        throw new TypeError('Body [Symbol.asyncIterator] is not a function');
+      },
+    });
+  }
+  const iterator = Reflect.apply(getIterator, value, []) as AsyncIterator<unknown>;
+  if (iterator === null || (typeof iterator !== 'object' && typeof iterator !== 'function')) {
+    throw new TypeError('Result of [Symbol.asyncIterator] is not an object');
+  }
+  // Node (undici) pulls and cancels the iterator in the constructing async context.
+  const callNext = captured(() => iterator.next());
+  const callReturn = captured(() =>
+    typeof iterator.return === 'function' ? iterator.return() : undefined,
+  );
+  let cancelled = false;
+  return new ReadableStream({
+    type: 'bytes',
+    async pull(controller) {
+      for (;;) {
+        const step = await callNext();
+        if (cancelled) return;
+        if (step.done) {
+          controller.close();
+          // A pending BYOB request must be answered with zero bytes after close.
+          controller.byobRequest?.respond(0);
+          return;
+        }
+        const chunk = step.value;
+        let bytes: Uint8Array<ArrayBuffer>;
+        if (typeof chunk === 'string') {
+          bytes = utf8Encoder.encode(chunk);
+        } else if (chunk instanceof Uint8Array) {
+          // Copy into a fresh ArrayBuffer so byte-stream enqueue never detaches the
+          // caller's buffer or a pooled Buffer slab, accepts SharedArrayBuffer views,
+          // and yields a plain Uint8Array rather than a Buffer subclass.
+          bytes = new Uint8Array(chunk.byteLength);
+          bytes.set(chunk);
+        } else {
+          // Match Node (undici): coerce other chunks through Buffer.from.
+          const buf = getGuestBuffer().from(chunk as never);
+          bytes = new Uint8Array(buf.byteLength);
+          bytes.set(buf);
+        }
+        // Byte streams reject zero-length enqueues; skip empty chunks like undici.
+        if (bytes.byteLength === 0) continue;
+        controller.enqueue(bytes);
+        return;
+      }
+    },
+    async cancel() {
+      cancelled = true;
+      await callReturn();
+    },
+  });
+}
+
+function isBodylessRequest(input: unknown, init: object): boolean {
+  const rawMethod = (init as { method?: unknown }).method;
+  const method =
+    rawMethod !== undefined ? String(rawMethod) : input instanceof Request ? input.method : 'GET';
+  const upper = method.toUpperCase();
+  return upper === 'GET' || upper === 'HEAD';
+}
+
 /**
  * Response and Request body reads. A body made from a string, Blob, buffer, FormData
  * or URLSearchParams is read natively, and the read holds the process until it
@@ -121,36 +219,74 @@ type Body = { readonly body: ReadableStream<unknown> | null; readonly bodyUsed: 
  * process whose stream already holds its data. Node (undici) reads these bodies in
  * JavaScript, so arrayBuffer, bytes, text, json and blob do the same here, holding
  * nothing; a used or locked body, and formData, still take the browser's own path.
- * Recognizing a stream body needs the constructor argument, so the two globals become
- * construct proxies of the browser's classes: prototype, statics, instanceof and
- * subclassing are the browser's, and `constructor` on the prototype names the proxy
- * so `response.constructor === Response` holds. A Request init's `body` is read once
- * more after construction to decide.
+ * Recognizing a stream body (and converting Node's AsyncIterable BodyInit extension
+ * into a byte ReadableStream instead of letting the browser stringify it) needs the
+ * constructor argument, so the two globals become construct proxies of the browser's
+ * classes: prototype, statics, instanceof and subclassing are the browser's, and
+ * `constructor` on the prototype names the proxy so `response.constructor === Response`
+ * holds. A Request init's `body` is read before construction to decide.
  */
-function retainBodyReads(retain: Retain) {
+export function retainBodyReads(retain: Retain) {
   const streamBodied = new WeakSet<object>();
   const isStream = (value: unknown) => value instanceof ReadableStream;
+  type PreparedArgs = { args: unknown[]; isStream: boolean };
+  const prepareResponse = (args: unknown[]): PreparedArgs => {
+    const body = args[0];
+    if (isStream(body)) return { args, isStream: true };
+    const stream = asyncIterableBodyToStream(body);
+    if (stream !== null) return { args: [stream, ...args.slice(1)], isStream: true };
+    return { args, isStream: false };
+  };
+  const prepareRequest = (args: unknown[]): PreparedArgs => {
+    const init = args[1];
+    const hasInit = (typeof init === 'object' || typeof init === 'function') && init !== null;
+    const body = hasInit ? (init as { body?: unknown }).body : undefined;
+    if (body !== undefined && body !== null) {
+      if (isStream(body)) return { args, isStream: true };
+      if (
+        hasInit &&
+        (typeof body === 'object' || typeof body === 'function') &&
+        !isStandardBodyInit(body) &&
+        !isBodylessRequest(args[0], init)
+      ) {
+        const stream = asyncIterableBodyToStream(body);
+        if (stream !== null) {
+          // Use an empty proxy target so overriding `body` still works when `init`
+          // is frozen (non-configurable, non-writable `body` property).
+          const nextInit = new Proxy(
+            {},
+            {
+              get(_target, prop) {
+                return prop === 'body' ? stream : Reflect.get(init, prop, init);
+              },
+              has(_target, prop) {
+                return prop === 'body' || Reflect.has(init, prop);
+              },
+            },
+          );
+          return { args: [args[0], nextInit, ...args.slice(2)], isStream: true };
+        }
+      }
+      return { args, isStream: false };
+    }
+    return {
+      args,
+      isStream: typeof args[0] === 'object' && args[0] !== null && streamBodied.has(args[0]),
+    };
+  };
   const classes = [
     // new Response(body, init)
-    [Response, (args: unknown[]) => isStream(args[0])],
+    [Response, prepareResponse],
     // new Request(input, init): init.body, else the body of a Request input
-    [
-      Request,
-      (args: unknown[]) => {
-        const init = args[1];
-        const body =
-          typeof init === 'object' && init !== null ? (init as { body?: unknown }).body : undefined;
-        if (body !== undefined && body !== null) return isStream(body);
-        return typeof args[0] === 'object' && args[0] !== null && streamBodied.has(args[0]);
-      },
-    ],
+    [Request, prepareRequest],
   ] as const;
   const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
-  for (const [Class, fromStream] of classes) {
+  for (const [Class, prepareArgs] of classes) {
     const proxy = new Proxy(Class, {
       construct(target, args, newTarget) {
-        const instance = Reflect.construct(target, args, newTarget) as object;
-        if (fromStream(args)) streamBodied.add(instance);
+        const prepared = prepareArgs(args);
+        const instance = Reflect.construct(target, prepared.args, newTarget) as object;
+        if (prepared.isStream) streamBodied.add(instance);
         return instance;
       },
     });

@@ -426,4 +426,51 @@ describe('thread-port, clone, and ipc hardening', () => {
       installResourcePolicy(DEFAULT_RESOURCE_POLICY);
     }
   });
+
+  it('queues bursts past 64 small messages and tracks running queued byte totals across acks', () => {
+    const ch = createThreadMessageChannel(noop, noop);
+    for (let i = 0; i < 512; i++) {
+      ch.port1.postMessage({ type: 'async-send', payload: { type: 1, callback: i, data: i } });
+    }
+    for (let i = 0; i < 512; i++) {
+      const received = receiveMessageOnPort(ch.port2) as {
+        message: { payload: { callback: number } };
+      };
+      expect(received.message.payload.callback).toBe(i);
+    }
+    expect(receiveMessageOnPort(ch.port2)).toBeUndefined();
+    ch.port1.close();
+    ch.port2.close();
+
+    // Custom count and byte bounds stay enforced and reclaim accurately on receive/ack.
+    installResourcePolicy(
+      resolveResourcePolicy({
+        child: { threadQueuedMessages: 3, threadMessageBytes: 1024, threadQueuedBytes: 1500 },
+      }),
+    );
+    try {
+      const bounded = createThreadMessageChannel(noop, noop);
+      bounded.port1.postMessage(1);
+      bounded.port1.postMessage(2);
+      bounded.port1.postMessage(3);
+      expect(() => bounded.port1.postMessage(4)).toThrow(/Thread delivery queue exceeds limit/);
+      expect(receiveMessageOnPort(bounded.port2)?.message).toBe(1);
+      bounded.port1.postMessage(4);
+      expect(receiveMessageOnPort(bounded.port2)?.message).toBe(2);
+      expect(receiveMessageOnPort(bounded.port2)?.message).toBe(3);
+      expect(receiveMessageOnPort(bounded.port2)?.message).toBe(4);
+
+      const chunk = new Uint8Array(900);
+      bounded.port1.postMessage(chunk);
+      expect(() => bounded.port1.postMessage(chunk)).toThrow(/Thread delivery queue exceeds limit/);
+      expect(receiveMessageOnPort(bounded.port2)).toBeDefined();
+      // Byte budget was released by the ack so a second 900-byte message fits.
+      bounded.port1.postMessage(chunk);
+      expect(receiveMessageOnPort(bounded.port2)).toBeDefined();
+      bounded.port1.close();
+      bounded.port2.close();
+    } finally {
+      installResourcePolicy(DEFAULT_RESOURCE_POLICY);
+    }
+  });
 });

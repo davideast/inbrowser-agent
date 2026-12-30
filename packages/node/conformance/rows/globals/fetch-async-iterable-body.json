@@ -1,0 +1,10 @@
+{
+  "id": "globals#fetch-async-iterable-body",
+  "surface": "globals",
+  "title": "Response and Request accept AsyncIterable bodies (Node/undici parity)",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/globals-fetch-async-iterable-body.mjs",
+  "notes": "Verified differentially against Node v24.23.0 for Response and Request AsyncIterable bodies: string/Buffer/Uint8Array/ArrayBuffer/TypedArray/DataView/Array/SharedArrayBuffer chunk coercion, empty-chunk skipping, null default content-type, Readable.from, clone, BYOB read, non-detaching copy, synchronous iterator creation with lazy pull, cancel, standard BodyInit precedence, invalid chunk ERR_INVALID_ARG_TYPE, and Request GET/HEAD and duplex checks."
+}
