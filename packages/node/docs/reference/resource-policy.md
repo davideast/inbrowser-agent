@@ -120,7 +120,7 @@ Enforced-in lists file and concept anchors (not volatile line numbers). Limit fa
 | `child.ipcGraphNodes` / `ipcGraphEdges` / `ipcGraphDepth` / `ipcArraySlots` | `4096` / `65536` / `128` / `1 MiB` | `ipc-codec.ts` advanced serialization graph walk. Depth max 4096. |
 | `child.threadMessageBytes` | `1 MiB` | `thread-clone.ts`/`thread-port.ts` cloned non-transfer payload budget; `worker-threads.ts`/`index.ts` workerData on spawn. |
 | `child.threadQueuedMessages` / `threadQueuedBytes` | `64` / `8 MiB` | `thread-port.ts` unread outbound; `postMessage` past bound throws E2BIG. |
-| `child.threadTransferBytes` | `32 MiB` | `thread-port.ts` detached `ArrayBuffer`/SAB transfer accounting per message (wired into validation AND queued: `TRANSFER_QUEUED = max(queuedBytes, transferBytes * 2)` so a large `<= 32 MiB` transfer is not capped down to `threadMessageBytes`). |
+| `child.threadTransferBytes` | `32 MiB` | `thread-port.ts` detached `ArrayBuffer` transfer accounting per message (wired into validation AND queued: `TRANSFER_QUEUED = max(queuedBytes, transferBytes * 2)` so a large `<= 32 MiB` transfer is not capped down to `threadMessageBytes`). `SharedArrayBuffer` (including views over it), shared `WebAssembly.Memory`, and `WebAssembly.Module` are passed as handles and charged a small fixed handle cost against `threadMessageBytes` instead of backing-store bytes. |
 | `child.threadCollectionEntries` / `threadGraphNodes` / `threadGraphEdges` / `threadGraphDepth` | `65536` / `4096` / `65536` / `128` | `thread-clone.ts` + `thread-port.ts` graph walk (sparse array slot cap is fixed `threadArraySlots` 1 MiB). Depth max 4096. |
 
 ### snapshot

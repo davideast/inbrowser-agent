@@ -20,7 +20,76 @@ export const NativeBroadcastChannel: typeof BroadcastChannel | undefined =
   typeof globalThis.BroadcastChannel === 'function' ? globalThis.BroadcastChannel : undefined;
 const NativeMessagePortProto: object | null =
   typeof globalThis.MessagePort === 'function' ? globalThis.MessagePort.prototype : null;
+const NativeWasmMemoryProto: object | null =
+  typeof WebAssembly === 'object' && typeof WebAssembly.Memory === 'function'
+    ? WebAssembly.Memory.prototype
+    : null;
+const NativeWasmModuleProto: object | null =
+  typeof WebAssembly === 'object' && typeof WebAssembly.Module === 'function'
+    ? WebAssembly.Module.prototype
+    : null;
+const wasmMemoryBufferGetter = NativeWasmMemoryProto
+  ? Object.getOwnPropertyDescriptor(NativeWasmMemoryProto, 'buffer')?.get
+  : undefined;
+const wasmModuleCustomSections =
+  typeof WebAssembly === 'object' && typeof WebAssembly.Module === 'function'
+    ? WebAssembly.Module.customSections
+    : undefined;
 const hostStructuredClone = globalThis.structuredClone.bind(globalThis);
+
+export function isWasmMemory(value: unknown): value is WebAssembly.Memory {
+  if (
+    NativeWasmMemoryProto === null ||
+    typeof wasmMemoryBufferGetter !== 'function' ||
+    typeof value !== 'object' ||
+    value === null ||
+    !Object.prototype.isPrototypeOf.call(NativeWasmMemoryProto, value)
+  ) {
+    return false;
+  }
+  try {
+    Reflect.apply(wasmMemoryBufferGetter, value, []);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isSharedWasmMemory(value: unknown): value is WebAssembly.Memory {
+  if (
+    NativeWasmMemoryProto === null ||
+    typeof wasmMemoryBufferGetter !== 'function' ||
+    typeof SharedArrayBuffer !== 'function' ||
+    typeof value !== 'object' ||
+    value === null ||
+    !Object.prototype.isPrototypeOf.call(NativeWasmMemoryProto, value)
+  ) {
+    return false;
+  }
+  try {
+    return Reflect.apply(wasmMemoryBufferGetter, value, []) instanceof SharedArrayBuffer;
+  } catch {
+    return false;
+  }
+}
+
+export function isWasmModule(value: unknown): boolean {
+  if (
+    NativeWasmModuleProto === null ||
+    typeof value !== 'object' ||
+    value === null ||
+    !Object.prototype.isPrototypeOf.call(NativeWasmModuleProto, value)
+  ) {
+    return false;
+  }
+  if (typeof wasmModuleCustomSections !== 'function') return true;
+  try {
+    Reflect.apply(wasmModuleCustomSections, WebAssembly.Module, [value, '']);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function isNativeMessagePort(value: unknown): value is MessagePort {
   return (
@@ -90,7 +159,9 @@ function isCustomCloneLeaf(value: object): boolean {
     value instanceof ArrayBuffer ||
     value instanceof Date ||
     value instanceof RegExp ||
-    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer)
+    (typeof SharedArrayBuffer === 'function' && value instanceof SharedArrayBuffer) ||
+    isWasmMemory(value) ||
+    isWasmModule(value)
   );
 }
 
@@ -261,7 +332,9 @@ export function isEffectiveUncloneable(value: unknown): boolean {
     value instanceof Boolean ||
     value instanceof Number ||
     value instanceof String ||
-    (typeof BigInt === 'function' && value instanceof BigInt)
+    (typeof BigInt === 'function' && value instanceof BigInt) ||
+    isWasmMemory(value) ||
+    isWasmModule(value)
   ) {
     return false;
   }
@@ -304,6 +377,8 @@ export function assertCloneableGraph(root: unknown): void {
       cur instanceof String ||
       (typeof BigInt === 'function' && cur instanceof BigInt) ||
       (typeof Blob === 'function' && cur instanceof Blob) ||
+      isWasmMemory(cur) ||
+      isWasmModule(cur) ||
       isNativeMessagePort(cur) ||
       isThreadPort(cur)
     ) {
@@ -731,7 +806,9 @@ function assertBroadcastCloneable(root: unknown): void {
       cur instanceof Number ||
       cur instanceof String ||
       (typeof BigInt === 'function' && cur instanceof BigInt) ||
-      (typeof Blob === 'function' && cur instanceof Blob)
+      (typeof Blob === 'function' && cur instanceof Blob) ||
+      isWasmMemory(cur) ||
+      isWasmModule(cur)
     ) {
       continue;
     }

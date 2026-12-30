@@ -870,3 +870,125 @@ test('worker parity: postMessageToThread relay, BroadcastChannel order, MessageE
   expect(result.exit).toBe(0);
   expect(result.err).toContain('The target port was posted to itself');
 });
+
+test('worker_threads shares WebAssembly.Memory, WebAssembly.Module, and large shared buffers', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/wasm-threads.mjs': `
+          import assert from 'node:assert/strict';
+          import { MessageChannel, Worker } from 'node:worker_threads';
+
+          // (module
+          //   (import "e" "m" (memory 1 2 shared))
+          //   (func (export "add") (param i32) (result i32)
+          //     (i32.atomic.rmw.add (i32.const 0) (local.get 0))))
+          const wasmBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+            0x02, 0x09, 0x01, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x03, 0x01, 0x02,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+            0x0a, 0x0c, 0x01, 0x0a, 0x00, 0x41, 0x00, 0x20, 0x00, 0xfe, 0x1e, 0x02, 0x00, 0x0b,
+          ]);
+          const mod = new WebAssembly.Module(wasmBytes);
+          const mem = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+          const view = new Int32Array(mem.buffer);
+          Atomics.store(view, 0, 10);
+
+          // Unshared memory is still rejected in both workerData and postMessage.
+          const unshared = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+          assert.throws(() => new Worker('', { eval: true, workerData: unshared }), {
+            name: 'DataCloneError',
+          });
+
+          // Thread 1 receives shared memory, module, and a 64 MiB SAB via workerData.
+          const sab64 = new SharedArrayBuffer(64 * 1024 * 1024);
+          new Int32Array(sab64)[0] = 77;
+          const w1 = new Worker(\`
+            const { parentPort, workerData } = require('node:worker_threads');
+            const inst = new WebAssembly.Instance(workerData.mod, { e: { m: workerData.mem } });
+            inst.exports.add(15);
+            const sabView = new Int32Array(workerData.sab64);
+            Atomics.add(sabView, 0, 3);
+            parentPort.postMessage({
+              memTag: Object.prototype.toString.call(workerData.mem),
+              modTag: Object.prototype.toString.call(workerData.mod),
+              sabLen: workerData.sab64.byteLength,
+            });
+          \`, { eval: true, workerData: { mem, mod, sab64 } });
+
+          // Thread 2 receives shared memory, module, a transferred MessagePort,
+          // and a 4-byte view over >1 GiB shared Wasm memory via postMessage.
+          const over1GiB = new WebAssembly.Memory({ initial: 16385, maximum: 65536, shared: true });
+          const hugeView = new Int32Array(over1GiB.buffer, 0, 1);
+          Atomics.store(hugeView, 0, 5);
+          const ch = new MessageChannel();
+          const w2 = new Worker(\`
+            const { parentPort } = require('node:worker_threads');
+            parentPort.once('message', ({ mem, mod, port, hugeView }) => {
+              const inst = new WebAssembly.Instance(mod, { e: { m: mem } });
+              inst.exports.add(20);
+              mem.grow(1);
+              Atomics.add(hugeView, 0, 7);
+              port.postMessage({
+                memTag: Object.prototype.toString.call(mem),
+                modTag: Object.prototype.toString.call(mod),
+                hugeBufLen: hugeView.buffer.byteLength,
+                hugeLen: hugeView.length,
+              });
+              port.close();
+            });
+          \`, { eval: true });
+          assert.throws(() => w2.postMessage(unshared), { name: 'DataCloneError' });
+          w2.postMessage({ mem, mod, port: ch.port2, hugeView }, [ch.port2]);
+
+          const [r1, r2, e1, e2] = await Promise.all([
+            new Promise((r, rej) => { w1.once('error', rej); w1.once('message', r); }),
+            new Promise((r, rej) => { w2.once('error', rej); ch.port1.once('message', r); }),
+            new Promise((r, rej) => { w1.once('error', rej); w1.once('exit', r); }),
+            new Promise((r, rej) => { w2.once('error', rej); w2.once('exit', r); }),
+          ]);
+          ch.port1.close();
+
+          assert.deepStrictEqual(r1, {
+            memTag: '[object WebAssembly.Memory]',
+            modTag: '[object WebAssembly.Module]',
+            sabLen: 64 * 1024 * 1024,
+          });
+          assert.deepStrictEqual(r2, {
+            memTag: '[object WebAssembly.Memory]',
+            modTag: '[object WebAssembly.Module]',
+            hugeBufLen: 16385 * 65536,
+            hugeLen: 1,
+          });
+          assert.strictEqual(e1, 0);
+          assert.strictEqual(e2, 0);
+          assert.strictEqual(Atomics.load(new Int32Array(mem.buffer), 0), 45);
+          assert.strictEqual(mem.buffer.byteLength, 2 * 65536);
+          assert.strictEqual(Atomics.load(new Int32Array(sab64), 0), 80);
+          assert.strictEqual(Atomics.load(hugeView, 0), 12);
+
+          console.log('WASM_THREADS_OK');
+        `,
+      });
+      const proc = await container.spawn('node', ['/wasm-threads.mjs']);
+      const exit = await Promise.race([
+        proc.exit,
+        new Promise<number>((r) => setTimeout(() => r(-999), 15000)),
+      ]);
+      return { exit, out: proc.stdoutText.trim(), err: proc.stderrText.trim() };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.err).toBe('');
+  expect(result.exit).toBe(0);
+  expect(result.out).toBe('WASM_THREADS_OK');
+});

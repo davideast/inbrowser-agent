@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { decodeAdvanced, encodeAdvanced } from '../../src/ipc-codec';
+import {
+  DEFAULT_RESOURCE_POLICY,
+  installResourcePolicy,
+  resolveResourcePolicy,
+} from '../../src/resource-policy';
 import { snapshotThreadValue } from '../../src/thread-clone';
 import {
   createThreadMessageChannel,
@@ -308,5 +313,117 @@ describe('thread-port, clone, and ipc hardening', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(seen).toEqual(['foo', 'bar']);
     ch.port2.close();
+  });
+
+  it('passes shared WebAssembly.Memory and Module as fixed-cost handles and rejects unshared memory', () => {
+    const emptyWasm = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+    const mod = new WebAssembly.Module(emptyWasm);
+    const shared = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+    const unshared = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+
+    // Unshared memory and spoofed buffer getters still throw DataCloneError.
+    expect(() => snapshotThreadValue(unshared)).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
+    const spoofed = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+    Object.defineProperty(spoofed, 'buffer', { get: () => new SharedArrayBuffer(65536) });
+    expect(() => snapshotThreadValue(spoofed)).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
+    const fakeMem = Object.create(WebAssembly.Memory.prototype) as object;
+    Object.defineProperty(fakeMem, 'buffer', { value: new SharedArrayBuffer(65536) });
+    expect(() => snapshotThreadValue(fakeMem)).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
+    const fakeMod = Object.create(WebAssembly.Module.prototype) as object;
+    expect(() => snapshotThreadValue(fakeMod)).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
+
+    // Neither is valid in transferList, and cross-process advanced IPC still rejects both.
+    expect(() => prepareThreadTransfer(shared, [shared])).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
+    expect(() => prepareThreadTransfer(mod, [mod])).toThrowError(
+      expect.objectContaining({ name: 'DataCloneError' }),
+    );
+    expect(() => encodeAdvanced(shared)).toThrow(/could not be cloned/);
+    expect(() => encodeAdvanced(mod)).toThrow(/could not be cloned/);
+
+    // Node ignores markAsUncloneable on WebAssembly.Memory and WebAssembly.Module.
+    const markedShared = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const markedMod = new WebAssembly.Module(emptyWasm);
+    const markedUnshared = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+    markAsUncloneable(markedShared);
+    markAsUncloneable(markedMod);
+    markAsUncloneable(markedUnshared);
+    expect(snapshotThreadValue(markedShared)).toBe(markedShared);
+    expect(snapshotThreadValue(markedMod)).toBe(markedMod);
+    expect(() => snapshotThreadValue(markedUnshared)).toThrowError(
+      expect.objectContaining({
+        name: 'DataCloneError',
+        message: '#<Memory> could not be cloned.',
+      }),
+    );
+
+    // Local MessageChannel produces fresh wrappers, preserves mem.buffer === buf,
+    // strips expandos, and survives rewriting alongside a transferred MessagePort.
+    const badExpando = { x: 1 };
+    markAsUncloneable(badExpando);
+    Object.assign(shared, { extra: badExpando });
+    new Int32Array(shared.buffer)[0] = 19;
+    const outer = createThreadMessageChannel(noop, noop);
+    const inner = createThreadMessageChannel(noop, noop);
+    outer.port1.postMessage({ mem: shared, buf: shared.buffer, mod, port: inner.port2 }, [
+      inner.port2,
+    ]);
+    const rec = receiveMessageOnPort(outer.port2)?.message as {
+      mem: WebAssembly.Memory;
+      buf: SharedArrayBuffer;
+      mod: WebAssembly.Module;
+      port: typeof inner.port2;
+    };
+    expect(rec.mem).toBeInstanceOf(WebAssembly.Memory);
+    expect(rec.mem).not.toBe(shared);
+    expect(rec.mem.buffer).toBe(rec.buf);
+    expect('extra' in rec.mem).toBe(false);
+    expect(new Int32Array(rec.mem.buffer)[0]).toBe(19);
+    expect(rec.mod).toBeInstanceOf(WebAssembly.Module);
+    expect(rec.mod).not.toBe(mod);
+    rec.port.postMessage('ok');
+    expect(receiveMessageOnPort(inner.port1)).toEqual({ message: 'ok' });
+    rec.port.close();
+    inner.port1.close();
+    outer.port1.close();
+    outer.port2.close();
+
+    // Shared memory (including a 64 MiB SAB and a 4-byte view over >1 GiB shared
+    // Wasm memory) does not count toward threadTransferBytes or threadMessageBytes.
+    const sab64 = new SharedArrayBuffer(64 * 1024 * 1024);
+    const prep64 = prepareThreadTransfer({ sab64, shared, mod }, []);
+    expect(prep64.transferSize).toBe(0);
+    expect(prep64.size).toBeLessThan(1024);
+
+    const over1GiB = new WebAssembly.Memory({ initial: 16385, maximum: 65536, shared: true });
+    const tinyView = new Int32Array(over1GiB.buffer, 0, 1);
+    const prepHuge = prepareThreadTransfer({ over1GiB, tinyView }, []);
+    expect(prepHuge.transferSize).toBe(0);
+    expect(prepHuge.size).toBeLessThan(1024);
+
+    // Also stays a fixed handle cost when threadTransferBytes <= threadMessageBytes.
+    installResourcePolicy(
+      resolveResourcePolicy({
+        child: { threadMessageBytes: 1024 * 1024, threadTransferBytes: 512 * 1024 },
+      }),
+    );
+    try {
+      const prepLow = prepareThreadTransfer({ sab64, tinyView }, []);
+      expect(prepLow.transferSize).toBe(0);
+      expect(prepLow.size).toBeLessThan(1024);
+      const bigAb = new ArrayBuffer(600 * 1024);
+      expect(() => prepareThreadTransfer(bigAb, [bigAb])).toThrow(/Thread transfer exceeds/);
+    } finally {
+      installResourcePolicy(DEFAULT_RESOURCE_POLICY);
+    }
   });
 });
