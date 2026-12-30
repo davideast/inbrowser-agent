@@ -183,3 +183,39 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  # Informational until run-to-run count variation on GitHub runners is measured.
+  bench-app-counts:
+    needs: changes
+    if: needs.changes.outputs.node == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.23.0'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - run: bun install --frozen-lockfile
+      - name: Install Playwright Chromium
+        working-directory: packages/node
+        run: |
+          # Remove unused Microsoft apt sources; they intermittently return 403 on apt-get update.
+          for f in /etc/apt/sources.list.d/*; do
+            if [ -f "$f" ] && grep -qF 'packages.microsoft.com' "$f"; then
+              sudo rm -f "$f"
+            fi
+          done
+          npx --no-install playwright install --with-deps chromium
+      - name: App benchmark work counts (informational)
+        run: bun run --cwd packages/node bench:app -- --mode counts --check --json-out bench-app-counts.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: node-bench-app-counts
+          path: packages/node/bench-app-counts.json
+          if-no-files-found: ignore
+          retention-days: 7
+

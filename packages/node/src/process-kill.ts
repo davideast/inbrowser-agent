@@ -1,3 +1,4 @@
+import { recordBenchSyscall } from './bench-counters';
 import { signalFlow } from './output-pipe';
 import { VERSION, fault } from './protocol';
 
@@ -67,6 +68,9 @@ export function answerProcessKill(
 
 /** Process side: synchronizes a `process._kill` call with the host container. */
 export function requestProcessKill(targetPid: number, signal: number, timeoutMs: number): number {
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    recordBenchSyscall('host.processKill');
+  }
   const shared = new SharedArrayBuffer(KILL_SHARED_BYTES);
   const control = new Int32Array(shared, 0, 2);
   const payload = { type: 'process-kill', version: VERSION, targetPid, signal, shared };

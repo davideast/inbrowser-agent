@@ -1,0 +1,12 @@
+{
+  "name": "astro-one-page",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "astro": "7.4.2"
+  },
+  "overrides": {
+    "vite": "8.3.8",
+    "rolldown": "1.2.19"
+  }
+}

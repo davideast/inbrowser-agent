@@ -44,3 +44,6 @@ declare module 'string_decoder/' {
 declare module 'statuses' {
   export const message: Record<string, string>;
 }
+// Replaced by esbuild `define` in scripts/build.mjs (false in production builds,
+// true only in separate --instrument-counters builds).
+declare const __INBROWSER_BENCH_COUNTERS__: boolean;
