@@ -2175,7 +2175,7 @@ export function createLoader(
         evaluations.delete(id);
         mockLoaders.delete(id);
         pendingMockEsm.delete(id);
-        nativeEsmMeta.delete(id);
+        deleteNativeEsmMeta(id);
         liveEsmNamespaces.delete(id);
         nativeEsmErrors.delete(id);
       }
@@ -2542,15 +2542,40 @@ export function createLoader(
     deps: string[];
     hasTla: boolean | undefined;
     tlaSource?: string;
-    isTs?: boolean;
   }
 
   const MAX_RETAINED_TLA_SOURCE = 1024 * 1024;
+  const MAX_TOTAL_RETAINED_TLA_SOURCE = 8 * 1024 * 1024;
+  let retainedTlaChars = 0;
   const syncEsmRecords = new Map<string, SyncEsmRecord>();
   const nativeEsmMeta = new Map<string, NativeEsmMeta>();
   const liveEsmNamespaces = new Map<string, Record<string, unknown>>();
   const nativeEsmErrors = new Map<string, unknown>();
   const esModuleWrappers = new WeakMap<object, Record<string, unknown>>();
+
+  function deleteNativeEsmMeta(identity: string): void {
+    const prev = nativeEsmMeta.get(identity);
+    if (prev?.tlaSource !== undefined) {
+      retainedTlaChars -= prev.tlaSource.length;
+      prev.tlaSource = undefined;
+    }
+    nativeEsmMeta.delete(identity);
+  }
+
+  function setNativeEsmMeta(identity: string, meta: NativeEsmMeta): void {
+    deleteNativeEsmMeta(identity);
+    if (meta.tlaSource !== undefined) retainedTlaChars += meta.tlaSource.length;
+    nativeEsmMeta.set(identity, meta);
+  }
+
+  function detectNativeEsmTla(source: string): boolean {
+    try {
+      return compileSyncEsm(source, { metadataOnly: true }).hasTopLevelAwait;
+    } catch {
+      // Let es-module-lexer or the browser report syntax or phase errors normally.
+      return false;
+    }
+  }
 
   function hasNativeEsmTla(identity: string, seen = new Set<string>()): boolean {
     if (seen.has(identity)) return false;
@@ -2558,15 +2583,12 @@ export function createLoader(
     const info = nativeEsmMeta.get(identity);
     if (!info) return false;
     if (info.hasTla === undefined) {
-      let src = info.tlaSource;
-      info.tlaSource = undefined;
-      if (src === undefined && identity.startsWith('file:')) {
-        const fp = fileURLToPath(identity);
-        const raw = readUtf8(fp);
-        src = stripShebang(info.isTs ? stripTsSource(raw, fp) : raw);
+      const src = info.tlaSource;
+      if (src !== undefined) {
+        retainedTlaChars -= src.length;
+        info.tlaSource = undefined;
       }
-      info.hasTla =
-        src !== undefined ? compileSyncEsm(src, { metadataOnly: true }).hasTopLevelAwait : false;
+      info.hasTla = src !== undefined ? detectNativeEsmTla(src) : false;
     }
     if (info.hasTla) return true;
     for (const dep of info.deps) {
@@ -3165,7 +3187,7 @@ export function createLoader(
         unsettled.delete(id);
         mockLoaders.delete(id);
         pendingMockEsm.delete(id);
-        nativeEsmMeta.delete(id);
+        deleteNativeEsmMeta(id);
         liveEsmNamespaces.delete(id);
         nativeEsmErrors.delete(id);
       }
@@ -3299,15 +3321,18 @@ export function createLoader(
         hasTla: maybeAwait ? undefined : false,
       };
       if (maybeAwait) {
-        if (source.length <= MAX_RETAINED_TLA_SOURCE) {
+        if (
+          source.length <= MAX_RETAINED_TLA_SOURCE &&
+          retainedTlaChars + source.length <= MAX_TOTAL_RETAINED_TLA_SOURCE
+        ) {
           nativeMeta.tlaSource = source;
-        } else if (!loaded.hooked && isFileUrl) {
-          nativeMeta.isTs = loaded.format === 'module-typescript';
         } else {
-          nativeMeta.hasTla = compileSyncEsm(source, { metadataOnly: true }).hasTopLevelAwait;
+          // Compute eagerly instead of pinning unbounded source or re-reading a
+          // file that may be modified or deleted after import().
+          nativeMeta.hasTla = detectNativeEsmTla(source);
         }
       }
-      nativeEsmMeta.set(identity, nativeMeta);
+      setNativeEsmMeta(identity, nativeMeta);
 
       const moduleId = nextModuleId++;
       moduleIds.set(identity, moduleId);
@@ -3805,7 +3830,7 @@ export function createLoader(
         const u = modules.get(id);
         pendingMockEsm.delete(id);
         if (syncEsmRecords.delete(id)) moduleFormats.delete(id);
-        nativeEsmMeta.delete(id);
+        deleteNativeEsmMeta(id);
         liveEsmNamespaces.delete(id);
         nativeEsmErrors.delete(id);
         if (u) {

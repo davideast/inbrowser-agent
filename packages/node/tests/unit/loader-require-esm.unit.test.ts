@@ -801,4 +801,50 @@ describe('loader require(esm) integration', () => {
     const mapped = scripts.locate('guest:/async-mod.mjs', Number(match![1]), Number(match![2]));
     expect(mapped).toMatchObject({ line: 8 });
   });
+
+  it('computes TLA eagerly past per-module and aggregate caps and preserves __proto__ exports', async () => {
+    const bigPad = `// ${'x'.repeat(1024 * 1024 + 32)}\n`;
+    const chunkPad = `// ${'y'.repeat(950 * 1024)}\n`;
+    const initial: Record<string, string> = {
+      '/big-tla-dep.mjs': `${bigPad}await Promise.resolve();\nexport const v = 1;\n`,
+      '/big-tla-entry.mjs': 'import { v } from "./big-tla-dep.mjs";\nexport { v };\n',
+      '/big-sync.mjs': `${bigPad}export async function f() { return await 7; }\n`,
+      '/proto.mjs': 'const p = { tag: 9 };\nexport { p as "__proto__" };\n',
+    };
+    for (let i = 0; i < 10; i++) {
+      initial[`/cap-${i}.mjs`] =
+        i === 9
+          ? `${chunkPad}await Promise.resolve();\nexport const n = ${i};\n`
+          : `${chunkPad}export async function g() { return await ${i}; }\n`;
+    }
+    const h = createEsmLoaderHarness(initial);
+    const req = h.mod.createRequire('/entry.cjs');
+
+    await h.loader.import('/entry.mjs', './big-tla-entry.mjs');
+    const bigSyncImp = await h.loader.import('/entry.mjs', './big-sync.mjs');
+    // Delete the >1 MiB TLA dep and overwrite the >1 MiB non-TLA module with TLA.
+    Reflect.deleteProperty(h.files, '/big-tla-dep.mjs');
+    h.files['/big-sync.mjs'] = 'await Promise.resolve();\nexport const v = 2;\n';
+
+    expect(() => req('./big-tla-entry.mjs')).toThrow(
+      expect.objectContaining({ code: 'ERR_REQUIRE_ASYNC_MODULE' }),
+    );
+    expect(req('./big-sync.mjs')).toBe(bigSyncImp);
+
+    // Push past the 8 MiB aggregate retained-source budget and mutate the last file.
+    for (let i = 0; i < 10; i++) {
+      await h.loader.import('/entry.mjs', `./cap-${i}.mjs`);
+    }
+    h.files['/cap-9.mjs'] = 'export const n = 99;\n';
+    expect(() => req('./cap-9.mjs')).toThrow(
+      expect.objectContaining({ code: 'ERR_REQUIRE_ASYNC_MODULE' }),
+    );
+
+    // Literal "__proto__" export stays an own property on a null-prototype namespace.
+    const protoNs = req('./proto.mjs') as Record<string, unknown>;
+    expect(Object.getPrototypeOf(protoNs)).toBeNull();
+    expect(Object.hasOwn(protoNs, '__proto__')).toBe(true);
+    expect(Object.getOwnPropertyDescriptor(protoNs, '__proto__')?.value).toEqual({ tag: 9 });
+    expect(await h.loader.import('/entry.mjs', './proto.mjs')).toBe(protoNs);
+  });
 });
