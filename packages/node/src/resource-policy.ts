@@ -314,7 +314,7 @@ export const DEFAULT_RESOURCE_POLICY: ResourcePolicy = Object.freeze({
     ipcGraphDepth: 128,
     ipcArraySlots: 1 * MiB,
     threadMessageBytes: 1 * MiB,
-    threadQueuedMessages: 64,
+    threadQueuedMessages: 16384,
     threadQueuedBytes: 8 * MiB,
     threadTransferBytes: 32 * MiB,
     threadCollectionEntries: 65536,
