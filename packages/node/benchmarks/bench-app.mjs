@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -12,6 +12,8 @@ import {
   AB_MIN_EFFECTS,
   BENCH_COUNTERS_GLOBAL,
   CACHE_DIRS,
+  COUNTS_REGRESSION_EXIT_CODE,
+  DEFAULT_MAX_CHECK_TRIALS,
   DIAGNOSTIC_ENV,
   EXPECTED_FIXTURE_VERSIONS,
   EXPECTED_ORACLE_VERSION,
@@ -38,13 +40,14 @@ import {
   buildAbbaSchedule,
   buildInterleavedTimingSchedule,
   buildPssSample,
-  checkCountsAgainstBaseline,
+  checkCountsTrialsAgainstBaseline,
   createPssAccumulator,
   defaultMaxLoad,
   deriveCountsBaseline,
   detectInstrumentedDist,
   evaluateLoadWarnings,
   formatCheckReport,
+  formatCheckSummaryMarkdown,
   isAstroReadyLine,
   isAstroTemplateDts,
   listProcessTreePids,
@@ -52,7 +55,9 @@ import {
   normalizePosixRel,
   parseProcStatPpid,
   parseViteDepsLine,
+  resolveCountsCheckExitCode,
   round,
+  shouldRetryCountsCheck,
   shouldSkipFixtureDir,
   shouldSkipFixtureFile,
   stripAnsi,
@@ -175,7 +180,9 @@ const USAGE = [
   '  --trials N                    Trials for counts/timing (default: 1; >= 2 for --write-baseline)',
   '  --node-trials N               Trials for Node v24.23.0 reference (default: --trials)',
   '  --pairs N                     Pairs for ABBA A/B mode (default: 4; >= 4 required for a verdict)',
-  '  --check [FILE]                Check work counts against baseline JSON',
+  '  --check [FILE]                Check work counts against baseline JSON (exit 2 on regression only)',
+  '  --max-check-trials N          Max total trials when --check retries regressions (default: 3)',
+  '  --summary-out FILE            Append Markdown --check summary (e.g. $GITHUB_STEP_SUMMARY)',
   '  --write-baseline [FILE]       Write baseline JSON with measured tolerances (needs --trials >= 2)',
   '  --tolerance-multiplier N      Multiplier on observed half-spread (default: 2)',
   '  --skip-node                   Skip ordinary Node v24.23.0 reference in timing/all mode',
@@ -203,6 +210,8 @@ function parseArgs(argv) {
     nodeTrials: null,
     pairs: 4,
     checkPath: null,
+    maxCheckTrials: null,
+    summaryOut: null,
     writeBaselinePath: null,
     toleranceMultiplier: 2,
     skipNode: false,
@@ -242,6 +251,10 @@ function parseArgs(argv) {
       const picked = optionalPath(argv[i + 1], defaultBaselinePath);
       opts.checkPath = picked.path;
       if (picked.consumed) i++;
+    } else if (arg === '--max-check-trials') {
+      opts.maxCheckTrials = Number(needValue(arg, argv[++i]));
+    } else if (arg === '--summary-out') {
+      opts.summaryOut = path.resolve(needValue(arg, argv[++i]));
     } else if (arg === '--write-baseline') {
       const picked = optionalPath(argv[i + 1], defaultBaselinePath);
       opts.writeBaselinePath = picked.path;
@@ -306,6 +319,21 @@ function parseArgs(argv) {
   const runsCounts = opts.mode === 'counts' || opts.mode === 'all';
   if ((opts.checkPath || opts.writeBaselinePath) && !runsCounts) {
     throw new Error('--check and --write-baseline require --mode counts or --mode all');
+  }
+  if (opts.maxCheckTrials !== null) {
+    if (!Number.isInteger(opts.maxCheckTrials) || opts.maxCheckTrials < 1) {
+      throw new Error(`Invalid --max-check-trials: ${opts.maxCheckTrials}`);
+    }
+    if (opts.maxCheckTrials < opts.trials) {
+      throw new Error(
+        `--max-check-trials (${opts.maxCheckTrials}) must be >= --trials (${opts.trials})`,
+      );
+    }
+  } else {
+    opts.maxCheckTrials = Math.max(opts.trials, DEFAULT_MAX_CHECK_TRIALS);
+  }
+  if (opts.summaryOut && !opts.checkPath) {
+    throw new Error('--summary-out requires --check');
   }
   if (opts.writeBaselinePath && opts.trials < 2) {
     throw new Error(
@@ -2239,9 +2267,11 @@ async function main() {
   try {
     if (runsCounts) {
       const runs = [];
-      for (let i = 0; i < opts.trials; i++) {
-        const label = `counts-${i + 1}`;
-        console.log(`\nRunning ${label}/${opts.trials} (instrumented)...`);
+      let hasCountsHarnessFailure = false;
+      const runOneCountsTrial = async (denom, isRetry) => {
+        const label = `counts-${runs.length + 1}`;
+        const tag = isRetry ? 'instrumented, retry' : 'instrumented';
+        console.log(`\nRunning ${label}/${denom} (${tag})...`);
         const res = await runTabTrial({
           label,
           distDir: opts.instrumentedDistDir,
@@ -2255,6 +2285,7 @@ async function main() {
         allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
         if (!res.ok) {
           console.error(`  ${label} FAILED: ${res.error}`);
+          hasCountsHarnessFailure = true;
           exitCode = 1;
         } else {
           console.log(
@@ -2263,27 +2294,22 @@ async function main() {
               `page2=${res.countsMeta.page2.pathTableUsed}/${res.countsMeta.page2.pathTableSlots})`,
           );
         }
-      }
-      const okRuns = runs.filter((r) => r.ok && r.counts);
-      const medianCounts =
-        okRuns.length > 0 ? aggregateMedianCounts(okRuns.map((r) => r.counts)) : null;
-      report.counts = {
-        distDir: opts.instrumentedDistDir,
-        runs,
-        median: medianCounts,
+        return res;
       };
-      if (medianCounts) {
-        printCountsSummary(medianCounts, okRuns.length, opts.instrumentedDistDir);
+
+      for (let i = 0; i < opts.trials; i++) {
+        await runOneCountsTrial(opts.trials, false);
       }
 
+      const initialOkRuns = runs.filter((r) => r.ok && r.counts);
       if (opts.writeBaselinePath) {
-        if (okRuns.length !== runs.length) {
+        if (initialOkRuns.length !== runs.length) {
           throw new Error(
-            `Refusing to write baseline because ${runs.length - okRuns.length} of ${runs.length} counts trial(s) failed`,
+            `Refusing to write baseline because ${runs.length - initialOkRuns.length} of ${runs.length} counts trial(s) failed`,
           );
         }
         const baseline = deriveCountsBaseline(
-          okRuns.map((r) => r.counts),
+          initialOkRuns.map((r) => r.counts),
           {
             name: FIXTURE_NAME,
             lockSha256: fixture.lockSha256,
@@ -2294,7 +2320,7 @@ async function main() {
           {
             commit: gitShortCommit(),
             date: new Date().toISOString().slice(0, 10),
-            chromium: okRuns[0].chromiumVersion,
+            chromium: initialOkRuns[0].chromiumVersion,
             node: process.version,
             platform: `${process.platform}-${process.arch}`,
             cpus: os.availableParallelism(),
@@ -2308,18 +2334,67 @@ async function main() {
         console.log(`\nWrote baseline to ${opts.writeBaselinePath}`);
       }
 
+      let check = null;
       if (opts.checkPath) {
-        if (!medianCounts) {
+        const baseline = JSON.parse(await readFile(opts.checkPath, 'utf8'));
+        const evaluate = () => {
+          const completed = runs.filter((r) => r.ok && r.counts);
+          if (completed.length === 0) return null;
+          return checkCountsTrialsAgainstBaseline(
+            completed.map((r) => ({ label: r.label, counts: r.counts })),
+            baseline,
+            {
+              actualLockSha256: fixture.lockSha256,
+              maxTrials: opts.maxCheckTrials,
+              initialTrials: opts.trials,
+            },
+          );
+        };
+        check = evaluate();
+        while (
+          shouldRetryCountsCheck({
+            hasHarnessFailure: hasCountsHarnessFailure,
+            check,
+            trialsRun: runs.length,
+            maxTrials: opts.maxCheckTrials,
+          })
+        ) {
+          const phases = [...new Set(check.regressions.map((r) => r.phase))].join(', ');
+          console.log(
+            `\nRetrying counts check (trial ${runs.length + 1}/${opts.maxCheckTrials}) ` +
+              `after ${check.regressions.length} regression(s) in ${phases}...`,
+          );
+          await runOneCountsTrial(opts.maxCheckTrials, true);
+          check = evaluate();
+        }
+        report.check = check;
+      }
+
+      const okRuns = runs.filter((r) => r.ok && r.counts);
+      const medianCounts =
+        okRuns.length > 0 ? aggregateMedianCounts(okRuns.map((r) => r.counts)) : null;
+      report.counts = {
+        distDir: opts.instrumentedDistDir,
+        runs,
+        median: medianCounts,
+      };
+      if (medianCounts) {
+        printCountsSummary(medianCounts, okRuns.length, opts.instrumentedDistDir);
+      }
+
+      if (opts.checkPath) {
+        if (!check) {
           console.error('Baseline check: FAIL (no completed counts run)');
-          exitCode = 1;
         } else {
-          const baseline = JSON.parse(await readFile(opts.checkPath, 'utf8'));
-          const check = checkCountsAgainstBaseline(medianCounts, baseline, {
-            actualLockSha256: fixture.lockSha256,
-          });
-          report.check = check;
           console.log(`\n${formatCheckReport(check)}`);
-          if (!check.ok) exitCode = 1;
+        }
+        const checkExit = resolveCountsCheckExitCode({
+          hasHarnessFailure: hasCountsHarnessFailure,
+          check,
+        });
+        if (checkExit === 1) exitCode = 1;
+        else if (checkExit === COUNTS_REGRESSION_EXIT_CODE && exitCode === 0) {
+          exitCode = COUNTS_REGRESSION_EXIT_CODE;
         }
       }
     }
@@ -2471,6 +2546,15 @@ async function main() {
       await mkdir(path.dirname(opts.jsonOut), { recursive: true });
       await writeFile(opts.jsonOut, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
       console.log(`\nWrote JSON report to ${opts.jsonOut}`);
+    }
+    if (opts.summaryOut) {
+      const failedTrials = (report.counts?.runs ?? [])
+        .filter((r) => !r.ok)
+        .map((r) => ({ label: r.label, error: r.error ?? 'unknown error' }));
+      const summary = formatCheckSummaryMarkdown(report.check, { failedTrials });
+      await mkdir(path.dirname(opts.summaryOut), { recursive: true });
+      await appendFile(opts.summaryOut, summary, 'utf8');
+      console.log(`Appended Markdown summary to ${opts.summaryOut}`);
     }
   }
 

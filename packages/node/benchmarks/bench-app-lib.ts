@@ -1813,13 +1813,356 @@ export function checkCountsAgainstBaseline(
   };
 }
 
-export function formatCheckReport(result: CountsCheckResult): string {
-  const lines: string[] = [];
-  lines.push(
-    `Baseline check: ${result.ok ? 'PASS' : 'FAIL'} ` +
-      `(${result.checkedMetrics} gated metrics, ${result.regressions.length} regression(s), ` +
-      `${result.improvements.length} improvement(s), ${result.errors.length} error(s))`,
+/** Default total-trial cap when `--check` retries after a gated regression. */
+export const DEFAULT_MAX_CHECK_TRIALS = 3;
+
+/**
+ * Exit code returned by `bench:app` when every trial completed without harness
+ * or counter-integrity errors, but `--check` still has gated regressions.
+ * Harness and integrity errors always exit with code 1.
+ */
+export const COUNTS_REGRESSION_EXIT_CODE = 2;
+
+export interface CountsTrialInput {
+  label: string;
+  counts: Record<string, PhaseCountsInput>;
+}
+
+export interface CountTrialMetricValue {
+  label: string;
+  value: number | null;
+  regressed: boolean;
+}
+
+export interface CountPassedOnRetryItem {
+  phase: string;
+  metric: string;
+  selectedTrial: string;
+  actual: number;
+  baseline: number;
+  tolerance: number;
+  trialValues: CountTrialMetricValue[];
+}
+
+export interface CountsTrialCheckSummary {
+  label: string;
+  trialIndex: number;
+  ok: boolean;
+  regressionCount: number;
+  improvementCount: number;
+  errorCount: number;
+  regressionsByPhase: Record<string, number>;
+  guestThreadsByPhase: Record<string, number>;
+  errors: string[];
+  regressions: CountCheckItem[];
+}
+
+export interface CountsTrialsCheckResult extends CountsCheckResult {
+  strategy: 'best-whole-phase';
+  trialsRun: number;
+  maxTrials: number;
+  initialTrials: number;
+  passedOnlyOnRetry: boolean;
+  selectedTrialByPhase: Record<string, string>;
+  passedOnRetry: CountPassedOnRetryItem[];
+  trials: CountsTrialCheckSummary[];
+}
+
+export interface CheckCountsTrialsOptions extends CheckCountsOptions {
+  maxTrials?: number;
+  initialTrials?: number;
+}
+
+function isGlobalBaselineError(err: string): boolean {
+  return (
+    err.startsWith('Unsupported baseline schemaVersion:') ||
+    err.startsWith('Fixture lockfile mismatch:')
   );
+}
+
+function countPhaseErrors(errors: readonly string[], phase: string): number {
+  const phaseToken = `"${phase}"`;
+  const metricToken = `"${phase}.`;
+  let count = 0;
+  for (const err of errors) {
+    if (err.includes(phaseToken) || err.includes(metricToken)) count += 1;
+  }
+  return count;
+}
+
+function readFlatMetric(counts: PhaseCountsInput | undefined, metric: string): number | null {
+  if (!counts) return null;
+  const flat = flattenPhaseCounts(counts);
+  const val = flat[metric];
+  if (val !== undefined) return val;
+  return isSparseMetric(metric) ? 0 : null;
+}
+
+/**
+ * Evaluates one or more completed counts trials against a baseline using the
+ * `best-whole-phase` rule: for each baseline phase, picks the single observed
+ * trial with the fewest phase errors, then fewest gated regressions, then
+ * smallest normalized and raw excess above `baseline + tolerance`, breaking
+ * ties in favor of the earliest trial.
+ *
+ * Unlike a per-metric minimum, every judged phase comes intact from one real
+ * trial, so alternating regressions or trade-offs between metrics within the
+ * same phase cannot be stitched into a synthetic passing phase. Integrity
+ * errors (schema/lockfile mismatch, missing phase/metric, overflow, unknown
+ * `syscalls.other`) from any trial are never waived by another trial.
+ */
+export function checkCountsTrialsAgainstBaseline(
+  trials: readonly CountsTrialInput[],
+  baseline: CountsBaseline,
+  options: CheckCountsTrialsOptions = {},
+): CountsTrialsCheckResult {
+  if (trials.length === 0) {
+    throw new RangeError('checkCountsTrialsAgainstBaseline requires at least 1 trial');
+  }
+  const maxTrials = options.maxTrials ?? Math.max(trials.length, DEFAULT_MAX_CHECK_TRIALS);
+  const initialTrials = options.initialTrials ?? 1;
+  if (!Number.isInteger(maxTrials) || maxTrials < trials.length) {
+    throw new RangeError(
+      `maxTrials must be an integer >= trials.length (${trials.length}), got ${maxTrials}`,
+    );
+  }
+  if (!Number.isInteger(initialTrials) || initialTrials < 1) {
+    throw new RangeError(`initialTrials must be an integer >= 1 (got ${initialTrials})`);
+  }
+
+  const perTrial = trials.map((t) => checkCountsAgainstBaseline(t.counts, baseline, options));
+  const summaries: CountsTrialCheckSummary[] = trials.map((t, trialIndex) => {
+    const res = perTrial[trialIndex]!;
+    const regressionsByPhase: Record<string, number> = {};
+    for (const r of res.regressions) {
+      regressionsByPhase[r.phase] = (regressionsByPhase[r.phase] ?? 0) + 1;
+    }
+    const guestThreadsByPhase: Record<string, number> = {};
+    for (const [phase, counts] of Object.entries(t.counts)) {
+      const threads = counts.scalars['guest_threads_started'];
+      if (typeof threads === 'number' && Number.isFinite(threads)) {
+        guestThreadsByPhase[phase] = threads;
+      }
+    }
+    return {
+      label: t.label,
+      trialIndex,
+      ok: res.ok,
+      regressionCount: res.regressions.length,
+      improvementCount: res.improvements.length,
+      errorCount: res.errors.length,
+      regressionsByPhase,
+      guestThreadsByPhase,
+      errors: res.errors,
+      regressions: res.regressions,
+    };
+  });
+
+  const selectedPhases: Record<string, PhaseCountsInput> = {};
+  const selectedIndexByPhase: Record<string, number> = {};
+  const selectedTrialByPhase: Record<string, string> = {};
+
+  for (const phase of Object.keys(baseline.phases)) {
+    let bestIdx = 0;
+    let bestScore: [number, number, number, number, number] | null = null;
+    for (let i = 0; i < trials.length; i++) {
+      const res = perTrial[i]!;
+      const errCount = countPhaseErrors(res.errors, phase);
+      const regs = res.regressions.filter((r) => r.phase === phase);
+      let normExcess = 0;
+      let rawExcess = 0;
+      for (const r of regs) {
+        const limit = r.baseline + r.tolerance;
+        const excess = Math.max(0, r.actual - limit);
+        rawExcess += excess;
+        normExcess += excess / Math.max(1, limit);
+      }
+      const score: [number, number, number, number, number] = [
+        errCount,
+        regs.length,
+        normExcess,
+        rawExcess,
+        i,
+      ];
+      if (!bestScore) {
+        bestScore = score;
+        bestIdx = i;
+        continue;
+      }
+      for (let k = 0; k < score.length; k++) {
+        if (score[k]! !== bestScore[k]!) {
+          if (score[k]! < bestScore[k]!) {
+            bestScore = score;
+            bestIdx = i;
+          }
+          break;
+        }
+      }
+    }
+    selectedIndexByPhase[phase] = bestIdx;
+    selectedTrialByPhase[phase] = trials[bestIdx]!.label;
+    const chosen = trials[bestIdx]!.counts[phase];
+    if (chosen) selectedPhases[phase] = chosen;
+  }
+
+  const combined = checkCountsAgainstBaseline(selectedPhases, baseline, options);
+
+  // Preserve integrity errors from every trial (deduplicating global baseline errors).
+  const errors: string[] = [];
+  const seenGlobal = new Set<string>();
+  for (let i = 0; i < trials.length; i++) {
+    const label = trials[i]!.label;
+    for (const err of perTrial[i]!.errors) {
+      if (isGlobalBaselineError(err)) {
+        if (!seenGlobal.has(err)) {
+          seenGlobal.add(err);
+          errors.push(err);
+        }
+      } else {
+        errors.push(trials.length === 1 ? err : `[${label}] ${err}`);
+      }
+    }
+  }
+
+  // Record every gated metric that regressed in an earlier trial before passing
+  // in the selected whole-phase trial.
+  const passedOnRetry: CountPassedOnRetryItem[] = [];
+  const informational = new Set(baseline.informationalPhases ?? []);
+  for (const phase of Object.keys(baseline.phases)) {
+    if (informational.has(phase)) continue;
+    const selIdx = selectedIndexByPhase[phase]!;
+    if (selIdx === 0) continue;
+    const selRegressed = new Set(
+      perTrial[selIdx]!.regressions.filter((r) => r.phase === phase).map((r) => r.metric),
+    );
+    const earlier = new Map<string, { baseline: number; tolerance: number }>();
+    for (let i = 0; i < selIdx; i++) {
+      for (const r of perTrial[i]!.regressions) {
+        if (r.phase === phase && !selRegressed.has(r.metric) && !earlier.has(r.metric)) {
+          earlier.set(r.metric, { baseline: r.baseline, tolerance: r.tolerance });
+        }
+      }
+    }
+    for (const [metric, bounds] of earlier.entries()) {
+      const actual = readFlatMetric(trials[selIdx]!.counts[phase], metric);
+      if (actual === null) continue;
+      const trialValues: CountTrialMetricValue[] = trials.map((t, i) => ({
+        label: t.label,
+        value: readFlatMetric(t.counts[phase], metric),
+        regressed: perTrial[i]!.regressions.some((r) => r.phase === phase && r.metric === metric),
+      }));
+      passedOnRetry.push({
+        phase,
+        metric,
+        selectedTrial: trials[selIdx]!.label,
+        actual,
+        baseline: bounds.baseline,
+        tolerance: bounds.tolerance,
+        trialValues,
+      });
+    }
+  }
+
+  const ok = errors.length === 0 && combined.regressions.length === 0;
+  return {
+    ...combined,
+    ok,
+    errors,
+    strategy: 'best-whole-phase',
+    trialsRun: trials.length,
+    maxTrials,
+    initialTrials,
+    passedOnlyOnRetry: ok && passedOnRetry.length > 0,
+    selectedTrialByPhase,
+    passedOnRetry,
+    trials: summaries,
+  };
+}
+
+/** Returns true when `--check` should run another counts trial before failing. */
+export function shouldRetryCountsCheck(params: {
+  hasHarnessFailure: boolean;
+  check: CountsCheckResult | null;
+  trialsRun: number;
+  maxTrials: number;
+}): boolean {
+  const { hasHarnessFailure, check, trialsRun, maxTrials } = params;
+  if (hasHarnessFailure || !check) return false;
+  if (check.errors.length > 0) return false;
+  return check.regressions.length > 0 && trialsRun < maxTrials;
+}
+
+/**
+ * Maps a `--check` outcome to a process exit code:
+ *   0 = pass (including pass on retry)
+ *   1 = harness failure or counter/baseline integrity error
+ *   2 = COUNTS_REGRESSION_EXIT_CODE (regression-only failure)
+ */
+export function resolveCountsCheckExitCode(params: {
+  hasHarnessFailure: boolean;
+  check: CountsCheckResult | null;
+}): 0 | 1 | typeof COUNTS_REGRESSION_EXIT_CODE {
+  const { hasHarnessFailure, check } = params;
+  if (hasHarnessFailure || !check || check.errors.length > 0) return 1;
+  if (check.regressions.length > 0) return COUNTS_REGRESSION_EXIT_CODE;
+  return 0;
+}
+
+function isTrialsCheckResult(
+  result: CountsCheckResult | CountsTrialsCheckResult,
+): result is CountsTrialsCheckResult {
+  return 'trials' in result && Array.isArray(result.trials);
+}
+
+function formatRegressionsByPhase(byPhase: Record<string, number>): string {
+  const entries = Object.entries(byPhase);
+  if (entries.length === 0) return '';
+  return entries.map(([phase, count]) => `${phase}: ${count}`).join(', ');
+}
+
+export function formatCheckReport(result: CountsCheckResult | CountsTrialsCheckResult): string {
+  const lines: string[] = [];
+  if (isTrialsCheckResult(result)) {
+    const status = result.ok ? (result.passedOnlyOnRetry ? 'PASS (on retry)' : 'PASS') : 'FAIL';
+    lines.push(
+      `Baseline check: ${status} ` +
+        `(${result.trialsRun}/${result.maxTrials} trial(s), ${result.strategy}; ` +
+        `${result.checkedMetrics} gated metrics, ${result.regressions.length} regression(s), ` +
+        `${result.passedOnRetry.length} passed on retry, ` +
+        `${result.improvements.length} improvement(s), ${result.errors.length} error(s))`,
+    );
+    for (const t of result.trials) {
+      const phaseSummary = formatRegressionsByPhase(t.regressionsByPhase);
+      const suffix = phaseSummary ? ` [${phaseSummary}]` : '';
+      lines.push(
+        `  TRIAL    ${t.label}: ${t.ok ? 'PASS' : 'FAIL'} ` +
+          `(${t.regressionCount} regression(s), ${t.improvementCount} improvement(s), ` +
+          `${t.errorCount} error(s))${suffix}`,
+      );
+      if (result.trials.length > 1) {
+        for (const r of t.regressions) {
+          lines.push(
+            `             ${r.phase}.${r.metric}: ${r.actual} > ${r.baseline} + ${r.tolerance} (delta +${r.delta})`,
+          );
+        }
+      }
+    }
+    const firstLabel = result.trials[0]?.label;
+    const nonInitial = Object.entries(result.selectedTrialByPhase).filter(
+      ([, label]) => label !== firstLabel,
+    );
+    if (nonInitial.length > 0) {
+      lines.push(
+        `  SELECTED ${nonInitial.map(([phase, label]) => `${phase} -> ${label}`).join(', ')}`,
+      );
+    }
+  } else {
+    lines.push(
+      `Baseline check: ${result.ok ? 'PASS' : 'FAIL'} ` +
+        `(${result.checkedMetrics} gated metrics, ${result.regressions.length} regression(s), ` +
+        `${result.improvements.length} improvement(s), ${result.errors.length} error(s))`,
+    );
+  }
   for (const err of result.errors) {
     lines.push(`  ERROR    ${err}`);
   }
@@ -1827,6 +2170,17 @@ export function formatCheckReport(result: CountsCheckResult): string {
     lines.push(
       `  REGRESS  ${item.phase}.${item.metric}: ${item.actual} > ${item.baseline} + ${item.tolerance} (delta +${item.delta})`,
     );
+  }
+  if (isTrialsCheckResult(result)) {
+    for (const item of result.passedOnRetry) {
+      const vals = item.trialValues
+        .map((tv) => `${tv.label}=${tv.value ?? 'n/a'}${tv.regressed ? ' [REGRESS]' : ''}`)
+        .join(', ');
+      lines.push(
+        `  RETRY-OK ${item.phase}.${item.metric}: ${item.actual} <= ${item.baseline} + ${item.tolerance} ` +
+          `(passed only on retry in ${item.selectedTrial}; ${vals})`,
+      );
+    }
   }
   for (const item of result.improvements) {
     lines.push(
@@ -1845,7 +2199,112 @@ export function formatCheckReport(result: CountsCheckResult): string {
   return lines.join('\n');
 }
 
-/** Computes per-metric median across multiple counts trials for --check when trials > 1. */
+export interface CheckSummaryMarkdownOptions {
+  failedTrials?: ReadonlyArray<{ label: string; error: string }>;
+}
+
+/** Formats a Markdown job summary (for example `GITHUB_STEP_SUMMARY`) for `--check`. */
+export function formatCheckSummaryMarkdown(
+  result: CountsTrialsCheckResult | null,
+  options: CheckSummaryMarkdownOptions = {},
+): string {
+  const failedTrials = options.failedTrials ?? [];
+  const lines: string[] = ['### bench:app work counts', ''];
+  if (!result) {
+    lines.push('Status: **FAIL (harness error)** -- no completed counts check.');
+    for (const ft of failedTrials) {
+      lines.push(`- \`${ft.label}\` failed: ${ft.error.split('\n')[0]}`);
+    }
+    return `${lines.join('\n')}\n`;
+  }
+
+  const hasError = failedTrials.length > 0 || result.errors.length > 0;
+  const status = hasError
+    ? 'FAIL (error)'
+    : result.ok
+      ? result.passedOnlyOnRetry
+        ? 'PASS (on retry)'
+        : 'PASS'
+      : 'FAIL (regression)';
+  lines.push(
+    `Status: **${status}** | Trials: ${result.trialsRun}/${result.maxTrials} ` +
+      `(\`${result.strategy}\`) | Gated metrics: ${result.checkedMetrics} | ` +
+      `Regressions: ${result.regressions.length} | Passed on retry: ${result.passedOnRetry.length} | ` +
+      `Improvements: ${result.improvements.length} | Errors: ${result.errors.length + failedTrials.length}`,
+  );
+  lines.push('');
+  lines.push('| Trial | Status | Regressions | Improvements | Errors | Regressed phases |');
+  lines.push('| --- | --- | ---: | ---: | ---: | --- |');
+  for (const t of result.trials) {
+    const phases = formatRegressionsByPhase(t.regressionsByPhase) || 'none';
+    lines.push(
+      `| \`${t.label}\` | ${t.ok ? 'PASS' : 'FAIL'} | ${t.regressionCount} | ` +
+        `${t.improvementCount} | ${t.errorCount} | ${phases} |`,
+    );
+  }
+  for (const ft of failedTrials) {
+    const msg = (ft.error.split('\n')[0] ?? 'failed').replaceAll('|', '/');
+    lines.push(`| \`${ft.label}\` | ERROR | - | - | 1 | ${msg} |`);
+  }
+
+  const firstLabel = result.trials[0]?.label;
+  const nonInitial = Object.entries(result.selectedTrialByPhase).filter(
+    ([, label]) => label !== firstLabel,
+  );
+  if (nonInitial.length > 0) {
+    lines.push('');
+    lines.push(
+      `Selected non-initial phase trials: ${nonInitial.map(([p, l]) => `\`${p}\` -> \`${l}\``).join(', ')}.`,
+    );
+  }
+
+  if (result.errors.length > 0) {
+    lines.push('', '#### Errors');
+    for (const err of result.errors) lines.push(`- ${err}`);
+  }
+
+  if (result.regressions.length > 0) {
+    lines.push('', '#### Regressions (selected phase trial)');
+    lines.push('| Metric | Selected trial | Actual | Baseline | Tol | Delta |');
+    lines.push('| --- | --- | ---: | ---: | ---: | ---: |');
+    for (const r of result.regressions) {
+      const sel = result.selectedTrialByPhase[r.phase] ?? '-';
+      lines.push(
+        `| \`${r.phase}.${r.metric}\` | \`${sel}\` | ${r.actual} | ${r.baseline} | ${r.tolerance} | +${r.delta} |`,
+      );
+    }
+  }
+
+  if (result.passedOnRetry.length > 0) {
+    lines.push('', '#### Passed only on retry');
+    lines.push('| Metric | Selected | Baseline | Tol | Per-trial values |');
+    lines.push('| --- | ---: | ---: | ---: | --- |');
+    for (const item of result.passedOnRetry) {
+      const vals = item.trialValues
+        .map((tv) => `${tv.label}=${tv.value ?? 'n/a'}${tv.regressed ? '*' : ''}`)
+        .join(', ');
+      lines.push(
+        `| \`${item.phase}.${item.metric}\` | ${item.actual} (\`${item.selectedTrial}\`) | ` +
+          `${item.baseline} | ${item.tolerance} | ${vals} |`,
+      );
+    }
+    lines.push('', '`*` marks a trial value above `baseline + tolerance`.');
+  }
+
+  if (result.improvements.length > 0) {
+    lines.push('', '#### Improvements');
+    for (const item of result.improvements) {
+      lines.push(
+        `- \`${item.phase}.${item.metric}\`: ${item.actual} < ${item.baseline} - ${item.tolerance} (delta ${item.delta})`,
+      );
+    }
+    if (result.tightenHint) lines.push('', `Hint: ${result.tightenHint}`);
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+/** Computes per-metric median across multiple counts trials for summary reporting. */
 export function aggregateMedianCounts(
   trials: ReadonlyArray<Record<string, PhaseCountsInput>>,
 ): Record<string, PhaseCountsInput> {

@@ -10,7 +10,10 @@ import {
   type AbRunSample,
   type AbSuiteEntry,
   BENCH_COUNTERS_GLOBAL,
+  COUNTS_REGRESSION_EXIT_CODE,
+  type CountsBaseline,
   type CountsBaselineFixture,
+  DEFAULT_MAX_CHECK_TRIALS,
   INSTRUMENTED_MARKER,
   MIN_AB_PAIRS_FOR_VERDICT,
   PHASE_DEFINITIONS,
@@ -25,6 +28,7 @@ import {
   buildAbbaSchedule,
   buildInterleavedTimingSchedule,
   checkCountsAgainstBaseline,
+  checkCountsTrialsAgainstBaseline,
   classifyChromiumRole,
   collectDescendantPids,
   createPssAccumulator,
@@ -34,6 +38,7 @@ import {
   detectInstrumentedDist,
   evaluateLoadWarnings,
   formatCheckReport,
+  formatCheckSummaryMarkdown,
   holmAdjustPValues,
   isAstroReadyLine,
   isAstroTemplateDts,
@@ -42,8 +47,10 @@ import {
   parseProcStatPpid,
   parseSmapsRollup,
   parseViteDepsLine,
+  resolveCountsCheckExitCode,
   sampleProcessTreePss,
   sampleStdDev,
+  shouldRetryCountsCheck,
   shouldSkipFixtureDir,
   shouldSkipFixtureFile,
   studentTCritical,
@@ -834,6 +841,312 @@ describe('bench-app baseline derivation and --check', () => {
     expect(agg.p!.scalars.esbuild_sources).toBe(15);
     expect(agg.p!.syscalls['fs.statSync']).toBe(200);
     expect(agg.p!.pathTableOverflow).toBe(2);
+  });
+
+  it('passes on retry for the CI extra-Rolldown-thread reload_start_page spike and fails on persistent regressions', () => {
+    // Exact reload_start_page baseline and extra-thread trial from CI run 52861557830
+    // (7 vs 6 guest threads: +10 esbuild sources, +1 Worker, +196 syscalls, 19 regressions).
+    const cleanReload = makePhaseCounts({
+      scalars: {
+        esbuild_sources: 389,
+        esbuild_bytes_in: 9164635,
+        esbuild_bytes_out: 14267260,
+        prepare_module_source_calls: 6,
+        prepare_context_source_calls: 389,
+        mark_lowered_calls: 389,
+        esbuild_workers_started: 6,
+        guest_processes_started: 0,
+        guest_threads_started: 6,
+        modules_served: 130,
+      },
+      syscalls: {
+        'fs.closeSync': 361,
+        'fs.constants': 6,
+        'fs.existsSync': 552,
+        'fs.fstatSync': 346,
+        'fs.lstatSync': 20395,
+        'fs.mkdirSync': 1,
+        'fs.openSync': 361,
+        'fs.readFileSync': 750,
+        'fs.readSync': 662,
+        'fs.realpathSync': 349,
+        'fs.renameSync': 1,
+        'fs.statSync': 1164,
+        'fs.writeFileSync': 2,
+        'fs.writeSync': 27,
+      },
+      distinctPaths: {
+        'fs.existsSync': 316,
+        'fs.lstatSync': 2069,
+        'fs.mkdirSync': 1,
+        'fs.openSync': 347,
+        'fs.readFileSync': 397,
+        'fs.realpathSync': 82,
+        'fs.renameSync': 1,
+        'fs.statSync': 244,
+        'fs.writeFileSync': 2,
+      },
+    });
+    const ciExtraThreadReload = makePhaseCounts({
+      scalars: {
+        esbuild_sources: 399,
+        esbuild_bytes_in: 9752930,
+        esbuild_bytes_out: 15999789,
+        prepare_module_source_calls: 7,
+        prepare_context_source_calls: 399,
+        mark_lowered_calls: 399,
+        esbuild_workers_started: 7,
+        guest_processes_started: 0,
+        guest_threads_started: 7,
+        modules_served: 138,
+      },
+      syscalls: {
+        'fs.closeSync': 362,
+        'fs.constants': 7,
+        'fs.existsSync': 552,
+        'fs.fstatSync': 349,
+        'fs.lstatSync': 20396,
+        'fs.mkdirSync': 1,
+        'fs.openSync': 362,
+        'fs.readFileSync': 789,
+        'fs.readSync': 663,
+        'fs.realpathSync': 382,
+        'fs.renameSync': 1,
+        'fs.statSync': 1280,
+        'fs.writeFileSync': 2,
+        'fs.writeSync': 27,
+      },
+      distinctPaths: cleanReload.distinctPaths,
+    });
+    expect(cleanReload.syscallsTotal).toBe(24977);
+    expect(ciExtraThreadReload.syscallsTotal).toBe(25173);
+
+    const baseline: CountsBaseline = deriveCountsBaseline(
+      [{ reload_start_page: cleanReload }, { reload_start_page: cleanReload }],
+      FIXTURE_META,
+      MEASURED_META,
+    );
+    baseline.phases.reload_start_page!.esbuild_bytes_in = {
+      value: 9164635,
+      tolerance: 56,
+      min: 9164635,
+      max: 9164663,
+    };
+
+    // Trial 1 alone fails with the exact 19 regressions and requests a retry.
+    const after1 = checkCountsTrialsAgainstBaseline(
+      [{ label: 'counts-1', counts: { reload_start_page: ciExtraThreadReload } }],
+      baseline,
+      { maxTrials: DEFAULT_MAX_CHECK_TRIALS },
+    );
+    expect(after1.ok).toBe(false);
+    expect(after1.regressions).toHaveLength(19);
+    expect(after1.passedOnlyOnRetry).toBe(false);
+    expect(
+      shouldRetryCountsCheck({
+        hasHarnessFailure: false,
+        check: after1,
+        trialsRun: 1,
+        maxTrials: DEFAULT_MAX_CHECK_TRIALS,
+      }),
+    ).toBe(true);
+
+    // Adding a clean trial 2 passes via best-whole-phase and marks all 19 metrics.
+    const after2 = checkCountsTrialsAgainstBaseline(
+      [
+        { label: 'counts-1', counts: { reload_start_page: ciExtraThreadReload } },
+        { label: 'counts-2', counts: { reload_start_page: cleanReload } },
+      ],
+      baseline,
+      { maxTrials: DEFAULT_MAX_CHECK_TRIALS },
+    );
+    expect(after2.ok).toBe(true);
+    expect(after2.strategy).toBe('best-whole-phase');
+    expect(after2.passedOnlyOnRetry).toBe(true);
+    expect(after2.regressions).toHaveLength(0);
+    expect(after2.selectedTrialByPhase.reload_start_page).toBe('counts-2');
+    expect(after2.passedOnRetry).toHaveLength(19);
+    expect(after2.trials.map((t) => [t.label, t.regressionCount])).toEqual([
+      ['counts-1', 19],
+      ['counts-2', 0],
+    ]);
+    expect(after2.trials[0]!.guestThreadsByPhase.reload_start_page).toBe(7);
+    expect(after2.trials[1]!.guestThreadsByPhase.reload_start_page).toBe(6);
+    expect(
+      shouldRetryCountsCheck({
+        hasHarnessFailure: false,
+        check: after2,
+        trialsRun: 2,
+        maxTrials: DEFAULT_MAX_CHECK_TRIALS,
+      }),
+    ).toBe(false);
+    expect(resolveCountsCheckExitCode({ hasHarnessFailure: false, check: after2 })).toBe(0);
+
+    const reportText = formatCheckReport(after2);
+    expect(reportText).toContain('Baseline check: PASS (on retry)');
+    expect(reportText).toContain('TRIAL    counts-1: FAIL (19 regression(s)');
+    expect(reportText).toContain('TRIAL    counts-2: PASS (0 regression(s)');
+    expect(reportText).toContain('SELECTED reload_start_page -> counts-2');
+    expect(reportText).toContain(
+      'RETRY-OK reload_start_page.guest_threads_started: 6 <= 6 + 0 (passed only on retry in counts-2; counts-1=7 [REGRESS], counts-2=6)',
+    );
+    const md = formatCheckSummaryMarkdown(after2);
+    expect(md).toContain('Status: **PASS (on retry)**');
+    expect(md).toContain('#### Passed only on retry');
+    expect(md).toContain('counts-1=7*, counts-2=6');
+
+    // A real regression present in all 3 trials (even alongside an extra thread in trial 1)
+    // still fails, picks the cleanest failing trial, stops retrying at 3, and exits with code 2.
+    const withRealReg = (base: PhaseCountsInput) =>
+      makePhaseCounts({
+        scalars: base.scalars,
+        syscalls: { ...base.syscalls, 'fs.existsSync': base.syscalls['fs.existsSync']! + 1 },
+        distinctPaths: base.distinctPaths,
+      });
+    const persistent = checkCountsTrialsAgainstBaseline(
+      [
+        { label: 'counts-1', counts: { reload_start_page: withRealReg(ciExtraThreadReload) } },
+        { label: 'counts-2', counts: { reload_start_page: withRealReg(cleanReload) } },
+        { label: 'counts-3', counts: { reload_start_page: withRealReg(cleanReload) } },
+      ],
+      baseline,
+      { maxTrials: DEFAULT_MAX_CHECK_TRIALS },
+    );
+    expect(persistent.ok).toBe(false);
+    expect(persistent.passedOnlyOnRetry).toBe(false);
+    expect(persistent.selectedTrialByPhase.reload_start_page).toBe('counts-2');
+    expect(persistent.regressions.map((r) => r.metric).sort()).toEqual([
+      'syscalls.fs.existsSync',
+      'syscalls.total',
+    ]);
+    expect(
+      shouldRetryCountsCheck({
+        hasHarnessFailure: false,
+        check: persistent,
+        trialsRun: 3,
+        maxTrials: DEFAULT_MAX_CHECK_TRIALS,
+      }),
+    ).toBe(false);
+    expect(resolveCountsCheckExitCode({ hasHarnessFailure: false, check: persistent })).toBe(
+      COUNTS_REGRESSION_EXIT_CODE,
+    );
+    expect(formatCheckSummaryMarkdown(persistent)).toContain('Status: **FAIL (regression)**');
+  });
+
+  it('rejects within-phase metric trade-offs and never retries or waives integrity/harness errors', () => {
+    const base = makePhaseCounts({
+      scalars: { esbuild_sources: 10 },
+      syscalls: { 'fs.statSync': 100, 'fs.readFileSync': 100 },
+    });
+    const baseline = deriveCountsBaseline(
+      [
+        { first_page: base, reload_start_page: base },
+        { first_page: base, reload_start_page: base },
+      ],
+      FIXTURE_META,
+      MEASURED_META,
+    );
+
+    // Trade-off inside one phase: trial 1 regresses statSync (+50, readFileSync -50),
+    // trial 2 regresses readFileSync (+50, statSync -50). A per-metric minimum would
+    // pass (50, 50, total 200), but best-whole-phase fails because neither trial is clean.
+    const tradeoff = checkCountsTrialsAgainstBaseline(
+      [
+        {
+          label: 'counts-1',
+          counts: {
+            first_page: makePhaseCounts({
+              scalars: { esbuild_sources: 10 },
+              syscalls: { 'fs.statSync': 150, 'fs.readFileSync': 50 },
+            }),
+            reload_start_page: base,
+          },
+        },
+        {
+          label: 'counts-2',
+          counts: {
+            first_page: makePhaseCounts({
+              scalars: { esbuild_sources: 10 },
+              syscalls: { 'fs.statSync': 50, 'fs.readFileSync': 150 },
+            }),
+            reload_start_page: base,
+          },
+        },
+      ],
+      baseline,
+    );
+    expect(tradeoff.ok).toBe(false);
+    expect(tradeoff.regressions).toHaveLength(1);
+    expect(tradeoff.regressions[0]!.metric).toBe('syscalls.fs.statSync');
+
+    // Independent phases can each select their own clean trial, while reporting
+    // the later trial's regression on the initially clean phase.
+    const spiked = makePhaseCounts({
+      scalars: { esbuild_sources: 20 },
+      syscalls: { 'fs.statSync': 100, 'fs.readFileSync': 100, 'fs.unlinkSync': 1 },
+    });
+    const split = checkCountsTrialsAgainstBaseline(
+      [
+        { label: 'counts-1', counts: { first_page: base, reload_start_page: spiked } },
+        { label: 'counts-2', counts: { first_page: spiked, reload_start_page: base } },
+      ],
+      baseline,
+    );
+    expect(split.ok).toBe(true);
+    expect(split.passedOnlyOnRetry).toBe(true);
+    expect(split.selectedTrialByPhase).toEqual({
+      first_page: 'counts-1',
+      reload_start_page: 'counts-2',
+    });
+    expect(split.passedOnRetry.map((p) => `${p.phase}.${p.metric}`).sort()).toEqual([
+      'reload_start_page.esbuild_sources',
+      'reload_start_page.syscalls.fs.unlinkSync',
+      'reload_start_page.syscalls.total',
+    ]);
+    expect(split.trials[1]!.regressionsByPhase).toEqual({ first_page: 3 });
+    expect(formatCheckReport(split)).toContain('first_page.esbuild_sources: 20 > 10 + 0');
+
+    // Overflow in trial 1 is never waived by a clean trial 2, never retried, and exits 1.
+    const overflowed = makePhaseCounts({
+      scalars: { esbuild_sources: 11 },
+      syscalls: { 'fs.statSync': 100, 'fs.readFileSync': 100 },
+      pathTableOverflow: 2,
+    });
+    const withOverflow = checkCountsTrialsAgainstBaseline(
+      [
+        { label: 'counts-1', counts: { first_page: overflowed, reload_start_page: base } },
+        { label: 'counts-2', counts: { first_page: base, reload_start_page: base } },
+      ],
+      baseline,
+      { actualLockSha256: 'b'.repeat(64) },
+    );
+    expect(withOverflow.ok).toBe(false);
+    expect(withOverflow.errors).toHaveLength(2); // 1 deduplicated lockfile + 1 [counts-1] overflow
+    expect(withOverflow.errors.some((e) => e.startsWith('[counts-1]'))).toBe(true);
+    expect(
+      shouldRetryCountsCheck({
+        hasHarnessFailure: false,
+        check: withOverflow,
+        trialsRun: 2,
+        maxTrials: 3,
+      }),
+    ).toBe(false);
+    expect(resolveCountsCheckExitCode({ hasHarnessFailure: false, check: withOverflow })).toBe(1);
+    expect(resolveCountsCheckExitCode({ hasHarnessFailure: true, check: tradeoff })).toBe(1);
+    expect(resolveCountsCheckExitCode({ hasHarnessFailure: false, check: null })).toBe(1);
+    expect(
+      shouldRetryCountsCheck({
+        hasHarnessFailure: true,
+        check: tradeoff,
+        trialsRun: 1,
+        maxTrials: 3,
+      }),
+    ).toBe(false);
+    expect(
+      formatCheckSummaryMarkdown(null, {
+        failedTrials: [{ label: 'counts-1', error: 'browser crashed\nstack' }],
+      }),
+    ).toContain('Status: **FAIL (harness error)**');
   });
 });
 

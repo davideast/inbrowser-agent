@@ -183,13 +183,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Informational until run-to-run count variation on GitHub runners is measured.
+  # Informational for work-count regressions until runner variation is measured;
+  # harness and counter-integrity errors still fail this job.
   bench-app-counts:
     needs: changes
     if: needs.changes.outputs.node == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -209,8 +209,53 @@ jobs:
             fi
           done
           npx --no-install playwright install --with-deps chromium
-      - name: App benchmark work counts (informational)
-        run: bun run --cwd packages/node bench:app -- --mode counts --check --json-out bench-app-counts.json
+      - name: App benchmark work counts
+        env:
+          # Flip to 'true' to make work-count regressions fail this job.
+          BENCH_APP_COUNTS_BLOCKING: 'false'
+        run: |
+          set +e
+          bun run --cwd packages/node bench:app -- \
+            --mode counts \
+            --check \
+            --max-check-trials 3 \
+            --json-out bench-app-counts.json \
+            --summary-out "$GITHUB_STEP_SUMMARY"
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            node --input-type=module -e '
+              import fs from "node:fs";
+              const r = JSON.parse(fs.readFileSync("packages/node/bench-app-counts.json", "utf8"));
+              const c = r.check;
+              if (c?.passedOnlyOnRetry) {
+                const phases = [...new Set(c.passedOnRetry.map((x) => x.phase))].join(", ");
+                console.log(`::notice title=bench-app-counts::Passed on retry (${c.trialsRun}/${c.maxTrials} trials, ${c.passedOnRetry.length} metric(s) in ${phases}).`);
+              }
+            '
+            exit 0
+          fi
+          if [ "$status" -eq 2 ] && [ "$BENCH_APP_COUNTS_BLOCKING" != "true" ]; then
+            node --input-type=module -e '
+              import fs from "node:fs";
+              const r = JSON.parse(fs.readFileSync("packages/node/bench-app-counts.json", "utf8"));
+              const c = r.check;
+              const runs = r.counts?.runs ?? [];
+              if (!c || runs.length === 0 || !runs.every((x) => x.ok) || c.errors.length > 0 || c.regressions.length === 0) {
+                console.error("Unexpected exit code 2 without a clean regression-only report.");
+                process.exit(1);
+              }
+              const byPhase = new Map();
+              for (const x of c.regressions) byPhase.set(x.phase, (byPhase.get(x.phase) ?? 0) + 1);
+              const detail = [...byPhase.entries()].map(([p, n]) => `${p}: ${n}`).join(", ");
+              console.log(`::warning title=bench-app-counts::${c.regressions.length} work-count regression(s) after ${c.trialsRun}/${c.maxTrials} trial(s) (${detail}); informational, see job summary.`);
+              if (process.env.GITHUB_STEP_SUMMARY) {
+                fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "\n> Informational mode (`BENCH_APP_COUNTS_BLOCKING=false`): regressions emit a warning without failing the job.\n");
+              }
+            '
+            exit 0
+          fi
+          exit "$status"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

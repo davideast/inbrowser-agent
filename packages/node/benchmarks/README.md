@@ -140,8 +140,57 @@ fails when a gated metric exceeds `value + tolerance`, a new syscall op appears
 above 0, a required phase/metric is missing, the fixture lockfile hash differs,
 or any overflow/`other` counter is non-zero. When a gated metric drops below
 `value - tolerance`, `--check` passes and prints a `HINT` to tighten the
-baseline. The `bench-app-counts` CI job runs `--mode counts --check` as
-informational (`continue-on-error: true`) until runner variation is measured.
+baseline.
+
+#### Retries and `best-whole-phase` selection
+
+Rolldown's WASI thread pool occasionally spawns one extra timing-dependent
+`wasi-worker.mjs` thread in a page phase (adding +1 thread, +1 esbuild Worker,
++10 esbuild sources, and +196 syscalls). Instead of widening tolerances to
+absorb an extra thread, `--check` retries on gated regressions up to
+`--max-check-trials` total trials (default `3`; pass `--max-check-trials 1` to
+disable retries), stopping early as soon as the check passes. Harness failures
+and integrity errors (schema/lockfile mismatch, missing phase or metric,
+counter overflow, or `syscalls.other > 0`) are never retried and never waived
+by a later clean trial.
+
+Across completed trials, `checkCountsTrialsAgainstBaseline` judges each phase
+using **best whole phase** rather than a per-metric minimum:
+
+- For each baseline phase, it selects the single observed trial with the fewest
+  phase errors, then fewest gated regressions, then smallest normalized and raw
+  excess above `value + tolerance`, breaking ties toward the earliest trial.
+- **Why not per-metric minimum:** taking each metric's minimum independently
+  can stitch together a synthetic phase that never ran and hide a real
+  trade-off or alternating regression (for example, trial 1 regressing
+  `fs.statSync` while trial 2 regresses `fs.readFileSync`). Best whole phase
+  requires every metric in a phase to pass together in one real execution,
+  while still allowing independent phases (such as `first_page` and
+  `reload_start_page`) to recover if an extra thread hits different phases in
+  different trials. (A shift of work across a boundary between two adjacent
+  phases is not blocked by per-phase selection, so every trial's full results
+  are always printed and saved in `report.check.trials`.)
+- Every trial is reported, and any metric that regressed in an earlier trial
+  before passing in the selected trial is marked `RETRY-OK` ("passed only on
+  retry") with its per-trial values.
+
+#### Exit codes and CI mode
+
+- `0`: all trials succeeded and `--check` passed (including `PASS (on retry)`).
+- `1`: harness failure (failed trial, crash, build/install error) or baseline /
+  counter integrity error.
+- `2` (`COUNTS_REGRESSION_EXIT_CODE`): all trials succeeded with no integrity
+  errors, but gated regressions remained after exhausting `--max-check-trials`.
+
+Pass `--summary-out FILE` to append a Markdown summary of the check (used with
+`$GITHUB_STEP_SUMMARY` in CI). In `.github/workflows/ci.yml`,
+`bench-app-counts` does not use job-level `continue-on-error` (which still
+leaves a failed check mark on PRs). Instead, while
+`BENCH_APP_COUNTS_BLOCKING: 'false'`, exit code `2` (verified against the JSON
+report) emits a `::warning` annotation plus the job summary and exits `0`,
+while harness and integrity errors still fail the job (and `PASS (on retry)`
+emits a `::notice`). Flipping `BENCH_APP_COUNTS_BLOCKING` to `'true'` is the
+single-line change to make regressions blocking.
 
 ### Peak memory (production build only)
 
