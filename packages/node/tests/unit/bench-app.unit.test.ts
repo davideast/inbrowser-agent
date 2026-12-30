@@ -6,27 +6,35 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { describe, expect, it } from 'vitest';
 import {
+  AB_MIN_EFFECTS,
   type AbRunSample,
+  type AbSuiteEntry,
   BENCH_COUNTERS_GLOBAL,
   type CountsBaselineFixture,
   INSTRUMENTED_MARKER,
+  MIN_AB_PAIRS_FOR_VERDICT,
+  PHASE_DEFINITIONS,
   type PhaseCountsInput,
   type ProcReader,
   SCALAR_METRIC_NAMES,
   WORKAROUNDS,
   aggregateMedianCounts,
   analyzePairedAb,
+  analyzePairedAbSuite,
   assertAstroTemplateDtsMounted,
   buildAbbaSchedule,
+  buildInterleavedTimingSchedule,
   checkCountsAgainstBaseline,
   classifyChromiumRole,
   collectDescendantPids,
   createPssAccumulator,
   defaultMaxLoad,
+  deriveAbNoiseFloor,
   deriveCountsBaseline,
   detectInstrumentedDist,
   evaluateLoadWarnings,
   formatCheckReport,
+  holmAdjustPValues,
   isAstroReadyLine,
   isAstroTemplateDts,
   mean,
@@ -39,6 +47,7 @@ import {
   shouldSkipFixtureDir,
   shouldSkipFixtureFile,
   studentTCritical,
+  studentTTwoSidedPValue,
 } from '../../benchmarks/bench-app-lib';
 // @ts-expect-error plain .mjs script without type declarations
 import { resolveBuildOptions } from '../../scripts/build.mjs';
@@ -291,6 +300,355 @@ describe('bench-app statistics and ABBA A/B analysis', () => {
     expect(load.warnings).toHaveLength(2);
     expect(load.warnings[0]).toContain('run kept');
     expect(load.warnings[1]).toContain('no runs dropped');
+  });
+
+  it('builds interleaved tab/Node timing schedules for equal, unequal, and single-side counts', () => {
+    expect(buildInterleavedTimingSchedule(3, 3).map((s) => s.label)).toEqual([
+      'tab-1',
+      'node-1',
+      'node-2',
+      'tab-2',
+      'tab-3',
+      'node-3',
+    ]);
+    expect(buildInterleavedTimingSchedule(4, 4).map((s) => s.label)).toEqual([
+      'tab-1',
+      'node-1',
+      'node-2',
+      'tab-2',
+      'tab-3',
+      'node-3',
+      'node-4',
+      'tab-4',
+    ]);
+    expect(buildInterleavedTimingSchedule(4, 2).map((s) => s.label)).toEqual([
+      'tab-1',
+      'node-1',
+      'tab-2',
+      'tab-3',
+      'node-2',
+      'tab-4',
+    ]);
+    expect(buildInterleavedTimingSchedule(1, 3).map((s) => s.label)).toEqual([
+      'node-1',
+      'node-2',
+      'tab-1',
+      'node-3',
+    ]);
+    expect(buildInterleavedTimingSchedule(3, 0).map((s) => s.label)).toEqual([
+      'tab-1',
+      'tab-2',
+      'tab-3',
+    ]);
+    expect(buildInterleavedTimingSchedule(0, 2).map((s) => s.label)).toEqual(['node-1', 'node-2']);
+    expect(() => buildInterleavedTimingSchedule(0, 0)).toThrow(RangeError);
+    expect(() => buildInterleavedTimingSchedule(-1, 2)).toThrow(RangeError);
+    expect(() => buildInterleavedTimingSchedule(2, 1.5)).toThrow(RangeError);
+  });
+
+  it('computes two-sided Student t p-values and Holm-Bonferroni adjustments', () => {
+    for (const df of [1, 2, 3, 5, 19, 99, 1000]) {
+      const tc = studentTCritical(df, 0.95);
+      expect(studentTTwoSidedPValue(tc, df)).toBeCloseTo(0.05, 8);
+      expect(studentTTwoSidedPValue(-tc, df)).toBeCloseTo(0.05, 8);
+    }
+    expect(studentTTwoSidedPValue(0, 5)).toBe(1);
+    expect(studentTTwoSidedPValue(Number.POSITIVE_INFINITY, 5)).toBe(0);
+    expect(studentTTwoSidedPValue(1e9, 1)).toBeCloseTo(2 / (Math.PI * 1e9), 15);
+    expect(studentTTwoSidedPValue(1.96, 20_000)).toBeCloseTo(0.05, 3);
+    expect(() => studentTTwoSidedPValue(Number.NaN, 5)).toThrow(RangeError);
+    expect(() => studentTTwoSidedPValue(1, 0)).toThrow(RangeError);
+
+    // Monotonicity, nulls preserved, clamping to 1, and ties.
+    const adj = holmAdjustPValues([0.01, null, 0.04, 0.03, 0.8]);
+    expect(adj[0]).toBeCloseTo(0.04, 12); // 4 * 0.01
+    expect(adj[1]).toBeNull();
+    expect(adj[3]).toBeCloseTo(0.09, 12); // 3 * 0.03
+    expect(adj[2]).toBeCloseTo(0.09, 12); // max(0.09, 2 * 0.04)
+    expect(adj[4]).toBeCloseTo(0.8, 12); // 1 * 0.8
+
+    const tied = holmAdjustPValues([0.02, 0.02, 0.5]);
+    expect(tied[0]).toBeCloseTo(0.06, 12);
+    expect(tied[1]).toBeCloseTo(0.06, 12);
+    expect(tied[2]).toBeCloseTo(0.5, 12);
+    expect(holmAdjustPValues([0.6, 0.7])).toEqual([1, 1]);
+    expect(() => holmAdjustPValues([1.1])).toThrow(RangeError);
+    expect(() => holmAdjustPValues([-0.01])).toThrow(RangeError);
+  });
+
+  it('refuses a verdict below 4 complete pairs even for large zero-variance diffs', () => {
+    expect(MIN_AB_PAIRS_FOR_VERDICT).toBe(4);
+    for (const n of [1, 2, 3]) {
+      const pairs = Array.from({ length: n }, () => ({ base: 1000, head: 500 }));
+      const res = analyzePairedAb('server_ready', makeAbRuns(pairs));
+      expect(res.verdict).toBe('no conclusion');
+      expect(res.verdictLabel).toBe('no conclusion (too few pairs)');
+      expect(res.verdictReason).toContain('too few pairs');
+      if (n >= 2) {
+        expect(res.ci).not.toBeNull();
+        expect(res.pValue).toBe(0);
+      } else {
+        expect(res.ci).toBeNull();
+        expect(res.pValue).toBeNull();
+      }
+    }
+
+    // 4 scheduled pairs with 1 failed leaves 3 complete pairs -> still refused.
+    const partial = analyzePairedAb(
+      'server_ready',
+      makeAbRuns([
+        { base: 1000, head: 500 },
+        { base: 1000, head: 500 },
+        { base: 1000, head: 500 },
+        { base: 1000, head: null, headOk: false, headError: 'crashed' },
+      ]),
+    );
+    expect(partial.completePairs).toBe(3);
+    expect(partial.verdict).toBe('no conclusion');
+    expect(partial.verdictLabel).toBe('no conclusion (too few pairs)');
+
+    // 0 complete pairs.
+    const empty = analyzePairedAb(
+      'server_ready',
+      makeAbRuns([{ base: null, head: null, baseOk: false, headOk: false }]),
+    );
+    expect(empty.verdict).toBe('no conclusion');
+    expect(empty.verdictLabel).toBe('no conclusion (no complete pairs)');
+
+    // 4 complete all-zero pairs still report CI includes zero.
+    const flat4 = analyzePairedAb(
+      'server_ready',
+      makeAbRuns([
+        { base: 500, head: 500 },
+        { base: 600, head: 600 },
+        { base: 700, head: 700 },
+        { base: 800, head: 800 },
+      ]),
+    );
+    expect(flat4.verdict).toBe('no conclusion');
+    expect(flat4.verdictLabel).toBe('no conclusion (CI includes zero)');
+    expect(flat4.pValue).toBe(1);
+  });
+
+  it('returns "no conclusion" for all 11 metrics of the 2-pair token-equivalent regression case', () => {
+    // Recorded 2-pair ABBA comparison of two token-equivalent production builds
+    // where unadjusted df=1 CIs previously flagged edit_to_visible and
+    // reload_start_ready as "regressed".
+    const ab2: AbSuiteEntry[] = [
+      {
+        metric: 'server_ready',
+        runs: makeAbRuns([
+          { base: 20726.12, head: 21462.2 },
+          { base: 18983.83, head: 20204.45 },
+        ]),
+      },
+      {
+        metric: 'first_page',
+        runs: makeAbRuns([
+          { base: 18863.28, head: 19355.49 },
+          { base: 18580.53, head: 18947.84 },
+        ]),
+      },
+      {
+        metric: 'dep_bundling',
+        runs: makeAbRuns([
+          { base: 3465.39, head: 3070.97 },
+          { base: 3308.75, head: 3323.08 },
+        ]),
+      },
+      {
+        metric: 'edit_to_visible',
+        runs: makeAbRuns([
+          { base: 927.42, head: 1004.73 },
+          { base: 946, head: 1013.6 },
+        ]),
+      },
+      {
+        metric: 'second_start_ready',
+        runs: makeAbRuns([
+          { base: 18265.09, head: 18183.73 },
+          { base: 18341.08, head: 18317.56 },
+        ]),
+      },
+      {
+        metric: 'second_start_page',
+        runs: makeAbRuns([
+          { base: 16393.25, head: 17344.06 },
+          { base: 17093.37, head: 17406.75 },
+        ]),
+      },
+      {
+        metric: 'reload_start_ready',
+        runs: makeAbRuns([
+          { base: 19319.62, head: 19506.86 },
+          { base: 17831.63, head: 18016.11 },
+        ]),
+      },
+      {
+        metric: 'reload_start_page',
+        runs: makeAbRuns([
+          { base: 19666.4, head: 18303.24 },
+          { base: 19440.95, head: 19017.1 },
+        ]),
+      },
+      {
+        metric: 'thread_start_1',
+        runs: makeAbRuns([
+          { base: 621.43, head: 484.02 },
+          { base: 485.88, head: 479.64 },
+        ]),
+      },
+      {
+        metric: 'thread_start_8',
+        runs: makeAbRuns([
+          { base: 1100.84, head: 934.23 },
+          { base: 760.22, head: 1097.97 },
+        ]),
+      },
+      {
+        metric: 'peak_pss_bytes',
+        runs: makeAbRuns([
+          { base: 2409913344, head: 2313734144 },
+          { base: 2419283968, head: 2395145216 },
+        ]),
+      },
+    ];
+
+    const guarded = analyzePairedAbSuite(ab2);
+    expect(guarded).toHaveLength(11);
+    for (const a of guarded) {
+      expect(a.verdict).toBe('no conclusion');
+      expect(a.verdictLabel).toBe('no conclusion (too few pairs)');
+      expect(a.familySize).toBe(11);
+    }
+
+    // Even if the minimum-pair gate is lowered to 2, Holm correction across
+    // the 11 metrics still prevents both former false positives.
+    const holmOnly = analyzePairedAbSuite(ab2, { minPairs: 2 });
+    for (const a of holmOnly) {
+      expect(a.verdict).toBe('no conclusion');
+    }
+    const edit = holmOnly.find((a) => a.metric === 'edit_to_visible')!;
+    const reload = holmOnly.find((a) => a.metric === 'reload_start_ready')!;
+    expect(edit.ci!.low).toBeGreaterThan(0);
+    expect(edit.pValue!).toBeLessThan(0.05);
+    expect(edit.adjustedPValue!).toBeGreaterThanOrEqual(0.05);
+    expect(edit.verdictLabel).toBe('no conclusion (not significant after Holm correction)');
+    expect(reload.ci!.low).toBeGreaterThan(0);
+    expect(reload.pValue!).toBeLessThan(0.05);
+    expect(reload.adjustedPValue!).toBeGreaterThanOrEqual(0.05);
+    expect(reload.meetsMinEffect).toBe(false);
+    expect(reload.verdictLabel).toBe('no conclusion (not significant after Holm correction)');
+  });
+
+  it('enforces Holm correction and minimum effect across a multi-metric suite and derives noise floors', () => {
+    // 6-pair marginal diff: mean=-100, sd~73.5, se~30.0, t~-3.33, df=5 -> p~0.021
+    // (significant alone, NOT significant after Holm across m=11).
+    const marginalDiffs = [-10, -40, -90, -110, -160, -190];
+    const entries: AbSuiteEntry[] = [
+      {
+        metric: 'm_marginal',
+        runs: makeAbRuns(marginalDiffs.map((d) => ({ base: 1000, head: 1000 + d }))),
+      },
+      {
+        metric: 'm_tiny_sig',
+        runs: makeAbRuns(Array.from({ length: 6 }, () => ({ base: 10_000, head: 9_995 }))),
+      },
+      {
+        metric: 'm_strong_win',
+        runs: makeAbRuns(
+          [-500, -520, -490, -510, -505, -495].map((d) => ({ base: 2000, head: 2000 + d })),
+        ),
+      },
+      {
+        metric: 'm_strong_loss',
+        runs: makeAbRuns(
+          [500, 520, 490, 510, 505, 495].map((d) => ({ base: 2000, head: 2000 + d })),
+        ),
+      },
+      ...Array.from({ length: 7 }, (_, i) => ({
+        metric: `m_noise_${i}`,
+        runs: makeAbRuns([-20, 20, -10, 10, -5, 5].map((d) => ({ base: 1000, head: 1000 + d }))),
+      })),
+    ];
+
+    const res = analyzePairedAbSuite(entries, {
+      minEffects: {
+        m_marginal: { abs: 50, pct: 2 },
+        m_tiny_sig: { abs: 50, pct: 2 },
+        m_strong_win: { abs: 100, pct: 5 },
+        m_strong_loss: { abs: 100, pct: 5 },
+      },
+    });
+    const byName = new Map(res.map((a) => [a.metric, a]));
+    const marginal = byName.get('m_marginal')!;
+    expect(marginal.ci!.high).toBeLessThan(0);
+    expect(marginal.pValue!).toBeLessThan(0.05);
+    expect(marginal.adjustedPValue!).toBeGreaterThan(0.1);
+    expect(marginal.verdict).toBe('no conclusion');
+    expect(marginal.verdictLabel).toBe('no conclusion (not significant after Holm correction)');
+
+    const tiny = byName.get('m_tiny_sig')!;
+    expect(tiny.adjustedPValue).toBe(0);
+    expect(tiny.meetsMinEffect).toBe(false);
+    expect(tiny.verdict).toBe('no conclusion');
+    expect(tiny.verdictLabel).toBe('no conclusion (below minimum effect)');
+
+    expect(byName.get('m_strong_win')!.verdict).toBe('improved');
+    expect(byName.get('m_strong_win')!.verdictLabel).toBe('improved');
+    expect(byName.get('m_strong_loss')!.verdict).toBe('regressed');
+    expect(byName.get('m_strong_loss')!.verdictLabel).toBe('regressed');
+
+    // Noise-floor derivation from a 4-pair synthetic A/A run (ms and bytes).
+    const mib = 1024 * 1024;
+    const aa = analyzePairedAbSuite(
+      [
+        {
+          metric: 'server_ready',
+          runs: makeAbRuns([
+            { base: 1000, head: 1010.2 },
+            { base: 1000, head: 980 },
+            { base: 1000, head: 1030 },
+            { base: 1000, head: 990 },
+          ]),
+        },
+        {
+          metric: 'peak_pss_bytes',
+          runs: makeAbRuns([
+            { base: 1000 * mib, head: 1012.2 * mib },
+            { base: 1000 * mib, head: 988 * mib },
+            { base: 1000 * mib, head: 1005 * mib },
+            { base: 1000 * mib, head: 995 * mib },
+          ]),
+        },
+      ],
+      { minEffects: {} },
+    );
+    const floors = deriveAbNoiseFloor(aa);
+    // |diffs| = [10, 10.2, 20, 30] -> medianAbsDiff = 15.1 -> ceil = 16; pct = 1.51 -> 1.6.
+    expect(floors[0]!.minEffect).toEqual({ abs: 16, pct: 1.6 });
+    expect(floors[0]!.maxAbsDiff).toBe(30);
+    // |diffs| in MiB = [5, 5, 12, 12.2] -> medianAbsDiff = 8.5 MiB -> ceil = 9 MiB; pct = 0.85 -> 0.9.
+    expect(floors[1]!.minEffect).toEqual({ abs: 9 * mib, pct: 0.9 });
+    expect(() =>
+      deriveAbNoiseFloor([
+        analyzePairedAb(
+          'server_ready',
+          makeAbRuns([
+            { base: 100, head: 101 },
+            { base: 100, head: 99 },
+          ]),
+        ),
+      ]),
+    ).toThrow(RangeError);
+
+    // Every reported A/B metric has a measured non-negative minimum effect.
+    const expectedMetrics = [...PHASE_DEFINITIONS.map((d) => d.id), 'peak_pss_bytes'].sort();
+    expect(Object.keys(AB_MIN_EFFECTS).sort()).toEqual(expectedMetrics);
+    for (const metric of expectedMetrics) {
+      expect(AB_MIN_EFFECTS[metric]!.abs).toBeGreaterThan(0);
+      expect(AB_MIN_EFFECTS[metric]!.pct).toBeGreaterThan(0);
+    }
   });
 });
 

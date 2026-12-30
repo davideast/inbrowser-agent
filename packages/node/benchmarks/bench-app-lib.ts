@@ -767,6 +767,51 @@ export function studentTCritical(df: number, confidence = 0.95): number {
   return (lo + hi) / 2;
 }
 
+/**
+ * Two-sided p-value P(|T_df| >= |tStat|) for Student's t with integer df >= 1.
+ */
+export function studentTTwoSidedPValue(tStat: number, df: number): number {
+  if (!Number.isInteger(df) || df < 1) {
+    throw new RangeError(`df must be an integer >= 1 (got ${df})`);
+  }
+  if (Number.isNaN(tStat)) {
+    throw new RangeError('tStat must not be NaN');
+  }
+  const absT = Math.abs(tStat);
+  if (absT === 0) return 1;
+  if (!Number.isFinite(absT)) return 0;
+  if (df === 1) return Math.max(0, Math.min(1, (2 / Math.PI) * Math.atan(1 / absT)));
+  const effectiveDf = Math.min(df, 10_000);
+  return Math.max(0, Math.min(1, 1 - studentTCentralProb(absT, effectiveDf)));
+}
+
+/**
+ * Holm-Bonferroni step-down adjustment for multiple hypothesis tests.
+ * Preserves null entries and adjusts across all m non-null p-values while
+ * enforcing monotonicity and clamping to [0, 1].
+ */
+export function holmAdjustPValues(pValues: ReadonlyArray<number | null>): Array<number | null> {
+  const out: Array<number | null> = pValues.map(() => null);
+  const valid: Array<{ index: number; p: number }> = [];
+  for (let i = 0; i < pValues.length; i++) {
+    const p = pValues[i];
+    if (p === null || p === undefined) continue;
+    if (!Number.isFinite(p) || p < 0 || p > 1) {
+      throw new RangeError(`p-value at index ${i} must be in [0, 1] (got ${p})`);
+    }
+    valid.push({ index: i, p });
+  }
+  valid.sort((a, b) => a.p - b.p);
+  const m = valid.length;
+  let runningMax = 0;
+  for (let rank = 0; rank < m; rank++) {
+    const item = valid[rank]!;
+    runningMax = Math.min(1, Math.max(runningMax, (m - rank) * item.p));
+    out[item.index] = runningMax;
+  }
+  return out;
+}
+
 export type AbArm = 'base' | 'head';
 
 export interface AbSlot {
@@ -798,6 +843,59 @@ export function buildAbbaSchedule(pairs: number): AbSlot[] {
     }
   }
   return slots;
+}
+
+export interface TimingSlot {
+  runIndex: number;
+  kind: 'tab' | 'node';
+  trialIndex: number;
+  label: string;
+}
+
+/**
+ * Builds an interleaved execution schedule for tab and Node timing trials so
+ * monotonic load drift does not skew the tab/Node ratio. Equal counts use
+ * alternating ABBA-style pairs (tab, node, node, tab, ...); unequal counts
+ * space the smaller group evenly across the full run.
+ */
+export function buildInterleavedTimingSchedule(
+  tabTrials: number,
+  nodeTrials: number,
+): TimingSlot[] {
+  if (!Number.isInteger(tabTrials) || tabTrials < 0) {
+    throw new RangeError(`tabTrials must be an integer >= 0 (got ${tabTrials})`);
+  }
+  if (!Number.isInteger(nodeTrials) || nodeTrials < 0) {
+    throw new RangeError(`nodeTrials must be an integer >= 0 (got ${nodeTrials})`);
+  }
+  const total = tabTrials + nodeTrials;
+  if (total < 1) {
+    throw new RangeError('timing schedule requires at least one trial');
+  }
+  const kinds: Array<'tab' | 'node'> = [];
+  if (tabTrials === nodeTrials) {
+    for (let i = 0; i < tabTrials; i++) {
+      if (i % 2 === 0) kinds.push('tab', 'node');
+      else kinds.push('node', 'tab');
+    }
+  } else {
+    const minorKind: 'tab' | 'node' = tabTrials < nodeTrials ? 'tab' : 'node';
+    const majorKind: 'tab' | 'node' = minorKind === 'tab' ? 'node' : 'tab';
+    const minorCount = Math.min(tabTrials, nodeTrials);
+    const minorPositions = new Set<number>();
+    for (let k = 0; k < minorCount; k++) {
+      minorPositions.add(Math.floor(((k + 0.5) * total) / minorCount));
+    }
+    for (let i = 0; i < total; i++) {
+      kinds.push(minorPositions.has(i) ? minorKind : majorKind);
+    }
+  }
+  let tabIdx = 0;
+  let nodeIdx = 0;
+  return kinds.map((kind, runIndex) => {
+    const trialIndex = kind === 'tab' ? tabIdx++ : nodeIdx++;
+    return { runIndex, kind, trialIndex, label: `${kind}-${trialIndex + 1}` };
+  });
 }
 
 export interface LoadRecord {
@@ -888,12 +986,43 @@ export interface ConfidenceInterval {
   tCritical: number;
 }
 
+/** Minimum complete ABBA pairs required before A/B mode may emit a verdict. */
+export const MIN_AB_PAIRS_FOR_VERDICT = 4;
+
+export interface AbMinEffect {
+  /** Minimum |medianDiff| and |meanDiff| in the metric's native unit (ms or bytes). */
+  abs: number;
+  /** Minimum |medianPct| in percentage points (0-100 scale), when available. */
+  pct: number;
+}
+
+/**
+ * Per-metric minimum effect thresholds derived via `deriveAbNoiseFloor` from a
+ * 6-pair (12-run, ABBAABBAABBA) same-dist A/A run on 2026-12-30 (commit
+ * 2a6ebc3, Chromium 145.0.7632.6, Node v24.23.0, linux-x64, 24 CPUs, 1m load
+ * 2.00-5.20, 0 load warnings, 11/11 "no conclusion").
+ */
+export const AB_MIN_EFFECTS: Readonly<Record<string, AbMinEffect>> = {
+  server_ready: { abs: 625, pct: 1.7 },
+  first_page: { abs: 1248, pct: 6.8 },
+  dep_bundling: { abs: 274, pct: 6.5 },
+  edit_to_visible: { abs: 57, pct: 5.5 },
+  second_start_ready: { abs: 338, pct: 1.9 },
+  second_start_page: { abs: 385, pct: 2.3 },
+  reload_start_ready: { abs: 892, pct: 4.8 },
+  reload_start_page: { abs: 2026, pct: 10.9 },
+  thread_start_1: { abs: 29, pct: 6.1 },
+  thread_start_8: { abs: 52, pct: 1.8 },
+  peak_pss_bytes: { abs: 72 * 1024 * 1024, pct: 3.2 },
+};
+
 export type AbVerdict = 'improved' | 'regressed' | 'no conclusion';
 
 export interface AbMetricAnalysis {
   metric: string;
   totalPairs: number;
   completePairs: number;
+  minPairsForVerdict: number;
   pairs: AbPairDiff[];
   incompletePairs: AbIncompletePair[];
   baseMedian: number | null;
@@ -902,23 +1031,173 @@ export interface AbMetricAnalysis {
   medianPct: number | null;
   meanDiff: number | null;
   stdDevDiff: number | null;
+  tStat: number | null;
+  pValue: number | null;
+  adjustedPValue: number | null;
+  alpha: number;
+  familySize: number;
+  minEffect: AbMinEffect | null;
+  meetsMinEffect: boolean | null;
   ci: ConfidenceInterval | null;
   verdict: AbVerdict;
+  verdictLabel: string;
   verdictReason: string;
 }
 
+export interface AnalyzePairedAbOptions {
+  minPairs?: number;
+  minEffect?: AbMinEffect | null;
+}
+
+export interface AbSuiteEntry {
+  metric: string;
+  runs: readonly AbRunSample[];
+}
+
+export interface AnalyzePairedAbSuiteOptions {
+  confidence?: number;
+  minPairs?: number;
+  minEffects?: Readonly<Record<string, AbMinEffect>>;
+}
+
+export interface AbNoiseFloorEntry {
+  metric: string;
+  pairs: number;
+  baseMedian: number;
+  absMedianDiff: number;
+  absMeanDiff: number;
+  medianAbsDiff: number;
+  maxAbsDiff: number;
+  stdDevDiff: number;
+  absMedianPct: number;
+  medianAbsPct: number;
+  maxAbsPct: number;
+  minEffect: AbMinEffect;
+}
+
+function checkMinEffect(
+  medianDiff: number | null,
+  meanDiff: number | null,
+  medianPct: number | null,
+  minEffect: AbMinEffect | null,
+): boolean | null {
+  if (!minEffect) return null;
+  if (medianDiff === null || meanDiff === null) return false;
+  if (Math.abs(medianDiff) < minEffect.abs || Math.abs(meanDiff) < minEffect.abs) return false;
+  if (medianPct !== null && Math.abs(medianPct) < minEffect.pct) return false;
+  return true;
+}
+
+function decideAbVerdict(params: {
+  completePairs: number;
+  minPairs: number;
+  confidence: number;
+  alpha: number;
+  familySize: number;
+  ci: ConfidenceInterval | null;
+  adjustedPValue: number | null;
+  minEffect: AbMinEffect | null;
+  meetsMinEffect: boolean | null;
+}): { verdict: AbVerdict; verdictLabel: string; verdictReason: string } {
+  const {
+    completePairs,
+    minPairs,
+    confidence,
+    alpha,
+    familySize,
+    ci,
+    adjustedPValue,
+    minEffect,
+    meetsMinEffect,
+  } = params;
+  const pct = Math.round(confidence * 100);
+  if (completePairs === 0) {
+    return {
+      verdict: 'no conclusion',
+      verdictLabel: 'no conclusion (no complete pairs)',
+      verdictReason: 'no complete pairs',
+    };
+  }
+  if (completePairs < minPairs) {
+    const ciNote = completePairs < 2 ? '; need at least 2 for a confidence interval' : '';
+    return {
+      verdict: 'no conclusion',
+      verdictLabel: 'no conclusion (too few pairs)',
+      verdictReason: `too few pairs (need at least ${minPairs} complete pairs for a verdict, got ${completePairs}${ciNote})`,
+    };
+  }
+  if (!ci) {
+    return {
+      verdict: 'no conclusion',
+      verdictLabel: 'no conclusion (too few pairs)',
+      verdictReason: 'need at least 2 complete pairs for a confidence interval',
+    };
+  }
+  if (ci.low <= 0 && ci.high >= 0) {
+    return {
+      verdict: 'no conclusion',
+      verdictLabel: 'no conclusion (CI includes zero)',
+      verdictReason: `${pct}% CI includes zero`,
+    };
+  }
+  if (adjustedPValue === null || adjustedPValue >= alpha) {
+    const pStr = adjustedPValue === null ? 'n/a' : adjustedPValue.toFixed(4);
+    const label =
+      familySize > 1
+        ? 'no conclusion (not significant after Holm correction)'
+        : 'no conclusion (not significant)';
+    return {
+      verdict: 'no conclusion',
+      verdictLabel: label,
+      verdictReason: `adjusted p=${pStr} >= alpha=${alpha.toFixed(4)} (Holm, m=${familySize})`,
+    };
+  }
+  if (minEffect && meetsMinEffect === false) {
+    return {
+      verdict: 'no conclusion',
+      verdictLabel: 'no conclusion (below minimum effect)',
+      verdictReason: `below minimum effect (requires |median| and |mean| >= ${minEffect.abs} and |median%| >= ${minEffect.pct}%)`,
+    };
+  }
+  if (ci.high < 0) {
+    return {
+      verdict: 'improved',
+      verdictLabel: 'improved',
+      verdictReason: `${pct}% CI is strictly below zero, Holm p < ${alpha.toFixed(4)} (m=${familySize})${minEffect ? ', meets minimum effect' : ''} (head lower)`,
+    };
+  }
+  return {
+    verdict: 'regressed',
+    verdictLabel: 'regressed',
+    verdictReason: `${pct}% CI is strictly above zero, Holm p < ${alpha.toFixed(4)} (m=${familySize})${minEffect ? ', meets minimum effect' : ''} (head higher)`,
+  };
+}
+
 /**
- * Computes paired A/B differences (head - base, lower is better) and a
- * two-sided paired Student's t confidence interval. High-load runs are never
- * dropped. Incomplete/failed pairs are reported explicitly. Whenever the CI
- * cannot be formed (n < 2) or includes zero (low <= 0 <= high), verdict is
- * strictly "no conclusion".
+ * Computes paired A/B differences (head - base, lower is better), a two-sided
+ * paired Student's t confidence interval, and a two-sided p-value. High-load
+ * runs are never dropped. Incomplete/failed pairs are reported explicitly.
+ * Refuses a verdict below `minPairs` (default `MIN_AB_PAIRS_FOR_VERDICT = 4`),
+ * when the CI includes zero (`low <= 0 <= high`), when `p >= 1 - confidence`,
+ * or when an optional `minEffect` is not met. For multi-metric comparisons,
+ * call `analyzePairedAbSuite` so Holm-Bonferroni correction and default
+ * `AB_MIN_EFFECTS` are applied across the full metric family.
  */
 export function analyzePairedAb(
   metric: string,
   runs: readonly AbRunSample[],
   confidence = 0.95,
+  options: AnalyzePairedAbOptions = {},
 ): AbMetricAnalysis {
+  if (!(confidence > 0 && confidence < 1)) {
+    throw new RangeError(`confidence must be in (0, 1) (got ${confidence})`);
+  }
+  const minPairs = options.minPairs ?? MIN_AB_PAIRS_FOR_VERDICT;
+  if (!Number.isInteger(minPairs) || minPairs < 2) {
+    throw new RangeError(`minPairs must be an integer >= 2 (got ${minPairs})`);
+  }
+  const minEffect = options.minEffect ?? null;
+  const alpha = 1 - confidence;
   const byPair = new Map<number, { base?: AbRunSample; head?: AbRunSample }>();
   for (const run of runs) {
     let slot = byPair.get(run.pairIndex);
@@ -967,10 +1246,22 @@ export function analyzePairedAb(
   }
 
   if (pairs.length === 0) {
+    const decision = decideAbVerdict({
+      completePairs: 0,
+      minPairs,
+      confidence,
+      alpha,
+      familySize: 1,
+      ci: null,
+      adjustedPValue: null,
+      minEffect,
+      meetsMinEffect: minEffect ? false : null,
+    });
     return {
       metric,
       totalPairs: pairIndices.length,
       completePairs: 0,
+      minPairsForVerdict: minPairs,
       pairs,
       incompletePairs,
       baseMedian: null,
@@ -979,9 +1270,15 @@ export function analyzePairedAb(
       medianPct: null,
       meanDiff: null,
       stdDevDiff: null,
+      tStat: null,
+      pValue: null,
+      adjustedPValue: null,
+      alpha,
+      familySize: 1,
+      minEffect,
+      meetsMinEffect: minEffect ? false : null,
       ci: null,
-      verdict: 'no conclusion',
-      verdictReason: 'no complete pairs',
+      ...decision,
     };
   }
 
@@ -992,12 +1289,25 @@ export function analyzePairedAb(
   const medianDiff = median(diffs);
   const medianPct = pcts.length > 0 ? median(pcts) : null;
   const meanDiff = mean(diffs);
+  const meetsMinEffect = checkMinEffect(medianDiff, meanDiff, medianPct, minEffect);
 
   if (pairs.length < 2) {
+    const decision = decideAbVerdict({
+      completePairs: pairs.length,
+      minPairs,
+      confidence,
+      alpha,
+      familySize: 1,
+      ci: null,
+      adjustedPValue: null,
+      minEffect,
+      meetsMinEffect,
+    });
     return {
       metric,
       totalPairs: pairIndices.length,
       completePairs: pairs.length,
+      minPairsForVerdict: minPairs,
       pairs,
       incompletePairs,
       baseMedian,
@@ -1006,16 +1316,23 @@ export function analyzePairedAb(
       medianPct,
       meanDiff,
       stdDevDiff: null,
+      tStat: null,
+      pValue: null,
+      adjustedPValue: null,
+      alpha,
+      familySize: 1,
+      minEffect,
+      meetsMinEffect,
       ci: null,
-      verdict: 'no conclusion',
-      verdictReason: 'need at least 2 complete pairs for a confidence interval',
+      ...decision,
     };
   }
 
   const df = pairs.length - 1;
   const stdDevDiff = sampleStdDev(diffs);
+  const stdErr = stdDevDiff / Math.sqrt(pairs.length);
   const tCritical = studentTCritical(df, confidence);
-  const margin = tCritical * (stdDevDiff / Math.sqrt(pairs.length));
+  const margin = tCritical * stdErr;
   const ci: ConfidenceInterval = {
     low: meanDiff - margin,
     high: meanDiff + margin,
@@ -1024,24 +1341,33 @@ export function analyzePairedAb(
     df,
     tCritical,
   };
-
-  let verdict: AbVerdict;
-  let verdictReason: string;
-  if (ci.low <= 0 && ci.high >= 0) {
-    verdict = 'no conclusion';
-    verdictReason = `${Math.round(confidence * 100)}% CI includes zero`;
-  } else if (ci.high < 0) {
-    verdict = 'improved';
-    verdictReason = `${Math.round(confidence * 100)}% CI is strictly below zero (head lower)`;
+  let tStat: number | null;
+  let pValue: number;
+  if (stdDevDiff === 0) {
+    tStat = meanDiff === 0 ? 0 : null;
+    pValue = meanDiff === 0 ? 1 : 0;
   } else {
-    verdict = 'regressed';
-    verdictReason = `${Math.round(confidence * 100)}% CI is strictly above zero (head higher)`;
+    tStat = meanDiff / stdErr;
+    pValue = studentTTwoSidedPValue(tStat, df);
   }
+
+  const decision = decideAbVerdict({
+    completePairs: pairs.length,
+    minPairs,
+    confidence,
+    alpha,
+    familySize: 1,
+    ci,
+    adjustedPValue: pValue,
+    minEffect,
+    meetsMinEffect,
+  });
 
   return {
     metric,
     totalPairs: pairIndices.length,
     completePairs: pairs.length,
+    minPairsForVerdict: minPairs,
     pairs,
     incompletePairs,
     baseMedian,
@@ -1050,10 +1376,114 @@ export function analyzePairedAb(
     medianPct,
     meanDiff,
     stdDevDiff,
+    tStat,
+    pValue,
+    adjustedPValue: pValue,
+    alpha,
+    familySize: 1,
+    minEffect,
+    meetsMinEffect,
     ci,
-    verdict,
-    verdictReason,
+    ...decision,
   };
+}
+
+/**
+ * Analyzes a family of paired A/B metrics together, applying Holm-Bonferroni
+ * correction across all metrics with a computable p-value (completePairs >= 2)
+ * and enforcing both `minPairs` (default 4) and per-metric `minEffects`
+ * (default `AB_MIN_EFFECTS`).
+ */
+export function analyzePairedAbSuite(
+  entries: readonly AbSuiteEntry[],
+  options: AnalyzePairedAbSuiteOptions = {},
+): AbMetricAnalysis[] {
+  const confidence = options.confidence ?? 0.95;
+  const minPairs = options.minPairs ?? MIN_AB_PAIRS_FOR_VERDICT;
+  const minEffects = options.minEffects ?? AB_MIN_EFFECTS;
+  const alpha = 1 - confidence;
+  const raw = entries.map((entry) =>
+    analyzePairedAb(entry.metric, entry.runs, confidence, {
+      minPairs,
+      minEffect: minEffects[entry.metric] ?? null,
+    }),
+  );
+  const pValues = raw.map((a) => a.pValue);
+  const familySize = pValues.filter((p) => p !== null).length;
+  const adjusted = holmAdjustPValues(pValues);
+  return raw.map((a, i) => {
+    const adjustedPValue = adjusted[i] ?? null;
+    const decision = decideAbVerdict({
+      completePairs: a.completePairs,
+      minPairs,
+      confidence,
+      alpha,
+      familySize,
+      ci: a.ci,
+      adjustedPValue,
+      minEffect: a.minEffect,
+      meetsMinEffect: a.meetsMinEffect,
+    });
+    return {
+      ...a,
+      adjustedPValue,
+      familySize,
+      ...decision,
+    };
+  });
+}
+
+/**
+ * Derives per-metric noise-floor statistics and minimum-effect thresholds from
+ * a same-dist A/A run (requires >= `MIN_AB_PAIRS_FOR_VERDICT` complete pairs
+ * per metric). Sets `abs = ceil(max(|medianDiff|, |meanDiff|, median(|diff|)))`
+ * (rounded up to whole MiB for `*_bytes` metrics) and
+ * `pct = ceil(max(|medianPct|, median(|pct|)) * 10) / 10`.
+ */
+export function deriveAbNoiseFloor(analyses: readonly AbMetricAnalysis[]): AbNoiseFloorEntry[] {
+  const mib = 1024 * 1024;
+  return analyses.map((a) => {
+    if (
+      a.completePairs < MIN_AB_PAIRS_FOR_VERDICT ||
+      a.baseMedian === null ||
+      a.medianDiff === null ||
+      a.meanDiff === null ||
+      a.stdDevDiff === null
+    ) {
+      throw new RangeError(
+        `deriveAbNoiseFloor requires at least ${MIN_AB_PAIRS_FOR_VERDICT} complete pairs for ${a.metric} (got ${a.completePairs})`,
+      );
+    }
+    const absDiffs = a.pairs.map((p) => Math.abs(p.diff));
+    const absPcts = a.pairs
+      .map((p) => p.pct)
+      .filter((p): p is number => p !== null)
+      .map(Math.abs);
+    const absMedianDiff = Math.abs(a.medianDiff);
+    const absMeanDiff = Math.abs(a.meanDiff);
+    const medianAbsDiff = median(absDiffs);
+    const maxAbsDiff = Math.max(...absDiffs);
+    const absMedianPct = a.medianPct !== null ? Math.abs(a.medianPct) : 0;
+    const medianAbsPct = absPcts.length > 0 ? median(absPcts) : 0;
+    const maxAbsPct = absPcts.length > 0 ? Math.max(...absPcts) : 0;
+    const rawAbs = Math.max(absMedianDiff, absMeanDiff, medianAbsDiff);
+    const abs = a.metric.endsWith('_bytes') ? Math.ceil(rawAbs / mib) * mib : Math.ceil(rawAbs);
+    const pct = Math.ceil(Math.max(absMedianPct, medianAbsPct) * 10) / 10;
+    return {
+      metric: a.metric,
+      pairs: a.completePairs,
+      baseMedian: a.baseMedian,
+      absMedianDiff,
+      absMeanDiff,
+      medianAbsDiff,
+      maxAbsDiff,
+      stdDevDiff: a.stdDevDiff,
+      absMedianPct,
+      medianAbsPct,
+      maxAbsPct,
+      minEffect: { abs, pct },
+    };
+  });
 }
 
 // ---------------------------------------------------------------------------

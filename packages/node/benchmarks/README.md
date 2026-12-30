@@ -80,6 +80,14 @@ node packages/node/scripts/build.mjs --outdir /tmp/node-dist-head
 The Node v24.23.0 reference (via `NODE_ORACLE_BIN`, `--oracle`, or
 `~/.local/node-v24.23.0/bin/node`) serves the same installed `wasm32` fixture
 and is loaded by a separate Chromium page so `GET /` and HMR match the tab.
+In `timing` and `all` modes, tab and Node trials are interleaved rather than
+run back to back so monotonic load drift does not skew the tab/Node ratio:
+equal trial counts alternate in `ABBA`-style pairs (for example `tab-1, node-1,
+node-2, tab-2, tab-3, node-3`), and unequal counts space the smaller group
+evenly across the run. The report prints the execution order and per-run load
+averages in that order. Note that the local benchmark server sends
+`Cache-Control: no-store` for runtime assets, so HTTP and V8 bytecode caching
+are disabled across fetches.
 
 ### Work counts (instrumented build only)
 
@@ -164,14 +172,62 @@ process tree, excluding the separate client browser.
 
 Runs alternate in `ABBA` order (`AB`, `BA`, `AB`, `BA`, ...) with a fresh
 Chromium process and fresh browser context per run so neither origin storage nor
-memory leaks across arms. For each timing phase and `peak_pss_bytes`, it
-reports per-pair differences (`head - base`, lower is better), the median and
-mean difference, and a two-sided 95% paired Student's t confidence interval on
-the mean difference (`df = n - 1`). Whenever `n < 2` or the interval includes
-zero (`low <= 0 <= high`), the verdict is `no conclusion`. Intervals are
-unadjusted per metric across the 11 reported metrics; use `--pairs 4` or more
-because very small `df` (for example `df = 1` at `--pairs 2`) can produce a
-narrow interval when two noisy draws happen to land close together.
+memory leaks across arms. For each of the 10 timing phases and `peak_pss_bytes`
+(11 metrics total), it reports per-pair differences (`head - base`, lower is
+better), the median and mean difference, a two-sided 95% paired Student's t
+confidence interval on the mean difference (`df = n - 1`), the raw two-sided
+`p`, the Holm-Bonferroni-adjusted `p_holm`, and the per-metric minimum effect.
+
+A metric is reported as `improved` (`ci.high < 0`) or `regressed`
+(`ci.low > 0`) only when it passes every gate in order; otherwise `verdict` is
+`no conclusion`:
+
+1. **Minimum pairs:** at least `MIN_AB_PAIRS_FOR_VERDICT = 4` complete pairs.
+   With 0 complete pairs it reports `no conclusion (no complete pairs)`; with
+   1 to 3 complete pairs it refuses a verdict and reports
+   `no conclusion (too few pairs)` (even when a 2- or 3-pair CI excludes zero,
+   because tiny `df` can produce a narrow interval from two close noisy draws).
+2. **Confidence interval:** the 95% paired-t CI must strictly exclude zero;
+   otherwise `no conclusion (CI includes zero)`.
+3. **Multiple-testing correction:** Holm-Bonferroni step-down adjustment across
+   all `m` metrics in the suite with a computable `p` (`completePairs >= 2`,
+   normally `m = 11`) must satisfy `p_holm < 0.05`; otherwise
+   `no conclusion (not significant after Holm correction)`.
+4. **Minimum effect:** both `|medianDiff|` and `|meanDiff|` must be at least
+   `minEffect.abs`, and `|medianPct|` must be at least `minEffect.pct` (when
+   available); otherwise `no conclusion (below minimum effect)`.
+
+#### Measured A/A noise floor and minimum effects
+
+`AB_MIN_EFFECTS` in `bench-app-lib.ts` is derived via `deriveAbNoiseFloor` from
+a 6-pair (12-run, `ABBAABBAABBA`) same-`dist` A/A run on 2026-12-30 (commit
+`2a6ebc3`, Chromium `145.0.7632.6`, Node `v24.23.0`, `linux-x64`, 24 CPUs,
+1m load `2.00` to `5.20`, 0 load warnings, 12/12 runs OK). Every metric had
+`verdict = no conclusion (CI includes zero)` (raw `p >= 0.1667`,
+`p_holm = 1.0000`) even before applying the minimum-effect gate:
+
+```text
+abs = ceil(max(|medianDiff|, |meanDiff|, median(|diff|)))   # whole MiB for *_bytes
+pct = ceil(max(|medianPct|, median(|pct|)) * 10) / 10
+```
+
+| Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `server_ready` | 19281.8 ms | 50.6 ms | 624.7 ms | 314.5 ms | 2988.7 ms | 1297.3 ms | 625 ms & 1.7% |
+| `first_page` | 18694.5 ms | 794.7 ms | 721.3 ms | 1247.3 ms | 3152.2 ms | 1623.1 ms | 1248 ms & 6.8% |
+| `dep_bundling` | 3195.0 ms | 193.4 ms | 273.9 ms | 204.1 ms | 1082.0 ms | 454.0 ms | 274 ms & 6.5% |
+| `edit_to_visible` | 1025.4 ms | 26.6 ms | 17.9 ms | 56.0 ms | 135.3 ms | 88.8 ms | 57 ms & 5.5% |
+| `second_start_ready` | 18230.9 ms | 196.0 ms | 1.3 ms | 337.7 ms | 1056.6 ms | 612.7 ms | 338 ms & 1.9% |
+| `second_start_page` | 16763.2 ms | 355.7 ms | 319.5 ms | 384.2 ms | 995.9 ms | 483.9 ms | 385 ms & 2.3% |
+| `reload_start_ready` | 18229.1 ms | 406.9 ms | 132.9 ms | 891.4 ms | 1320.2 ms | 1035.3 ms | 892 ms & 4.8% |
+| `reload_start_page` | 19017.1 ms | 1116.8 ms | 637.8 ms | 2025.6 ms | 2809.2 ms | 2036.9 ms | 2026 ms & 10.9% |
+| `thread_start_1` | 457.7 ms | 7.2 ms | 6.9 ms | 28.5 ms | 85.9 ms | 49.4 ms | 29 ms & 6.1% |
+| `thread_start_8` | 819.3 ms | 13.8 ms | 51.8 ms | 13.8 ms | 250.8 ms | 98.1 ms | 52 ms & 1.8% |
+| `peak_pss_bytes` | 2292.8 MiB | 49.7 MiB | 39.4 MiB | 71.2 MiB | 120.0 MiB | 69.9 MiB | 72 MiB & 3.2% |
+
+Note that `AB_MIN_EFFECTS` reflects a quiet run on the machine above; after
+large speedups or when running on noticeably different hardware, re-measure
+with a same-`dist` `--pairs 6` A/A run and recompute via `deriveAbNoiseFloor`.
 
 Each run records 1m/5m/15m load averages before and after. Runs above
 `--max-load` (default `max(2, cpus * 0.25)`) or wide load swings emit warnings,

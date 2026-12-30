@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import {
+  AB_MIN_EFFECTS,
   BENCH_COUNTERS_GLOBAL,
   CACHE_DIRS,
   DIAGNOSTIC_ENV,
@@ -21,6 +22,7 @@ import {
   INITIAL_INDEX_ASTRO,
   INSTRUMENTED_MARKER,
   MEMORY_ACCOUNTING_SUMMARY,
+  MIN_AB_PAIRS_FOR_VERDICT,
   PHASE_DEFINITIONS,
   PROCESS_ROLES,
   START_SEMANTICS_SUMMARY,
@@ -30,10 +32,11 @@ import {
   UPDATED_INDEX_ASTRO,
   WORKAROUNDS,
   aggregateMedianCounts,
-  analyzePairedAb,
+  analyzePairedAbSuite,
   assertAstroTemplateDtsMounted,
   astroDevArgs,
   buildAbbaSchedule,
+  buildInterleavedTimingSchedule,
   buildPssSample,
   checkCountsAgainstBaseline,
   createPssAccumulator,
@@ -171,7 +174,7 @@ const USAGE = [
   '  --skip-build                  Reuse existing --instrumented-dist without rebuilding it',
   '  --trials N                    Trials for counts/timing (default: 1; >= 2 for --write-baseline)',
   '  --node-trials N               Trials for Node v24.23.0 reference (default: --trials)',
-  '  --pairs N                     Pairs for ABBA A/B mode (default: 4, i.e. 8 runs)',
+  '  --pairs N                     Pairs for ABBA A/B mode (default: 4; >= 4 required for a verdict)',
   '  --check [FILE]                Check work counts against baseline JSON',
   '  --write-baseline [FILE]       Write baseline JSON with measured tolerances (needs --trials >= 2)',
   '  --tolerance-multiplier N      Multiplier on observed half-spread (default: 2)',
@@ -2023,8 +2026,10 @@ function buildTimingComparison(tabRuns, nodeRuns) {
   });
 }
 
-function printTimingAndMemory(tabRuns, nodeRuns, comparison, distDir, nodeVersion) {
+function printTimingAndMemory(tabRuns, nodeRuns, comparison, distDir, nodeVersion, orderedRuns) {
+  const runsInOrder = orderedRuns ?? [...tabRuns, ...(nodeRuns ?? [])];
   console.log(`\n=== Timings (production build: ${distDir}) ===`);
+  console.log(`Order: ${runsInOrder.map((r) => r.label).join(', ')}`);
   console.log(
     `${'Phase'.padEnd(22)} ${'Tab median'.padStart(20)} ${`Node ${nodeVersion ?? ''}`.trim().padStart(20)} ${'Tab/Node'.padStart(9)}  Note`,
   );
@@ -2034,8 +2039,8 @@ function printTimingAndMemory(tabRuns, nodeRuns, comparison, distDir, nodeVersio
       `${row.phase.padEnd(22)} ${formatMs(row.tabMedianMs).padStart(20)} ${formatMs(row.nodeMedianMs).padStart(20)} ${ratioStr.padStart(9)}  ${row.note ?? ''}`,
     );
   }
-  console.log('\nPer-run load averages (1m/5m/15m):');
-  for (const r of [...tabRuns, ...(nodeRuns ?? [])]) {
+  console.log('\nPer-run load averages (1m/5m/15m, execution order):');
+  for (const r of runsInOrder) {
     const status = r.ok ? 'OK' : `FAILED (${r.error.split('\n')[0]})`;
     console.log(
       `  ${r.label.padEnd(18)} ${status}  before=[${r.loadBefore.join(', ')}] after=[${r.loadAfter.join(', ')}]`,
@@ -2076,21 +2081,32 @@ function printTimingAndMemory(tabRuns, nodeRuns, comparison, distDir, nodeVersio
   }
 }
 
+function formatPValue(p) {
+  if (p === null || p === undefined || !Number.isFinite(p)) return 'n/a';
+  if (p < 0.0001) return '<0.0001';
+  return p.toFixed(4);
+}
+
 function printAbReport(opts, schedule, runs, analyses, loadReport) {
+  const familySize = analyses[0]?.familySize ?? 0;
   console.log(
     '\n=== A/B comparison (ABBA, fresh browser + context per run, production builds) ===',
   );
   console.log(`Base (A): ${opts.baseDistDir}`);
   console.log(`Head (B): ${opts.headDistDir}`);
   console.log(`Order: ${schedule.map((s) => s.code).join('')} (${opts.pairs} pair(s))`);
+  console.log(
+    `Verdict gate: >= ${MIN_AB_PAIRS_FOR_VERDICT} complete pairs, 95% paired-t CI excludes 0, ` +
+      `Holm-Bonferroni p_holm < 0.05 (m=${familySize}), and meets per-metric minimum effect.`,
+  );
   if (opts.pairs % 2 === 1) {
     console.log(
       'WARNING: odd --pairs count leaves the final pair without a reversed BA counterpart.',
     );
   }
-  if (opts.pairs < 4) {
+  if (opts.pairs < MIN_AB_PAIRS_FOR_VERDICT) {
     console.log(
-      `WARNING: --pairs ${opts.pairs} gives very low degrees of freedom (df=${Math.max(0, opts.pairs - 1)}); use --pairs 4 or more to reduce false positives.`,
+      `WARNING: --pairs ${opts.pairs} is below ${MIN_AB_PAIRS_FOR_VERDICT}; all verdicts are refused as "no conclusion (too few pairs)".`,
     );
   }
   console.log('\nRuns (none dropped):');
@@ -2103,7 +2119,7 @@ function printAbReport(opts, schedule, runs, analyses, loadReport) {
     );
   }
   console.log(
-    '\nPaired differences (head - base; lower is better; unadjusted 95% paired-t CI on mean diff):',
+    '\nPaired differences (head - base; lower is better; 95% paired-t CI on mean diff, Holm-adjusted p):',
   );
   for (const a of analyses) {
     const isMem = a.metric === 'peak_pss_bytes';
@@ -2114,9 +2130,14 @@ function printAbReport(opts, schedule, runs, analyses, loadReport) {
       : 'n/a';
     const pctStr =
       a.medianPct !== null ? ` (${a.medianPct > 0 ? '+' : ''}${a.medianPct.toFixed(1)}%)` : '';
+    const minStr = a.minEffect
+      ? `${scale(a.minEffect.abs).toFixed(0)} ${unit} & ${a.minEffect.pct.toFixed(1)}%`
+      : 'none';
     console.log(
       `  ${a.metric.padEnd(20)} median=${formatSigned(scale(a.medianDiff), unit)}${pctStr}  ` +
-        `mean=${formatSigned(scale(a.meanDiff), unit)}  95% CI=${ciStr}  => ${a.verdict}`,
+        `mean=${formatSigned(scale(a.meanDiff), unit)}  95% CI=${ciStr}  ` +
+        `p=${formatPValue(a.pValue)}  p_holm=${formatPValue(a.adjustedPValue)}  ` +
+        `min=${minStr}  => ${a.verdictLabel}`,
     );
     if (a.pairs.length > 0) {
       const pairStr = a.pairs
@@ -2304,20 +2325,45 @@ async function main() {
     }
 
     if (runsTiming) {
+      const timingSchedule = buildInterleavedTimingSchedule(
+        opts.trials,
+        runsNode ? opts.nodeTrials : 0,
+      );
       const tabRuns = [];
-      for (let i = 0; i < opts.trials; i++) {
-        const label = `tab-${i + 1}`;
-        console.log(`\nRunning ${label}/${opts.trials} (production)...`);
-        const res = await runTabTrial({
-          label,
-          distDir: opts.distDir,
-          servers,
-          port: opts.port,
-          kind: 'timing',
-          memoryIntervalMs: opts.memoryIntervalMs,
-          verbose: opts.verbose,
-        });
-        tabRuns.push(res);
+      const nodeRuns = runsNode ? [] : null;
+      const orderedRuns = [];
+      console.log(`\nTiming order (interleaved): ${timingSchedule.map((s) => s.label).join(', ')}`);
+      for (const slot of timingSchedule) {
+        const { label } = slot;
+        const step = `[${slot.runIndex + 1}/${timingSchedule.length}]`;
+        let res;
+        if (slot.kind === 'tab') {
+          console.log(`\nRunning ${step} ${label}/${opts.trials} (production)...`);
+          res = await runTabTrial({
+            label,
+            distDir: opts.distDir,
+            servers,
+            port: opts.port,
+            kind: 'timing',
+            memoryIntervalMs: opts.memoryIntervalMs,
+            verbose: opts.verbose,
+          });
+          tabRuns.push(res);
+        } else {
+          console.log(
+            `\nRunning ${step} ${label}/${opts.nodeTrials} (Node ${nodeVersion} reference)...`,
+          );
+          res = await runNodeTrial({
+            label,
+            oracleBin: opts.oracleBin,
+            siteDir: fixture.siteDir,
+            nodePort: opts.port + 2,
+            memoryIntervalMs: opts.memoryIntervalMs,
+            verbose: opts.verbose,
+          });
+          nodeRuns.push(res);
+        }
+        orderedRuns.push(res);
         allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
         if (!res.ok) {
           console.error(`  ${label} FAILED: ${res.error}`);
@@ -2334,46 +2380,15 @@ async function main() {
         }
       }
 
-      let nodeRuns = null;
-      if (runsNode) {
-        nodeRuns = [];
-        for (let i = 0; i < opts.nodeTrials; i++) {
-          const label = `node-${i + 1}`;
-          console.log(`\nRunning ${label}/${opts.nodeTrials} (Node ${nodeVersion} reference)...`);
-          const res = await runNodeTrial({
-            label,
-            oracleBin: opts.oracleBin,
-            siteDir: fixture.siteDir,
-            nodePort: opts.port + 2,
-            memoryIntervalMs: opts.memoryIntervalMs,
-            verbose: opts.verbose,
-          });
-          nodeRuns.push(res);
-          allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
-          if (!res.ok) {
-            console.error(`  ${label} FAILED: ${res.error}`);
-            exitCode = 1;
-          } else {
-            console.log(
-              `  ${label} OK: ready=${formatShortMs(res.timingsMs.server_ready)}, ` +
-                `page=${formatShortMs(res.timingsMs.first_page)}, ` +
-                `dep=${formatShortMs(res.timingsMs.dep_bundling)}, ` +
-                `edit=${formatShortMs(res.timingsMs.edit_to_visible)}, ` +
-                `peakPSS=${formatMiB(res.memory?.peakPssBytes)}, ` +
-                `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}`,
-            );
-          }
-        }
-      }
-
       const comparison = buildTimingComparison(tabRuns, nodeRuns);
       report.timing = {
         distDir: opts.distDir,
+        order: timingSchedule.map((s) => s.label),
         tabRuns,
         nodeRuns,
         comparison,
       };
-      printTimingAndMemory(tabRuns, nodeRuns, comparison, opts.distDir, nodeVersion);
+      printTimingAndMemory(tabRuns, nodeRuns, comparison, opts.distDir, nodeVersion, orderedRuns);
     }
 
     if (runsAb) {
@@ -2408,10 +2423,10 @@ async function main() {
         }
       }
       const metrics = [...PHASE_DEFINITIONS.map((d) => d.id), 'peak_pss_bytes'];
-      const analyses = metrics.map((metric) =>
-        analyzePairedAb(
+      const analyses = analyzePairedAbSuite(
+        metrics.map((metric) => ({
           metric,
-          runs.map((r) => ({
+          runs: runs.map((r) => ({
             runIndex: r.runIndex,
             pairIndex: r.pairIndex,
             arm: r.arm,
@@ -2424,7 +2439,8 @@ async function main() {
                 : (r.timingsMs?.[metric] ?? null),
             highLoad: r.highLoad,
           })),
-        ),
+        })),
+        { minPairs: MIN_AB_PAIRS_FOR_VERDICT, minEffects: AB_MIN_EFFECTS },
       );
       const loadReport = evaluateLoadWarnings(allLoadRecords, opts.maxLoad);
       report.ab = {
@@ -2432,6 +2448,10 @@ async function main() {
         headDistDir: opts.headDistDir,
         pairs: opts.pairs,
         order: schedule.map((s) => s.code).join(''),
+        minPairsForVerdict: MIN_AB_PAIRS_FOR_VERDICT,
+        correction: 'holm',
+        alpha: 0.05,
+        minEffects: AB_MIN_EFFECTS,
         runs,
         analyses,
       };
