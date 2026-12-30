@@ -129,6 +129,7 @@ await walk(root);
 const guestInternal = (file) =>
   file === 'process.ts' ||
   file === 'loader.ts' ||
+  file === 'sync-esm.ts' ||
   file === 'fs.ts' ||
   file === 'http.ts' ||
   file === 'child-process.ts' ||

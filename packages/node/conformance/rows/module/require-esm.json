@@ -3,8 +3,8 @@
   "surface": "module",
   "title": "Synchronous require() of ES module graphs",
   "lane": "core-loader",
-  "status": "enosys-intentional",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
-  "probe": null,
-  "notes": "Deliberately out of scope for Phase 1: browser Worker import() is asynchronous; fail explicitly with ERR_REQUIRE_ESM/ENOSYS."
+  "probe": "probes/module-require-esm.mjs",
+  "notes": "Compiles non-TLA ESM graphs synchronously via src/sync-esm.ts and shares instances with native import() in both load orders, supporting module-sync, __esModule, module.exports (direct and via export *), ERR_REQUIRE_ASYNC_MODULE, ERR_REQUIRE_CYCLE_MODULE, and process.features.require_module === true."
 }
