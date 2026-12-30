@@ -1,0 +1,173 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: 'Optional comma-separated package names (e.g. node or model,agent,driver). Blank = all unpublished @inbrowser/* packages.'
+        required: false
+        default: ''
+        type: string
+      dist_tag:
+        description: 'npm dist-tag to publish under (default: latest)'
+        required: false
+        default: 'latest'
+        type: string
+      dry_run:
+        description: 'Run checks and pack tarballs without publishing to npm'
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish @inbrowser packages (OIDC)
+    runs-on: ubuntu-24.04
+    environment: npm-release
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm_ver="$(npm --version)"
+          echo "Detected npm ${npm_ver}"
+          if ! node -e '
+            const [maj, min, pat] = process.argv[1].split(".").map(Number);
+            const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+            process.exit(ok ? 0 : 1);
+          ' "$npm_ver"; then
+            npm install -g npm@latest
+            echo "Upgraded npm to $(npm --version)"
+          fi
+
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun run build
+      - run: bun run typecheck
+      - run: bun run test
+      - run: bun run --cwd examples/coding-agent-browser test
+      - run: bun run smoke
+      - name: Validate conformance oracle
+        run: bun run --cwd packages/node conformance:diff -- --strict --validate-only > /dev/null
+
+      - name: Pack and publish via npm OIDC
+        env:
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          INPUT_DIST_TAG: ${{ inputs.dist_tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          ALL_PACKAGES=(model resumable workspace node relay sandbox agent driver)
+          DIST_TAG="${INPUT_DIST_TAG:-latest}"
+          if [[ ! "$DIST_TAG" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "ERROR: invalid dist_tag: ${DIST_TAG}" >&2
+            exit 1
+          fi
+
+          SELECTED=()
+          if [[ -z "${INPUT_PACKAGES// /}" ]]; then
+            SELECTED=("${ALL_PACKAGES[@]}")
+          else
+            IFS=',' read -r -a RAW <<< "$INPUT_PACKAGES"
+            declare -A WANTED=()
+            for item in "${RAW[@]}"; do
+              trimmed="${item//[[:space:]]/}"
+              trimmed="${trimmed#@inbrowser/}"
+              trimmed="${trimmed#packages/}"
+              [[ -z "$trimmed" ]] && continue
+              found=0
+              for allowed in "${ALL_PACKAGES[@]}"; do
+                if [[ "$trimmed" == "$allowed" ]]; then
+                  found=1
+                  break
+                fi
+              done
+              if [[ "$found" -eq 0 ]]; then
+                echo "ERROR: unknown package '${trimmed}' (allowed: ${ALL_PACKAGES[*]})" >&2
+                exit 1
+              fi
+              WANTED["$trimmed"]=1
+            done
+            # Preserve topological dependency order.
+            for pkg in "${ALL_PACKAGES[@]}"; do
+              if [[ -n "${WANTED[$pkg]:-}" ]]; then
+                SELECTED+=("$pkg")
+              fi
+            done
+          fi
+
+          if [[ "${#SELECTED[@]}" -eq 0 ]]; then
+            echo "ERROR: no packages selected" >&2
+            exit 1
+          fi
+
+          STAGE_DIR="$(mktemp -d /tmp/inbrowser-oidc-release.XXXXXX)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+
+          {
+            echo "## @inbrowser npm OIDC Release"
+            echo ""
+            echo "| Package | Version | Dist-tag | Result |"
+            echo "| --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          PUBLISHED=0
+          for dir_name in "${SELECTED[@]}"; do
+            pkg_dir="packages/${dir_name}"
+            pkg_name="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).name)' "${pkg_dir}/package.json")"
+            pkg_version="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).version)' "${pkg_dir}/package.json")"
+
+            if npm view "${pkg_name}@${pkg_version}" version --registry=https://registry.npmjs.org/ --prefer-online >/dev/null 2>&1; then
+              echo "Skipping ${pkg_name}@${pkg_version} (already published on npm)"
+              echo "| \`${pkg_name}\` | \`${pkg_version}\` | \`${DIST_TAG}\` | skipped (already on npm) |" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+
+            tarball_path="$(cd "$pkg_dir" && bun pm pack --destination "$STAGE_DIR" --quiet)"
+            tarball_file="$(basename "$tarball_path")"
+
+            # Verify bun pm pack rewrote every workspace: specifier.
+            tar -xOzf "${STAGE_DIR}/${tarball_file}" package/package.json | node -e '
+              const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              for (const k of ["dependencies", "peerDependencies", "optionalDependencies"]) {
+                for (const [dep, range] of Object.entries(m[k] || {})) {
+                  if (String(range).startsWith("workspace:")) {
+                    console.error(`ERROR: ${m.name}@${m.version} has unresolved ${k}.${dep}=${range}`);
+                    process.exit(1);
+                  }
+                }
+              }
+            '
+
+            if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+              echo "Dry-run packing ${pkg_name}@${pkg_version} (${tarball_file})"
+              npm publish "${STAGE_DIR}/${tarball_file}" --access public --tag "$DIST_TAG" --dry-run
+              echo "| \`${pkg_name}\` | \`${pkg_version}\` | \`${DIST_TAG}\` | dry-run ok |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Publishing ${pkg_name}@${pkg_version} via OIDC with provenance"
+              npm publish "${STAGE_DIR}/${tarball_file}" --access public --provenance --tag "$DIST_TAG"
+              PUBLISHED=$((PUBLISHED + 1))
+              echo "| \`${pkg_name}\` | \`${pkg_version}\` | \`${DIST_TAG}\` | published |" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          echo "Completed (${PUBLISHED} published)."
