@@ -1,0 +1,10 @@
+{
+  "id": "worker-threads#wasm-shared-transfer",
+  "surface": "worker-threads",
+  "title": "worker_threads shared WebAssembly.Memory, WebAssembly.Module, and large shared buffers",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/worker-threads-wasm-shared-transfer.mjs",
+  "notes": "Verified against Node v24.23.0: shared WebAssembly.Memory and compiled WebAssembly.Module delivered via workerData, postMessage (including alongside a transferred MessagePort), and local MessageChannel receiveMessageOnPort (fresh wrappers, preserved mem.buffer === buf identity, stripped expandos, shared grow and atomic mutation across two threads), 64 MiB SharedArrayBuffer and view transfer, markAsUncloneable ignored on WebAssembly.Memory/Module, and DataCloneError for unshared WebAssembly.Memory and transferList entries."
+}

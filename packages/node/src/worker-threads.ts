@@ -39,6 +39,20 @@ import {
 
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
+const savedHostSelf = typeof self !== 'undefined' ? self : undefined;
+const savedHostPost =
+  savedHostSelf !== undefined && typeof savedHostSelf.postMessage === 'function'
+    ? savedHostSelf.postMessage
+    : undefined;
+const postToHost = (message: unknown, transfer?: Transferable[]): void => {
+  if (savedHostPost !== undefined) {
+    if (transfer !== undefined) Reflect.apply(savedHostPost, savedHostSelf, [message, transfer]);
+    else Reflect.apply(savedHostPost, savedHostSelf, [message]);
+    return;
+  }
+  if (transfer !== undefined) self.postMessage(message, transfer);
+  else self.postMessage(message);
+};
 const noop = () => {};
 
 const SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
@@ -667,8 +681,14 @@ export function createWorkerThreads(
         ),
       );
     }
-    const hostSelf: unknown = Reflect.get(globalThis, 'self');
-    const hostPost: unknown = record(hostSelf) ? hostSelf.postMessage : undefined;
+    const hostSelf: unknown =
+      savedHostPost !== undefined ? savedHostSelf : Reflect.get(globalThis, 'self');
+    const hostPost: unknown =
+      savedHostPost !== undefined
+        ? savedHostPost
+        : record(hostSelf)
+          ? hostSelf.postMessage
+          : undefined;
     if (typeof hostPost !== 'function') {
       return Promise.reject(
         nodeError(
@@ -1485,7 +1505,7 @@ export function createWorkerThreads(
       });
       const entryArg = isDataUrl ? '[data url]' : isEval ? '[worker eval]' : resolvedPath!;
       try {
-        self.postMessage(
+        postToHost(
           {
             type: 'spawn-child',
             version: VERSION,

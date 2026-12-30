@@ -40,9 +40,11 @@ export interface CompileOptions {
 /** Prefix of the global the compiled source calls; vm context scopes let it through. */
 export const CONTEXT_HELPER_PREFIX = '__contextEval_';
 
+const HostWorker = globalThis.Worker;
+
 /** A process owns its compiler Worker. A timed-out channel is never reused. */
 export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: string) {
-  const worker = new Worker(new URL('context-compiler-worker.js', import.meta.url), {
+  const worker = new HostWorker(new URL('context-compiler-worker.js', import.meta.url), {
     type: 'module',
   });
   let failed = false;

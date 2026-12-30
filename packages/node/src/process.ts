@@ -150,6 +150,17 @@ const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const hostQueueMicrotask = globalThis.queueMicrotask.bind(globalThis);
 const HostWorker = globalThis.Worker;
+// Preserve the host Worker channel before guest code can overwrite
+// globalThis.self, globalThis.postMessage, or globalThis.close.
+const rawHostPostMessage = self.postMessage;
+const rawHostClose = self.close;
+const hostPostMessage = (message: unknown, transfer?: Transferable[]): void => {
+  if (transfer !== undefined) Reflect.apply(rawHostPostMessage, globalThis, [message, transfer]);
+  else Reflect.apply(rawHostPostMessage, globalThis, [message]);
+};
+const hostClose = (): void => {
+  Reflect.apply(rawHostClose, globalThis, []);
+};
 // Saved before guest code runs: guests may replace these built-ins.
 const savedFunctionToString = Function.prototype.toString;
 const savedGetPrototypeOf = Reflect.getPrototypeOf;
@@ -270,17 +281,17 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   }
   if (record(boot) && boot.type === 'sync-wait-helper' && boot.version === VERSION) {
     installSyncWaitHelper();
-    self.postMessage({ type: 'sync-wait-ready', version: VERSION });
+    hostPostMessage({ type: 'sync-wait-ready', version: VERSION });
     return;
   }
   if (record(boot) && boot.type === 'boot' && boot.version !== VERSION) {
-    self.postMessage({
+    hostPostMessage({
       type: 'output',
       stream: 'stderr',
       bytes: new TextEncoder().encode('EPROTO: Incompatible process bootstrap version\n'),
     });
-    self.postMessage({ type: 'exit', code: 1 });
-    self.close();
+    hostPostMessage({ type: 'exit', code: 1 });
+    hostClose();
     return;
   }
   if (
@@ -344,22 +355,22 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     Array.from(boot.fileStdio).some((fd) => fd !== 0 && fd !== 1 && fd !== 2)
   ) {
     if (record(boot) && boot.type === 'boot') {
-      self.postMessage({ type: 'exit', code: 1 });
-      self.close();
+      hostPostMessage({ type: 'exit', code: 1 });
+      hostClose();
     }
     return;
   }
   if (boot.asyncContext !== undefined && boot.asyncContext !== 'experimental') {
-    self.postMessage({ type: 'exit', code: 1 });
-    self.close();
+    hostPostMessage({ type: 'exit', code: 1 });
+    hostClose();
     return;
   }
   if (
     boot.contextCompilerWasmURL !== undefined &&
     typeof boot.contextCompilerWasmURL !== 'string'
   ) {
-    self.postMessage({ type: 'exit', code: 1 });
-    self.close();
+    hostPostMessage({ type: 'exit', code: 1 });
+    hostClose();
     return;
   }
   // The host's resolved policy arrives with the boot message, before the guest
@@ -539,7 +550,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       if (outputBlockState.since !== 0) resetBlock(outputBlockState);
       const chunk = new Uint8Array(bytes.subarray(off, end));
       emittedOutputs++;
-      self.postMessage({ type: 'output', stream: name, bytes: chunk }, [chunk.buffer]);
+      hostPostMessage({ type: 'output', stream: name, bytes: chunk }, [chunk.buffer]);
     }
     return true;
   };
@@ -612,7 +623,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       // Best-effort teardown notification.
     }
     const ipcSent = getIpcSent?.() ?? (boot.thread ? getThreadSent?.() : undefined);
-    self.postMessage({
+    hostPostMessage({
       type: 'exit',
       code,
       ...(signal ? { signal } : {}),
@@ -647,7 +658,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
       const serialized = serializeThreadError(error);
       const threadSent = getThreadSent?.();
-      self.postMessage({
+      hostPostMessage({
         type: 'thread-error',
         version: VERSION,
         name: errName,
@@ -683,7 +694,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const fail = (error: unknown) => {
     report(error);
     postExit(1);
-    self.close();
+    hostClose();
   };
   let uncaught: (error: unknown, origin: ExceptionOrigin) => void = fail;
   let rejected: (reason: unknown, promise: object) => void = fail;
@@ -811,7 +822,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           // Best-effort startup diagnostic.
         }
         postExit(9);
-        self.close();
+        hostClose();
         return;
       }
     } else {
@@ -2592,7 +2603,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     }),
   );
   let pendingThreadMessages: Array<Record<string, unknown>> = earlyThreadMessages.splice(0);
-  self.onmessage = (event: MessageEvent<unknown>) => {
+  self.onmessage = null;
+  self.addEventListener('message', (event: MessageEvent<unknown>) => {
     fsVersion++;
     const message = event.data;
     if (record(message) && message.type === 'thread-message' && message.version === VERSION) {
@@ -2641,15 +2653,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           process.emit(message.signal, message.signal, message.signal === 'SIGINT' ? 2 : 15);
         } catch (error) {
           if (message.id !== undefined)
-            self.postMessage({ type: 'signal-ack', version: VERSION, id: message.id });
+            hostPostMessage({ type: 'signal-ack', version: VERSION, id: message.id });
           uncaught(error, 'uncaughtException');
           return;
         }
         if (message.id !== undefined)
-          self.postMessage({ type: 'signal-ack', version: VERSION, id: message.id });
+          hostPostMessage({ type: 'signal-ack', version: VERSION, id: message.id });
       } else {
         postExit(message.signal === 'SIGINT' ? 130 : 143, message.signal);
-        self.close();
+        hostClose();
       }
       return;
     }
@@ -2717,7 +2729,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
       getHttpBuiltins().http.dispatch({ ...request, bodyLength: message.bodyLength }, mPort);
     }
-  };
+  });
   const fsBuiltins = createFsBuiltins({
     fs,
     wrapDomainCallback: (cb: (...args: unknown[]) => void) => {
@@ -3057,7 +3069,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
             (text) => output('stdout', text),
           ),
         diagnostic,
-        () => self.postMessage({ type: 'terminal-prompt', version: VERSION }),
+        () => hostPostMessage({ type: 'terminal-prompt', version: VERSION }),
       );
       evaluating = false;
       idle();
@@ -3208,7 +3220,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         const msg = error instanceof Error ? error.message : String(error);
         diagnostic(`/bin/node: ${msg}\n`);
         postExit(9);
-        self.close();
+        hostClose();
         return;
       }
       argv = split.argv;
@@ -3231,7 +3243,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     if (interactiveReplMode && cliEval.inputType !== undefined) {
       diagnostic('Cannot specify --input-type for REPL\n');
       postExit(9);
-      self.close();
+      hostClose();
       return;
     }
     let rawEvalSource = testRunnerMode
@@ -3268,7 +3280,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     if (environment.problem) {
       diagnostic(`/bin/node: ${environment.problem}\n`);
       postExit(9);
-      self.close();
+      hostClose();
       return;
     }
     rejectionMode = startup.unhandledRejections ?? environment.mode ?? rejectionMode;
@@ -3518,7 +3530,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
               }
             };
             try {
-              self.postMessage({ type: 'publish-modules', version: VERSION, modules }, [
+              hostPostMessage({ type: 'publish-modules', version: VERSION, modules }, [
                 channel.port2,
               ]);
             } catch (error) {
@@ -3528,7 +3540,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
           }),
         unpublish: (paths) => {
           try {
-            self.postMessage({ type: 'unpublish-modules', version: VERSION, paths });
+            hostPostMessage({ type: 'unpublish-modules', version: VERSION, paths });
           } catch {
             // Best-effort wrapper cleanup.
           }
@@ -3624,7 +3636,31 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         return false;
       }
     };
-    if (boot.thread) self.postMessage({ type: 'thread-online', version: VERSION });
+    // In Node, `self` and `onmessage` are assignable globals (used by WASI
+    // worker shims such as napi-rs/emnapi). Shadow both as plain writable
+    // properties so guest code neither hits WorkerGlobalScope's getter-only
+    // `self` nor attaches to the host Worker's internal `message` channel.
+    try {
+      Object.defineProperty(globalThis, 'self', {
+        value: globalThis,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch {
+      // Keep host descriptor if an engine marks self non-configurable.
+    }
+    try {
+      Object.defineProperty(globalThis, 'onmessage', {
+        value: undefined,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    } catch {
+      // Keep host descriptor if an engine marks onmessage non-configurable.
+    }
+    if (boot.thread) hostPostMessage({ type: 'thread-online', version: VERSION });
     let failure: { error: unknown } | undefined;
     let cjsFailed = false;
     try {
@@ -3730,7 +3766,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       }
       if (sigpipe) postExit(141, 'SIGPIPE');
       else postExit(error.status);
-      self.close();
+      hostClose();
     } else fail(error);
   }
 };

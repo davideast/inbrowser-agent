@@ -4,7 +4,9 @@ import {
   assertTransferableAllowed,
   isEffectiveUncloneable,
   isNativeMessagePort,
+  isSharedWasmMemory,
   isThreadPort,
+  isWasmModule,
   matchCustomClone,
 } from './worker-threads-marks';
 
@@ -294,6 +296,13 @@ export function snapshotThreadValue(value: unknown, transfer: readonly unknown[]
       const result: unknown = structuredClone(value);
       seen.set(value, result);
       return result;
+    }
+    if (isSharedWasmMemory(value) || isWasmModule(value)) {
+      // Retain the handle for whole-graph native dispatch (postMessage or
+      // commitLocal structuredClone) so shared memory/buffer identity matches
+      // Node and unshared WebAssembly.Memory still falls through to DataCloneError.
+      seen.set(value, value);
+      return value;
     }
     if (typeof CryptoKey === 'function' && value instanceof CryptoKey) {
       const result: unknown = structuredClone(value);

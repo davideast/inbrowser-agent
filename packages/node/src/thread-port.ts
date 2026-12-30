@@ -16,7 +16,10 @@ import {
   NativeMessageChannel,
   assertTransferableAllowed,
   isNativeMessagePort,
+  isSharedWasmMemory,
   isThreadPort,
+  isWasmMemory,
+  isWasmModule,
   markMovedThreadPort,
   matchCustomClone,
   registerStructuredClonePortHandler,
@@ -292,6 +295,8 @@ function isLeafCloneObject(value: object): boolean {
     (typeof Blob === 'function' && value instanceof Blob) ||
     (typeof CryptoKey === 'function' && value instanceof CryptoKey) ||
     (typeof DOMException === 'function' && value instanceof DOMException) ||
+    isWasmMemory(value) ||
+    isWasmModule(value) ||
     unboxPrimitive(value) !== undefined ||
     isNativeMessagePort(value) ||
     isThreadPort(value)
@@ -592,9 +597,9 @@ export function prepareThreadTransfer(
       let baseValue = snapshot;
       let movedBuffers: ArrayBuffer[] = [];
       let rawNativePorts: MessagePort[] = [];
-      const tokenized =
-        (arrayBuffers.length > 0 || rawInputs.length > 0) && threadInputs.length > 0;
-      if (arrayBuffers.length > 0 || rawInputs.length > 0) {
+      const needsNativeClone = arrayBuffers.length > 0 || rawInputs.length > 0 || measured.hasWasm;
+      const tokenized = needsNativeClone && threadInputs.length > 0;
+      if (needsNativeClone) {
         const portToIdx = new Map<object, number>();
         for (let i = 0; i < threadInputs.length; i++) portToIdx.set(threadInputs[i], i);
         const withTokens = tokenized
@@ -932,7 +937,7 @@ function measureThreadValue(
   value: unknown,
   transferred?: ReadonlySet<object>,
   extraRoots: readonly unknown[] = [],
-): { bytes: number; transferBytes: number } {
+): { bytes: number; transferBytes: number; hasWasm: boolean } {
   const {
     threadMessageBytes: LIMIT,
     threadTransferBytes: TRANSFER,
@@ -940,14 +945,15 @@ function measureThreadValue(
     threadGraphEdges: EDGES,
     threadGraphDepth: DEPTH,
   } = resourceLimits().child;
-  // Shared memory is referenced, not deep-copied, so accept it under whichever
-  // bound is larger. Non-transferred ArrayBuffers are capped by message bytes;
-  // transferred ArrayBuffers are capped by transfer bytes exclusively.
-  const sabInTransfer = TRANSFER > LIMIT;
+  // Shared memory and compiled WebAssembly modules are passed as handles, not
+  // deep-copied or detached, so they carry a fixed handle cost rather than
+  // charging backing-store bytes. Non-transferred ArrayBuffers are capped by
+  // message bytes; transferred ArrayBuffers are capped by transfer bytes.
   const seen = new Set<object>();
   const buffers = new Set<ArrayBufferLike>();
   let bytes = 0;
   let transferBytes = 0;
+  let hasWasm = false;
   let visits = 0;
   let slots = 0;
   const visit = (value: unknown, depth: number) => {
@@ -975,12 +981,9 @@ function measureThreadValue(
       const buffer = ArrayBuffer.isView(value) ? value.buffer : value;
       if (!buffers.has(buffer)) {
         buffers.add(buffer);
-        const isXfer =
-          (buffer instanceof ArrayBuffer && transferred?.has(buffer) === true) ||
-          (sabInTransfer &&
-            typeof SharedArrayBuffer === 'function' &&
-            buffer instanceof SharedArrayBuffer);
-        if (isXfer) {
+        if (typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer) {
+          bytes += 64;
+        } else if (buffer instanceof ArrayBuffer && transferred?.has(buffer) === true) {
           transferBytes += buffer.byteLength;
           if (transferBytes > TRANSFER)
             throw fault('E2BIG', `Thread transfer exceeds ${TRANSFER} byte limit`, {
@@ -991,6 +994,12 @@ function measureThreadValue(
           bytes += buffer.byteLength;
         }
       }
+    } else if (isSharedWasmMemory(value)) {
+      bytes += 64;
+      hasWasm = true;
+    } else if (isWasmModule(value)) {
+      bytes += 256;
+      hasWasm = true;
     } else if (value instanceof Date || value instanceof RegExp) bytes += String(value).length * 2;
     else if (typeof Blob === 'function' && value instanceof Blob)
       bytes += value.size + value.type.length * 2 + 64;
@@ -1034,7 +1043,7 @@ function measureThreadValue(
   visit(value, 0);
   // Transfer-list entries also add per-item overhead; unwrapping avoids the extra depth.
   for (const extra of extraRoots) visit(extra, 0);
-  return { bytes, transferBytes };
+  return { bytes, transferBytes, hasWasm };
 }
 
 type EventListenerInput = ((event: unknown) => void) | { handleEvent(event: unknown): void };
