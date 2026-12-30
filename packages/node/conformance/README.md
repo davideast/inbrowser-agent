@@ -17,7 +17,7 @@ It is excluded from the published npm tarball (`package.json` `files` only ships
 - `conforms` - Requires a runnable `probe` under `probes/` whose browser output matches pinned Node `v24.23.0`.
 - `diverged` - Verified behavioral difference against pinned Node `v24.23.0`.
 - `unverified` - Tracked surface that has not yet been proven with a differential probe.
-- `enosys-intentional` - Documented deliberate browser limitation (for example synchronous `require(esm)`, raw `node:tls` sockets, `node:http2` sessions, `node:dgram`, wire `node:dns`, wasm32 oversized compression windows, and native C++ addons). Excluded from `tracked_rows` and `conforming_rows`. Currently all tracked rows are conforming.
+- `enosys-intentional` - Documented deliberate browser limitation (for example raw `node:tls` sockets, `node:http2` sessions, `node:dgram`, wire `node:dns`, wasm32 oversized compression windows, and native C++ addons). Excluded from `tracked_rows` and `conforming_rows`. Currently all tracked rows are conforming.
 
 ## Usage
 

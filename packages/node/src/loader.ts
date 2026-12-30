@@ -1,6 +1,6 @@
 import { Buffer } from 'buffer';
 import { parse as acornParse } from 'acorn';
-import { init as initCjs, parse as parseCjs } from 'cjs-module-lexer';
+import { init as initCjs, initSync as initCjsSync, parse as parseCjs } from 'cjs-module-lexer';
 import { parse } from 'es-module-lexer/js';
 import path from 'path-browserify';
 import { builtinModules, isBuiltin } from './builtin-modules';
@@ -32,12 +32,20 @@ import {
 } from './package-resolve';
 import { decoder, encoder, fault, record } from './protocol';
 import { stripTypeScriptTypes } from './strip-types';
+import {
+  type SyncEsmExportBinding,
+  type SyncEsmResult,
+  buildEsmNamespaceRegistration,
+  compileSyncEsm,
+} from './sync-esm';
 import { type ScopeHolder, createVm } from './vm-context';
 
-// Capture before guest globals can replace eval. Calling this alias evaluates in
-// the dedicated process realm without closing over loader or caller variables.
+// Capture before guest globals can replace eval/Function or wrap Proxy for
+// util.types.isProxy tracking. Calling this alias evaluates in the dedicated
+// process realm without closing over loader or caller variables.
 const evaluateScript = globalThis.eval;
 const NativeFunction = globalThis.Function;
+const NativeProxy = globalThis.Proxy;
 // vm contexts: a Function body is sloppy, so it may use `with`. The `eval`
 // parameter holds the realm's intrinsic eval, which makes the call a direct
 // eval inside the context scope. The holder name is unguessable and the scope
@@ -181,13 +189,101 @@ function unknownFormat(format: unknown, url: string): Error {
   );
 }
 
-function requireEsmError(filename: string, parent?: string): Error {
-  const from = parent ? ` from ${parent}` : '';
+function requireAsyncError(): Error {
   return nodeError(
     Error,
-    'ERR_REQUIRE_ESM',
-    `require() of ES Module ${filename}${from} not supported.`,
+    'ERR_REQUIRE_ASYNC_MODULE',
+    'require() cannot be used on an ESM graph with top-level await. Use import() instead.',
   );
+}
+
+function requireCycleError(filename: string, parent?: string): Error {
+  const from = parent ? ` (from ${parent})` : '';
+  return nodeError(
+    Error,
+    'ERR_REQUIRE_CYCLE_MODULE',
+    `Cannot require() ES Module ${filename} in a cycle.${from}`,
+  );
+}
+
+function requireCycleCjsError(specifier: string, parent?: string): Error {
+  const from = parent ? ` (from ${parent})` : '';
+  return nodeError(
+    Error,
+    'ERR_REQUIRE_CYCLE_MODULE',
+    `Cannot import CommonJS Module ${specifier} in a cycle.${from}`,
+  );
+}
+
+function rewriteEsmRequireError(error: unknown): void {
+  if (error instanceof ReferenceError && error.message === 'require is not defined') {
+    error.message = 'require is not defined in ES module scope, you can use import instead';
+  }
+}
+
+/**
+ * Builds a ModuleNamespace-shaped object backed by live getters using the
+ * unwrapped realm Proxy so `util.types.isProxy` stays false while
+ * `getOwnPropertyDescriptor`, `isSealed`, `isFrozen`, `isModuleNamespaceObject`,
+ * `Reflect.set`, and `Reflect.defineProperty` match ECMA-262 / Node v24.23.0.
+ */
+function createModuleNamespace(
+  sortedNames: readonly string[],
+  getters: ReadonlyMap<string, () => unknown>,
+): Record<string, unknown> {
+  const target = Object.create(null) as Record<string, unknown>;
+  for (const name of sortedNames) {
+    Object.defineProperty(target, name, {
+      value: undefined,
+      writable: true,
+      enumerable: true,
+      configurable: false,
+    });
+  }
+  Object.defineProperty(target, Symbol.toStringTag, {
+    value: 'Module',
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  Object.preventExtensions(target);
+  return new NativeProxy(target, {
+    get(t, prop) {
+      if (typeof prop === 'string') {
+        const getter = getters.get(prop);
+        return getter ? getter() : undefined;
+      }
+      return Reflect.get(t, prop);
+    },
+    getOwnPropertyDescriptor(t, prop) {
+      if (typeof prop === 'string') {
+        const getter = getters.get(prop);
+        if (!getter) return undefined;
+        return { value: getter(), writable: true, enumerable: true, configurable: false };
+      }
+      return Reflect.getOwnPropertyDescriptor(t, prop);
+    },
+    set() {
+      return false;
+    },
+    defineProperty(t, prop, desc) {
+      if (typeof prop === 'symbol') return Reflect.defineProperty(t, prop, desc);
+      const getter = getters.get(prop);
+      if (!getter) return false;
+      const current = getter();
+      if (
+        desc.configurable === true ||
+        desc.enumerable === false ||
+        desc.writable === false ||
+        'get' in desc ||
+        'set' in desc
+      ) {
+        return false;
+      }
+      if ('value' in desc && !Object.is(desc.value, current)) return false;
+      return true;
+    },
+  });
 }
 
 function moduleNotFound(id: string): Error {
@@ -252,7 +348,9 @@ export function createLoader(
   startup: ReturnType<typeof parseExecArgv>,
 ) {
   const cache: Record<string, Module> = Object.create(null);
+  const loadingCjs = new Set<string>();
   const hookedBuiltinCache = new Map<string, Module>();
+  const loadingHookedBuiltinEsm = new Set<string>();
   const hooks = createModuleHookRegistry(decoder);
   const preloadedCjs = new Map<string, string>();
   const moduleFormats = new Map<string, string>();
@@ -289,12 +387,12 @@ export function createLoader(
     }
     return stripTypeScriptTypes(stripBOM(raw), { mode: 'strip' });
   };
-  const emitJsonModule = (raw: string) =>
-    `export default JSON.parse(${JSON.stringify(JSON.stringify(JSON.parse(stripBOM(raw))))});\n`;
+  const emitJsonModule = (raw: string, identity: string, url: string) =>
+    `export default JSON.parse(${JSON.stringify(JSON.stringify(JSON.parse(stripBOM(raw))))});\n${facadeSelfReg(identity, url)}`;
   const toParentURL = (parent: string) =>
     hasUrlScheme(parent) ? parent : pathToFileURL(parent).href;
-  const cjsConditions = () => ['node', 'require', ...startup.conditions];
-  const esmConditions = () => ['node', 'import', ...startup.conditions];
+  const cjsConditions = () => ['node', 'require', 'module-sync', ...startup.conditions];
+  const esmConditions = () => ['node', 'import', 'module-sync', ...startup.conditions];
   const onFsQuery = transport.onFsQuery;
   const withFsQuery = <T>(fn: () => T): T => {
     if (!onFsQuery) return fn();
@@ -1074,7 +1172,10 @@ export function createLoader(
     module.filename = key;
     module.paths = identity.startsWith('file:') ? Module._nodeModulePaths(path.dirname(key)) : [];
     // Builtin ESM-side overrides must not pollute require('node:...') cache.
-    if (!isNode) cache[key] = module;
+    if (!isNode) {
+      cache[key] = module;
+      loadingCjs.add(key);
+    }
     try {
       module._compile(source, key);
       module.loaded = true;
@@ -1082,6 +1183,8 @@ export function createLoader(
     } catch (error) {
       if (!isNode) delete cache[key];
       throw error;
+    } finally {
+      if (!isNode) loadingCjs.delete(key);
     }
   }
 
@@ -1193,9 +1296,6 @@ export function createLoader(
           : resolvedUrl.startsWith('file:')
             ? inferMockFileFormat(resolvedFilename)
             : 'commonjs');
-      if (fmt === 'module' || fmt === 'module-typescript') {
-        throw fault('ENOSYS', 'Native addons and synchronous require of ESM are not supported');
-      }
       const value = mock.loadCjs(fmt);
       if (mock.cache && !resolvedFilename.startsWith('node:')) {
         const mod = new Module(resolvedFilename, parentModule);
@@ -1231,15 +1331,47 @@ export function createLoader(
           const bf = loaded.format ?? 'commonjs';
           if (!KNOWN_IMPORT_FORMATS.has(bf)) throw unknownFormat(bf, resolvedUrl);
           if (bf === 'addon') throw fault('ENOSYS', 'Native addons are not supported');
-          if (bf === 'module' || bf === 'module-typescript') {
-            throw requireEsmError(resolvedFilename, parentLabel);
-          }
           if (typeof loaded.source !== 'string') {
             throw nodeError(
               TypeError,
               'ERR_INVALID_RETURN_PROPERTY_VALUE',
               `Expected a string, an ArrayBuffer, or a TypedArray to be returned for the "source" from the "load" function but got ${loaded.source === null ? 'null' : typeof loaded.source}.`,
             );
+          }
+          const loadHookedBuiltinEsm = (format: string, src: string, alreadyStripped: boolean) => {
+            if (loadingHookedBuiltinEsm.has(resolvedFilename)) {
+              throw requireCycleError(resolvedFilename, parentLabel);
+            }
+            loadingHookedBuiltinEsm.add(resolvedFilename);
+            let ns: Record<string, unknown>;
+            try {
+              ns = loadEsmSync(resolvedUrl, resolvedFilename, parentLabel, format, {
+                format,
+                source: src,
+                alreadyStripped,
+                isolated: true,
+              });
+            } finally {
+              loadingHookedBuiltinEsm.delete(resolvedFilename);
+            }
+            const mod = new Module(resolvedFilename, parentModule);
+            mod.filename = resolvedFilename;
+            mod.paths = [];
+            mod.exports = toRequireExports(ns);
+            mod.loaded = true;
+            hookedBuiltinCache.set(resolvedFilename, mod);
+            addChild(parent, mod);
+            return mod.exports;
+          };
+          if (bf === 'module' || bf === 'module-typescript') {
+            return loadHookedBuiltinEsm(bf, loaded.source, false);
+          }
+          let builtinCompiled = loaded.source;
+          if (bf === 'commonjs-typescript' || bf === 'typescript') {
+            builtinCompiled = stripTsSource(loaded.source);
+            if (bf === 'typescript' && detectModuleSyntax(builtinCompiled, resolvedFilename)) {
+              return loadHookedBuiltinEsm('module-typescript', builtinCompiled, true);
+            }
           }
           const mod = new Module(resolvedFilename, parentModule);
           mod.filename = resolvedFilename;
@@ -1249,14 +1381,7 @@ export function createLoader(
             if (bf === 'json') {
               mod.exports = JSON.parse(stripBOM(loaded.source));
             } else {
-              const compiled =
-                bf === 'commonjs-typescript' || bf === 'typescript'
-                  ? stripTsSource(loaded.source)
-                  : loaded.source;
-              if (bf === 'typescript' && detectModuleSyntax(compiled, resolvedFilename)) {
-                throw requireEsmError(resolvedFilename, parentLabel);
-              }
-              mod._compile(compiled, resolvedFilename);
+              mod._compile(builtinCompiled, resolvedFilename);
             }
             mod.loaded = true;
             return mod.exports;
@@ -1292,6 +1417,20 @@ export function createLoader(
 
     const isFileResolved = resolvedUrl.startsWith('file:');
     const staticFmt = isFileResolved ? cjsLoadContextFormat(resolvedFilename) : undefined;
+    const finishRequireEsm = (hintFormat: string, preloaded?: PreloadedSyncEsm): unknown => {
+      const ns = loadEsmSync(resolvedUrl, resolvedFilename, parentLabel, hintFormat, preloaded);
+      const value = toRequireExports(ns);
+      const mod = new Module(main ? '.' : resolvedFilename, parentModule);
+      mod.filename = resolvedFilename;
+      mod.path = isFileResolved ? path.dirname(resolvedFilename) : mod.path;
+      mod.paths = isFileResolved ? Module._nodeModulePaths(path.dirname(resolvedFilename)) : [];
+      mod.exports = value;
+      mod.loaded = true;
+      if (main) setProcessMain(mod);
+      cache[resolvedFilename] = mod;
+      addChild(parent, mod);
+      return value;
+    };
     const useLoadHooks =
       hooks.hasLoadHooks() ||
       !isFileResolved ||
@@ -1330,7 +1469,13 @@ export function createLoader(
           esmFb(isFileResolved ? resolvedFilename : resolvedUrl);
           return undefined;
         }
-        throw requireEsmError(resolvedFilename, parentLabel);
+        if (typeof loaded.source !== 'string') {
+          throw fault('ENOENT', `ENOENT: no such file or directory, open '${resolvedUrl}'`);
+        }
+        return finishRequireEsm(effectiveFormat, {
+          format: effectiveFormat,
+          source: loaded.source,
+        });
       }
       if (effectiveFormat === 'builtin') {
         if (resolvedUrl.startsWith('node:')) return builtins[resolvedUrl.slice(5)];
@@ -1347,7 +1492,11 @@ export function createLoader(
             esmFb(isFileResolved ? resolvedFilename : resolvedUrl);
             return undefined;
           }
-          throw requireEsmError(resolvedFilename, parentLabel);
+          return finishRequireEsm('module-typescript', {
+            format: 'module-typescript',
+            source: loadedSource,
+            alreadyStripped: true,
+          });
         }
         effectiveFormat = 'commonjs';
       } else if (
@@ -1363,7 +1512,11 @@ export function createLoader(
           esmFb(isFileResolved ? resolvedFilename : resolvedUrl);
           return undefined;
         }
-        throw requireEsmError(resolvedFilename, parentLabel);
+        return finishRequireEsm('module', {
+          format: 'module',
+          source: loadedSource,
+          alreadyStripped: true,
+        });
       }
     } else if (!isForcedCjs) {
       if (resolvedFilename.endsWith('.node'))
@@ -1373,7 +1526,7 @@ export function createLoader(
           esmFb(resolvedFilename);
           return undefined;
         }
-        throw requireEsmError(resolvedFilename, parentLabel);
+        return finishRequireEsm(staticFmt);
       }
       if (
         esmFb &&
@@ -1400,7 +1553,11 @@ export function createLoader(
             esmFb(resolvedFilename);
             return undefined;
           }
-          throw requireEsmError(resolvedFilename, parentLabel);
+          return finishRequireEsm('module-typescript', {
+            format: 'module-typescript',
+            source: stripped,
+            alreadyStripped: true,
+          });
         }
         loadedSource = stripped;
         effectiveFormat = 'commonjs';
@@ -1414,6 +1571,7 @@ export function createLoader(
     const prevMain = mainModule;
     if (main) setProcessMain(module);
     cache[resolvedFilename] = module;
+    loadingCjs.add(resolvedFilename);
     try {
       if (loadedSource !== undefined) {
         if (effectiveFormat === 'json') {
@@ -1436,6 +1594,7 @@ export function createLoader(
       module.loaded = true;
       return module.exports;
     } catch (error) {
+      loadingCjs.delete(resolvedFilename);
       delete cache[resolvedFilename];
       removeChild(parent, module);
       if (main) setProcessMain(prevMain);
@@ -1448,23 +1607,30 @@ export function createLoader(
         staticFmt === undefined &&
         (resolvedFilename.endsWith('.js') || path.extname(resolvedFilename) === '')
       ) {
-        let isMod = false;
+        let modRaw: string | undefined;
         try {
           if (resolvedFilename.endsWith('.js') || packageType(resolvedFilename) !== 'commonjs') {
-            isMod = detectModuleSyntax(readUtf8(resolvedFilename), resolvedFilename);
+            const raw = readUtf8(resolvedFilename);
+            if (detectModuleSyntax(raw, resolvedFilename)) modRaw = raw;
           }
         } catch {
-          isMod = false;
+          modRaw = undefined;
         }
-        if (isMod) {
+        if (modRaw !== undefined) {
           if (esmFb) {
             esmFb(resolvedFilename);
             return undefined;
           }
-          throw requireEsmError(resolvedFilename, parentLabel);
+          return finishRequireEsm('module', {
+            format: 'module',
+            source: modRaw,
+            alreadyStripped: true,
+          });
         }
       }
       throw error;
+    } finally {
+      loadingCjs.delete(resolvedFilename);
     }
   }
 
@@ -1893,11 +2059,14 @@ export function createLoader(
       Reflect.apply(evaluateInVmScope, thisValue, [evaluateScript, holder]),
     holderName: vmHolder,
   });
-  // URLs are allocated before traversing dependencies. The browser links cycles
-  // and owns live bindings; no import/export semantics are transpiled to CJS.
+  // URLs are allocated before traversing dependencies. Native import() lets the
+  // browser link cycles and own live bindings; synchronous require() of non-TLA
+  // ESM compiles via sync-esm.ts and shares instances through the caches below.
   const modules = new Map<string, string>();
   const bridgeKey = '__guestModules_' + crypto.randomUUID().replaceAll('-', '');
   const bridge = `globalThis[${JSON.stringify(bridgeKey)}]`;
+  const facadeSelfReg = (identity: string, url: string) =>
+    `import * as __ns from ${JSON.stringify(url)};${bridge}.registerEsm(${JSON.stringify(identity)},__ns);\n`;
   function rewriteDynamicImports(
     sourceText: string,
     parentId: string,
@@ -1998,12 +2167,17 @@ export function createLoader(
       if (modules.get(id) === u.url) {
         modules.delete(id);
         preloadedCjs.delete(id);
-        moduleFormats.delete(id);
+        if (!syncEsmRecords.has(id)) {
+          moduleFormats.delete(id);
+          metadata.delete(id);
+        }
         moduleIds.delete(id);
-        metadata.delete(id);
         evaluations.delete(id);
         mockLoaders.delete(id);
         pendingMockEsm.delete(id);
+        nativeEsmMeta.delete(id);
+        liveEsmNamespaces.delete(id);
+        nativeEsmErrors.delete(id);
       }
       paths.push(new URL(u.url).pathname);
     }
@@ -2070,7 +2244,50 @@ export function createLoader(
     }
   }
 
-  function buildCjsFacade(loadExpr: string, names: readonly string[]): string {
+  let cjsLexerReady = false;
+  const ensureCjsLexerSync = () => {
+    if (!cjsLexerReady) {
+      initCjsSync();
+      cjsLexerReady = true;
+    }
+  };
+
+  function cjsNamesFromSource(
+    clean: string,
+    label: string,
+    canResolveReexports: boolean,
+  ): string[] {
+    const names: string[] = [];
+    try {
+      const parsed = parseCjs(clean, label);
+      for (const n of parsed.exports) names.push(n);
+      if (canResolveReexports) {
+        const seen = new Set<string>([label]);
+        for (const reId of parsed.reexports) {
+          let target: string;
+          try {
+            target = hooks.hasResolveHooks()
+              ? resolveCjs(reId, label).filename
+              : resolve(reId, label);
+          } catch {
+            continue;
+          }
+          if (hasUrlScheme(target) && !target.startsWith('node:')) continue;
+          for (const n of cjsNames(target, seen, false)) names.push(n);
+        }
+      }
+    } catch {
+      // Compile-time errors surface when loadHooked runs _compile.
+    }
+    return names;
+  }
+
+  function buildCjsFacade(
+    loadExpr: string,
+    names: readonly string[],
+    identity: string,
+    url: string,
+  ): string {
     const exportedNames = [...new Set(names)].filter(
       (name) => name !== 'default' && name !== 'module.exports',
     );
@@ -2079,7 +2296,851 @@ export function createLoader(
       const lit = JSON.stringify(name);
       facade += `const e${index} = Object.hasOwn(value, ${lit}) ? value[${lit}] : undefined; export { e${index} as ${lit} };\n`;
     }
+    return facade + facadeSelfReg(identity, url);
+  }
+
+  type LoadedEsmSource =
+    | { kind: 'builtin'; format: 'builtin'; bare: string }
+    | { kind: 'json'; format: 'json'; raw: string }
+    | { kind: 'commonjs'; format: string; source?: string; canResolveReexports: boolean }
+    | { kind: 'module'; format: string; source: string; hooked: boolean };
+
+  function loadEsmSource(
+    identity: string,
+    hintFormat: string | null | undefined,
+    importAttributes: ImportAttributes,
+  ): LoadedEsmSource {
+    const isBuiltinId = identity.startsWith('node:');
+    const isFileUrl = identity.startsWith('file:');
+    const filename = isBuiltinId ? identity : isFileUrl ? fileURLToPath(identity) : identity;
+
+    if (isBuiltinId) {
+      checkBuiltinSpecifier(identity);
+      let builtinOverride: { format: string; source: string } | undefined;
+      if (hooks.hasLoadHooks()) {
+        const loaded = hooks.loadWithHooks(
+          identity,
+          'builtin',
+          { ...importAttributes },
+          esmConditions(),
+          () => ({ format: 'builtin', source: null }),
+          'strict',
+        );
+        if (loaded.format !== 'builtin') {
+          const fmt = loaded.format ?? 'module';
+          if (!KNOWN_IMPORT_FORMATS.has(fmt)) throw unknownFormat(fmt, identity);
+          if (fmt === 'addon') {
+            throw fault('ENOSYS', `ESM import of native addons is not supported: ${identity}`);
+          }
+          if (typeof loaded.source !== 'string') {
+            throw nodeError(
+              TypeError,
+              'ERR_INVALID_RETURN_PROPERTY_VALUE',
+              `Expected a string, an ArrayBuffer, or a TypedArray to be returned for the "source" from the "load" function but got ${loaded.source === null ? 'null' : typeof loaded.source}.`,
+            );
+          }
+          builtinOverride = { format: fmt, source: loaded.source };
+        }
+      }
+      if (!builtinOverride) {
+        validateImportAttributes(identity, 'builtin', importAttributes);
+        return { kind: 'builtin', format: 'builtin', bare: filename.slice(5) };
+      }
+      let overrideFormat = builtinOverride.format;
+      let overrideSource = builtinOverride.source;
+      if (overrideFormat === 'typescript') {
+        overrideSource = stripTsSource(overrideSource);
+        overrideFormat = detectModuleSyntax(overrideSource, identity) ? 'module' : 'commonjs';
+      }
+      validateImportAttributes(identity, overrideFormat, importAttributes);
+      if (overrideFormat === 'addon') {
+        throw fault('ENOSYS', `ESM import of native addons is not supported: ${identity}`);
+      }
+      if (overrideFormat === 'json') {
+        return { kind: 'json', format: 'json', raw: overrideSource };
+      }
+      if (overrideFormat === 'commonjs' || overrideFormat === 'commonjs-typescript') {
+        return {
+          kind: 'commonjs',
+          format: overrideFormat,
+          source:
+            overrideFormat === 'commonjs-typescript'
+              ? stripTsSource(overrideSource)
+              : overrideSource,
+          canResolveReexports: false,
+        };
+      }
+      return {
+        kind: 'module',
+        format: overrideFormat,
+        source: stripShebang(
+          overrideFormat === 'module-typescript' ? stripTsSource(overrideSource) : overrideSource,
+        ),
+        hooked: true,
+      };
+    }
+
+    if (hooks.hasLoadHooks() || !isFileUrl) {
+      const inferred = isFileUrl ? staticImportFormat(filename) : undefined;
+      const origFmt = hintFormat !== undefined ? hintFormat : inferred;
+      const loaded = hooks.loadWithHooks(
+        identity,
+        origFmt,
+        { ...importAttributes },
+        esmConditions(),
+        (targetUrl, ctx) => {
+          if (targetUrl.startsWith('node:')) return { format: 'builtin', source: null };
+          if (!targetUrl.startsWith('file:')) {
+            throw fault('ENOENT', `ENOENT: no such file or directory, open '${targetUrl}'`);
+          }
+          const fp = fileURLToPath(targetUrl);
+          const known =
+            typeof ctx.format === 'string' || ctx.format === null
+              ? ctx.format
+              : staticImportFormat(fp);
+          if (known === undefined) throw unknownExtension(fp);
+          if (known === 'addon' || fp.endsWith('.node')) {
+            throw fault('ENOSYS', `ESM import of native addons is not supported: ${fp}`);
+          }
+          const text = readUtf8(fp);
+          const fmt =
+            known === null || known === 'typescript'
+              ? resolveAmbiguousFormat(fp, text, known === 'typescript').format
+              : known;
+          return { format: fmt, source: Buffer.from(text, 'utf8') };
+        },
+        'strict',
+      );
+      let effectiveFormat: string | undefined =
+        loaded.format ?? (typeof origFmt === 'string' ? origFmt : undefined);
+      if (effectiveFormat !== undefined && !KNOWN_IMPORT_FORMATS.has(effectiveFormat)) {
+        throw unknownFormat(effectiveFormat, identity);
+      }
+      if (effectiveFormat === 'addon') {
+        throw fault('ENOSYS', `ESM import of native addons is not supported: ${filename}`);
+      }
+      if (effectiveFormat === 'builtin') {
+        throw unknownFormat('builtin', identity);
+      }
+      let text = typeof loaded.source === 'string' ? loaded.source : String(loaded.source ?? '');
+      if (effectiveFormat === 'typescript') {
+        text = stripTsSource(text, isFileUrl ? filename : undefined);
+        effectiveFormat = detectModuleSyntax(text, filename) ? 'module' : 'commonjs';
+      } else if (effectiveFormat === undefined) {
+        if (origFmt === null) {
+          effectiveFormat = resolveAmbiguousFormat(filename, text).format;
+        } else if (isFileUrl && inferred === undefined) {
+          throw unknownExtension(filename);
+        } else {
+          effectiveFormat = 'module';
+        }
+      }
+      validateImportAttributes(identity, effectiveFormat, importAttributes);
+      if (effectiveFormat === 'json') {
+        return { kind: 'json', format: 'json', raw: text };
+      }
+      if (effectiveFormat === 'commonjs' || effectiveFormat === 'commonjs-typescript') {
+        return {
+          kind: 'commonjs',
+          format: effectiveFormat,
+          source:
+            effectiveFormat === 'commonjs-typescript'
+              ? stripTsSource(text, isFileUrl ? filename : undefined)
+              : text,
+          canResolveReexports: isFileUrl,
+        };
+      }
+      return {
+        kind: 'module',
+        format: effectiveFormat,
+        source: stripShebang(
+          effectiveFormat === 'module-typescript'
+            ? stripTsSource(text, isFileUrl ? filename : undefined)
+            : text,
+        ),
+        hooked: true,
+      };
+    }
+
+    const staticFmt = staticImportFormat(filename);
+    const picked = hintFormat !== undefined ? hintFormat : staticFmt;
+    if (picked === undefined) throw unknownExtension(filename);
+    if (typeof picked === 'string' && !KNOWN_IMPORT_FORMATS.has(picked))
+      throw unknownFormat(picked, identity);
+    if (picked === 'addon')
+      throw fault('ENOSYS', `ESM import of native addons is not supported: ${filename}`);
+    if (picked === 'builtin') throw unknownFormat('builtin', identity);
+    if (picked === 'json') {
+      validateImportAttributes(identity, 'json', importAttributes);
+      return { kind: 'json', format: 'json', raw: readUtf8(filename) };
+    }
+    let fmt: string;
+    let preRead: string | undefined;
+    let preStripped: string | undefined;
+    if (picked === null || picked === 'typescript') {
+      preRead = readUtf8(filename);
+      const det = resolveAmbiguousFormat(filename, preRead, picked === 'typescript');
+      fmt = det.format;
+      preStripped = det.stripped;
+    } else {
+      fmt = picked;
+    }
+    validateImportAttributes(identity, fmt, importAttributes);
+    if (fmt === 'commonjs' || fmt === 'commonjs-typescript') {
+      const overridden = typeof hintFormat === 'string' && hintFormat !== staticFmt;
+      if (overridden || fmt === 'commonjs-typescript') {
+        const cjsText =
+          preStripped ??
+          (fmt === 'commonjs-typescript'
+            ? stripTsSource(preRead ?? readUtf8(filename), filename)
+            : (preRead ?? readUtf8(filename)));
+        return { kind: 'commonjs', format: fmt, source: cjsText, canResolveReexports: true };
+      }
+      return { kind: 'commonjs', format: fmt, canResolveReexports: true };
+    }
+    const body =
+      preStripped ??
+      (fmt === 'module-typescript'
+        ? stripTsSource(preRead ?? readUtf8(filename), filename)
+        : (preRead ?? readUtf8(filename)));
+    return { kind: 'module', format: fmt, source: stripShebang(body), hooked: false };
+  }
+
+  type SyncEsmKind = 'module' | 'json' | 'commonjs' | 'builtin' | 'mock';
+  interface PreloadedSyncEsm {
+    format: string;
+    source: string;
+    alreadyStripped?: boolean;
+    isolated?: boolean;
+  }
+  type ExportOrigin =
+    | { kind: 'sync'; rec: SyncEsmRecord; name: string; binding: string }
+    | { kind: 'native'; identity: string; ns: Record<string, unknown>; name: string }
+    | { kind: 'namespace'; identity: string };
+  interface SyncEsmRecord {
+    identity: string;
+    kind: SyncEsmKind;
+    format: string;
+    filename: string;
+    isolated?: boolean;
+    compiled?: SyncEsmResult;
+    exportMap?: Map<string, SyncEsmExportBinding>;
+    deps: string[];
+    ownExportNames: string[];
+    getters: Map<string, () => unknown>;
+    evalLeaf?: () => void;
+    linkedNames?: string[];
+    origins?: Map<string, ExportOrigin>;
+    ns?: Record<string, unknown>;
+    state: 'unlinked' | 'linked' | 'evaluating' | 'evaluated' | 'failed';
+    error?: unknown;
+    listeners: Set<() => void>;
+    dfsIndex?: number;
+    dfsAncestorIndex?: number;
+  }
+  interface NativeEsmMeta {
+    deps: string[];
+    hasTla: boolean | undefined;
+    tlaSource?: string;
+    isTs?: boolean;
+  }
+
+  const MAX_RETAINED_TLA_SOURCE = 1024 * 1024;
+  const syncEsmRecords = new Map<string, SyncEsmRecord>();
+  const nativeEsmMeta = new Map<string, NativeEsmMeta>();
+  const liveEsmNamespaces = new Map<string, Record<string, unknown>>();
+  const nativeEsmErrors = new Map<string, unknown>();
+  const esModuleWrappers = new WeakMap<object, Record<string, unknown>>();
+
+  function hasNativeEsmTla(identity: string, seen = new Set<string>()): boolean {
+    if (seen.has(identity)) return false;
+    seen.add(identity);
+    const info = nativeEsmMeta.get(identity);
+    if (!info) return false;
+    if (info.hasTla === undefined) {
+      let src = info.tlaSource;
+      info.tlaSource = undefined;
+      if (src === undefined && identity.startsWith('file:')) {
+        const fp = fileURLToPath(identity);
+        const raw = readUtf8(fp);
+        src = stripShebang(info.isTs ? stripTsSource(raw, fp) : raw);
+      }
+      info.hasTla =
+        src !== undefined ? compileSyncEsm(src, { metadataOnly: true }).hasTopLevelAwait : false;
+    }
+    if (info.hasTla) return true;
+    for (const dep of info.deps) {
+      if (hasNativeEsmTla(dep, seen)) return true;
+    }
+    return false;
+  }
+
+  function markNativeEsmFailure(root: string, error: unknown): void {
+    const seen = new Set<string>();
+    const walk = (id: string): boolean => {
+      if (seen.has(id) || liveEsmNamespaces.has(id)) return false;
+      seen.add(id);
+      const syncRec = syncEsmRecords.get(id);
+      if (syncRec) return syncRec.state === 'failed';
+      if (nativeEsmErrors.has(id)) return true;
+      const info = nativeEsmMeta.get(id);
+      if (!info) return modules.has(id);
+      for (const dep of info.deps) {
+        if (walk(dep)) break;
+      }
+      nativeEsmErrors.set(id, error);
+      return true;
+    };
+    walk(root);
+  }
+
+  function toRequireExports(ns: Record<string, unknown>): unknown {
+    if ('module.exports' in ns) return ns['module.exports'];
+    if ('default' in ns && !('__esModule' in ns)) {
+      let wrapped = esModuleWrappers.get(ns);
+      if (!wrapped) {
+        const names = [...Object.getOwnPropertyNames(ns), '__esModule'].sort();
+        const getters = new Map<string, () => unknown>();
+        for (const name of names) {
+          getters.set(name, name === '__esModule' ? () => true : () => ns[name]);
+        }
+        wrapped = createModuleNamespace(names, getters);
+        esModuleWrappers.set(ns, wrapped);
+      }
+      return wrapped;
+    }
+    return ns;
+  }
+
+  function sameOrigin(a: ExportOrigin, b: ExportOrigin): boolean {
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'sync' && b.kind === 'sync') return a.rec === b.rec && a.binding === b.binding;
+    if (a.kind === 'native' && b.kind === 'native')
+      return a.identity === b.identity && a.name === b.name;
+    return a.kind === 'namespace' && b.kind === 'namespace' && a.identity === b.identity;
+  }
+
+  function resolveSyncExport(
+    target: SyncEsmRecord | string,
+    name: string,
+    seen = new Set<string>(),
+  ): ExportOrigin | 'ambiguous' | null {
+    const rec = typeof target === 'string' ? syncEsmRecords.get(target) : target;
+    if (!rec) {
+      if (typeof target !== 'string') return null;
+      const ns = liveEsmNamespaces.get(target);
+      return ns && name in ns ? { kind: 'native', identity: target, ns, name } : null;
+    }
+    const key = `${rec.isolated ? '\0' : ''}${rec.identity}\0${name}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    if (rec.kind !== 'module') {
+      return rec.ownExportNames.includes(name) ? { kind: 'sync', rec, name, binding: name } : null;
+    }
+    const explicit = rec.exportMap!.get(name);
+    if (explicit) {
+      if (explicit.kind === 'local') {
+        return { kind: 'sync', rec, name, binding: explicit.local ?? '*default*' };
+      }
+      const depId = rec.deps[explicit.importIndex!];
+      if (explicit.kind === 'namespace') return { kind: 'namespace', identity: depId };
+      return resolveSyncExport(depId, explicit.imported!, seen);
+    }
+    if (name === 'default') return null;
+    let found: ExportOrigin | null = null;
+    for (const imp of rec.compiled!.imports) {
+      if (imp.kind !== 'reexport-all') continue;
+      const hit = resolveSyncExport(rec.deps[imp.index], name, seen);
+      if (hit === 'ambiguous') return 'ambiguous';
+      if (hit) {
+        if (!found) found = hit;
+        else if (!sameOrigin(found, hit)) return 'ambiguous';
+      }
+    }
+    return found;
+  }
+
+  function collectSyncExportNames(
+    target: SyncEsmRecord | string,
+    seen = new Set<string>(),
+  ): string[] {
+    const rec = typeof target === 'string' ? syncEsmRecords.get(target) : target;
+    if (!rec) {
+      if (typeof target !== 'string' || seen.has(target)) return [];
+      seen.add(target);
+      const ns = liveEsmNamespaces.get(target);
+      return ns ? Object.getOwnPropertyNames(ns) : [];
+    }
+    const key = `${rec.isolated ? '\0' : ''}${rec.identity}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    if (rec.kind !== 'module') return rec.ownExportNames;
+    const names = new Set(rec.ownExportNames);
+    for (const imp of rec.compiled!.imports) {
+      if (imp.kind !== 'reexport-all') continue;
+      for (const n of collectSyncExportNames(rec.deps[imp.index], seen)) {
+        if (n !== 'default') names.add(n);
+      }
+    }
+    return [...names];
+  }
+
+  function assertResolvedExport(depId: string, specifier: string, imported: string): ExportOrigin {
+    const hit = resolveSyncExport(depId, imported);
+    if (hit === null) {
+      throw new SyntaxError(
+        `The requested module '${specifier}' does not provide an export named '${imported}'`,
+      );
+    }
+    if (hit === 'ambiguous') {
+      throw new SyntaxError(
+        `The requested module '${specifier}' contains conflicting star exports for name '${imported}'`,
+      );
+    }
+    return hit;
+  }
+
+  function buildSyncEsmFacade(rec: SyncEsmRecord): string {
+    const idLit = JSON.stringify(rec.identity);
+    const names = rec.linkedNames ?? [];
+    if (rec.state === 'failed') {
+      let facade = `${bridge}.loadSyncEsm(${idLit});\n`;
+      for (let i = 0; i < names.length; i++) {
+        facade += `let e${i}; export { e${i} as ${JSON.stringify(names[i])} };\n`;
+      }
+      return facade;
+    }
+    let facade = `const ns = ${bridge}.loadSyncEsm(${idLit});\n`;
+    const updates: string[] = [];
+    let idx = 0;
+    for (const name of names) {
+      const lit = JSON.stringify(name);
+      const origin = rec.origins?.get(name);
+      if (origin?.kind === 'native') {
+        const nativeUrl = modules.get(origin.identity);
+        if (nativeUrl) {
+          facade += `export { ${JSON.stringify(origin.name)} as ${lit} } from ${JSON.stringify(nativeUrl)};\n`;
+          continue;
+        }
+      }
+      facade += `let e${idx} = ns[${lit}]; export { e${idx} as ${lit} };\n`;
+      if (
+        origin?.kind === 'sync' &&
+        (origin.rec.kind === 'module' || origin.rec.kind === 'builtin')
+      ) {
+        updates.push(`e${idx} = ns[${lit}];`);
+      }
+      idx++;
+    }
+    if (updates.length > 0) {
+      facade += `${bridge}.registerSyncEsm(${idLit}, () => { ${updates.join(' ')} });\n`;
+    }
     return facade;
+  }
+
+  function evaluateSyncRecord(
+    rec: SyncEsmRecord,
+    stack: SyncEsmRecord[],
+    counter: { next: number },
+  ): Record<string, unknown> {
+    if (rec.state === 'evaluated') return rec.ns!;
+    if (rec.state === 'failed') throw rec.error;
+    if (rec.state === 'evaluating') return rec.ns!;
+    rec.state = 'evaluating';
+    const index = counter.next++;
+    rec.dfsIndex = index;
+    rec.dfsAncestorIndex = index;
+    stack.push(rec);
+    if (rec.kind !== 'module') {
+      const runLeaf = rec.evalLeaf;
+      rec.evalLeaf = undefined;
+      runLeaf?.();
+    } else {
+      ensureBridge();
+      const compiled = rec.compiled!;
+      const label = 'guest:' + encodeURI(decoder.decode(encoder.encode(rec.filename)));
+      let code = compiled.code!;
+      if (transport.compileContext) {
+        code = transport.compileContext(code, rec.filename, {
+          script: { name: label, lineOffset: 2 },
+        });
+      }
+      const fn = new NativeFunction(...compiled.params, code + '\n//# sourceURL=' + label);
+      const importHook = (slot: number) => {
+        const depId = rec.deps[slot];
+        const depRec = syncEsmRecords.get(depId);
+        if (!depRec) return liveEsmNamespaces.get(depId)!;
+        const depNs = evaluateSyncRecord(depRec, stack, counter);
+        if (depRec.state === 'evaluating' && stack.includes(depRec)) {
+          rec.dfsAncestorIndex = Math.min(rec.dfsAncestorIndex!, depRec.dfsAncestorIndex!);
+        }
+        return depNs;
+      };
+      const exportHook = (map: Record<string, () => unknown>) => {
+        for (const key of Object.keys(map)) rec.getters.set(key, map[key]);
+      };
+      const notifyHook = () => {
+        if (rec.state !== 'evaluated' || rec.listeners.size === 0) return;
+        for (const refresh of rec.listeners) refresh();
+      };
+      const dynImportHook = (spec: unknown, opts?: unknown) =>
+        importModule(rec.identity, spec, opts);
+      try {
+        fn.call(undefined, importHook, exportHook, notifyHook, meta(rec.identity), dynImportHook);
+      } catch (error) {
+        rewriteEsmRequireError(error);
+        throw error;
+      } finally {
+        rec.compiled = { ...compiled, code: null };
+      }
+    }
+    if (rec.dfsAncestorIndex === rec.dfsIndex) {
+      for (;;) {
+        const popped = stack.pop()!;
+        popped.state = 'evaluated';
+        if (popped === rec) break;
+      }
+    }
+    return rec.ns!;
+  }
+
+  function loadEsmSync(
+    rootIdentity: string,
+    rootFilename: string,
+    rootParent: string | undefined,
+    rootHintFormat: string | null | undefined,
+    rootPreloaded?: PreloadedSyncEsm,
+  ): Record<string, unknown> {
+    const added: SyncEsmRecord[] = [];
+    const addedFormats = new Set<string>();
+    const checkedLinked = new Set<SyncEsmRecord>();
+    let sawTla = false;
+    let pendingNativeError: { error: unknown } | undefined;
+
+    const assertLinkedNotCyclic = (rec: SyncEsmRecord) => {
+      if (checkedLinked.has(rec)) return;
+      checkedLinked.add(rec);
+      for (const depId of rec.deps) {
+        const dep = syncEsmRecords.get(depId);
+        if (!dep) continue;
+        if (dep.state === 'evaluating') throw requireCycleError(dep.filename, rec.filename);
+        if (dep.kind === 'commonjs' && !depId.startsWith('node:') && loadingCjs.has(dep.filename)) {
+          throw requireCycleCjsError(dep.filename, rec.filename);
+        }
+        if (dep.state === 'linked') assertLinkedNotCyclic(dep);
+      }
+    };
+
+    const registerRec = (rec: SyncEsmRecord) => {
+      added.push(rec);
+      if (!rec.isolated) {
+        syncEsmRecords.set(rec.identity, rec);
+        if (!moduleFormats.has(rec.identity)) {
+          moduleFormats.set(rec.identity, rec.format);
+          addedFormats.add(rec.identity);
+        }
+      }
+    };
+
+    const makeRec = (
+      identity: string,
+      kind: SyncEsmKind,
+      format: string,
+      filename: string,
+      ownExportNames: string[],
+      isolated = false,
+    ): SyncEsmRecord => ({
+      identity,
+      kind,
+      format,
+      filename,
+      isolated,
+      deps: [],
+      ownExportNames,
+      getters: new Map(),
+      state: 'unlinked',
+      listeners: new Set(),
+    });
+
+    const visitSync = (
+      identity: string,
+      hintFormat: string | null | undefined,
+      importAttributes: ImportAttributes,
+      parentLabel: string | undefined,
+      specForErr: string | undefined,
+      preloaded: PreloadedSyncEsm | undefined,
+      isRoot: boolean,
+    ): SyncEsmRecord | null => {
+      const isBuiltinId = identity.startsWith('node:');
+      const isFileUrl = identity.startsWith('file:');
+      const filename = isRoot
+        ? rootFilename
+        : isBuiltinId
+          ? identity
+          : isFileUrl
+            ? fileURLToPath(identity)
+            : identity;
+      const isolated = preloaded?.isolated === true;
+
+      if (!isolated) {
+        const existing = syncEsmRecords.get(identity);
+        if (existing) {
+          if (!isRoot) validateImportAttributes(identity, existing.format, importAttributes, true);
+          if (existing.state === 'evaluating') throw requireCycleError(filename, parentLabel);
+          if (!isRoot && existing.kind === 'commonjs' && !isBuiltinId && loadingCjs.has(filename)) {
+            throw requireCycleCjsError(specForErr ?? filename, parentLabel);
+          }
+          if (existing.state === 'linked') assertLinkedNotCyclic(existing);
+          return existing;
+        }
+        if (modules.has(identity)) {
+          const cachedFmt = moduleFormats.get(identity);
+          if (!isRoot && cachedFmt !== undefined) {
+            validateImportAttributes(identity, cachedFmt, importAttributes, true);
+          }
+          if (hasNativeEsmTla(identity)) {
+            sawTla = true;
+            return null;
+          }
+          if (nativeEsmErrors.has(identity)) {
+            pendingNativeError ??= { error: nativeEsmErrors.get(identity) };
+            return null;
+          }
+          if (liveEsmNamespaces.has(identity)) {
+            if (
+              !isRoot &&
+              !isBuiltinId &&
+              (cachedFmt === 'commonjs' || cachedFmt === 'commonjs-typescript') &&
+              loadingCjs.has(filename)
+            ) {
+              throw requireCycleCjsError(specForErr ?? filename, parentLabel);
+            }
+            return null;
+          }
+          if (cachedFmt === 'module' || cachedFmt === 'module-typescript' || cachedFmt === 'json') {
+            throw requireCycleError(filename, parentLabel);
+          }
+        }
+        const mocked = pendingMockEsm.get(identity);
+        if (mocked) {
+          validateImportAttributes(identity, mocked.format, importAttributes);
+          const ownNames = mocked.cjsLike
+            ? [
+                'default',
+                'module.exports',
+                ...[...new Set(mocked.keys)].filter(
+                  (k) => k !== 'default' && k !== 'module.exports',
+                ),
+              ]
+            : [...new Set(mocked.keys)];
+          const rec = makeRec(identity, 'mock', mocked.format, filename, ownNames);
+          rec.evalLeaf = () => {
+            pendingMockEsm.delete(identity);
+            const v = mocked.load();
+            const obj = v as Record<string, unknown>;
+            for (const key of ownNames) {
+              if (mocked.cjsLike && (key === 'default' || key === 'module.exports')) {
+                rec.getters.set(key, () => v);
+              } else {
+                const val = obj[key];
+                rec.getters.set(key, () => val);
+              }
+            }
+          };
+          registerRec(rec);
+          return rec;
+        }
+      }
+
+      const loaded: LoadedEsmSource = preloaded
+        ? {
+            kind: 'module',
+            format: preloaded.format,
+            source: stripShebang(
+              preloaded.format === 'module-typescript' && !preloaded.alreadyStripped
+                ? stripTsSource(preloaded.source, isFileUrl ? filename : undefined)
+                : preloaded.source,
+            ),
+            hooked: true,
+          }
+        : loadEsmSource(identity, hintFormat, importAttributes);
+
+      if (loaded.kind === 'builtin') {
+        const names = [...new Set(builtinExportNames(loaded.bare))].filter((n) => n !== 'default');
+        const rec = makeRec(identity, 'builtin', 'builtin', filename, ['default', ...names]);
+        rec.evalLeaf = () => {
+          let value = builtins[loaded.bare];
+          const snap = new Map<string, unknown>();
+          const fill = () => {
+            value = builtins[loaded.bare];
+            const obj = value as Record<string, unknown> | null | undefined;
+            for (const name of names) snap.set(name, obj?.[name]);
+          };
+          fill();
+          rec.getters.set('default', () => value);
+          for (const name of names) rec.getters.set(name, () => snap.get(name));
+          registerBuiltinSync(() => {
+            fill();
+            if (rec.state === 'evaluated') {
+              for (const refresh of rec.listeners) refresh();
+            }
+          });
+        };
+        registerRec(rec);
+        return rec;
+      }
+
+      if (loaded.kind === 'json') {
+        const parsed: unknown = JSON.parse(stripBOM(loaded.raw));
+        const rec = makeRec(identity, 'json', 'json', filename, ['default']);
+        rec.getters.set('default', () => parsed);
+        registerRec(rec);
+        return rec;
+      }
+
+      if (loaded.kind === 'commonjs') {
+        if (!isRoot && !isBuiltinId && loadingCjs.has(filename)) {
+          throw requireCycleCjsError(specForErr ?? filename, parentLabel);
+        }
+        ensureCjsLexerSync();
+        const clean = loaded.source !== undefined ? stripShebang(loaded.source) : undefined;
+        const rawNames =
+          clean !== undefined
+            ? cjsNamesFromSource(clean, filename, loaded.canResolveReexports)
+            : cjsNames(filename);
+        const exportedNames = [...new Set(rawNames)].filter(
+          (n) => n !== 'default' && n !== 'module.exports',
+        );
+        const rec = makeRec(identity, 'commonjs', loaded.format, filename, [
+          'default',
+          'module.exports',
+          ...exportedNames,
+        ]);
+        rec.evalLeaf = () => {
+          let value: unknown;
+          if (clean !== undefined) {
+            preloadedCjs.set(identity, clean);
+            value = loadHookedCjs(identity);
+          } else {
+            value = load(filename);
+          }
+          const snap = new Map<string, unknown>();
+          for (const name of exportedNames) {
+            snap.set(
+              name,
+              Object.hasOwn(value as object, name)
+                ? (value as Record<string, unknown>)[name]
+                : undefined,
+            );
+          }
+          rec.getters.set('default', () => value);
+          rec.getters.set('module.exports', () => value);
+          for (const name of exportedNames) rec.getters.set(name, () => snap.get(name));
+        };
+        registerRec(rec);
+        return rec;
+      }
+
+      const compiled = compileSyncEsm(loaded.source);
+      if (compiled.hasTopLevelAwait) sawTla = true;
+      const exportMap = new Map<string, SyncEsmExportBinding>();
+      for (const b of compiled.exportBindings) exportMap.set(b.exported, b);
+      const rec = makeRec(
+        identity,
+        'module',
+        loaded.format,
+        filename,
+        compiled.exportNames,
+        isolated,
+      );
+      rec.compiled = compiled;
+      rec.exportMap = exportMap;
+      registerRec(rec);
+      for (const imp of compiled.imports) {
+        const dep = applyEsmMock(resolveImportEntry(imp.specifier, identity, true, imp.attributes));
+        rec.deps.push(dep.url);
+        visitSync(
+          dep.url,
+          dep.format,
+          dep.importAttributes,
+          filename,
+          imp.specifier,
+          undefined,
+          false,
+        );
+      }
+      return rec;
+    };
+
+    try {
+      const rootRec = inWalk(() =>
+        visitSync(rootIdentity, rootHintFormat, {}, rootParent, undefined, rootPreloaded, true),
+      );
+      if (sawTla) throw requireAsyncError();
+      if (pendingNativeError !== undefined) throw pendingNativeError.error;
+      if (rootRec === null) return liveEsmNamespaces.get(rootIdentity)!;
+
+      for (const rec of added) {
+        if (rec.kind !== 'module') continue;
+        for (const imp of rec.compiled!.imports) {
+          const depId = rec.deps[imp.index];
+          for (const b of imp.bindings) {
+            if (b.kind !== 'namespace') assertResolvedExport(depId, imp.specifier, b.imported);
+          }
+          for (const re of imp.reexports) {
+            if (re.imported !== null) assertResolvedExport(depId, imp.specifier, re.imported);
+          }
+        }
+      }
+      for (const rec of added) {
+        const origins = new Map<string, ExportOrigin>();
+        const nsGetters = new Map<string, () => unknown>();
+        const linkedNames: string[] = [];
+        for (const name of collectSyncExportNames(rec).sort()) {
+          const origin = resolveSyncExport(rec, name);
+          if (!origin || origin === 'ambiguous') continue;
+          linkedNames.push(name);
+          origins.set(name, origin);
+          if (origin.kind === 'sync') {
+            nsGetters.set(name, () => {
+              const getter = origin.rec.getters.get(origin.name);
+              if (!getter) {
+                throw new ReferenceError(`Cannot access '${name}' before initialization`);
+              }
+              return getter();
+            });
+          } else if (origin.kind === 'native') {
+            nsGetters.set(name, () => origin.ns[origin.name]);
+          } else {
+            const targetRec = syncEsmRecords.get(origin.identity);
+            const targetLive = targetRec ? undefined : liveEsmNamespaces.get(origin.identity);
+            nsGetters.set(name, () => (targetRec ? targetRec.ns! : targetLive!));
+          }
+        }
+        rec.linkedNames = linkedNames;
+        rec.origins = origins;
+        rec.ns = createModuleNamespace(linkedNames, nsGetters);
+        rec.state = 'linked';
+      }
+
+      const stack: SyncEsmRecord[] = [];
+      try {
+        return evaluateSyncRecord(rootRec, stack, { next: 0 });
+      } catch (error) {
+        for (const m of stack) {
+          m.state = 'failed';
+          m.error = error;
+        }
+        throw error;
+      }
+    } finally {
+      for (const rec of added) {
+        if (!rec.isolated && (rec.state === 'unlinked' || rec.state === 'linked')) {
+          syncEsmRecords.delete(rec.identity);
+          if (addedFormats.has(rec.identity)) moduleFormats.delete(rec.identity);
+        }
+      }
+    }
   }
 
   async function prepare(
@@ -2089,18 +3150,24 @@ export function createLoader(
     nonce = '',
   ): Promise<{ url: string; pending: Map<string, string>; rollback: () => void }> {
     await initCjs();
+    cjsLexerReady = true;
     const pending = new Map<string, string>();
     const added: string[] = [];
     const rollback = () => {
       for (const id of added) {
         modules.delete(id);
         preloadedCjs.delete(id);
-        moduleFormats.delete(id);
+        if (!syncEsmRecords.has(id)) {
+          moduleFormats.delete(id);
+          metadata.delete(id);
+        }
         moduleIds.delete(id);
-        metadata.delete(id);
         unsettled.delete(id);
         mockLoaders.delete(id);
         pendingMockEsm.delete(id);
+        nativeEsmMeta.delete(id);
+        liveEsmNamespaces.delete(id);
+        nativeEsmErrors.delete(id);
       }
       added.length = 0;
       pending.clear();
@@ -2117,6 +3184,20 @@ export function createLoader(
           validateImportAttributes(identity, cachedFormat, importAttributes, true);
         }
         return existing;
+      }
+      const syncRec = syncEsmRecords.get(identity);
+      if (syncRec && (syncRec.state === 'evaluated' || syncRec.state === 'failed')) {
+        validateImportAttributes(identity, syncRec.format, importAttributes, true);
+        const url = new URL(
+          (nonce ? `g${nonce}/` : '') + encodeURIComponent(identity),
+          transport.base,
+        ).href;
+        modules.set(identity, url);
+        added.push(identity);
+        unsettled.set(identity, { url, deps: [] });
+        moduleFormats.set(identity, syncRec.format);
+        pending.set(url, buildSyncEsmFacade(syncRec));
+        return url;
       }
       const mocked = pendingMockEsm.get(identity);
       if (mocked) {
@@ -2145,7 +3226,7 @@ export function createLoader(
             facade += `const e${idx} = v[${JSON.stringify(key)}]; export { e${idx} as ${JSON.stringify(key)} };\n`;
           }
         }
-        pending.set(url, facade);
+        pending.set(url, facade + facadeSelfReg(identity, url));
         return url;
       }
       const isBuiltinId = identity.startsWith('node:');
@@ -2160,235 +3241,73 @@ export function createLoader(
       const unsettledEntry: UnsettledModule = { url, deps: [] };
       unsettled.set(identity, unsettledEntry);
 
-      const emitCjsFacade = (cjsSource: string, label: string, canResolveReexports: boolean) => {
-        const clean = stripShebang(cjsSource);
-        const names: string[] = [];
-        try {
-          const parsed = parseCjs(clean, label);
-          for (const n of parsed.exports) names.push(n);
-          if (canResolveReexports) {
-            const seen = new Set<string>([label]);
-            for (const reId of parsed.reexports) {
-              let target: string;
-              try {
-                target = hooks.hasResolveHooks()
-                  ? resolveCjs(reId, label).filename
-                  : resolve(reId, label);
-              } catch {
-                continue;
-              }
-              if (hasUrlScheme(target) && !target.startsWith('node:')) continue;
-              for (const n of cjsNames(target, seen, false)) names.push(n);
-            }
-          }
-        } catch {
-          // Compile-time errors surface when loadHooked runs _compile.
-        }
-        preloadedCjs.set(identity, clean);
-        pending.set(
-          url,
-          buildCjsFacade(`${bridge}.loadHooked(${JSON.stringify(identity)})`, names),
+      const loaded = loadEsmSource(identity, hintFormat, importAttributes);
+      moduleFormats.set(identity, loaded.format);
+      if (loaded.kind === 'builtin') {
+        const exportedNames = [...new Set(builtinExportNames(loaded.bare))].filter(
+          (name) => name !== 'default',
         );
+        let facade = `let value = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); export { value as default };\n`;
+        for (const [index, name] of exportedNames.entries()) {
+          facade += `let e${index} = value?.[${JSON.stringify(name)}]; export { e${index} as ${JSON.stringify(name)} };\n`;
+        }
+        const updates = exportedNames
+          .map((name, index) => `e${index} = value?.[${JSON.stringify(name)}];`)
+          .join(' ');
+        facade += `${bridge}.registerBuiltinSync(() => { value = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); ${updates} });\n`;
+        pending.set(url, facade + facadeSelfReg(identity, url));
         return url;
-      };
-
-      let source: string;
-      if (isBuiltinId) {
-        checkBuiltinSpecifier(identity);
-        let builtinOverride: { format: string; source: string } | undefined;
-        if (hooks.hasLoadHooks()) {
-          const loaded = hooks.loadWithHooks(
-            identity,
-            'builtin',
-            { ...importAttributes },
-            esmConditions(),
-            () => ({ format: 'builtin', source: null }),
-            'strict',
-          );
-          if (loaded.format !== 'builtin') {
-            const fmt = loaded.format ?? 'module';
-            if (!KNOWN_IMPORT_FORMATS.has(fmt)) throw unknownFormat(fmt, identity);
-            if (fmt === 'addon') {
-              throw fault('ENOSYS', `ESM import of native addons is not supported: ${identity}`);
-            }
-            if (typeof loaded.source !== 'string') {
-              throw nodeError(
-                TypeError,
-                'ERR_INVALID_RETURN_PROPERTY_VALUE',
-                `Expected a string, an ArrayBuffer, or a TypedArray to be returned for the "source" from the "load" function but got ${loaded.source === null ? 'null' : typeof loaded.source}.`,
-              );
-            }
-            builtinOverride = { format: fmt, source: loaded.source };
-          }
-        }
-        if (builtinOverride) {
-          let overrideFormat = builtinOverride.format;
-          let overrideSource = builtinOverride.source;
-          if (overrideFormat === 'typescript') {
-            overrideSource = stripTsSource(overrideSource);
-            overrideFormat = detectModuleSyntax(overrideSource, identity) ? 'module' : 'commonjs';
-          }
-          validateImportAttributes(identity, overrideFormat, importAttributes);
-          moduleFormats.set(identity, overrideFormat);
-          if (overrideFormat === 'addon') {
-            throw fault('ENOSYS', `ESM import of native addons is not supported: ${identity}`);
-          }
-          if (overrideFormat === 'json') {
-            pending.set(url, emitJsonModule(overrideSource));
-            return url;
-          }
-          if (overrideFormat === 'commonjs' || overrideFormat === 'commonjs-typescript') {
-            const cjsText =
-              overrideFormat === 'commonjs-typescript'
-                ? stripTsSource(overrideSource)
-                : overrideSource;
-            return emitCjsFacade(cjsText, filename, false);
-          }
-          source = stripShebang(
-            overrideFormat === 'module-typescript' ? stripTsSource(overrideSource) : overrideSource,
-          );
-        } else {
-          validateImportAttributes(identity, 'builtin', importAttributes);
-          moduleFormats.set(identity, 'builtin');
-          const exportedNames = [...new Set(builtinExportNames(filename.slice(5)))].filter(
-            (name) => name !== 'default',
-          );
-          let facade = `let value = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); export { value as default };\n`;
-          for (const [index, name] of exportedNames.entries()) {
-            facade += `let e${index} = value?.[${JSON.stringify(name)}]; export { e${index} as ${JSON.stringify(name)} };\n`;
-          }
-          const updates = exportedNames
-            .map((name, index) => `e${index} = value?.[${JSON.stringify(name)}];`)
-            .join(' ');
-          facade += `${bridge}.registerBuiltinSync(() => { value = ${bridge}.loadBuiltin(${JSON.stringify(filename)}); ${updates} });\n`;
-          pending.set(url, facade);
-          return url;
-        }
-      } else if (hooks.hasLoadHooks() || !isFileUrl) {
-        const inferred = isFileUrl ? staticImportFormat(filename) : undefined;
-        const origFmt = hintFormat !== undefined ? hintFormat : inferred;
-        const loaded = hooks.loadWithHooks(
-          identity,
-          origFmt,
-          { ...importAttributes },
-          esmConditions(),
-          (targetUrl, ctx) => {
-            if (targetUrl.startsWith('node:')) return { format: 'builtin', source: null };
-            if (!targetUrl.startsWith('file:')) {
-              throw fault('ENOENT', `ENOENT: no such file or directory, open '${targetUrl}'`);
-            }
-            const fp = fileURLToPath(targetUrl);
-            const known =
-              typeof ctx.format === 'string' || ctx.format === null
-                ? ctx.format
-                : staticImportFormat(fp);
-            if (known === undefined) throw unknownExtension(fp);
-            if (known === 'addon' || fp.endsWith('.node')) {
-              throw fault('ENOSYS', `ESM import of native addons is not supported: ${fp}`);
-            }
-            const text = readUtf8(fp);
-            const fmt =
-              known === null || known === 'typescript'
-                ? resolveAmbiguousFormat(fp, text, known === 'typescript').format
-                : known;
-            return { format: fmt, source: Buffer.from(text, 'utf8') };
-          },
-          'strict',
-        );
-        let effectiveFormat: string | undefined =
-          loaded.format ?? (typeof origFmt === 'string' ? origFmt : undefined);
-        if (effectiveFormat !== undefined && !KNOWN_IMPORT_FORMATS.has(effectiveFormat)) {
-          throw unknownFormat(effectiveFormat, identity);
-        }
-        if (effectiveFormat === 'addon') {
-          throw fault('ENOSYS', `ESM import of native addons is not supported: ${filename}`);
-        }
-        if (effectiveFormat === 'builtin') {
-          throw unknownFormat('builtin', identity);
-        }
-        let text = typeof loaded.source === 'string' ? loaded.source : String(loaded.source ?? '');
-        if (effectiveFormat === 'typescript') {
-          text = stripTsSource(text, isFileUrl ? filename : undefined);
-          effectiveFormat = detectModuleSyntax(text, filename) ? 'module' : 'commonjs';
-        } else if (effectiveFormat === undefined) {
-          if (origFmt === null) {
-            const det = resolveAmbiguousFormat(filename, text);
-            effectiveFormat = det.format;
-          } else if (isFileUrl && inferred === undefined) {
-            throw unknownExtension(filename);
-          } else {
-            effectiveFormat = 'module';
-          }
-        }
-        validateImportAttributes(identity, effectiveFormat, importAttributes);
-        moduleFormats.set(identity, effectiveFormat);
-        if (effectiveFormat === 'json') {
-          pending.set(url, emitJsonModule(text));
-          return url;
-        }
-        if (effectiveFormat === 'commonjs' || effectiveFormat === 'commonjs-typescript') {
-          const cjsSource =
-            effectiveFormat === 'commonjs-typescript'
-              ? stripTsSource(text, isFileUrl ? filename : undefined)
-              : text;
-          return emitCjsFacade(cjsSource, filename, isFileUrl);
-        }
-        source = stripShebang(
-          effectiveFormat === 'module-typescript'
-            ? stripTsSource(text, isFileUrl ? filename : undefined)
-            : text,
-        );
-      } else {
-        const staticFmt = staticImportFormat(filename);
-        const picked = hintFormat !== undefined ? hintFormat : staticFmt;
-        if (picked === undefined) throw unknownExtension(filename);
-        if (typeof picked === 'string' && !KNOWN_IMPORT_FORMATS.has(picked))
-          throw unknownFormat(picked, identity);
-        if (picked === 'addon')
-          throw fault('ENOSYS', `ESM import of native addons is not supported: ${filename}`);
-        if (picked === 'builtin') throw unknownFormat('builtin', identity);
-        if (picked === 'json') {
-          validateImportAttributes(identity, 'json', importAttributes);
-          moduleFormats.set(identity, 'json');
-          pending.set(url, emitJsonModule(readUtf8(filename)));
-          return url;
-        }
-        let fmt: string;
-        let preRead: string | undefined;
-        let preStripped: string | undefined;
-        if (picked === null || picked === 'typescript') {
-          preRead = readUtf8(filename);
-          const det = resolveAmbiguousFormat(filename, preRead, picked === 'typescript');
-          fmt = det.format;
-          preStripped = det.stripped;
-        } else {
-          fmt = picked;
-        }
-        validateImportAttributes(identity, fmt, importAttributes);
-        moduleFormats.set(identity, fmt);
-        if (fmt === 'commonjs' || fmt === 'commonjs-typescript') {
-          const overridden = typeof hintFormat === 'string' && hintFormat !== staticFmt;
-          if (overridden || fmt === 'commonjs-typescript') {
-            const cjsText =
-              preStripped ??
-              (fmt === 'commonjs-typescript'
-                ? stripTsSource(preRead ?? readUtf8(filename), filename)
-                : (preRead ?? readUtf8(filename)));
-            return emitCjsFacade(cjsText, filename, true);
-          }
+      }
+      if (loaded.kind === 'json') {
+        pending.set(url, emitJsonModule(loaded.raw, identity, url));
+        return url;
+      }
+      if (loaded.kind === 'commonjs') {
+        if (loaded.source !== undefined) {
+          const clean = stripShebang(loaded.source);
+          const names = cjsNamesFromSource(clean, filename, loaded.canResolveReexports);
+          preloadedCjs.set(identity, clean);
           pending.set(
             url,
-            buildCjsFacade(`${bridge}.load(${JSON.stringify(filename)})`, cjsNames(filename)),
+            buildCjsFacade(
+              `${bridge}.loadHooked(${JSON.stringify(identity)})`,
+              names,
+              identity,
+              url,
+            ),
           );
-          return url;
+        } else {
+          pending.set(
+            url,
+            buildCjsFacade(
+              `${bridge}.load(${JSON.stringify(filename)})`,
+              cjsNames(filename),
+              identity,
+              url,
+            ),
+          );
         }
-        const body =
-          preStripped ??
-          (fmt === 'module-typescript'
-            ? stripTsSource(preRead ?? readUtf8(filename), filename)
-            : (preRead ?? readUtf8(filename)));
-        source = stripShebang(body);
+        return url;
       }
+
+      let source = loaded.source;
+      // Avoid running acorn on the native import() hot path; defer TLA parsing
+      // until require() visits a module whose source actually contains `await`.
+      const maybeAwait = source.includes('await') && /\bawait\b/.test(source);
+      const nativeMeta: NativeEsmMeta = {
+        deps: unsettledEntry.deps,
+        hasTla: maybeAwait ? undefined : false,
+      };
+      if (maybeAwait) {
+        if (source.length <= MAX_RETAINED_TLA_SOURCE) {
+          nativeMeta.tlaSource = source;
+        } else if (!loaded.hooked && isFileUrl) {
+          nativeMeta.isTs = loaded.format === 'module-typescript';
+        } else {
+          nativeMeta.hasTla = compileSyncEsm(source, { metadataOnly: true }).hasTopLevelAwait;
+        }
+      }
+      nativeEsmMeta.set(identity, nativeMeta);
 
       const moduleId = nextModuleId++;
       moduleIds.set(identity, moduleId);
@@ -2448,6 +3367,7 @@ export function createLoader(
         source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
       }
       transport.moduleContext?.link(moduleId, linked);
+      source += buildEsmNamespaceRegistration(source, url, `${bridge}.registerEsm`, identity);
       pending.set(url, source);
       return url;
     }
@@ -2475,7 +3395,7 @@ export function createLoader(
           ? inferMockFileFormat(fileURLToPath(resolved.url))
           : 'module');
     const esm = mock.getEsm(fmt);
-    if (!modules.has(esm.identity)) {
+    if (!modules.has(esm.identity) && !syncEsmRecords.has(esm.identity)) {
       pendingMockEsm.set(esm.identity, {
         format: fmt,
         keys: esm.keys,
@@ -2496,6 +3416,31 @@ export function createLoader(
       pendingMockEsm.delete(identity);
       if (!loaderFn) throw fault('EPROTO', `Missing module mock for ${identity}`);
       return loaderFn();
+    },
+    loadSyncEsm: (identity: string) => {
+      const rec = syncEsmRecords.get(identity);
+      if (!rec) throw fault('EPROTO', `Missing sync ESM record for ${identity}`);
+      if (rec.state === 'failed') throw rec.error;
+      return rec.ns!;
+    },
+    registerSyncEsm: (identity: string, refresh: () => void) => {
+      const rec = syncEsmRecords.get(identity);
+      if (!rec?.origins) return;
+      const seen = new Set<SyncEsmRecord>();
+      for (const origin of rec.origins.values()) {
+        if (
+          origin.kind === 'sync' &&
+          (origin.rec.kind === 'module' || origin.rec.kind === 'builtin') &&
+          !seen.has(origin.rec)
+        ) {
+          seen.add(origin.rec);
+          origin.rec.listeners.add(refresh);
+        }
+      }
+    },
+    registerEsm: (identity: string, ns: Record<string, unknown>) => {
+      nativeEsmErrors.delete(identity);
+      liveEsmNamespaces.set(identity, ns);
     },
     begin,
     meta,
@@ -2545,6 +3490,11 @@ export function createLoader(
     if (cachedFormat !== undefined) {
       validateImportAttributes(identity, cachedFormat, resolved.importAttributes, true);
     }
+    const syncHit = syncEsmRecords.get(identity);
+    if (syncHit && syncHit.kind === 'module') {
+      if (syncHit.state === 'evaluated') return syncHit.ns!;
+      if (syncHit.state === 'failed') throw syncHit.error;
+    }
     const existing = evaluations.get(identity);
     if (existing) {
       if (cachedFormat !== undefined) return existing;
@@ -2585,6 +3535,15 @@ export function createLoader(
     const start = new URL(`@start/${nonce}`, transport.base);
     const wrapper = new URL(`@load/${nonce}`, transport.base);
     const task = preparation.then(async () => {
+      const settled = syncEsmRecords.get(identity);
+      if (
+        settled &&
+        settled.kind === 'module' &&
+        (settled.state === 'evaluated' || settled.state === 'failed')
+      ) {
+        validateImportAttributes(identity, settled.format, resolved.importAttributes, true);
+        return null;
+      }
       const prep = await prepare(identity, resolved.format, resolved.importAttributes, nonce);
       const batch: [string, string][] = [...prep.pending].map(([u, s]) => [new URL(u).pathname, s]);
       // Bundling start/wrapper with pending makes host admission all-or-nothing,
@@ -2614,6 +3573,12 @@ export function createLoader(
       let published = false;
       try {
         const href = await task;
+        if (href === null) {
+          endLoad(true);
+          const settled = syncEsmRecords.get(identity)!;
+          if (settled.state === 'failed') throw settled.error;
+          return settled.ns!;
+        }
         published = true;
         // The first dependency runs only after the browser has linked the whole
         // graph. begin() releases import I/O ownership there; pending guest promises
@@ -2626,12 +3591,11 @@ export function createLoader(
       } catch (error) {
         if (loadTracked && evaluations.get(identity) === entry.promise)
           evaluations.delete(identity);
-        if (
-          (resolved.format === 'module' || moduleFormats.get(identity) === 'module') &&
-          error instanceof ReferenceError &&
-          error.message === 'require is not defined'
-        ) {
-          error.message = 'require is not defined in ES module scope, you can use import instead';
+        if (resolved.format === 'module' || moduleFormats.get(identity) === 'module') {
+          rewriteEsmRequireError(error);
+        }
+        if (!loadTracked && published) {
+          markNativeEsmFailure(identity, error);
         }
         throw error;
       } finally {
@@ -2840,6 +3804,10 @@ export function createLoader(
         if (activeLoads !== 0 || unsettled.has(id)) continue;
         const u = modules.get(id);
         pendingMockEsm.delete(id);
+        if (syncEsmRecords.delete(id)) moduleFormats.delete(id);
+        nativeEsmMeta.delete(id);
+        liveEsmNamespaces.delete(id);
+        nativeEsmErrors.delete(id);
         if (u) {
           modules.delete(id);
           moduleFormats.delete(id);

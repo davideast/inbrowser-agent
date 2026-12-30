@@ -874,10 +874,10 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // process.md "process.features.*": each member reports whether the runtime
     // supports a build/loader capability. Keep honest false values for features
     // absent in the browser Worker (no inspector, libuv, TLS/IPv6/QUIC sockets,
-    // synchronous require(esm), builtin code cache, or debug build), report
-    // 'strip' for direct TypeScript execution via type stripping, and match
-    // Node 24's getter descriptor shape for cached_builtins, require_module,
-    // quic, and typescript.
+    // builtin code cache, or debug build), report true for synchronous
+    // require(esm) and 'strip' for direct TypeScript execution via type
+    // stripping, and match Node 24's getter descriptor shape for
+    // cached_builtins, require_module, quic, and typescript.
     features: {
       inspector: false,
       debug: false,
@@ -892,7 +892,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         return false;
       },
       get require_module() {
-        return false;
+        return true;
       },
       get quic() {
         return false;

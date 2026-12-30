@@ -1,5 +1,29 @@
-import { expect, test } from '@playwright/test';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { type BrowserContext, expect, test } from '@playwright/test';
 import type * as RuntimeModule from '../../src/index';
+
+const nodeRequire = createRequire(import.meta.url);
+const distContextWasmPath = fileURLToPath(
+  new URL('../../dist/context-esbuild.wasm', import.meta.url),
+);
+const externalContextWasmPath = '/__test__/context-esbuild.wasm';
+
+async function resolveContextCompilerWasmURL(context: BrowserContext): Promise<string | undefined> {
+  if (existsSync(distContextWasmPath)) return undefined;
+  const wasmBytes = await readFile(nodeRequire.resolve('esbuild-wasm/esbuild.wasm'));
+  await context.route(`**${externalContextWasmPath}`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/wasm',
+      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
+      body: wasmBytes,
+    });
+  });
+  return externalContextWasmPath;
+}
 
 test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/query canonicalization', async ({
   page,
@@ -198,8 +222,8 @@ test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/qu
 
           // Format detection and require-esm.
           assert.strictEqual((await import('./notype/a.js')).x, 42);
-          assert.throws(() => req('./notype/a.js'), { code: 'ERR_REQUIRE_ESM' });
-          assert.throws(() => req('./main.mjs'), { code: 'ERR_REQUIRE_ESM' });
+          assert.strictEqual(req('./notype/a.js').x, 42);
+          assert.throws(() => req('./main.mjs'), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
           assert.strictEqual((await import('./notype/tla.ts')).default, 9);
           assert.strictEqual(req('./notype/cjsish.js'), 5);
           await assert.rejects(import('./notype/data.txt'), { code: 'ERR_UNKNOWN_FILE_EXTENSION' });
@@ -377,15 +401,22 @@ test('registerHooks conditions/strip/strict load, entrypoint guards, getBuiltinM
           assert.strictEqual((await import('./bad.ts')).v, 123);
           h2.deregister();
 
-          // Strict require load: short-circuit without source rejected; passthrough on .mjs yields ERR_REQUIRE_ESM.
+          // Strict require load: short-circuit without source rejected; passthrough on .mjs loads once.
+          let aLoads = 0;
           const h3 = mod.registerHooks({
             load(url, ctx, next) {
               if (url.endsWith('/plain.cjs')) return { format: 'commonjs', shortCircuit: true };
+              if (url.endsWith('/a.mjs')) {
+                aLoads++;
+                assert.strictEqual(ctx.conditions.includes('require'), true);
+                assert.strictEqual(ctx.conditions.includes('module-sync'), true);
+              }
               return next(url, ctx);
             },
           });
           assert.throws(() => req('./plain.cjs'), { code: 'ERR_INVALID_RETURN_PROPERTY_VALUE' });
-          assert.throws(() => req('./a.mjs'), { code: 'ERR_REQUIRE_ESM' });
+          assert.strictEqual(req('./a.mjs').z, 1);
+          assert.strictEqual(aLoads, 1);
           h3.deregister();
 
           // Import default load yields Buffer even for commonjs; bogus format with binary rejects.
@@ -829,4 +860,236 @@ test('Function constructors route dynamic import() through guest module loader i
   expect(result.stderr).toBe('');
   expect(result.code).toBe(0);
   expect(result.stdout).toBe('FN_IMPORT_OK');
+});
+
+test('require() of ES modules shares live instances across load orders, mocks, and worker_threads', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/node_modules/dual/package.json': JSON.stringify({
+          name: 'dual',
+          type: 'module',
+          exports: { '.': { 'module-sync': './index.js', require: './bad.cjs' } },
+        }),
+        '/node_modules/dual/index.js': 'export let v = 1; export const inc = () => ++v;',
+        '/node_modules/dual/bad.cjs': 'throw new Error("should pick module-sync");',
+        '/re.mjs': 'export * from "dual";',
+        '/reader.mjs': 'import { v } from "./re.mjs"; export const read = () => v;',
+        '/if.mjs': 'export let n = 10; export const bump = () => ++n;',
+        '/if-bridge.mjs': 'export { n } from "./if.mjs";',
+        '/if-reader.mjs': 'import { n } from "./if-bridge.mjs"; export const read = () => n;',
+        '/def.mjs': 'export default function() { return 7; } export const x = 2;',
+        '/me.mjs': 'const obj = { ok: true }; export { obj as "module.exports" };',
+        '/me-star.mjs': 'export * from "./me.mjs";',
+        '/tla.mjs': 'await Promise.resolve(); export const t = 1;',
+        '/sib-c.mjs': 'globalThis.__sibC = (globalThis.__sibC || 0) + 1; export const c = 3;',
+        '/sib-b.mjs': `
+          import { createRequire } from 'node:module';
+          const r = createRequire(import.meta.url);
+          try { r('./sib-c.mjs'); } catch (e) { globalThis.__sibErr = e.code; }
+        `,
+        '/sib-a.mjs': 'import "./sib-b.mjs"; import "./sib-c.mjs";',
+        '/worker.cjs': `
+          const assert = require('node:assert/strict');
+          const { parentPort } = require('node:worker_threads');
+          (async () => {
+            assert.strictEqual(process.features.require_module, true);
+            const dual = require('dual');
+            const dualImp = await import('dual');
+            assert.strictEqual(dual, dualImp);
+            dual.inc();
+            const reader = await import('./reader.mjs');
+            assert.strictEqual(reader.read(), 2);
+            dual.inc();
+            parentPort.postMessage({ v: reader.read(), me: require('./me-star.mjs') });
+          })().catch((err) => {
+            parentPort.postMessage({ err: String(err) });
+          });
+        `,
+        '/run.cjs': `
+          const assert = require('node:assert/strict');
+          const { types } = require('node:util');
+          const { Worker } = require('node:worker_threads');
+          (async () => {
+            assert.strictEqual(process.features.require_module, true);
+            const dual = require('dual');
+            const re = require('./re.mjs');
+            assert.strictEqual(types.isModuleNamespaceObject(dual), true);
+            assert.strictEqual(types.isProxy(dual), false);
+            assert.strictEqual(await import('dual'), dual);
+            const reader = await import('./reader.mjs');
+            assert.strictEqual(reader.read(), 1);
+            dual.inc();
+            assert.strictEqual(re.v, 2);
+            assert.strictEqual(reader.read(), 2);
+
+            const ifImp = await import('./if.mjs');
+            assert.strictEqual(require('./if.mjs'), ifImp);
+            const ifBridge = require('./if-bridge.mjs');
+            const ifReader = await import('./if-reader.mjs');
+            ifImp.bump();
+            assert.strictEqual(ifBridge.n, 11);
+            assert.strictEqual(ifReader.read(), 11);
+
+            const def = require('./def.mjs');
+            assert.strictEqual(def.__esModule, true);
+            assert.strictEqual(def.default.name, 'default');
+            assert.notStrictEqual(def, await import('./def.mjs'));
+            assert.strictEqual(require('./me-star.mjs'), require('./me.mjs'));
+
+            assert.throws(() => require('./tla.mjs'), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
+            assert.strictEqual((await import('./tla.mjs')).t, 1);
+            assert.throws(() => require('./tla.mjs'), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
+
+            await import('./sib-a.mjs');
+            assert.strictEqual(globalThis.__sibErr, 'ERR_REQUIRE_CYCLE_MODULE');
+            assert.strictEqual(globalThis.__sibC, 1);
+            assert.strictEqual(require('./sib-c.mjs').c, 3);
+
+            const wMsg = await new Promise((resolve, reject) => {
+              const w = new Worker('/worker.cjs');
+              w.once('message', resolve);
+              w.once('error', reject);
+            });
+            assert.deepStrictEqual(wMsg, { v: 3, me: { ok: true } });
+            // Main thread instance stays isolated from the worker thread.
+            assert.strictEqual(dual.v, 2);
+            console.log('REQ_ESM_OK');
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+        `,
+        '/mock-esm.mjs': `
+          import assert from 'node:assert/strict';
+          import { mock } from 'node:test';
+          import { createRequire } from 'node:module';
+          const req = createRequire(import.meta.url);
+          const m = mock.module('./if.mjs', { exports: { n: 99 } });
+          assert.deepStrictEqual(req('./if.mjs'), { n: 99 });
+          assert.strictEqual(req('./if-bridge.mjs').n, 99);
+          m.restore();
+          assert.strictEqual(req('./if.mjs').n, 10);
+          console.log('REQ_ESM_MOCK_OK');
+        `,
+        '/fork.cjs': `
+          const cp = require('node:child_process');
+          const [script, ...execArgv] = process.argv.slice(2);
+          const child = cp.fork(script, [], { execArgv, silent: true });
+          child.stdout.pipe(process.stdout);
+          child.stderr.pipe(process.stderr);
+          child.on('exit', (code) => { process.exitCode = code ?? 1; });
+        `,
+      });
+      const main = await container.spawn('node', ['/run.cjs']);
+      const mocked = await container.spawn('node', [
+        '/fork.cjs',
+        '/mock-esm.mjs',
+        '--experimental-test-module-mocks',
+      ]);
+      return {
+        main: { code: await main.exit, stdout: main.stdoutText.trim(), stderr: main.stderrText },
+        mocked: {
+          code: await mocked.exit,
+          stdout: mocked.stdoutText.trim(),
+          stderr: mocked.stderrText,
+        },
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(result.main.stderr).toBe('');
+  expect(result.main.code).toBe(0);
+  expect(result.main.stdout).toBe('REQ_ESM_OK');
+  expect(result.mocked.code, result.mocked.stderr).toBe(0);
+  expect(result.mocked.stdout).toBe('REQ_ESM_MOCK_OK');
+});
+
+test('require() of ES modules preserves AsyncLocalStorage, live bindings, and stack lines under experimental asyncContext', async ({
+  context,
+  page,
+}) => {
+  const contextCompilerWasmURL = await resolveContextCompilerWasmURL(context);
+  await page.goto('/');
+  const result = await page.evaluate(async (wasmURL) => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot({
+      asyncContext: 'experimental',
+      ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
+    });
+    try {
+      await container.mount({
+        '/store.cjs': `
+          const { AsyncLocalStorage } = require('node:async_hooks');
+          module.exports = { als: new AsyncLocalStorage() };
+        `,
+        '/async-mod.mjs': [
+          'import { als } from "./store.cjs";',
+          'export const atLoad = als.getStore();',
+          'export let last = "init";',
+          'export default async function(tag) {',
+          '  await Promise.resolve();',
+          '  last = tag + ":" + als.getStore();',
+          '  return [this, last];',
+          '}',
+          'export async function fail() {',
+          '  await Promise.resolve();',
+          '  throw new Error("boom-line-11");',
+          '}',
+        ].join('\n'),
+        '/reader.mjs': 'import { last } from "./async-mod.mjs"; export const get = () => last;',
+        '/if-async.mjs': [
+          'import { als } from "./store.cjs";',
+          'export async function who() { await Promise.resolve(); return als.getStore(); }',
+        ].join('\n'),
+        '/run.cjs': `
+          const assert = require('node:assert/strict');
+          const { types } = require('node:util');
+          const { als } = require('./store.cjs');
+          (async () => {
+            const mod = als.run('load-ctx', () => require('./async-mod.mjs'));
+            assert.strictEqual(mod.atLoad, 'load-ctx');
+            assert.strictEqual(mod.default.name, 'default');
+            assert.strictEqual(types.isAsyncFunction(mod.default), true);
+            const reader = await import('./reader.mjs');
+            const out = await als.run('call-ctx', () => mod.default.call(undefined, 'ok'));
+            assert.deepStrictEqual(out, [undefined, 'ok:call-ctx']);
+            assert.strictEqual(reader.get(), 'ok:call-ctx');
+
+            let stack = '';
+            try { await mod.fail(); } catch (e) { stack = e.stack; }
+            assert.match(stack, /guest:\\/async-mod\\.mjs:11:/);
+
+            const ifImp = await import('./if-async.mjs');
+            const ifReq = require('./if-async.mjs');
+            assert.strictEqual(ifReq, ifImp);
+            assert.strictEqual(await als.run('if-ctx', () => ifReq.who()), 'if-ctx');
+            console.log('REQ_ESM_ALS_OK');
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+        `,
+      });
+      const proc = await container.spawn('node', ['/run.cjs']);
+      return {
+        code: await proc.exit,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  }, contextCompilerWasmURL);
+  expect(result.stderr).toBe('');
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe('REQ_ESM_ALS_OK');
 });
