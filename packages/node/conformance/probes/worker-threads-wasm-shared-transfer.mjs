@@ -127,6 +127,50 @@ const [r1, r2, e1, e2] = await Promise.all([
 ]);
 replyCh.port1.close();
 
+// 3. WASI worker shim pattern: assigning self, Worker, importScripts, postMessage,
+// and onmessage on globalThis inside a strict ESM worker must not throw or hijack
+// host output/exit/messaging channels.
+const shimWorker = new Worker(
+  `
+  import { Worker, parentPort } from 'node:worker_threads';
+  const seen = [];
+  parentPort.once('message', (data) => {
+    globalThis.onmessage({ data });
+  });
+  Object.assign(globalThis, {
+    self: globalThis,
+    Worker,
+    importScripts() {},
+    postMessage(msg) {
+      parentPort.postMessage(msg);
+    },
+  });
+  globalThis.onmessage = (e) => {
+    seen.push(e.data);
+    console.log('shim-stdout-ok');
+    globalThis.postMessage({ selfIsGlobal: globalThis.self === globalThis, seen });
+  };
+  `,
+  { eval: true, stdout: true },
+);
+let shimStdout = '';
+shimWorker.stdout.on('data', (chunk) => {
+  shimStdout += chunk.toString('utf8');
+});
+const shimStdoutDone = new Promise((resolve) => {
+  shimWorker.stdout.once('end', resolve);
+});
+const shimMsgs = [];
+shimWorker.on('message', (m) => shimMsgs.push(m));
+shimWorker.postMessage('hello-shim');
+const [shimExit] = await Promise.all([
+  new Promise((resolve, reject) => {
+    shimWorker.once('error', reject);
+    shimWorker.once('exit', resolve);
+  }),
+  shimStdoutDone,
+]);
+
 console.log(
   JSON.stringify({
     localInfo,
@@ -138,5 +182,8 @@ console.log(
     finalMemValue: Atomics.load(new Int32Array(shared.buffer), 0),
     finalMemBytes: shared.buffer.byteLength,
     finalSabValue: Atomics.load(sabView, 0),
+    shimMsgs,
+    shimStdout: shimStdout.trim(),
+    shimExit,
   }),
 );

@@ -35,6 +35,20 @@ const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const hostQueueMicrotask = globalThis.queueMicrotask.bind(globalThis);
 const HostWorker = globalThis.Worker;
+const savedHostSelf = typeof self !== 'undefined' ? self : undefined;
+const savedHostPost =
+  savedHostSelf !== undefined && typeof savedHostSelf.postMessage === 'function'
+    ? savedHostSelf.postMessage
+    : undefined;
+const postToHost = (message: unknown, transfer?: Transferable[]): void => {
+  if (savedHostPost !== undefined) {
+    if (transfer !== undefined) Reflect.apply(savedHostPost, savedHostSelf, [message, transfer]);
+    else Reflect.apply(savedHostPost, savedHostSelf, [message]);
+    return;
+  }
+  if (transfer !== undefined) self.postMessage(message, transfer);
+  else self.postMessage(message);
+};
 const textEncoder = new TextEncoder();
 
 const MAX_BUFFER = 1024 * 1024;
@@ -1862,7 +1876,7 @@ export function createChildProcess(
       }
     });
     try {
-      self.postMessage(
+      postToHost(
         {
           type: 'spawn-child',
           version: VERSION,
@@ -2475,7 +2489,7 @@ export function createChildProcess(
     let childSpawnPosted = false;
     let helperRunPosted = false;
     try {
-      self.postMessage(
+      postToHost(
         {
           type: 'spawn-child',
           version: VERSION,

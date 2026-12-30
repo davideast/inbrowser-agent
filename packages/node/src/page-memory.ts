@@ -10,6 +10,11 @@ import { VERSION, fault, record } from './protocol';
 // Layout: Int32 state at byte 0 (0 pending, 1 sampled, 2 unavailable), then two
 // Float64 values at byte 8: used and total heap bytes.
 const SIZE = 24;
+const savedHostSelf = typeof self !== 'undefined' ? self : undefined;
+const savedHostPost =
+  savedHostSelf !== undefined && typeof savedHostSelf.postMessage === 'function'
+    ? savedHostSelf.postMessage
+    : undefined;
 
 export interface PageHeap {
   used: number;
@@ -47,7 +52,9 @@ export function requestPageHeap(timeoutMs: number): PageHeap | undefined {
   const shared = new SharedArrayBuffer(SIZE);
   const control = new Int32Array(shared, 0, 1);
   const values = new Float64Array(shared, 8, 2);
-  self.postMessage({ type: 'page-memory', version: VERSION, shared });
+  const payload = { type: 'page-memory', version: VERSION, shared };
+  if (savedHostPost !== undefined) Reflect.apply(savedHostPost, savedHostSelf, [payload]);
+  else self.postMessage(payload);
   const deadline = Date.now() + timeoutMs;
   while (Atomics.load(control, 0) === 0) {
     const remaining = deadline - Date.now();

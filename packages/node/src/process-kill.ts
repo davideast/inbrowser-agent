@@ -8,6 +8,11 @@ const ERRNO_ENOSYS = -38;
 const SIGINT_NUM = 2;
 const SIGKILL_NUM = 9;
 const SIGTERM_NUM = 15;
+const savedHostSelf = typeof self !== 'undefined' ? self : undefined;
+const savedHostPost =
+  savedHostSelf !== undefined && typeof savedHostSelf.postMessage === 'function'
+    ? savedHostSelf.postMessage
+    : undefined;
 
 export interface ProcessKillTarget {
   flow: Int32Array;
@@ -64,7 +69,9 @@ export function answerProcessKill(
 export function requestProcessKill(targetPid: number, signal: number, timeoutMs: number): number {
   const shared = new SharedArrayBuffer(KILL_SHARED_BYTES);
   const control = new Int32Array(shared, 0, 2);
-  self.postMessage({ type: 'process-kill', version: VERSION, targetPid, signal, shared });
+  const payload = { type: 'process-kill', version: VERSION, targetPid, signal, shared };
+  if (savedHostPost !== undefined) Reflect.apply(savedHostPost, savedHostSelf, [payload]);
+  else self.postMessage(payload);
   const deadline = Date.now() + timeoutMs;
   while (Atomics.load(control, 0) === 0) {
     const remaining = deadline - Date.now();
