@@ -100,6 +100,7 @@ function makeMemoryContainer(
     async install(opts) {
       installCalls.push(opts);
       if (onInstall) await onInstall(opts, files);
+      return { omitted: [] };
     },
   };
 
@@ -392,5 +393,198 @@ describe('createNpmPackageService', () => {
     await expect(svc2.install({ name: 'zod' })).rejects.toThrow('tarball corrupt');
     expect(dec.decode(existing.files.get('/app/package.json')!)).toBe(origPkg);
     expect(dec.decode(existing.files.get('/app/package-lock.json')!)).toBe(origLock);
+  });
+
+  test('resolves wasm32 packages with transitive deps while skipping unsupported cpu, os, and scripted optionals', async () => {
+    const { container, files } = makeMemoryContainer();
+    const packuments = {
+      'bundler-pkg': {
+        name: 'bundler-pkg',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'bundler-pkg',
+            version: '1.0.0',
+            dependencies: { 'req-wasm': '1.0.0' },
+            optionalDependencies: {
+              '@rolldown/binding-wasm32-wasi': '1.0.0',
+              'native-x64': '1.0.0',
+              'negated-wasm': '1.0.0',
+              'negated-only': '1.0.0',
+              'wasm-with-os': '1.0.0',
+              'wasm-scripted': '1.0.0',
+            },
+            dist: {
+              tarball: 'https://registry.npmjs.org/bundler-pkg/-/bundler-pkg-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_A,
+            },
+          },
+        },
+      },
+      'req-wasm': {
+        name: 'req-wasm',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'req-wasm',
+            version: '1.0.0',
+            cpu: ['wasm32'],
+            dependencies: { 'wasm-dep': '1.0.0' },
+            dist: {
+              tarball: 'https://registry.npmjs.org/req-wasm/-/req-wasm-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_B,
+            },
+          },
+        },
+      },
+      'wasm-dep': {
+        name: 'wasm-dep',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'wasm-dep',
+            version: '1.0.0',
+            dist: {
+              tarball: 'https://registry.npmjs.org/wasm-dep/-/wasm-dep-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_C,
+            },
+          },
+        },
+      },
+      '@rolldown/binding-wasm32-wasi': {
+        name: '@rolldown/binding-wasm32-wasi',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: '@rolldown/binding-wasm32-wasi',
+            version: '1.0.0',
+            cpu: ['wasm32'],
+            dependencies: { 'wasi-helper': '1.0.0' },
+            dist: {
+              tarball:
+                'https://registry.npmjs.org/@rolldown/binding-wasm32-wasi/-/binding-wasm32-wasi-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_B,
+            },
+          },
+        },
+      },
+      'wasi-helper': {
+        name: 'wasi-helper',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'wasi-helper',
+            version: '1.0.0',
+            dist: {
+              tarball: 'https://registry.npmjs.org/wasi-helper/-/wasi-helper-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_C,
+            },
+          },
+        },
+      },
+      'native-x64': {
+        name: 'native-x64',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'native-x64',
+            version: '1.0.0',
+            cpu: ['x64'],
+            dist: {
+              tarball: 'https://registry.npmjs.org/native-x64/-/native-x64-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_A,
+            },
+          },
+        },
+      },
+      'negated-wasm': {
+        name: 'negated-wasm',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'negated-wasm',
+            version: '1.0.0',
+            cpu: ['wasm32', '!wasm32'],
+            dist: {
+              tarball: 'https://registry.npmjs.org/negated-wasm/-/negated-wasm-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_A,
+            },
+          },
+        },
+      },
+      'negated-only': {
+        name: 'negated-only',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'negated-only',
+            version: '1.0.0',
+            cpu: ['!arm64'],
+            dist: {
+              tarball: 'https://registry.npmjs.org/negated-only/-/negated-only-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_A,
+            },
+          },
+        },
+      },
+      'wasm-with-os': {
+        name: 'wasm-with-os',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'wasm-with-os',
+            version: '1.0.0',
+            cpu: ['wasm32'],
+            os: ['linux'],
+            dist: {
+              tarball: 'https://registry.npmjs.org/wasm-with-os/-/wasm-with-os-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_A,
+            },
+          },
+        },
+      },
+      'wasm-scripted': {
+        name: 'wasm-scripted',
+        'dist-tags': { latest: '1.0.0' },
+        versions: {
+          '1.0.0': {
+            name: 'wasm-scripted',
+            version: '1.0.0',
+            cpu: ['wasm32'],
+            scripts: { postinstall: 'node setup.js' },
+            dist: {
+              tarball: 'https://registry.npmjs.org/wasm-scripted/-/wasm-scripted-1.0.0.tgz',
+              integrity: VALID_INTEGRITY_A,
+            },
+          },
+        },
+      },
+    };
+
+    const svc = createNpmPackageService({ container, cwd: '/app', fetch: mockFetch(packuments) });
+    const res = await svc.install({ name: 'bundler-pkg' });
+    expect(res.packagesResolved).toBe(5);
+
+    const lock = JSON.parse(dec.decode(files.get('/app/package-lock.json')!)) as {
+      packages: Record<string, { cpu?: string[]; optional?: boolean }>;
+    };
+    expect(Object.keys(lock.packages).sort()).toEqual([
+      '',
+      'node_modules/@rolldown/binding-wasm32-wasi',
+      'node_modules/bundler-pkg',
+      'node_modules/req-wasm',
+      'node_modules/wasi-helper',
+      'node_modules/wasm-dep',
+    ]);
+    expect(lock.packages['node_modules/req-wasm']?.cpu).toEqual(['wasm32']);
+    expect(lock.packages['node_modules/@rolldown/binding-wasm32-wasi']?.cpu).toEqual(['wasm32']);
+    expect(lock.packages['node_modules/@rolldown/binding-wasm32-wasi']?.optional).toBe(true);
+
+    // Required unsupported cpu/os/script combinations reject.
+    for (const badPkg of ['native-x64', 'negated-wasm', 'wasm-with-os', 'wasm-scripted']) {
+      await expect(svc.install({ name: badPkg })).rejects.toThrow(
+        'unsupported platform bindings or install scripts',
+      );
+    }
   });
 });

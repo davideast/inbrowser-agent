@@ -1229,7 +1229,7 @@ export function installSandboxHost(options: SandboxHostOptions): SandboxHostHand
               });
             }
             try {
-              await run;
+              value = await run;
             } finally {
               if (installId !== undefined) installAborts.delete(installId);
             }

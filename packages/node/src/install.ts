@@ -44,6 +44,21 @@ export interface InstallOptions {
   limits?: ResourcePolicy;
 }
 
+export type OmittedPackageReason =
+  | 'omit-optional'
+  | 'unsupported-platform'
+  | 'install-script'
+  | 'parent-omitted';
+
+export interface OmittedPackage {
+  path: string;
+  reason: OmittedPackageReason;
+}
+
+export interface InstallResult {
+  omitted: OmittedPackage[];
+}
+
 const DEFAULT_INSTALL_CONCURRENCY = 16;
 const MAX_INSTALL_CONCURRENCY = 64;
 const EXTRACT_CONCURRENCY = 2;
@@ -455,6 +470,16 @@ function packageBytesError(limit: number, actual: number): Error {
   return fault('E2BIG', `Installed package files exceed ${limit} bytes`, { limit, actual });
 }
 
+function isSupportedCpu(cpu: unknown): boolean {
+  if (cpu === undefined) return true;
+  return (
+    Array.isArray(cpu) &&
+    cpu.every((value): value is string => typeof value === 'string') &&
+    cpu.includes('wasm32') &&
+    !cpu.includes('!wasm32')
+  );
+}
+
 /** Install an existing registry lock; resolution and script execution belong to later gates. */
 export async function installLocked(
   fs: InstallFilesystem,
@@ -462,7 +487,7 @@ export async function installLocked(
   signal: AbortSignal,
   omitOptional = false,
   options?: InstallOptions,
-): Promise<void> {
+): Promise<InstallResult> {
   throwIfAborted(signal);
   const limits = options?.limits ?? resourceLimits();
   const concurrency = resolveConcurrency(options?.concurrency);
@@ -525,6 +550,7 @@ export async function installLocked(
       actual: entries.length,
     });
   const omittedLocations = new Set<string>();
+  const omitted: OmittedPackage[] = [];
   const validated: ValidatedLockEntry[] = [];
   for (const [location, entry] of entries) {
     throwIfAborted(signal);
@@ -541,27 +567,34 @@ export async function installLocked(
     }
     if (ancestorOmitted) {
       omittedLocations.add(location);
+      omitted.push({ path: location, reason: 'parent-omitted' });
       continue;
     }
     if (!isObj(entry)) throw fault('EINVAL', 'Invalid locked package entry');
     const isOptional = own(entry, 'optional') === true;
     const isDevOptional = own(entry, 'devOptional') === true;
-    const isPlatformOrScripted = Boolean(
-      own(entry, 'os') || own(entry, 'cpu') || own(entry, 'hasInstallScript'),
-    );
     if (omitOptional && isOptional) {
       omittedLocations.add(location);
+      omitted.push({ path: location, reason: 'omit-optional' });
       continue;
     }
     if (own(entry, 'inBundle')) throw fault('ENOSYS', 'Bundled dependencies are not supported');
     if (own(entry, 'link'))
       throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
-    if ((isOptional || isDevOptional) && isPlatformOrScripted) {
-      omittedLocations.add(location);
-      continue;
-    }
-    if (isPlatformOrScripted)
+    const hasUnsupportedPlatform =
+      own(entry, 'os') !== undefined || !isSupportedCpu(own(entry, 'cpu'));
+    const hasInstallScript = Boolean(own(entry, 'hasInstallScript'));
+    if (hasUnsupportedPlatform || hasInstallScript) {
+      if (isOptional || isDevOptional) {
+        omittedLocations.add(location);
+        omitted.push({
+          path: location,
+          reason: hasUnsupportedPlatform ? 'unsupported-platform' : 'install-script',
+        });
+        continue;
+      }
       throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
+    }
     const version = own(entry, 'version');
     const resolved = own(entry, 'resolved');
     const integrityRaw = own(entry, 'integrity');
@@ -1077,6 +1110,7 @@ export async function installLocked(
     }
     await flushChain;
     throwIfAborted(signal);
+    return { omitted };
   } catch (error) {
     abortedWrite = true;
     writeController.abort(

@@ -201,10 +201,14 @@ describe('sandbox client reply hardening', () => {
 
   it('ignores per-install cacheBackend when allowClientBootOptions is false and host backend omitted, and rejects bad host boot at install', async () => {
     const installCalls: unknown[] = [];
+    const expectedInstallResult = {
+      omitted: [{ path: 'node_modules/fsevents', reason: 'unsupported-platform' as const }],
+    };
     vi.spyOn(BrowserContainer, 'boot').mockResolvedValue({
       id: '00000000-0000-4000-8000-000000000002',
       install: async (opts: unknown) => {
         installCalls.push(opts);
+        return expectedInstallResult;
       },
       teardown: async () => {},
     } as unknown as BrowserContainer);
@@ -272,11 +276,53 @@ describe('sandbox client reply hardening', () => {
         op: 'install',
         options: { cwd: '/', cacheBackend: 'opfs' },
       });
-      expect((await reply).ok).toBe(true);
+      const installReply = await reply;
+      expect(installReply.ok).toBe(true);
+      expect(installReply.value).toEqual(expectedInstallResult);
       expect(installCalls).toEqual([{ cwd: '/', cacheBackend: 'indexeddb' }]);
     } finally {
       ch.port1.close();
       await handle.dispose();
+    }
+  });
+
+  it('validates SandboxContainer.install() omitted result payload and rejects malformed replies', async () => {
+    let installReply: unknown = {
+      omitted: [
+        { path: 'node_modules/fsevents', reason: 'unsupported-platform' },
+        { path: 'node_modules/fsevents/node_modules/sub', reason: 'parent-omitted' },
+        { path: 'node_modules/opt-a', reason: 'omit-optional' },
+        { path: 'node_modules/opt-script', reason: 'install-script' },
+      ],
+    };
+    const h = stubSandboxGlobals({}, (req) => {
+      if (req.op === 'install') return installReply;
+      return undefined;
+    });
+    const sb = await SandboxContainer.boot('https://sandbox.example/sandbox.html');
+    try {
+      await expect(sb.install({ cwd: '/app' })).resolves.toEqual(installReply);
+
+      const sparse = new Array<{ path: string; reason: string }>(2);
+      sparse[0] = { path: 'node_modules/a', reason: 'omit-optional' };
+
+      for (const bad of [
+        undefined,
+        null,
+        [],
+        {},
+        { omitted: 'not-an-array' },
+        { omitted: sparse },
+        { omitted: [null] },
+        { omitted: [{ path: '', reason: 'omit-optional' }] },
+        { omitted: [{ path: 'node_modules/a', reason: 'unknown-reason' }] },
+      ]) {
+        installReply = bad;
+        await expect(sb.install({ cwd: '/app' })).rejects.toMatchObject({ code: 'EPROTO' });
+      }
+    } finally {
+      await sb.dispose();
+      h.dispose();
     }
   });
 });

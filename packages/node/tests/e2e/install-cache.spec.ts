@@ -1281,3 +1281,195 @@ test('default install prunes optional platform-specific and scripted packages wh
   });
   expect(requestedUrls).not.toContain(skippedUrl);
 });
+
+test('installs wasm32 packages and returns omitted optional entries across BrowserContainer and SandboxContainer', async ({
+  page,
+}) => {
+  const hostPort = Number(process.env.PORT || '4173');
+  const sandboxPort = Number(process.env.SANDBOX_PORT || String(hostPort + 2));
+  const sbOrigin = `http://sandbox.localhost:${sandboxPort}`;
+
+  const wasmTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({
+        name: '@rolldown/binding-wasm32-wasi',
+        version: '1.0.0',
+      }),
+      'package/index.js': 'module.exports = "wasm32-binding-ok";\n',
+    }),
+  );
+  const helperTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'wasm-helper', version: '1.0.0' }),
+      'package/index.js': 'module.exports = "wasm-helper-ok";\n',
+    }),
+  );
+  const wasmIntegrity = `sha512-${createHash('sha512').update(wasmTgz).digest('base64')}`;
+  const helperIntegrity = `sha512-${createHash('sha512').update(helperTgz).digest('base64')}`;
+  const wasmUrl =
+    'https://registry.npmjs.org/@rolldown/binding-wasm32-wasi/-/binding-wasm32-wasi-1.0.0.tgz';
+  const helperUrl = 'https://registry.npmjs.org/wasm-helper/-/wasm-helper-1.0.0.tgz';
+  const skippedUrl = 'https://registry.npmjs.org/native-linux/-/native-linux-1.0.0.tgz';
+
+  const requestedUrls: string[] = [];
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const url = route.request().url();
+    requestedUrls.push(url);
+    if (url === wasmUrl) {
+      await route.fulfill({ status: 200, contentType: 'application/gzip', body: wasmTgz });
+      return;
+    }
+    if (url === helperUrl) {
+      await route.fulfill({ status: 200, contentType: 'application/gzip', body: helperTgz });
+      return;
+    }
+    await route.fulfill({ status: 404, body: 'unexpected fetch' });
+  });
+
+  const manifestText = JSON.stringify({
+    name: 'wasm32-e2e-app',
+    version: '1.0.0',
+    dependencies: { 'req-wasm': '1.0.0' },
+    optionalDependencies: {
+      '@rolldown/binding-wasm32-wasi': '1.0.0',
+      'native-linux': '1.0.0',
+      'scripted-wasm': '1.0.0',
+    },
+  });
+  const lockText = JSON.stringify({
+    name: 'wasm32-e2e-app',
+    version: '1.0.0',
+    lockfileVersion: 3,
+    packages: {
+      '': {
+        dependencies: { 'req-wasm': '1.0.0' },
+        optionalDependencies: {
+          '@rolldown/binding-wasm32-wasi': '1.0.0',
+          'native-linux': '1.0.0',
+          'scripted-wasm': '1.0.0',
+        },
+      },
+      'node_modules/@rolldown/binding-wasm32-wasi': {
+        version: '1.0.0',
+        resolved: wasmUrl,
+        integrity: wasmIntegrity,
+        optional: true,
+        cpu: ['wasm32'],
+      },
+      'node_modules/@rolldown/binding-wasm32-wasi/node_modules/wasm-helper': {
+        version: '1.0.0',
+        resolved: helperUrl,
+        integrity: helperIntegrity,
+        optional: true,
+      },
+      'node_modules/native-linux': {
+        version: '1.0.0',
+        resolved: skippedUrl,
+        integrity: wasmIntegrity,
+        optional: true,
+        os: ['linux'],
+        cpu: ['x64'],
+      },
+      'node_modules/native-linux/node_modules/nested-native': {
+        version: '1.0.0',
+        resolved: skippedUrl,
+        integrity: wasmIntegrity,
+        optional: true,
+      },
+      'node_modules/req-wasm': {
+        version: '1.0.0',
+        resolved: wasmUrl,
+        integrity: wasmIntegrity,
+        cpu: ['wasm32'],
+      },
+      'node_modules/scripted-wasm': {
+        version: '1.0.0',
+        resolved: skippedUrl,
+        integrity: wasmIntegrity,
+        optional: true,
+        cpu: ['wasm32'],
+        hasInstallScript: true,
+      },
+    },
+  });
+
+  await page.goto('/');
+  const outcome = await page.evaluate(
+    async ({ sbOrigin, manifestText, lockText }) => {
+      const runtimeUrl = '/runtime.js';
+      const { BrowserContainer, SandboxContainer } = (await import(
+        runtimeUrl
+      )) as typeof RuntimeModule;
+
+      const bc = await BrowserContainer.boot();
+      let bcInstall: unknown;
+      let bcOmitInstall: unknown;
+      let bcWasmIndex: string | Uint8Array = '';
+      let bcHelperIndex: string | Uint8Array = '';
+      try {
+        await bc.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        bcInstall = await bc.install({ cwd: '/app', cacheStore: null });
+        bcWasmIndex = await bc.fs.readFile(
+          '/app/node_modules/@rolldown/binding-wasm32-wasi/index.js',
+          'utf8',
+        );
+        bcHelperIndex = await bc.fs.readFile(
+          '/app/node_modules/@rolldown/binding-wasm32-wasi/node_modules/wasm-helper/index.js',
+          'utf8',
+        );
+        bcOmitInstall = await bc.install({ cwd: '/app', omitOptional: true, cacheStore: null });
+      } finally {
+        await bc.teardown().catch(() => {});
+      }
+
+      const sb = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`);
+      let sbInstall: unknown;
+      let sbWasmIndex = '';
+      try {
+        await sb.mount({
+          '/app/package.json': manifestText,
+          '/app/package-lock.json': lockText,
+        });
+        sbInstall = await sb.install({ cwd: '/app' });
+        sbWasmIndex = await sb.fs.readFile(
+          '/app/node_modules/@rolldown/binding-wasm32-wasi/index.js',
+          'utf8',
+        );
+      } finally {
+        await sb.dispose().catch(() => {});
+      }
+
+      return { bcInstall, bcOmitInstall, bcWasmIndex, bcHelperIndex, sbInstall, sbWasmIndex };
+    },
+    { sbOrigin, manifestText, lockText },
+  );
+
+  const expectedOmitted = {
+    omitted: [
+      { path: 'node_modules/native-linux', reason: 'unsupported-platform' },
+      { path: 'node_modules/native-linux/node_modules/nested-native', reason: 'parent-omitted' },
+      { path: 'node_modules/scripted-wasm', reason: 'install-script' },
+    ],
+  };
+  expect(outcome.bcInstall).toEqual(expectedOmitted);
+  expect(outcome.sbInstall).toEqual(expectedOmitted);
+  expect(outcome.bcOmitInstall).toEqual({
+    omitted: [
+      { path: 'node_modules/@rolldown/binding-wasm32-wasi', reason: 'omit-optional' },
+      {
+        path: 'node_modules/@rolldown/binding-wasm32-wasi/node_modules/wasm-helper',
+        reason: 'parent-omitted',
+      },
+      { path: 'node_modules/native-linux', reason: 'omit-optional' },
+      { path: 'node_modules/native-linux/node_modules/nested-native', reason: 'parent-omitted' },
+      { path: 'node_modules/scripted-wasm', reason: 'omit-optional' },
+    ],
+  });
+  expect(outcome.bcWasmIndex).toBe('module.exports = "wasm32-binding-ok";\n');
+  expect(outcome.bcHelperIndex).toBe('module.exports = "wasm-helper-ok";\n');
+  expect(outcome.sbWasmIndex).toBe('module.exports = "wasm32-binding-ok";\n');
+  expect(requestedUrls).not.toContain(skippedUrl);
+});

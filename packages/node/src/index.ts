@@ -72,7 +72,13 @@ export type { RuntimeErrorKind } from './errors';
 import { parseExecArgv } from './exec-argv';
 import { type FileStat, fileStat } from './file-stat';
 import { type HttpHeaderPolicy, validateHttpHeaderPolicy } from './http-header-policy';
-import { installLocked } from './install';
+import {
+  type InstallResult,
+  type OmittedPackage,
+  type OmittedPackageReason,
+  installLocked,
+} from './install';
+export type { InstallResult, OmittedPackage, OmittedPackageReason };
 import { answerPageHeap } from './page-memory';
 import { answerProcessKill } from './process-kill';
 import { SocketRelay } from './socket-relay';
@@ -1870,7 +1876,7 @@ export class BrowserContainer {
     cacheBackend?: PackageCacheBackend;
     cacheStore?: PackageCacheStore | null;
     signal?: AbortSignal;
-  }): Promise<void> {
+  }): Promise<InstallResult> {
     this.requireCacheIdle();
     if (this.closed) throw fault('EPIPE', 'Container closed');
     if (this.installing) throw fault('EBUSY', 'An installation is already running');
@@ -1915,7 +1921,7 @@ export class BrowserContainer {
     let rollbackTimedOut = false;
     this.installing = true;
     try {
-      await installLocked(
+      return await installLocked(
         {
           readFile: this.fs.readFile,
           mount: async (files) => {
