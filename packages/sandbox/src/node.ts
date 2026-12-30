@@ -98,6 +98,21 @@ export interface NodeInstallOptionsLike {
   signal?: AbortSignal;
 }
 
+export type NodeOmittedPackageReasonLike =
+  | 'omit-optional'
+  | 'unsupported-platform'
+  | 'install-script'
+  | 'parent-omitted';
+
+export interface NodeOmittedPackageLike {
+  path: string;
+  reason: NodeOmittedPackageReasonLike;
+}
+
+export interface NodeInstallResultLike {
+  omitted: NodeOmittedPackageLike[];
+}
+
 export interface NodeContainerLike {
   readonly id: string;
   readonly fs: NodeContainerFsLike;
@@ -108,7 +123,7 @@ export interface NodeContainerLike {
   ): Promise<NodeContainerProcessLike>;
   preview?(port: number, options?: NodePreviewOptionsLike): Promise<string>;
   unpreview?(port: number): void;
-  install?(options: NodeInstallOptionsLike): Promise<void>;
+  install?(options: NodeInstallOptionsLike): Promise<NodeInstallResultLike>;
   snapshot?(): Promise<NodeFilesystemSnapshotLike>;
   restore?(snapshot: NodeFilesystemSnapshotLike): Promise<void>;
   teardown?(): Promise<void>;
@@ -175,7 +190,7 @@ export interface NodeSandbox<TContainer extends NodeContainerLike = NodeContaine
   /** List currently exposed preview ports in registration order. */
   listPorts(): SandboxExposedPort[];
   /** Run lockfile installation in the container (`container.install()`). */
-  install(options?: Partial<NodeInstallOptionsLike>): Promise<void>;
+  install(options?: Partial<NodeInstallOptionsLike>): Promise<NodeInstallResultLike>;
 }
 
 const NODE_SANDBOX_CONTROL = Symbol('inbrowser.sandbox.node.control');
@@ -666,7 +681,9 @@ export async function createNodeSandbox<TContainer extends NodeContainerLike>(
     return Array.from(exposedPorts.values());
   }
 
-  async function installPackages(installOptions?: Partial<NodeInstallOptionsLike>): Promise<void> {
+  async function installPackages(
+    installOptions?: Partial<NodeInstallOptionsLike>,
+  ): Promise<NodeInstallResultLike> {
     assertAlive();
     if (typeof container.install !== 'function') {
       throw new Error('Container does not support install()');
@@ -678,7 +695,7 @@ export async function createNodeSandbox<TContainer extends NodeContainerLike>(
     if (omitOptional !== undefined) forwarded.omitOptional = omitOptional;
     if (cacheBackend !== undefined) forwarded.cacheBackend = cacheBackend;
     if (installOptions?.signal !== undefined) forwarded.signal = installOptions.signal;
-    await container.install(forwarded);
+    return await container.install(forwarded);
   }
 
   // `container.install()` runs lockfile installation (`package-lock.json` v3)

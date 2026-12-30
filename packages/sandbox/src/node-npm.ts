@@ -34,7 +34,7 @@ export interface CreateNpmPackageServiceOptions {
   omitOptional?: boolean;
   /** Forwarded to `container.install({ cacheBackend })`. */
   cacheBackend?: 'indexeddb' | 'opfs' | 'auto';
-  /** Skip optional dependencies with `os`, `cpu`, or lifecycle scripts (default `true`). */
+  /** Skip optional dependencies with unsupported `os`/`cpu` (allowing `wasm32`) or lifecycle scripts (default `true`). */
   pruneOptionalPlatform?: boolean;
   /** Dependency section updated in `package.json` for newly installed packages (default `'dependencies'`). */
   section?: NpmDependencySection;
@@ -90,6 +90,7 @@ interface ResolvedNode {
   readonly resolved: string;
   readonly integrity: string;
   readonly optional: boolean;
+  readonly cpu?: readonly string[];
   readonly bin?: Record<string, string>;
   readonly dependencies: Record<string, string>;
   readonly optionalDependencies: Record<string, string>;
@@ -336,6 +337,7 @@ export function createNpmPackageService(
               resolved,
               integrity,
               optional: item.optional,
+              ...(Array.isArray(versionMeta.cpu) ? { cpu: [...versionMeta.cpu] } : {}),
               ...(bin ? { bin } : {}),
               dependencies: sortStringRecord(childDeps),
               optionalDependencies: sortStringRecord(childOptionalDeps),
@@ -349,6 +351,9 @@ export function createNpmPackageService(
               resolved: node.resolved,
               integrity: node.integrity,
             };
+            if (node.cpu) {
+              lockEntry.cpu = [...node.cpu];
+            }
             if (Object.keys(node.dependencies).length > 0) {
               lockEntry.dependencies = node.dependencies;
             }
@@ -549,8 +554,18 @@ function assertNoLifecycleScripts(
   }
 }
 
+function isSupportedCpu(cpu: unknown): boolean {
+  if (cpu === undefined) return true;
+  return (
+    Array.isArray(cpu) &&
+    cpu.every((value): value is string => typeof value === 'string') &&
+    cpu.includes('wasm32') &&
+    !cpu.includes('!wasm32')
+  );
+}
+
 function hasPlatformOrInstallScript(meta: PackumentVersion): boolean {
-  if (meta.os !== undefined || meta.cpu !== undefined || meta.hasInstallScript === true) {
+  if (meta.os !== undefined || !isSupportedCpu(meta.cpu) || meta.hasInstallScript === true) {
     return true;
   }
   if (isPlainObject(meta.scripts)) {

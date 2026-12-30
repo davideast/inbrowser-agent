@@ -295,6 +295,9 @@ function createFakeContainer(
     },
     async install(installOptions) {
       installCalls.push({ ...installOptions });
+      return {
+        omitted: [{ path: 'node_modules/fsevents', reason: 'unsupported-platform' }],
+      };
     },
     async teardown() {
       teardowns++;
@@ -669,7 +672,10 @@ describe('@inbrowser/sandbox/node', () => {
     expect(harness.installCalls).toHaveLength(0);
 
     // Explicit sandbox.install() forwards configured lockfile install options to container.install().
-    await sandbox.install();
+    const installRes = await sandbox.install();
+    expect(installRes).toEqual({
+      omitted: [{ path: 'node_modules/fsevents', reason: 'unsupported-platform' }],
+    });
     expect(harness.installCalls[0]).toEqual({
       cwd: '/app',
       omitOptional: true,
@@ -709,6 +715,7 @@ describe('@inbrowser/sandbox/node', () => {
           code: 'ENOENT',
         });
       }
+      return { omitted: [] };
     };
     const locklessSandbox = await createNodeSandbox({
       container: locklessHarness.container,

@@ -6,7 +6,10 @@ import {
   type FileStat,
   type FilesystemChange,
   type FilesystemSnapshot,
+  type InstallResult,
   type MountEntry,
+  type OmittedPackage,
+  type OmittedPackageReason,
   type PreviewOptions,
   type SpawnOptions,
   type TerminalDimensions,
@@ -77,6 +80,35 @@ const CONTAINER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}
 
 function isBoundedInt(value: unknown, min: number, max: number): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function isOmittedPackageReason(value: unknown): value is OmittedPackageReason {
+  return (
+    value === 'omit-optional' ||
+    value === 'unsupported-platform' ||
+    value === 'install-script' ||
+    value === 'parent-omitted'
+  );
+}
+
+function parseInstallResult(value: unknown): InstallResult {
+  if (!record(value) || Array.isArray(value) || !Array.isArray(value.omitted))
+    throw fault('EPROTO', 'Malformed sandbox install result');
+  const omitted: OmittedPackage[] = [];
+  for (let i = 0; i < value.omitted.length; i++) {
+    if (!Object.hasOwn(value.omitted, i)) throw fault('EPROTO', 'Malformed sandbox install result');
+    const item: unknown = value.omitted[i];
+    if (
+      !record(item) ||
+      Array.isArray(item) ||
+      typeof item.path !== 'string' ||
+      item.path.length === 0 ||
+      !isOmittedPackageReason(item.reason)
+    )
+      throw fault('EPROTO', 'Malformed sandbox install result');
+    omitted.push({ path: item.path, reason: item.reason });
+  }
+  return { omitted };
 }
 
 function isNonNegativeInt(value: unknown): value is number {
@@ -1183,7 +1215,7 @@ export class SandboxContainer {
     omitOptional?: boolean;
     cacheBackend?: PackageCacheBackend;
     signal?: AbortSignal;
-  }): Promise<void> {
+  }): Promise<InstallResult> {
     if (
       !record(options) ||
       Array.isArray(options) ||
@@ -1251,6 +1283,7 @@ export class SandboxContainer {
     };
     signal?.addEventListener('abort', onAbort, { once: true });
     let timedOut = false;
+    let reply: unknown;
     try {
       const wrapped = rpcPromise.catch((error: unknown) => {
         if (record(error) && error.code === 'ETIMEDOUT') timedOut = true;
@@ -1258,14 +1291,14 @@ export class SandboxContainer {
       });
       if (signal) {
         wrapped.catch(() => {});
-        await Promise.race([
+        reply = await Promise.race([
           wrapped,
-          new Promise<void>((resolve) => {
-            abortWake = resolve;
+          new Promise<undefined>((resolve) => {
+            abortWake = () => resolve(undefined);
           }),
         ]);
       } else {
-        await wrapped;
+        reply = await wrapped;
       }
     } catch (error) {
       if (timedOut || signal?.aborted) await sendAbort();
@@ -1288,6 +1321,7 @@ export class SandboxContainer {
         });
       throw fault('ABORT_ERR', 'Installation aborted', { kind: 'lifecycle' });
     }
+    return parseInstallResult(reply);
   }
 
   async snapshot(): Promise<FilesystemSnapshot> {

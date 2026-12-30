@@ -391,19 +391,40 @@ describe('bin placement and location / install graph hardening', () => {
     );
     // Default install skips optional/devOptional platform-specific or scripted entries
     // (and their subtrees) while still installing pure-JS optional dependencies.
-    await installLocked(mixedOpt.fs, '/app', new AbortController().signal, false, {
-      cacheStore: null,
-    });
+    const defaultRes = await installLocked(
+      mixedOpt.fs,
+      '/app',
+      new AbortController().signal,
+      false,
+      { cacheStore: null },
+    );
     expect(Object.keys(mixedOpt.mounted[0]!).sort()).toEqual([
       '/app/node_modules/ok/package.json',
       '/app/node_modules/pure-opt/package.json',
     ]);
+    expect(defaultRes).toEqual({
+      omitted: [
+        { path: 'node_modules/fsevents', reason: 'unsupported-platform' },
+        { path: 'node_modules/fsevents/node_modules/nested-helper', reason: 'parent-omitted' },
+        { path: 'node_modules/ok/node_modules/native-cpu', reason: 'unsupported-platform' },
+        { path: 'node_modules/ok/node_modules/native-win', reason: 'unsupported-platform' },
+      ],
+    });
 
     // omitOptional: true omits pure-JS optional dependencies too.
-    await installLocked(mixedOpt.fs, '/app', new AbortController().signal, true, {
+    const omitRes = await installLocked(mixedOpt.fs, '/app', new AbortController().signal, true, {
       cacheStore: null,
     });
     expect(Object.keys(mixedOpt.mounted[1]!)).toEqual(['/app/node_modules/ok/package.json']);
+    expect(omitRes).toEqual({
+      omitted: [
+        { path: 'node_modules/fsevents', reason: 'omit-optional' },
+        { path: 'node_modules/fsevents/node_modules/nested-helper', reason: 'parent-omitted' },
+        { path: 'node_modules/ok/node_modules/native-cpu', reason: 'omit-optional' },
+        { path: 'node_modules/ok/node_modules/native-win', reason: 'unsupported-platform' },
+        { path: 'node_modules/pure-opt', reason: 'omit-optional' },
+      ],
+    });
 
     // Required (non-optional) platform-specific, scripted, and linked packages still reject ENOSYS.
     for (const [label, extra] of [
@@ -428,6 +449,255 @@ describe('bin placement and location / install graph hardening', () => {
         'ENOSYS',
       );
     }
+  });
+
+  it('installs wasm32 packages with transitive deps, rejects invalid cpu/os/script combinations, and reports omitted reasons', async () => {
+    const cleanTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({ name: 'pkg', version: '1.0.0' }),
+      },
+      { name: 'package/index.js', body: 'module.exports = "wasm32-ok";\n' },
+    ]);
+    const scriptedTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({
+          name: 'scripted-wasm',
+          version: '1.0.0',
+          scripts: { postinstall: 'node evil.js' },
+        }),
+      },
+    ]);
+    const cleanIntegrity = `sha512-${createHash('sha512').update(cleanTgz).digest('base64')}`;
+    const scriptedIntegrity = `sha512-${createHash('sha512').update(scriptedTgz).digest('base64')}`;
+    const cleanUrl = 'https://registry.npmjs.org/wasm-pkg/-/wasm-pkg-1.0.0.tgz';
+    const scriptedUrl = 'https://registry.npmjs.org/scripted-wasm/-/scripted-wasm-1.0.0.tgz';
+    const fetched: string[] = [];
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const href = String(input);
+        fetched.push(href);
+        if (href === cleanUrl) return new Response(cleanTgz.slice(), { status: 200 });
+        if (href === scriptedUrl) return new Response(scriptedTgz.slice(), { status: 200 });
+        return new Response('not found', { status: 404 });
+      }),
+    );
+
+    const ctx = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {},
+          'node_modules/@rolldown/binding-wasm32-wasi': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: ['wasm32'],
+          },
+          'node_modules/@rolldown/binding-wasm32-wasi/node_modules/wasm-helper': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+          },
+          'node_modules/req-wasm': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            cpu: ['wasm32'],
+          },
+          'node_modules/req-wasm/node_modules/req-helper': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+          },
+          'node_modules/multi-cpu-wasm': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            cpu: ['wasm32', 'x64'],
+          },
+          'node_modules/opt-negated-wasm': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: ['wasm32', '!wasm32'],
+          },
+          'node_modules/opt-x64': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: ['x64'],
+          },
+          'node_modules/opt-negated-only': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: ['!arm64'],
+          },
+          'node_modules/opt-empty-cpu': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: [],
+          },
+          'node_modules/opt-bad-cpu-type': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: 'wasm32',
+          },
+          'node_modules/opt-bad-cpu-elem': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: ['wasm32', 42],
+          },
+          'node_modules/opt-wasm-with-os': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: ['wasm32'],
+            os: ['linux'],
+          },
+          'node_modules/opt-wasm-script': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+            cpu: ['wasm32'],
+            hasInstallScript: true,
+          },
+          'node_modules/opt-wasm-script/node_modules/nested-child': {
+            version: '1.0.0',
+            resolved: cleanUrl,
+            integrity: cleanIntegrity,
+            optional: true,
+          },
+        },
+      },
+    );
+
+    const res = await installLocked(ctx.fs, '/app', new AbortController().signal, false, {
+      cacheStore: null,
+    });
+    expect(Object.keys(ctx.mounted[0]!).sort()).toEqual([
+      '/app/node_modules/@rolldown/binding-wasm32-wasi/index.js',
+      '/app/node_modules/@rolldown/binding-wasm32-wasi/node_modules/wasm-helper/index.js',
+      '/app/node_modules/@rolldown/binding-wasm32-wasi/node_modules/wasm-helper/package.json',
+      '/app/node_modules/@rolldown/binding-wasm32-wasi/package.json',
+      '/app/node_modules/multi-cpu-wasm/index.js',
+      '/app/node_modules/multi-cpu-wasm/package.json',
+      '/app/node_modules/req-wasm/index.js',
+      '/app/node_modules/req-wasm/node_modules/req-helper/index.js',
+      '/app/node_modules/req-wasm/node_modules/req-helper/package.json',
+      '/app/node_modules/req-wasm/package.json',
+    ]);
+    expect(res).toEqual({
+      omitted: [
+        { path: 'node_modules/opt-bad-cpu-elem', reason: 'unsupported-platform' },
+        { path: 'node_modules/opt-bad-cpu-type', reason: 'unsupported-platform' },
+        { path: 'node_modules/opt-empty-cpu', reason: 'unsupported-platform' },
+        { path: 'node_modules/opt-negated-only', reason: 'unsupported-platform' },
+        { path: 'node_modules/opt-negated-wasm', reason: 'unsupported-platform' },
+        { path: 'node_modules/opt-wasm-script', reason: 'install-script' },
+        {
+          path: 'node_modules/opt-wasm-script/node_modules/nested-child',
+          reason: 'parent-omitted',
+        },
+        { path: 'node_modules/opt-wasm-with-os', reason: 'unsupported-platform' },
+        { path: 'node_modules/opt-x64', reason: 'unsupported-platform' },
+      ],
+    });
+    expect(fetched).toEqual([cleanUrl]);
+
+    // omitOptional: true omits optional wasm32 packages and their nested deps too.
+    const omitRes = await installLocked(ctx.fs, '/app', new AbortController().signal, true, {
+      cacheStore: null,
+    });
+    expect(Object.keys(ctx.mounted[1]!).sort()).toEqual([
+      '/app/node_modules/multi-cpu-wasm/index.js',
+      '/app/node_modules/multi-cpu-wasm/package.json',
+      '/app/node_modules/req-wasm/index.js',
+      '/app/node_modules/req-wasm/node_modules/req-helper/index.js',
+      '/app/node_modules/req-wasm/node_modules/req-helper/package.json',
+      '/app/node_modules/req-wasm/package.json',
+    ]);
+    expect(omitRes.omitted).toContainEqual({
+      path: 'node_modules/@rolldown/binding-wasm32-wasi',
+      reason: 'omit-optional',
+    });
+    expect(omitRes.omitted).toContainEqual({
+      path: 'node_modules/@rolldown/binding-wasm32-wasi/node_modules/wasm-helper',
+      reason: 'parent-omitted',
+    });
+
+    // Required invalid cpu/os/script combinations still reject ENOSYS.
+    for (const [label, extra] of [
+      ['req-negated-wasm', { cpu: ['wasm32', '!wasm32'] }],
+      ['req-x64', { cpu: ['x64'] }],
+      ['req-negated-only', { cpu: ['!arm64'] }],
+      ['req-empty-cpu', { cpu: [] }],
+      ['req-non-array-cpu', { cpu: 'wasm32' }],
+      ['req-wasm-os', { cpu: ['wasm32'], os: ['linux'] }],
+      ['req-wasm-script', { cpu: ['wasm32'], hasInstallScript: true }],
+    ] as const) {
+      const badReq = makeFs(
+        {},
+        {
+          lockfileVersion: 3,
+          packages: {
+            '': {},
+            [`node_modules/${label}`]: {
+              version: '1.0.0',
+              resolved: cleanUrl,
+              integrity: cleanIntegrity,
+              ...extra,
+            },
+          },
+        },
+      );
+      await expectCode(
+        installLocked(badReq.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+        'ENOSYS',
+      );
+    }
+
+    // Packed lifecycle scripts inside a wasm32 tarball are still rejected by noLifecycle.
+    const packedScript = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {},
+          'node_modules/scripted-wasm': {
+            version: '1.0.0',
+            resolved: scriptedUrl,
+            integrity: scriptedIntegrity,
+            cpu: ['wasm32'],
+          },
+        },
+      },
+    );
+    await expectCode(
+      installLocked(packedScript.fs, '/app', new AbortController().signal, false, {
+        cacheStore: null,
+      }),
+      'ENOSYS',
+      /lifecycle/i,
+    );
   });
 });
 
