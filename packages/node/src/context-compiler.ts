@@ -1,5 +1,15 @@
 import { parse } from 'es-module-lexer/js';
 import {
+  BENCH_ESBUILD_BYTES_IN,
+  BENCH_ESBUILD_BYTES_OUT,
+  BENCH_ESBUILD_SOURCES,
+  BENCH_ESBUILD_WORKERS_STARTED,
+  BENCH_MARK_LOWERED,
+  BENCH_PREPARE_CONTEXT_SOURCE,
+  BENCH_PREPARE_MODULE_SOURCE,
+  recordBenchCounter,
+} from './bench-counters';
+import {
   HEADER_BYTES,
   REPLY_OK,
   REPLY_TOO_LARGE,
@@ -47,6 +57,9 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
   const worker = new HostWorker(new URL('context-compiler-worker.js', import.meta.url), {
     type: 'module',
   });
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    recordBenchCounter(BENCH_ESBUILD_WORKERS_STARTED);
+  }
   let failed = false;
   await new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -146,6 +159,9 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
     options: CompileOptions,
   ): { source: string } & Pick<ScriptOrigin, 'firstLineShift' | 'insertions'> {
     if (options.module !== undefined) {
+      if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+        recordBenchCounter(BENCH_PREPARE_MODULE_SOURCE);
+      }
       const prepared = prepareModuleSource(source, helper, mark, options.module);
       modules.define(options.module, prepared.topLevelAwait);
       const compiled = lower(prepared.source, filename, true, false);
@@ -173,10 +189,19 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
   ): { source: string } & Pick<ScriptOrigin, 'insertions'> {
     if (!/\b(?:async|await|eval)\b/.test(source)) return { source };
     checkSource(source);
-    if (!skipEval) source = prepareContextSource(source, helper, module);
+    if (!skipEval) {
+      if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+        recordBenchCounter(BENCH_PREPARE_CONTEXT_SOURCE);
+      }
+      source = prepareContextSource(source, helper, module);
+    }
     if (!/\b(?:async|await)\b/.test(source)) return { source };
     checkSource(source);
     if (failed) throw fault('EPIPE', 'Context compiler is unavailable');
+    if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+      recordBenchCounter(BENCH_ESBUILD_SOURCES);
+      recordBenchCounter(BENCH_ESBUILD_BYTES_IN, encoder.encode(source).length);
+    }
     Atomics.store(header, 0, 0);
     worker.postMessage({ source, filename, shared, sourceLimit, outputLimit });
     if (Atomics.wait(header, 0, 0, resourceLimits().timers.contextCompilerMs) === 'timed-out') {
@@ -194,6 +219,10 @@ export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: st
     }
     const result = decoder.decode(new Uint8Array(shared, HEADER_BYTES, length).slice());
     if (status !== REPLY_OK) throw fault('ENOSYS', result || 'Context compilation failed');
+    if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+      recordBenchCounter(BENCH_ESBUILD_BYTES_OUT, length);
+      recordBenchCounter(BENCH_MARK_LOWERED);
+    }
     return markLowered(result, source, helper, module);
   }
   function checkSource(source: string) {
