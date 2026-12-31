@@ -214,7 +214,7 @@ async function runBuild() {
     },
   };
 
-  // Bundle the 5 ESM entries together with chunk splitting so shared code
+  // Bundle the 6 ESM entries together with chunk splitting so shared code
   // (buffer, base64-js, ieee754, process/browser.js, protocol, errors,
   // resource-policy, snapshot, service-worker) is emitted once.
   const esmResult = await build({
@@ -225,6 +225,7 @@ async function runBuild() {
       runtime: 'src/index.ts',
       kernel: 'src/kernel.ts',
       'context-compiler-worker': 'src/context-compiler-worker.ts',
+      'sync-wait-worker': 'src/sync-wait-worker.ts',
       'service-worker': 'src/service-worker.ts',
       process: 'src/process.ts',
     },

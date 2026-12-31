@@ -70,7 +70,11 @@ function startStaticServer(distDir, port) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(HOST_HTML);
         return;
       }
-      if (pathname === '/kernel.js' || pathname === '/process.js') {
+      if (
+        pathname === '/kernel.js' ||
+        pathname === '/process.js' ||
+        pathname === '/sync-wait-worker.js'
+      ) {
         res.setHeader('Content-Security-Policy', WORKER_CSP);
       }
       const filename = path.resolve(distDir, `.${pathname}`);

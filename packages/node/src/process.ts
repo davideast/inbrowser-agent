@@ -53,7 +53,7 @@ import { createV8Builtin } from './builtins/v8';
 import { createWasiBuiltin } from './builtins/wasi';
 import { createWorkerThreadsBuiltin } from './builtins/worker-threads';
 import { createZlibBuiltin } from './builtins/zlib';
-import { type PrepareSyncChild, installSyncWaitHelper } from './child-process';
+import type { PrepareSyncChild } from './child-process';
 import { installSubtleCryptoKeyCapture } from './crypto-keys';
 import { parseEnv } from './env-file';
 import {
@@ -277,11 +277,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const boot = event.data;
   if (record(boot) && boot.type === 'thread-message' && boot.version === VERSION) {
     earlyThreadMessages.push(boot);
-    return;
-  }
-  if (record(boot) && boot.type === 'sync-wait-helper' && boot.version === VERSION) {
-    installSyncWaitHelper();
-    hostPostMessage({ type: 'sync-wait-ready', version: VERSION });
     return;
   }
   if (record(boot) && boot.type === 'boot' && boot.version !== VERSION) {
@@ -3369,10 +3364,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       idle();
       return;
     }
-    await syncHelperReady;
-    const compileContext = asyncContext
-      ? await createContextCompiler(asyncContext.modules, boot.contextCompilerWasmURL)
-      : undefined;
+    const [compileContext] = await Promise.all([
+      asyncContext
+        ? createContextCompiler(asyncContext.modules, boot.contextCompilerWasmURL)
+        : undefined,
+      syncHelperReady,
+    ]);
     asyncContext?.install();
     // Install perf_hooks eagerly so timerify/eventLoopUtilization/nodeTiming and
     // Node's global PerformanceObserver are present before entry/preloads run,
