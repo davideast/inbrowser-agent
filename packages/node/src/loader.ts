@@ -429,9 +429,17 @@ export function createLoader(
     cacheDirty = false;
   }
 
+  function isUninitializedEpoch(version: number | bigint): boolean {
+    return typeof version === 'bigint' && version === 0n;
+  }
+
   function syncFsCache(): number | bigint {
     if (!getFsVersion) return 0;
     const version = getFsVersion();
+    if (isUninitializedEpoch(version)) {
+      invalidateFsCache();
+      return 0n;
+    }
     if (version !== cachedFsVersion) {
       cachedFsVersion = version;
       invalidateFsCache();
@@ -465,8 +473,10 @@ export function createLoader(
     let versionBefore: number | bigint = 0;
     if (cacheable) {
       versionBefore = syncFsCache();
-      const hit = statCache.get(name);
-      if (hit !== undefined) return hit;
+      if (!isUninitializedEpoch(versionBefore)) {
+        const hit = statCache.get(name);
+        if (hit !== undefined) return hit;
+      }
     }
     try {
       const stat = withFsQuery(() => fs.statSync(name));
@@ -474,12 +484,20 @@ export function createLoader(
       if (record(stat) && typeof stat.isFile === 'function' && stat.isFile()) kind = 'file';
       else if (!record(stat) || typeof stat.isDirectory !== 'function' || stat.isDirectory())
         kind = 'dir';
-      if (cacheable && (!getFsVersion || getFsVersion() === versionBefore))
+      if (
+        cacheable &&
+        !isUninitializedEpoch(versionBefore) &&
+        (!getFsVersion || getFsVersion() === versionBefore)
+      )
         setBounded(statCache, name, kind);
       return kind;
     } catch (error) {
       if (record(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
-        if (cacheable && (!getFsVersion || getFsVersion() === versionBefore))
+        if (
+          cacheable &&
+          !isUninitializedEpoch(versionBefore) &&
+          (!getFsVersion || getFsVersion() === versionBefore)
+        )
           setBounded(statCache, name, 'missing');
         return 'missing';
       }
@@ -503,8 +521,10 @@ export function createLoader(
     let versionBefore: number | bigint = 0;
     if (cacheable) {
       versionBefore = syncFsCache();
-      const hit = manifestCache.get(manifest);
-      if (hit !== undefined) return hit;
+      if (!isUninitializedEpoch(versionBefore)) {
+        const hit = manifestCache.get(manifest);
+        if (hit !== undefined) return hit;
+      }
     }
     let raw: string;
     try {
@@ -513,7 +533,11 @@ export function createLoader(
       throw wrapPackageReadError(manifest, error);
     }
     const pkg = parsePackageManifest(manifest, raw);
-    if (cacheable && (!getFsVersion || getFsVersion() === versionBefore))
+    if (
+      cacheable &&
+      !isUninitializedEpoch(versionBefore) &&
+      (!getFsVersion || getFsVersion() === versionBefore)
+    )
       setBounded(manifestCache, manifest, pkg);
     return pkg;
   };
@@ -535,11 +559,17 @@ export function createLoader(
     let versionBefore: number | bigint = 0;
     if (cacheable) {
       versionBefore = syncFsCache();
-      const hit = realpathCache.get(target);
-      if (hit !== undefined) return hit;
+      if (!isUninitializedEpoch(versionBefore)) {
+        const hit = realpathCache.get(target);
+        if (hit !== undefined) return hit;
+      }
     }
     const real = withFsQuery(() => String(fs.realpathSync(target)));
-    if (cacheable && (!getFsVersion || getFsVersion() === versionBefore))
+    if (
+      cacheable &&
+      !isUninitializedEpoch(versionBefore) &&
+      (!getFsVersion || getFsVersion() === versionBefore)
+    )
       setBounded(realpathCache, target, real);
     return real;
   };
@@ -1254,12 +1284,14 @@ export function createLoader(
     let relVersionBefore: number | bigint = 0;
     if (canUseRelCache) {
       relVersionBefore = syncFsCache();
-      relCacheKey = `${parentPath}\0${request}`;
-      const hit = relativeResolveCache.get(relCacheKey);
-      if (hit !== undefined && cache[hit]) {
-        const cached = cache[hit];
-        addChild(parent, cached);
-        return cached.exports;
+      if (!isUninitializedEpoch(relVersionBefore)) {
+        relCacheKey = `${parentPath}\0${request}`;
+        const hit = relativeResolveCache.get(relCacheKey);
+        if (hit !== undefined && cache[hit]) {
+          const cached = cache[hit];
+          addChild(parent, cached);
+          return cached.exports;
+        }
       }
     }
     lastCjsResolved = undefined;

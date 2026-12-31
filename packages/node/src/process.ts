@@ -414,11 +414,15 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   const sys = new Syscalls(boot.port, boot.shared, limits.syscall.callTimeoutMs, maxSyscallBytes);
   // Per-process kernel-written 64-bit VFS change counter. Captured in closure
   // scope before guest code runs and never exposed on any guest-reachable object.
-  // Falls back to the local counter when absent.
-  const fsEpochView =
+  // Only enabled once a nonzero value has been written by the kernel (protects
+  // against a stale cached kernel.js or any failure to initialize the buffer);
+  // otherwise falls back to the local counter and microtask reset.
+  const rawFsEpochView =
     boot.fsEpoch instanceof SharedArrayBuffer && boot.fsEpoch.byteLength === 8
       ? new HostBigUint64Array(boot.fsEpoch)
       : undefined;
+  const fsEpochView =
+    rawFsEpochView && hostAtomicsLoad(rawFsEpochView, 0) !== 0n ? rawFsEpochView : undefined;
   const readFsEpoch = fsEpochView ? (): bigint => hostAtomicsLoad(fsEpochView, 0) : undefined;
   let fsVersion = 0;
   let loaderFsDepth = 0;

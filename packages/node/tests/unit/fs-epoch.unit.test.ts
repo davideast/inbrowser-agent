@@ -230,12 +230,9 @@ afterAll(() => {
 });
 
 describe('kernel per-process fsEpoch property and isolation tests', () => {
-  it('increments fsEpoch on every volume delta across all mutating operations and restore', () => {
+  it('increments fsEpoch on every volume delta across multiple seeds, fd churn, all mutating ops, and restore', () => {
     const p1 = attachProc(true);
     const p2 = attachProc(true);
-    const openFds: number[] = [];
-    const rand = makePrng(0x244beef);
-    const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
 
     const dirs = ['/a', '/b', '/a/sub', '/b/sub'];
     const files = ['/a/f1', '/a/f2', '/b/f1', '/a/sub/f3', '/b/sub/f4'];
@@ -243,174 +240,199 @@ describe('kernel per-process fsEpoch property and isolation tests', () => {
     const allPaths = [...dirs, ...files, ...links];
 
     let mutationsObserved = 0;
+    let fdWritesObserved = 0;
+    let fdChurnCount = 0;
 
-    for (let step = 0; step < 320; step++) {
-      const snapBefore = captureFullVolume();
-      const fullBefore = fullFingerprint(snapBefore);
-      const epochBefore1 = p1.readEpoch();
-      const epochBefore2 = p2.readEpoch();
-      expect(epochBefore1).toBe(epochBefore2);
+    for (const seed of [0x244beef, 0x9e3779b9, 0x1337c0de]) {
+      const openFds: number[] = [];
+      const rand = makePrng(seed);
+      const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
 
-      const op = Math.floor(rand() * 20);
-      try {
-        switch (op) {
-          case 0:
-            p1.sys.call('fs.mkdirSync', [pick(dirs), { recursive: rand() < 0.7 }]);
-            break;
-          case 1:
-            p1.sys.call('fs.writeFileSync', [
-              pick(files),
-              `step-${step}-${Math.floor(rand() * 100)}`,
-            ]);
-            break;
-          case 2:
-            p1.sys.call('fs.appendFileSync', [pick(files), `app-${step}`]);
-            break;
-          case 3:
-            p1.sys.call('fs.unlinkSync', [pick([...files, ...links])]);
-            break;
-          case 4:
-            p1.sys.call('fs.rmdirSync', [pick(dirs)]);
-            break;
-          case 5:
-            p1.sys.call('fs.rmSync', [
-              pick(allPaths),
-              { recursive: rand() < 0.5, force: rand() < 0.3 },
-            ]);
-            break;
-          case 6:
-            p1.sys.call('fs.renameSync', [pick(allPaths), pick(allPaths)]);
-            break;
-          case 7:
-            p1.sys.call('fs.symlinkSync', [pick(files), pick(links)]);
-            break;
-          case 8:
-            p1.sys.call('fs.linkSync', [pick(files), pick(files)]);
-            break;
-          case 9:
-            p1.sys.call('fs.copyFileSync', [pick(files), pick(files)]);
-            break;
-          case 10:
-            // Keep owner read+exec so snapshot can inspect, while varying write/group/other bits.
-            p1.sys.call('fs.chmodSync', [
-              pick([...files, ...dirs]),
-              pick([0o755, 0o744, 0o700, 0o555]),
-            ]);
-            break;
-          case 11:
-            p1.sys.call('fs.utimesSync', [pick(files), 1000 + step, 2000 + step]);
-            break;
-          case 12:
-            p1.sys.call('fs.lutimesSync', [pick([...files, ...links]), 1500 + step, 2500 + step]);
-            break;
-          case 13: {
-            // Open file with O_CREAT|O_RDWR or O_RDWR|O_TRUNC
-            const flags = rand() < 0.5 ? 2 | 64 : 2 | 512;
-            const fd = p1.sys.call('fs.openSync', [pick(files), flags, 0o644]) as number;
-            if (openFds.length < 6) openFds.push(fd);
-            else p1.sys.call('fs.closeSync', [fd]);
-            break;
-          }
-          case 14: {
-            // Write via open fd (may have been renamed or unlinked since open!)
-            if (openFds.length > 0) {
-              const fd = pick(openFds);
-              const bytes = new TextEncoder().encode(`fd-${step}`);
-              p1.sys.call('fs.writeSync', [fd, bytes, 0, bytes.byteLength, 0]);
+      for (let step = 0; step < 320; step++) {
+        const snapBefore = captureFullVolume();
+        const fullBefore = fullFingerprint(snapBefore);
+        const epochBefore1 = p1.readEpoch();
+        const epochBefore2 = p2.readEpoch();
+        expect(epochBefore1).toBe(epochBefore2);
+
+        const op = Math.floor(rand() * 21);
+        try {
+          switch (op) {
+            case 0:
+              p1.sys.call('fs.mkdirSync', [pick(dirs), { recursive: rand() < 0.7 }]);
+              break;
+            case 1:
+              p1.sys.call('fs.writeFileSync', [
+                pick(files),
+                `step-${seed}-${step}-${Math.floor(rand() * 100)}`,
+              ]);
+              break;
+            case 2:
+              p1.sys.call('fs.appendFileSync', [pick(files), `app-${step}`]);
+              break;
+            case 3:
+              p1.sys.call('fs.unlinkSync', [pick([...files, ...links])]);
+              break;
+            case 4:
+              p1.sys.call('fs.rmdirSync', [pick(dirs)]);
+              break;
+            case 5:
+              p1.sys.call('fs.rmSync', [
+                pick(allPaths),
+                { recursive: rand() < 0.5, force: rand() < 0.3 },
+              ]);
+              break;
+            case 6:
+              p1.sys.call('fs.renameSync', [pick(allPaths), pick(allPaths)]);
+              break;
+            case 7:
+              p1.sys.call('fs.symlinkSync', [pick(files), pick(links)]);
+              break;
+            case 8:
+              p1.sys.call('fs.linkSync', [pick(files), pick(files)]);
+              break;
+            case 9:
+              p1.sys.call('fs.copyFileSync', [pick(files), pick(files)]);
+              break;
+            case 10:
+              // Keep owner read+exec so snapshot can inspect, while varying write/group/other bits.
+              p1.sys.call('fs.chmodSync', [
+                pick([...files, ...dirs]),
+                pick([0o755, 0o744, 0o700, 0o555]),
+              ]);
+              break;
+            case 11:
+              p1.sys.call('fs.utimesSync', [pick(files), 1000 + step, 2000 + step]);
+              break;
+            case 12:
+              p1.sys.call('fs.lutimesSync', [pick([...files, ...links]), 1500 + step, 2500 + step]);
+              break;
+            case 13: {
+              // Churn descriptors: when at cap, replace an existing open fd so writes
+              // continuously target freshly opened, renamed, and unlinked descriptors.
+              if (openFds.length >= 4) {
+                const idx = Math.floor(rand() * openFds.length);
+                const oldFd = openFds.splice(idx, 1)[0]!;
+                try {
+                  p1.sys.call('fs.closeSync', [oldFd]);
+                } catch {
+                  // Ignore.
+                }
+                fdChurnCount++;
+              }
+              const flags = rand() < 0.5 ? 2 | 64 : 2 | 512;
+              const fd = p1.sys.call('fs.openSync', [pick(files), flags, 0o644]) as number;
+              openFds.push(fd);
+              break;
             }
-            break;
-          }
-          case 15: {
-            if (openFds.length > 0) {
-              const fd = pick(openFds);
-              p1.sys.call('fs.ftruncateSync', [fd, Math.floor(rand() * 12)]);
+            case 14: {
+              if (openFds.length > 0) {
+                const fd = pick(openFds);
+                const bytes = new TextEncoder().encode(`fd-${seed}-${step}`);
+                p1.sys.call('fs.writeSync', [fd, bytes, 0, bytes.byteLength, 0]);
+                fdWritesObserved++;
+              }
+              break;
             }
-            break;
-          }
-          case 16: {
-            if (openFds.length > 0) {
-              const fd = pick(openFds);
-              p1.sys.call('fs.fchmodSync', [fd, pick([0o644, 0o755, 0o600])]);
+            case 15: {
+              if (openFds.length > 0) {
+                const fd = pick(openFds);
+                p1.sys.call('fs.ftruncateSync', [fd, Math.floor(rand() * 12)]);
+              }
+              break;
             }
-            break;
-          }
-          case 17: {
-            if (openFds.length > 0) {
-              const fd = pick(openFds);
-              p1.sys.call('fs.futimesSync', [fd, 3000 + step, 4000 + step]);
+            case 16: {
+              if (openFds.length > 0) {
+                const fd = pick(openFds);
+                p1.sys.call('fs.fchmodSync', [fd, pick([0o644, 0o755, 0o600])]);
+              }
+              break;
             }
-            break;
-          }
-          case 18: {
-            // Host mount (valid or intentionally failing midway on bad path)
-            if (rand() < 0.7) {
-              rpc({
-                op: 'mount',
-                files: { [pick(files)]: new TextEncoder().encode(`mnt-${step}`) },
-              });
-            } else {
-              rpc({
-                op: 'mount',
-                files: {
-                  [pick(files)]: new TextEncoder().encode(`ok-${step}`),
-                  '../bad': new TextEncoder().encode('fail'),
-                },
-              });
+            case 17: {
+              if (openFds.length > 0) {
+                const fd = pick(openFds);
+                p1.sys.call('fs.futimesSync', [fd, 3000 + step, 4000 + step]);
+              }
+              break;
             }
-            break;
-          }
-          case 19: {
-            // Host installCommit (valid or intentionally failing) or host container.fs
-            if (rand() < 0.5) {
-              kfs('writeFileSync', pick(files), `host-${step}`);
-            } else if (rand() < 0.7) {
-              rpc({
-                op: 'installCommit',
-                cwd: '/',
-                files: { '/node_modules/p/index.js': new TextEncoder().encode(`pkg-${step}`) },
-                executables: [],
-                links: [],
-              });
-            } else {
-              rpc({
-                op: 'installCommit',
-                cwd: '/nonexistent-cwd',
-                files: {},
-                executables: [],
-                links: [],
-              });
+            case 18: {
+              if (rand() < 0.7) {
+                rpc({
+                  op: 'mount',
+                  files: { [pick(files)]: new TextEncoder().encode(`mnt-${step}`) },
+                });
+              } else {
+                rpc({
+                  op: 'mount',
+                  files: {
+                    [pick(files)]: new TextEncoder().encode(`ok-${step}`),
+                    '../bad': new TextEncoder().encode('fail'),
+                  },
+                });
+              }
+              break;
             }
-            break;
+            case 19: {
+              if (rand() < 0.5) {
+                kfs('writeFileSync', pick(files), `host-${step}`);
+              } else if (rand() < 0.7) {
+                rpc({
+                  op: 'installCommit',
+                  cwd: '/',
+                  files: { '/node_modules/p/index.js': new TextEncoder().encode(`pkg-${step}`) },
+                  executables: [],
+                  links: [],
+                });
+              } else {
+                rpc({
+                  op: 'installCommit',
+                  cwd: '/nonexistent-cwd',
+                  files: {},
+                  executables: [],
+                  links: [],
+                });
+              }
+              break;
+            }
+            case 20: {
+              if (openFds.length > 0) {
+                const idx = Math.floor(rand() * openFds.length);
+                const fd = openFds.splice(idx, 1)[0]!;
+                p1.sys.call('fs.closeSync', [fd]);
+                fdChurnCount++;
+              }
+              break;
+            }
           }
+        } catch {
+          // Expected on failing ops (ENOENT/EEXIST/EISDIR/invalid mount, etc.).
         }
-      } catch {
-        // Expected on failing ops (ENOENT/EEXIST/EISDIR/invalid mount, etc.).
+
+        const snapAfter = captureFullVolume();
+        const fullAfter = fullFingerprint(snapAfter);
+        const epochAfter1 = p1.readEpoch();
+        const epochAfter2 = p2.readEpoch();
+
+        expect(epochAfter1).toBe(epochAfter2);
+
+        if (fullAfter !== fullBefore) {
+          mutationsObserved++;
+          expect(epochAfter1).toBeGreaterThan(epochBefore1);
+        }
       }
 
-      const snapAfter = captureFullVolume();
-      const fullAfter = fullFingerprint(snapAfter);
-      const epochAfter1 = p1.readEpoch();
-      const epochAfter2 = p2.readEpoch();
-
-      // Both attached processes must observe identical kernel-written epochs.
-      expect(epochAfter1).toBe(epochAfter2);
-
-      if (fullAfter !== fullBefore) {
-        mutationsObserved++;
-        expect(epochAfter1).toBeGreaterThan(epochBefore1);
-      }
-    }
-
-    // Close open fds before testing restore.
-    for (const fd of openFds) {
-      try {
-        p1.sys.call('fs.closeSync', [fd]);
-      } catch {
-        // Ignore.
+      for (const fd of openFds) {
+        try {
+          p1.sys.call('fs.closeSync', [fd]);
+        } catch {
+          // Ignore.
+        }
       }
     }
 
-    expect(mutationsObserved).toBeGreaterThan(50);
+    expect(mutationsObserved).toBeGreaterThan(150);
+    expect(fdWritesObserved).toBeGreaterThan(20);
+    expect(fdChurnCount).toBeGreaterThan(10);
 
     // Explicitly verify open-then-unlink and open-then-rename writes via fd.
     kfs('mkdirSync', '/fdtest', { recursive: true });
@@ -673,6 +695,92 @@ describe('loader epoch ordering, in-flight race, mock safety, and blocking call 
     unmock();
     expect(callTarget()).toBe('real');
   });
+
+  it('treats an unwritten 0n epoch as uninitialized and does not cache relative resolution across an in-flight change', () => {
+    // 1. Stale kernel / unwritten 0n epoch: a file created after a failed lookup must be found.
+    let created = false;
+    const staleFs = {
+      statSync: (p: string) => {
+        if (p === '/' || p === '/app') return { isFile: () => false, isDirectory: () => true };
+        if (p === '/app/late.cjs' && created) {
+          return { isFile: () => true, isDirectory: () => false };
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      realpathSync: (p: string) => p,
+      readFileSync: () => 'module.exports = "late-ok";',
+    } as unknown as ReturnType<typeof createFs>;
+    const staleBuiltins: Record<string, unknown> = { fs: staleFs };
+    createLoader(
+      staleFs,
+      staleBuiltins,
+      {},
+      {
+        base: 'https://example.test/__modules__/',
+        cwd: () => '/app',
+        getFsVersion: () => 0n,
+        publish: async () => {},
+        retain: () => () => {},
+      },
+      parseExecArgv([]),
+    );
+    const staleMod = staleBuiltins.module as { _resolveFilename: (id: string) => string };
+    expect(() => staleMod._resolveFilename('/app/late.cjs')).toThrow();
+    created = true;
+    expect(staleMod._resolveFilename('/app/late.cjs')).toBe('/app/late.cjs');
+
+    // 2. Relative resolution cache must not store a stale path under a later epoch when
+    // the volume changes during Module._resolveFilename (kills resync-before-store mutation).
+    let epoch = 1n;
+    let useNewTarget = false;
+    let injectedRace = false;
+    const relFs = {
+      statSync: (p: string) => {
+        if (p === '/' || p === '/app') return { isFile: () => false, isDirectory: () => true };
+        if (p === '/app/caller.cjs') return { isFile: () => true, isDirectory: () => false };
+        if (p === '/app/rel.js' && !useNewTarget) {
+          return { isFile: () => true, isDirectory: () => false };
+        }
+        if (p === '/app/rel.json' && useNewTarget) {
+          return { isFile: () => true, isDirectory: () => false };
+        }
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+      realpathSync: (p: string) => {
+        if (p === '/app/rel.js' && !injectedRace) {
+          injectedRace = true;
+          // Volume swaps ./rel.js -> ./rel.json while resolving ./rel.
+          useNewTarget = true;
+          epoch++;
+        }
+        return p;
+      },
+      readFileSync: (p: string) => {
+        if (p === '/app/caller.cjs') return 'module.exports = () => require("./rel");';
+        if (p === '/app/rel.js') return 'module.exports = "old-js";';
+        if (p === '/app/rel.json') return '{"v":"new-json"}';
+        throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      },
+    } as unknown as ReturnType<typeof createFs>;
+    const relBuiltins: Record<string, unknown> = { fs: relFs };
+    const relLoader = createLoader(
+      relFs,
+      relBuiltins,
+      {},
+      {
+        base: 'https://example.test/__modules__/',
+        cwd: () => '/app',
+        getFsVersion: () => epoch,
+        publish: async () => {},
+        retain: () => () => {},
+      },
+      parseExecArgv([]),
+    );
+    const callRel = relLoader.load('/app/caller.cjs') as () => unknown;
+    expect(callRel()).toBe('old-js');
+    // Second call must NOT hit a stale relativeResolveCache entry stored under epoch=2.
+    expect(callRel()).toEqual({ v: 'new-json' });
+  });
 });
 
 describe('WASI validateDir epoch caching and security invariants', () => {
@@ -823,5 +931,127 @@ describe('WASI validateDir epoch caching and security invariants', () => {
     kfs('symlinkSync', '/outside', '/ws/a/b/c/d');
     const secLen = writeStr(64, 'a/b/c/d/secret.txt');
     expect(imp.path_filestat_get!(3, 0, 64, secLen, 512)).toBe(76);
+  });
+
+  it('kills WASI safety mutations: mid-walk swaps, cached non-exec dir, cached absolute symlink, and cached symlink hop limit', () => {
+    const proc = attachProc(true);
+    kfs('mkdirSync', '/jail/nested/deep', { recursive: true });
+    kfs('mkdirSync', '/jail/noexec/sub', { recursive: true });
+    kfs('writeFileSync', '/jail/noexec/sub/f.txt', 'ok');
+    kfs('chmodSync', '/jail/noexec', 0o600);
+    kfs('mkdirSync', '/outside', { recursive: true });
+    kfs('writeFileSync', '/outside/secret.txt', 'nope');
+    kfs('symlinkSync', '/outside', '/jail/abs');
+    // 33-hop symlink chain (> MAX_SYMLINK_HOPS = 32) ending at a real file.
+    kfs('mkdirSync', '/jail/chain', { recursive: true });
+    kfs('writeFileSync', '/jail/chain/target.txt', 'ok');
+    for (let i = 0; i < 33; i++) {
+      const next = i === 32 ? 'target.txt' : `s${i + 1}`;
+      kfs('symlinkSync', next, `/jail/chain/s${i}`);
+    }
+
+    let midWalkAction: ((p: string) => void) | undefined;
+    const rawFs = createFs(proc.sys, () => '/');
+    const wrappedFs = {
+      ...rawFs,
+      lstatSync: ((p: unknown, ...rest: unknown[]) => {
+        const res = Reflect.apply(rawFs.lstatSync, rawFs, [p, ...rest]);
+        if (typeof p === 'string' && midWalkAction) midWalkAction(p);
+        return res;
+      }) as typeof rawFs.lstatSync,
+    };
+
+    const WASI = createWasiClass({
+      fs: wrappedFs,
+      sys: proc.sys,
+      cwd: () => '/',
+      hrtimeNs: () => 0n,
+      exit: ((code: number) => {
+        throw new Error(`exit ${code}`);
+      }) as (code: number) => never,
+      getFsEpoch: proc.readEpoch,
+    });
+    const wasi = new WASI({
+      version: 'preview1',
+      preopens: { '/jail': '/jail' },
+      returnOnExit: true,
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const imp = wasi.wasiImport as Record<string, (...a: number[]) => number>;
+    wasi.initialize({ exports: { memory } } as unknown as WebAssembly.Instance);
+    const bytes = new Uint8Array(memory.buffer);
+    const writeStr = (ptr: number, s: string) => {
+      const enc = new TextEncoder().encode(s);
+      bytes.set(enc, ptr);
+      return enc.byteLength;
+    };
+
+    // 1. Cached non-exec directory must still enforce EACCES (2) on the second lookup
+    // (using `noexec/.` so dotLast() would otherwise succeed on lstat('/jail/noexec')).
+    const noexecLen = writeStr(64, 'noexec/.');
+    expect(imp.path_filestat_get!(3, 0, 64, noexecLen, 512)).toBe(2);
+    expect(imp.path_filestat_get!(3, 0, 64, noexecLen, 512)).toBe(2);
+
+    // 2. Cached absolute symlink in sub-preopen must still enforce ENOTCAPABLE (76) on 2nd lookup.
+    const absLen = writeStr(64, 'abs/secret.txt');
+    expect(imp.path_filestat_get!(3, 0, 64, absLen, 512)).toBe(76);
+    expect(imp.path_filestat_get!(3, 0, 64, absLen, 512)).toBe(76);
+
+    // 3. Cached 33-symlink chain must still enforce MAX_SYMLINK_HOPS -> ELOOP (32) on 2nd lookup.
+    const chainLen = writeStr(64, 'chain/s0');
+    expect(imp.path_filestat_get!(3, 1 /* LOOKUP_SYMLINK_FOLLOW */, 64, chainLen, 512)).toBe(32);
+    expect(imp.path_filestat_get!(3, 1 /* LOOKUP_SYMLINK_FOLLOW */, 64, chainLen, 512)).toBe(32);
+
+    // 4. Mid-walk mutation during validateDir must NOT stamp the post-mutation epoch.
+    const deepLen = writeStr(64, 'nested/deep');
+    expect(
+      imp.path_open!(
+        3,
+        0,
+        64,
+        deepLen,
+        2 /* OFLAGS_DIRECTORY */,
+        (1n << 21n) as unknown as number,
+        0n as unknown as number,
+        0,
+        256,
+      ),
+    ).toBe(0);
+    const dirFd = new DataView(memory.buffer).getUint32(256, true);
+    let swappedValidateDir = false;
+    midWalkAction = (p: string) => {
+      if (!swappedValidateDir && p === '/jail/nested/deep') {
+        swappedValidateDir = true;
+        // Swap ancestor /jail/nested to a symlink right after validateDir's last lstat.
+        kfs('renameSync', '/jail/nested', '/jail/nested_moved');
+        kfs('symlinkSync', '/jail/nested_moved', '/jail/nested');
+      }
+    };
+    // First call completes its walk before seeing the swap; MUST NOT stamp the new epoch.
+    imp.fd_filestat_get!(dirFd, 512);
+    midWalkAction = undefined;
+    expect(swappedValidateDir).toBe(true);
+    // Next call MUST re-walk and reject with ENOTCAPABLE (76).
+    expect(imp.fd_filestat_get!(dirFd, 512)).toBe(76);
+
+    // 5. Mid-walk mutation during resolvePath intermediate lookup must NOT store the
+    // stale directory component under the later epoch.
+    kfs('mkdirSync', '/jail/swapdir/inner', { recursive: true });
+    kfs('writeFileSync', '/jail/swapdir/inner/ok.txt', 'ok');
+    let swappedComp = false;
+    midWalkAction = (p: string) => {
+      if (!swappedComp && p === '/jail/swapdir') {
+        swappedComp = true;
+        kfs('renameSync', '/jail/swapdir', '/jail/swapdir_orig');
+        kfs('symlinkSync', '/outside', '/jail/swapdir');
+      }
+    };
+    const swapLen = writeStr(64, 'swapdir/inner/ok.txt');
+    imp.path_filestat_get!(3, 0, 64, swapLen, 512);
+    midWalkAction = undefined;
+    expect(swappedComp).toBe(true);
+    // Next lookup of swapdir/secret.txt MUST see the symlink and reject with ENOTCAPABLE (76).
+    const secSwapLen = writeStr(64, 'swapdir/secret.txt');
+    expect(imp.path_filestat_get!(3, 0, 64, secSwapLen, 512)).toBe(76);
   });
 });
