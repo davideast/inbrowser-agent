@@ -706,14 +706,17 @@ export function createChildProcess(
     if (!mayUseSyncChild(entryPath, preloads, cwd, evalSource)) return Promise.resolve();
     syncHelperReady = new Promise<void>((resolve, reject) => {
       let settled = false;
-      const worker = new HostWorker(new URL('sync-wait-worker.js', import.meta.url), {
+      const workerUrl = new URL('sync-wait-worker.js', import.meta.url);
+      const worker = new HostWorker(workerUrl, {
         type: 'module',
       });
       const timer = hostSetTimeout(() => {
         if (settled) return;
         settled = true;
         worker.terminate();
-        reject(fault('ETIMEDOUT', 'Sync child helper worker startup timed out'));
+        reject(
+          fault('ETIMEDOUT', `Sync child helper worker startup timed out (${workerUrl.href})`),
+        );
       }, 5000);
       worker.onmessage = (ev: MessageEvent<unknown>) => {
         if (settled) return;
@@ -734,7 +737,13 @@ export function createChildProcess(
         settled = true;
         hostClearTimeout(timer);
         worker.terminate();
-        reject(fault('EASSET', ev.message || 'Sync child helper worker failed to start'));
+        const detail = ev && typeof ev.message === 'string' && ev.message ? `: ${ev.message}` : '';
+        reject(
+          fault(
+            'EASSET',
+            `Sync child helper worker failed (${workerUrl.href}); check assetBaseURL and hosting headers${detail}`,
+          ),
+        );
       };
       worker.postMessage({ type: 'sync-wait-helper', version: VERSION });
     });

@@ -31,12 +31,16 @@ const textEncoder = new TextEncoder();
 
 let activeAbort: ((reason: unknown) => void) | null = null;
 self.addEventListener('error', (event: ErrorEvent) => {
-  event.preventDefault();
-  activeAbort?.(event.error ?? event.message);
+  if (activeAbort !== null) {
+    event.preventDefault();
+    activeAbort(event.error ?? event.message);
+  }
 });
 self.addEventListener('unhandledrejection', (event: PromiseRejectionEvent) => {
-  event.preventDefault();
-  activeAbort?.(event.reason);
+  if (activeAbort !== null) {
+    event.preventDefault();
+    activeAbort(event.reason);
+  }
 });
 
 function installRunHandler(): void {
@@ -346,10 +350,16 @@ function installRunHandler(): void {
   };
 }
 
-// Wait for the parent's sync-wait-helper ping before replying sync-wait-ready:
-// replying at top-level during module evaluation can let a CJS parent enter
-// Atomics.wait in the onmessage microtask before the parent->helper channel
-// finishes draining post-evaluation startup in Chromium.
+// Require a full parent -> helper -> parent round-trip before replying
+// sync-wait-ready. By the time the parent handles sync-wait-ready, its task
+// queue has already delivered DedicatedWorker::OnScriptLoadStarted, this
+// module worker has finished top-level evaluation and entered its event loop
+// (receiving sync-wait-helper), and the parent->helper message channel has
+// delivered a message end-to-end. Empirically, posting sync-wait-ready at
+// top level during module evaluation deadlocked CJS entries that entered
+// Atomics.wait in the onmessage microtask in Chromium (exact Blink internal
+// ordering between post-evaluation startup and message dispatch was not
+// traced, so keep the round-trip handshake).
 self.onmessage = (bootEvent: MessageEvent<unknown>) => {
   const boot = bootEvent.data;
   if (record(boot) && boot.type === 'sync-wait-helper' && boot.version === VERSION) {
