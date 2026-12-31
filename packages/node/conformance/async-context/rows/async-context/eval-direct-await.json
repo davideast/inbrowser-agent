@@ -1,0 +1,13 @@
+{
+  "id": "async-context#eval-direct-await",
+  "surface": "async-context",
+  "title": "Direct eval of await, multi-argument eval, non-string eval, and post-await eval",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/eval-direct-await.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Diverged in Chromium against Node v24.23.0: non-string eval and post-await direct eval match, but direct eval(\"await 1\") throws Error instead of SyntaxError, and multi-argument direct eval throws ENOSYS instead of returning 3."
+}

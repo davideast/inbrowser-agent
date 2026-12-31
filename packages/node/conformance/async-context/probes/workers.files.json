@@ -1,0 +1,5 @@
+{
+  "files": {
+    "/work/worker-child.cjs": "'use strict';\nconst { AsyncLocalStorage } = require('node:async_hooks');\nconst { parentPort } = require('node:worker_threads');\nconst als = new AsyncLocalStorage();\nconst initial = als.getStore() ?? null;\nasync function job(id, ms) {\n  return als.run(id, async () => {\n    await new Promise((r) => setTimeout(r, ms));\n    await null;\n    return id + ':' + (als.getStore() ?? null);\n  });\n}\nPromise.all([job('wA', 15), job('wB', 3)]).then((res) => {\n  parentPort.postMessage({ initial, res });\n});\n"
+  }
+}

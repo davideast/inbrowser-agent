@@ -1,0 +1,5 @@
+{
+  "files": {
+    "/work/await-ident.cjs": "'use strict';\nfunction takeAwaitParam(await) {\n  return await + 2;\n}\nmodule.exports = { takeAwaitParam };\n"
+  }
+}

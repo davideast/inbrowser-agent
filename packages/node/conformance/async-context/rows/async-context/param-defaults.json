@@ -1,0 +1,13 @@
+{
+  "id": "async-context#param-defaults",
+  "surface": "async-context",
+  "title": "Async parameter defaults, TDZ, enterWith, and non-keyword async/await syntax",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/param-defaults.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: throwing/destructuring/TDZ parameter defaults reject, enterWith in defaults, async arrows in defaults, and non-keyword async/await identifiers (including CJS await parameter in await-ident.cjs), labels, strings, regexes, and comments."
+}

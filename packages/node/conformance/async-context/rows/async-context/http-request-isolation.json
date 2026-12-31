@@ -1,0 +1,14 @@
+{
+  "id": "async-context#http-request-isolation",
+  "surface": "async-context",
+  "title": "Concurrent HTTP request ALS isolation, enterWith, exit, POST, streaming, and disable",
+  "lane": "fs-process-http",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "harness": "http-preview",
+  "probe": "probes/http-request-isolation.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium via http-preview: concurrent GET/POST/error/chunked requests, enterWith, exit, AsyncResource, sequential disable(), and follow-up request isolation."
+}

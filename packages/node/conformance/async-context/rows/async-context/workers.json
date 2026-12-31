@@ -1,0 +1,13 @@
+{
+  "id": "async-context#workers",
+  "surface": "async-context",
+  "title": "worker_threads file/eval workers and MessageChannel with asyncContext",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/workers.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: file worker, eval worker with AsyncFunction, and MessageChannel ALS propagation and isolation."
+}

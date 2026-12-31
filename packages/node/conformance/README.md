@@ -10,7 +10,8 @@ It is excluded from the published npm tarball (`package.json` `files` only ships
 - `rows/<surface>/<slug>.json` - One JSON file per conformance row so parallel branches never conflict on a monolithic table.
 - `probes/*.mjs` - Deterministic guest scripts run identically in pinned native Node `v24.23.0` and inside `BrowserContainer` in headless Chromium.
 - `scripts/capture-census.mjs` - Regenerates the static API census from the running Node binary.
-- `scripts/run-diff.mjs` - Validates all row files, runs differential probes live against `NODE_ORACLE_BIN` (defaults to current Node if `v24.23.0`, else `~/.local/node-v24.23.0/bin/node`) and Chromium, and outputs a JSON scorecard with `conforming_rows`. `--strict` (used in `node-e2e` CI) fails non-zero on any mismatch, failure, diverged, or unverified tracked row.
+- `scripts/run-diff.mjs` - Validates all row files, runs differential probes live against `NODE_ORACLE_BIN` (defaults to current Node if `v24.23.0`, else `~/.local/node-v24.23.0/bin/node`) and Chromium (or Firefox via `--browser firefox`), and outputs a JSON scorecard with `conforming_rows`. `--strict` (used in `node-e2e` CI) fails non-zero on any mismatch, failure, diverged, or unverified tracked row. Also accepts `--rows-dir DIR`, `--boot-options JSON`, and `--strict-no-regress` (executes every tracked row, rejects `unverified` rows and any `conforms` regression, allows declared `diverged` rows, and reports `newly_matching`).
+- `async-context/rows/async-context/<slug>.json` and `async-context/probes/*.{cjs,mjs}` - Separate differential parity suite for `asyncContext: 'experimental'` (see below).
 
 ## Row statuses
 
@@ -33,6 +34,21 @@ bun run --cwd packages/node conformance:diff -- --validate-only
 # Run live strict differential probes against pinned Node v24.23.0 and Chromium
 PORT=4680 NODE_ORACLE_BIN="$HOME/.local/node-v24.23.0/bin/node" \
   bun run --cwd packages/node conformance:diff -- --strict
+```
+
+## Experimental `asyncContext` parity suites
+
+Two separate suites track `asyncContext: 'experimental'` parity against Node `v24.23.0` while keeping known failures visible without weakening the blocking `conformance:diff -- --strict` gate (which rejects any `diverged` row) or modifying upstream `v1`/`v2`:
+
+- **Differential probes (`async-context/`):** 27 rows (26 `.cjs` probes plus `esm-top-level-await.mjs`), currently 15 `conforms` and 12 `diverged` in Chromium (12/27 in Firefox: `esm-top-level-await` hits the known guest `.mjs` entry failure, `stack-traces-lines` reports unmapped lines because Firefox lacks `Error.prepareStackTrace`, and `http-request-isolation` matches all ALS stores but receives empty POST bodies through preview). Probes use `.cjs` entries so they can also run under `--browser firefox`, where guest `.mjs` entry currently fails. Covers thenables, `Promise` subclasses/identity/v24 statics, async generators, `for await`, `await using`, class/object async methods, async arrow lexical bindings, parameter defaults and non-keyword `async`/`await`, nested `run`/`enterWith`/`exit`, `try`/`catch`/`finally`, sync throw vs reject, unhandled rejections, stack lines/columns, `Function.prototype.toString`, `eval`/`AsyncFunction`/`vm`, `require()` of async ESM, ESM top-level await, `worker_threads`, HTTP request isolation (`http-preview`), streams, `createHook` lifecycle and exact `PROMISE` traces, and microtask ordering.
+- **Upstream Node tests (`upstream/suite-async-context.json` / `baseline-async-context.json`):** 83 of 145 scanned files from `test/parallel/test-{async-local-storage,als,async-hooks,asyncresource}-*` (40 included) and `test/async-hooks/test-*` (43 included), all passing non-skipped on pinned Linux Node `v24.23.0` without extra flags. The 62 excluded files require `--expose-internals`, `--expose-gc`, `--no-async-context-frame`, native handle wraps, `test/fixtures`, or unsupported raw-socket/network modules (`net`, `dgram`, `dns`, `tls`, `http2`, or UDP flags). Currently 64 passing and 19 failing (recorded in `baseline-async-context.json` under `failing`, including 9 HTTP loopback/agent failures and 10 `async_hooks`/ALS failures). `run-upstream.mjs` accepts `--boot-options JSON`, `--browser chromium|firefox`, and object-format suites (`{ bootOptions, timeoutMs, tests }`), and serves `esbuild-wasm/esbuild.wasm` automatically when `dist/context-esbuild.wasm` is absent.
+
+```bash
+PORT=4680 NODE_ORACLE_BIN="$HOME/.local/node-v24.23.0/bin/node" \
+  bun run --cwd packages/node conformance:diff:async-context -- --strict-no-regress
+PORT=4680 NODE_ORACLE_BIN="$HOME/.local/node-v24.23.0/bin/node" \
+  bun run --cwd packages/node conformance:diff:async-context -- --browser firefox
+bun run --cwd packages/node conformance:upstream:async-context -- --strict-no-regress
 ```
 
 ## Upstream `test/parallel` burn-down

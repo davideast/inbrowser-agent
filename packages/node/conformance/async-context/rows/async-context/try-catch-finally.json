@@ -1,0 +1,13 @@
+{
+  "id": "async-context#try-catch-finally",
+  "surface": "async-context",
+  "title": "try/catch/finally, return vs return await, non-Error rejections, and await expressions",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/try-catch-finally.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: await in try/catch/finally, return vs return await, return-in-finally override, falsy/Symbol/thenable rejections, and await expression precedence including left-to-right enterWith."
+}
