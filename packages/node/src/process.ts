@@ -149,6 +149,8 @@ if (typeof rawUrlPattern === 'function') {
 const hostSetTimeout = globalThis.setTimeout.bind(globalThis);
 const hostClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const hostQueueMicrotask = globalThis.queueMicrotask.bind(globalThis);
+const hostAtomicsLoad = Atomics.load.bind(Atomics);
+const HostBigUint64Array = BigUint64Array;
 const HostWorker = globalThis.Worker;
 // Preserve the host Worker channel before guest code can overwrite
 // globalThis.self, globalThis.postMessage, or globalThis.close.
@@ -410,27 +412,39 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       limits.filesystem.fileReadBytes,
     ) + SYSCALL_FRAMING_SLACK;
   const sys = new Syscalls(boot.port, boot.shared, limits.syscall.callTimeoutMs, maxSyscallBytes);
+  // Per-process kernel-written 64-bit VFS change counter. Captured in closure
+  // scope before guest code runs and never exposed on any guest-reachable object.
+  // Falls back to the local counter when absent.
+  const fsEpochView =
+    boot.fsEpoch instanceof SharedArrayBuffer && boot.fsEpoch.byteLength === 8
+      ? new HostBigUint64Array(boot.fsEpoch)
+      : undefined;
+  const readFsEpoch = fsEpochView ? (): bigint => hostAtomicsLoad(fsEpochView, 0) : undefined;
   let fsVersion = 0;
   let loaderFsDepth = 0;
   const rawSysCall = sys.call.bind(sys);
   sys.call = (op: string, args: unknown[] = []) => {
-    if (Atomics.load(flow, 1) !== 0) terminate(137);
+    if (hostAtomicsLoad(flow, 1) !== 0) terminate(137);
     if (allowImmediateSignalExit) onBlocked(false);
     try {
       return rawSysCall(op, args);
     } finally {
-      if (isMutatingFsSyscall(op, args) || (loaderFsDepth === 0 && op.startsWith('fs.')))
+      if (
+        !fsEpochView &&
+        (isMutatingFsSyscall(op, args) || (loaderFsDepth === 0 && op.startsWith('fs.')))
+      )
         fsVersion++;
     }
   };
-  // Cross-thread sync/polling can unblock a sibling VFS write inside one task.
+  // Cross-thread sync/polling can unblock a sibling VFS write inside one task
+  // when running without the kernel-written shared epoch buffer.
   const rawAtomicsWait = Atomics.wait.bind(Atomics);
   const wrappedWait = {
     wait(...args: Parameters<typeof Atomics.wait>) {
       try {
         return rawAtomicsWait(...args);
       } finally {
-        if (loaderFsDepth === 0) fsVersion++;
+        if (!fsEpochView && loaderFsDepth === 0) fsVersion++;
       }
     },
   }.wait;
@@ -3340,6 +3354,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         cwd: () => cwd,
         hrtimeNs,
         exit: (code) => terminate(code),
+        getFsEpoch: readFsEpoch,
       });
       const wasi = new WASI({
         version: 'preview1',
@@ -3439,6 +3454,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         cwd: () => cwd,
         hrtimeNs,
         exit: (code) => process.exit(code),
+        getFsEpoch: readFsEpoch,
         process,
       }),
     });
@@ -3504,15 +3520,19 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
         moduleContext: asyncContext?.modules,
         base: boot.moduleBase,
         cwd: () => cwd,
-        getFsVersion: () => fsVersion,
+        getFsVersion: readFsEpoch ?? (() => fsVersion),
         onFsQuery: (active) => {
           loaderFsDepth += active ? 1 : -1;
         },
         getOriginalBuiltin: readOriginalBuiltin,
-        scheduleCacheReset: (reset) => {
-          // Microtask invalidation runs before any port.onmessage or timer callback.
-          hostQueueMicrotask(reset);
-        },
+        ...(fsEpochView
+          ? {}
+          : {
+              scheduleCacheReset: (reset: () => void) => {
+                // Microtask invalidation runs before any port.onmessage or timer callback.
+                hostQueueMicrotask(reset);
+              },
+            }),
         retain: holdHandle,
         // Publication has no deadline: the host answers every request, published or
         // failed, when its event loop turns, and a host page busy in synchronous code

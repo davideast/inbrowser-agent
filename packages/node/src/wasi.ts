@@ -11,6 +11,8 @@ export interface WasiHostDeps {
   cwd: () => string;
   hrtimeNs: () => bigint;
   exit: (code: number) => never;
+  /** Optional kernel-written monotonic VFS change counter for validateDir caching. */
+  getFsEpoch?: () => bigint;
 }
 
 /**
@@ -256,6 +258,7 @@ const PIPE_RIGHTS_BASE =
 const MAX_SYMLINK_HOPS = 32;
 const MAX_WASI_FDS = 4096;
 const MAX_WASI_PATH_BYTES = 4096;
+const MAX_WASI_PATH_CACHE_ENTRIES = 4096;
 const fatalDecoder = new TextDecoder('utf-8', { fatal: true });
 
 type WasiDescriptor =
@@ -270,12 +273,14 @@ type WasiDescriptor =
       kind: 'dir';
       preopenName?: string;
       // Immutable canonical `..`-free preopen and per-component inode pins.
-      // Every path and fd-dir op re-walks via lstat, so opened-subdir rename/
-      // rmdir + symlink TOCTOU and concurrent un-sandboxed rebasing fail closed.
+      // validateDir re-walks via lstat whenever the kernel VFS change counter
+      // has moved (or on every call without a counter), and resolvePath caches
+      // intermediate directory/symlink components only while the counter is unchanged.
       preopenRoot: string;
       preopenAncestorInos: bigint[];
       subSegs: string[];
       subInos: bigint[];
+      validatedEpoch: bigint;
       invalidated: boolean;
       fdflags: number;
       rightsBase: bigint;
@@ -627,6 +632,7 @@ export function createWasiClass(deps: WasiHostDeps) {
           preopenAncestorInos: ancestorInos,
           subSegs: [],
           subInos: [],
+          validatedEpoch: 0n,
           invalidated: false,
           fdflags: 0,
           rightsBase: DIRECTORY_RIGHTS_BASE,
@@ -819,25 +825,70 @@ export function createWasiClass(deps: WasiHostDeps) {
         return { ok: true, atime, mtime, noop: flags === 0 };
       };
 
+      const getFsEpoch = deps.getFsEpoch;
+      // Per-instance cache of intermediate directory components (type + search bit)
+      // and symlink targets, keyed by absolute host path and invalidated whenever
+      // the kernel's VFS change counter advances. Final components are not cached
+      // so full stat results (size/mtime) always come fresh from the kernel.
+      type CachedPathComponent =
+        | { readonly kind: 'dir'; readonly canExec: boolean }
+        | { readonly kind: 'symlink'; readonly target: string };
+      const pathComponentCache = new Map<string, CachedPathComponent>();
+      let pathComponentCacheEpoch = 0n;
+
+      const syncPathComponentCache = (): bigint => {
+        if (!getFsEpoch) return 0n;
+        const epoch = getFsEpoch();
+        if (epoch !== pathComponentCacheEpoch) {
+          pathComponentCache.clear();
+          pathComponentCacheEpoch = epoch;
+        }
+        return epoch;
+      };
+
+      const setPathComponentCache = (
+        hp: string,
+        entry: CachedPathComponent,
+        epochBefore: bigint,
+      ): void => {
+        if (epochBefore === 0n || !getFsEpoch || getFsEpoch() !== epochBefore) return;
+        if (pathComponentCacheEpoch !== epochBefore) {
+          pathComponentCache.clear();
+          pathComponentCacheEpoch = epochBefore;
+        }
+        if (pathComponentCache.size >= MAX_WASI_PATH_CACHE_ENTRIES) pathComponentCache.clear();
+        pathComponentCache.set(hp, entry);
+      };
+
       const validateDir = (
         desc: DirDescriptor,
       ): { ok: true; dirPath: string } | { ok: false; errno: number } => {
         if (desc.invalidated) return { ok: false, errno: ENOENT };
+        const epochBefore = getFsEpoch ? getFsEpoch() : 0n;
+        if (epochBefore !== 0n && desc.validatedEpoch === epochBefore) {
+          return { ok: true, dirPath: descAbsPath(desc) };
+        }
         const rootIno = tryDirIno('/');
-        if (rootIno === undefined || rootIno !== desc.preopenAncestorInos[0])
+        if (rootIno === undefined || rootIno !== desc.preopenAncestorInos[0]) {
+          desc.validatedEpoch = 0n;
           return { ok: false, errno: ENOTCAPABLE };
+        }
         const preSegs = desc.preopenRoot === '/' ? [] : desc.preopenRoot.slice(1).split('/');
         if (
           preSegs.length + 1 !== desc.preopenAncestorInos.length ||
           desc.subSegs.length !== desc.subInos.length
-        )
+        ) {
+          desc.validatedEpoch = 0n;
           return { ok: false, errno: ENOTCAPABLE };
+        }
         let cur = '/';
         for (let i = 0; i < preSegs.length; i++) {
           cur = cur === '/' ? '/' + preSegs[i]! : cur + '/' + preSegs[i]!;
           const ino = tryDirIno(cur);
-          if (ino === undefined || ino !== desc.preopenAncestorInos[i + 1])
+          if (ino === undefined || ino !== desc.preopenAncestorInos[i + 1]) {
+            desc.validatedEpoch = 0n;
             return { ok: false, errno: ENOTCAPABLE };
+          }
         }
         for (let i = 0; i < desc.subSegs.length; i++) {
           cur = cur === '/' ? '/' + desc.subSegs[i]! : cur + '/' + desc.subSegs[i]!;
@@ -845,10 +896,18 @@ export function createWasiClass(deps: WasiHostDeps) {
           try {
             st = deps.fs.lstatSync?.(cur);
           } catch (error) {
+            desc.validatedEpoch = 0n;
             return { ok: false, errno: mapErrno(error) === ENOENT ? ENOENT : ENOTCAPABLE };
           }
-          if (statFiletype(st) !== FILETYPE_DIRECTORY || statIno(st) !== desc.subInos[i])
+          if (statFiletype(st) !== FILETYPE_DIRECTORY || statIno(st) !== desc.subInos[i]) {
+            desc.validatedEpoch = 0n;
             return { ok: false, errno: ENOTCAPABLE };
+          }
+        }
+        if (epochBefore !== 0n && getFsEpoch && getFsEpoch() === epochBefore) {
+          desc.validatedEpoch = epochBefore;
+        } else {
+          desc.validatedEpoch = 0n;
         }
         return { ok: true, dirPath: cur };
       };
@@ -869,8 +928,10 @@ export function createWasiClass(deps: WasiHostDeps) {
 
       const invalidateRemoved = (hp: string): void => {
         for (const d of this.#fds.values()) {
-          if (d.kind === 'dir' && !d.invalidated && isInsideRoot(hp, descAbsPath(d)))
+          if (d.kind === 'dir' && !d.invalidated && isInsideRoot(hp, descAbsPath(d))) {
             d.invalidated = true;
+            d.validatedEpoch = 0n;
+          }
         }
       };
 
@@ -879,6 +940,7 @@ export function createWasiClass(deps: WasiHostDeps) {
           if (d.kind !== 'dir' || d.invalidated) continue;
           const ap = descAbsPath(d);
           if (!isInsideRoot(oldHp, ap)) continue;
+          d.validatedEpoch = 0n;
           const suffix = ap === oldHp ? '' : oldHp === '/' ? ap : ap.slice(oldHp.length);
           const nextAp = suffix.length === 0 ? newHp : newHp === '/' ? suffix : newHp + suffix;
           if (
@@ -1113,6 +1175,46 @@ export function createWasiClass(deps: WasiHostDeps) {
           const hp = joinHost(seg);
           if (hp.length > MAX_WASI_PATH_BYTES) return { ok: false, errno: ENAMETOOLONG };
           if (!isInsideRoot(basePath, hp)) return { ok: false, errno: ENOTCAPABLE };
+
+          // Intermediate components (and followed symlinks) only need directory
+          // type + search bit or symlink target; reuse under the kernel epoch while
+          // still running every containment, hop-limit, and permission check above.
+          const canCacheComponent = !isLast || effFollow;
+          const epochBefore = canCacheComponent ? syncPathComponentCache() : 0n;
+          const cachedComponent =
+            canCacheComponent && epochBefore !== 0n ? pathComponentCache.get(hp) : undefined;
+          if (cachedComponent) {
+            if (cachedComponent.kind === 'symlink') {
+              if (++hops > MAX_SYMLINK_HOPS) return { ok: false, errno: ELOOP };
+              const linkTarget = cachedComponent.target;
+              if (linkTarget.startsWith('/')) {
+                if (basePath !== '/') return { ok: false, errno: ENOTCAPABLE };
+                relSegs.length = 0;
+                execStack.length = 0;
+                if (isLast && linkTarget.endsWith('/')) trailingSlash = true;
+                const tp = linkTarget.split('/').filter(Boolean);
+                if (tp.length === 0) {
+                  if (isLast) return dotLast();
+                  continue;
+                }
+                if (work.length + tp.length > 8192) return { ok: false, errno: ENAMETOOLONG };
+                for (let i = tp.length - 1; i >= 0; i--) work.push(tp[i]!);
+                continue;
+              }
+              if (isLast && linkTarget.endsWith('/')) trailingSlash = true;
+              const tp = linkTarget.split('/').filter(Boolean);
+              if (tp.length === 0) return { ok: false, errno: ENOTCAPABLE };
+              if (work.length + tp.length > 8192) return { ok: false, errno: ENAMETOOLONG };
+              for (let i = tp.length - 1; i >= 0; i--) work.push(tp[i]!);
+              continue;
+            }
+            if (!isLast) {
+              relSegs.push(seg);
+              execStack.push(cachedComponent.canExec);
+              continue;
+            }
+          }
+
           let st: unknown;
           try {
             st = deps.fs.lstatSync?.(hp);
@@ -1145,6 +1247,9 @@ export function createWasiClass(deps: WasiHostDeps) {
             }
             if (linkTarget.length === 0 || linkTarget.includes('\0'))
               return { ok: false, errno: ENOENT };
+            if (canCacheComponent) {
+              setPathComponentCache(hp, { kind: 'symlink', target: linkTarget }, epochBefore);
+            }
             if (linkTarget.startsWith('/')) {
               if (basePath !== '/') return { ok: false, errno: ENOTCAPABLE };
               relSegs.length = 0;
@@ -1184,8 +1289,10 @@ export function createWasiClass(deps: WasiHostDeps) {
             };
           }
           if (ft !== FILETYPE_DIRECTORY) return { ok: false, errno: ENOTDIR };
+          const canExec = statHasPerm(st, 0o100);
+          setPathComponentCache(hp, { kind: 'dir', canExec }, epochBefore);
           relSegs.push(seg);
-          execStack.push(statHasPerm(st, 0o100));
+          execStack.push(canExec);
         }
         return { ok: false, errno: ENOENT };
       };
@@ -2133,6 +2240,7 @@ export function createWasiClass(deps: WasiHostDeps) {
                   preopenAncestorInos: [...resolved.dir.preopenAncestorInos],
                   subSegs: newSubSegs,
                   subInos: newSubInos,
+                  validatedEpoch: 0n,
                   invalidated: false,
                   fdflags,
                   rightsBase: rightsBase & DIRECTORY_RIGHTS_BASE,
