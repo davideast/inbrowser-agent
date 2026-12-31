@@ -1,3 +1,4 @@
+import { recordBenchSyscall } from './bench-counters';
 import { VERSION, fault, record } from './protocol';
 
 // A process Worker cannot read the page's heap: `performance.memory` exists only
@@ -49,6 +50,9 @@ export function answerPageHeap(shared: unknown): void {
  * reports no valid measurement. Throws ETIMEDOUT if the host never answers.
  */
 export function requestPageHeap(timeoutMs: number): PageHeap | undefined {
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    recordBenchSyscall('host.pageMemory');
+  }
   const shared = new SharedArrayBuffer(SIZE);
   const control = new Int32Array(shared, 0, 1);
   const values = new Float64Array(shared, 8, 2);

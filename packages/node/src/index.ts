@@ -43,6 +43,14 @@ import { SEEK_CUR, SEEK_END, SEEK_SET, type StdioBindings, isStdioBindings } fro
 export { SEEK_CUR, SEEK_END, SEEK_SET };
 export { CONTEXT_ESBUILD_WASM_VERSION } from './context-esbuild-version';
 import { assetLocation, contextCompilerWasmLocation } from './asset-location';
+import {
+  BENCH_GUEST_PROCESSES_STARTED,
+  BENCH_GUEST_THREADS_STARTED,
+  BENCH_MODULES_SERVED,
+  exposeHostBenchCounters,
+  getBenchCountersBuffer,
+  recordBenchCounter,
+} from './bench-counters';
 import { TailCapture } from './output-capture';
 import { OutputChannel } from './output-channel';
 import { type TerminalDimensions, terminalDimensions } from './terminal';
@@ -498,6 +506,9 @@ export class BrowserContainer {
           0,
           owner.moduleBytes - message.url.length - new TextEncoder().encode(source).length,
         );
+        if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+          recordBenchCounter(BENCH_MODULES_SERVED);
+        }
       }
       port.postMessage({ source });
       port.close();
@@ -653,6 +664,9 @@ export class BrowserContainer {
     this.id = identity.id;
     this.secret = identity.secret;
     this.discoverQuery = identity.query;
+    if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+      exposeHostBenchCounters();
+    }
     this.kernel = new Worker(new URL('kernel.js', assetBaseURL), { type: 'module' });
     this.streams = new PreviewRelays(policy);
     if (previewOrigin)
@@ -2468,6 +2482,9 @@ export class BrowserContainer {
 
         const worker = new Worker(new URL('process.js', this.assetBaseURL), { type: 'module' });
         workerCreated = worker;
+        if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+          recordBenchCounter(thread ? BENCH_GUEST_THREADS_STARTED : BENCH_GUEST_PROCESSES_STARTED);
+        }
         const handle = new ContainerProcess(
           pid,
           () => this.finish(pid, 137),
@@ -3014,6 +3031,12 @@ export class BrowserContainer {
             }
           : undefined;
         try {
+          if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+            const benchBuffer = getBenchCountersBuffer();
+            if (benchBuffer) {
+              worker.postMessage({ type: 'bench-counters', buffer: benchBuffer });
+            }
+          }
           worker.postMessage(
             {
               type: 'boot',

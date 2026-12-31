@@ -46,6 +46,7 @@
     "conformance:upstream:v2": "node conformance/upstream/run-upstream.mjs --suite conformance/upstream/suite-v2.json --baseline conformance/upstream/baseline-v2.json",
     "conformance:upstream:async-context": "node conformance/upstream/run-upstream.mjs --suite conformance/upstream/suite-async-context.json --baseline conformance/upstream/baseline-async-context.json",
     "conformance:compat": "node conformance/compat/run-compat.mjs",
+    "bench:app": "node benchmarks/bench-app.mjs",
     "bench:install": "node benchmarks/bench-install.mjs",
     "bench:runtime": "node benchmarks/bench-runtime.mjs",
     "bench:size": "node benchmarks/bench-size.mjs",
