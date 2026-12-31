@@ -1,11 +1,28 @@
 import { parseAlsOptions } from './async-local-storage';
-import { installContextPromise } from './context-promise';
+import { type PromiseOutcome, installContextPromise } from './context-promise';
 import { fault, record } from './protocol';
 
 type Callback = (...args: unknown[]) => unknown;
 
 const disposeSymbol: symbol =
   typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('Symbol.dispose');
+const asyncDisposeSymbol: symbol = __INBROWSER_NATIVE_AWAIT__
+  ? typeof Symbol.asyncDispose === 'symbol'
+    ? Symbol.asyncDispose
+    : Symbol.for('Symbol.asyncDispose')
+  : disposeSymbol;
+const NativeSuppressedError = __INBROWSER_NATIVE_AWAIT__
+  ? (
+      globalThis as {
+        SuppressedError?: new (error: unknown, suppressed: unknown, message?: string) => Error;
+      }
+    ).SuppressedError
+  : undefined;
+const asyncGenInstanceProto = __INBROWSER_NATIVE_AWAIT__
+  ? (Object.create(
+      Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())) as object,
+    ) as object)
+  : (null as unknown as object);
 
 function invalidArgument(message: string): TypeError {
   return Object.assign(new TypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
@@ -326,6 +343,25 @@ export function createAsyncContext() {
   };
   type Executor = (resolve: Callback, reject: Callback) => void;
   let createPromise: (executor: Executor) => unknown = () => resolvePromise(undefined);
+  let awaitOutcome: (
+    value: unknown,
+    asyncOwner?: Resource,
+  ) => { outcome: Promise<PromiseOutcome>; owner: Resource } = () => {
+    throw fault('EPROTO', 'Async context is not installed');
+  };
+  let createDeferred: () => {
+    promise: object;
+    resolve: Callback;
+    reject: Callback;
+    owner: Resource;
+  } = () => {
+    throw fault('EPROTO', 'Async context is not installed');
+  };
+  const settleResource = (owner: Resource) => {
+    if (owner.frame.stores !== current.stores)
+      owner.frame = { ...owner.frame, stores: current.stores };
+    if (enabledHooks.length) emit('promiseResolve', owner.frame.id);
+  };
   type Suspension = { frame: Frame; ok: boolean; value: unknown };
   // ESM evaluation. The browser engine owns linking and evaluation order, so the
   // loader reports the static graph and each compiled module reports when its
@@ -414,7 +450,8 @@ export function createAsyncContext() {
         unknown
       >;
       const wrapped: Record<string, Callback> = {};
-      for (const key of ['next', 'return']) {
+      const keys = __INBROWSER_NATIVE_AWAIT__ ? ['next', 'return', 'throw'] : ['next', 'return'];
+      for (const key of keys) {
         const method = iterator[key];
         if (typeof method !== 'function') continue;
         wrapped[key] = (argument: unknown) =>
@@ -424,12 +461,377 @@ export function createAsyncContext() {
               value?: unknown;
             };
             const done = step.done;
-            resolvePromise(step.value).then((value) => resolve({ value, done }), reject);
+            resolvePromise(step.value).then(
+              (value) => resolve({ value, done }),
+              __INBROWSER_NATIVE_AWAIT__ && !done
+                ? (error) => {
+                    const ret = iterator.return;
+                    if (typeof ret === 'function') {
+                      try {
+                        Reflect.apply(ret, iterator, []);
+                      } catch {
+                        // Original rejection wins per AsyncFromSyncIteratorContinuation.
+                      }
+                    }
+                    reject(error);
+                  }
+                : reject,
+            );
           });
       }
       return wrapped;
     },
+    nativeAwait: undefined as Record<string, unknown> | undefined,
   };
+  if (__INBROWSER_NATIVE_AWAIT__) {
+    modules.nativeAwait = (() => {
+      const nativeThen = NativePromise.prototype.then;
+      const ignore = () => {};
+      const orphans: unknown[] = [];
+      const drainOrphans = () => {
+        while (orphans.length > 0) {
+          const item = orphans[orphans.length - 1];
+          if (item instanceof NativePromise) Reflect.apply(nativeThen, item, [undefined, ignore]);
+          orphans.length--;
+        }
+      };
+      type AsyncCtx = {
+        owner: Resource;
+        resolve: Callback;
+        reject: Callback;
+        v: unknown;
+        failed: boolean;
+        done: boolean;
+        active: Resource | undefined;
+        prev: Frame | undefined;
+        pending: Resource | undefined;
+      };
+      class AwaitMark {
+        v: unknown;
+        ret: boolean;
+        constructor(v: unknown, ret = false) {
+          this.v = v;
+          this.ret = ret;
+        }
+      }
+      type DisposeItem = { a: boolean; s: boolean; fn: Callback | undefined; v: unknown };
+      type ErrBox = [number, unknown?];
+      const closeActive = (ctx: AsyncCtx) => {
+        const active = ctx.active;
+        if (!active) return;
+        const prev = ctx.prev!;
+        ctx.active = undefined;
+        ctx.prev = undefined;
+        try {
+          settleResource(active);
+          if (enabledHooks.length) emit('after', active.frame.id);
+        } finally {
+          scopes--;
+          current = prev;
+        }
+      };
+      const makeCtx = () => {
+        const d = createDeferred();
+        const ctx: AsyncCtx = {
+          owner: d.owner,
+          resolve: d.resolve,
+          reject: d.reject,
+          v: undefined,
+          failed: false,
+          done: false,
+          active: undefined,
+          prev: undefined,
+          pending: undefined,
+        };
+        return { promise: d.promise, ctx };
+      };
+      const recordDisposeError = (box: ErrBox, err: unknown) => {
+        if (box[0]) {
+          box[1] = NativeSuppressedError
+            ? new NativeSuppressedError(err, box[1], 'An error was suppressed during disposal.')
+            : Object.assign(new Error('An error was suppressed during disposal.'), {
+                name: 'SuppressedError',
+                error: err,
+                suppressed: box[1],
+              });
+        } else {
+          box[0] = 1;
+          box[1] = err;
+        }
+      };
+      return {
+        sy: (fn: Callback) => createPromise((resolve) => resolve(fn())),
+        sya: (args: ArrayLike<unknown>, fn: Callback) =>
+          createPromise((resolve) => resolve(Reflect.apply(fn, undefined, args))),
+        fn: (start: (ctx: AsyncCtx) => unknown) => {
+          const { promise, ctx } = makeCtx();
+          let inner: unknown;
+          try {
+            inner = start(ctx);
+          } catch (err) {
+            ctx.reject(err);
+            ctx.done = true;
+            if (orphans.length > 0) drainOrphans();
+            return promise;
+          }
+          if (!ctx.done && ctx.pending === undefined) {
+            // Only reachable if a stack overflow aborted the async arrow before
+            // `en()` settled; record its rejected promise and unwind instead of
+            // returning a permanently pending ContextPromise.
+            orphans[orphans.length] = inner;
+            try {
+              hostQueue(drainOrphans);
+            } catch {}
+            throw new RangeError('Maximum call stack size exceeded');
+          }
+          return promise;
+        },
+        fna: (args: ArrayLike<unknown>, make: (ctx: AsyncCtx) => Callback) => {
+          const { promise, ctx } = makeCtx();
+          let inner: unknown;
+          try {
+            inner = Reflect.apply(make(ctx), undefined, args);
+          } catch (err) {
+            ctx.reject(err);
+            ctx.done = true;
+            if (orphans.length > 0) drainOrphans();
+            return promise;
+          }
+          if (!ctx.done && ctx.pending === undefined) {
+            orphans[orphans.length] = inner;
+            try {
+              hostQueue(drainOrphans);
+            } catch {}
+            throw new RangeError('Maximum call stack size exceeded');
+          }
+          return promise;
+        },
+        as: (ctx: AsyncCtx, value: unknown): Promise<PromiseOutcome> => {
+          const { outcome, owner } = awaitOutcome(value, ctx.owner);
+          const reaction = createResource('PROMISE', {}, owner.frame.id);
+          if (ctx.active !== undefined) closeActive(ctx);
+          ctx.pending = reaction;
+          return outcome;
+        },
+        ar: (ctx: AsyncCtx, outcome: PromiseOutcome): unknown => {
+          const reaction = ctx.pending!;
+          ctx.pending = undefined;
+          ctx.prev = current;
+          ctx.active = reaction;
+          current = reaction.frame;
+          scopes++;
+          if (enabledHooks.length) emit('before', reaction.frame.id);
+          if (outcome.ok) return outcome.value;
+          throw outcome.value;
+        },
+        v: (ctx: AsyncCtx, value?: unknown): undefined => {
+          ctx.v = value;
+          return undefined;
+        },
+        er: (ctx: AsyncCtx, err: unknown): void => {
+          ctx.failed = true;
+          ctx.v = err;
+        },
+        en: (ctx: AsyncCtx): void => {
+          try {
+            if (ctx.failed) ctx.reject(ctx.v);
+            else ctx.resolve(ctx.v);
+            if (orphans.length > 0) drainOrphans();
+            ctx.done = true;
+          } finally {
+            ctx.v = undefined;
+            if (ctx.active !== undefined) closeActive(ctx);
+          }
+        },
+        aw: (value: unknown) => new AwaitMark(value),
+        ad: (iter: Record<string, unknown>) => {
+          let pending: 'none' | 'step' | 'ret' = 'none';
+          const pump = (kind: 'next' | 'throw' | 'return', arg: unknown) => {
+            pending = kind === 'return' ? 'ret' : 'step';
+            return {
+              value: new AwaitMark(
+                Reflect.apply(iter[kind] as Callback, iter, [arg]),
+                kind === 'return',
+              ),
+              done: false,
+            };
+          };
+          const wrapper: Record<string | symbol, unknown> = {
+            next(arg: unknown) {
+              if (pending !== 'none') {
+                pending = 'none';
+                return arg;
+              }
+              return pump('next', arg);
+            },
+            throw(arg: unknown) {
+              if (pending !== 'none') {
+                pending = 'none';
+                throw arg;
+              }
+              if (typeof iter.throw === 'function') return pump('throw', arg);
+              if (typeof iter.return === 'function') {
+                pending = 'none';
+                Reflect.apply(iter.return as Callback, iter, []);
+              }
+              throw new TypeError('The iterator does not provide a "throw" method.');
+            },
+            [Symbol.iterator]() {
+              return this;
+            },
+          };
+          if (typeof iter.return === 'function') {
+            wrapper.return = (arg: unknown) => {
+              if (pending === 'ret') {
+                pending = 'none';
+                return arg;
+              }
+              return pump('return', arg);
+            };
+          }
+          return wrapper;
+        },
+        ag: (self: unknown, args: ArrayLike<unknown>, genFn: Callback) => {
+          const gen = Reflect.apply(genFn, self, args) as Generator<unknown, unknown, unknown>;
+          type Kind = 'next' | 'throw' | 'return';
+          type Req = { kind: Kind; arg: unknown; resolve: Callback; reject: Callback };
+          const queue: Req[] = [];
+          let started = false;
+          let completed = false;
+          let busy = false;
+          const finish = (ok: boolean, val: unknown) => {
+            const req = queue.shift()!;
+            if (ok) req.resolve(val);
+            else req.reject(val);
+            drain();
+          };
+          const step = (kind: Kind, arg: unknown) => {
+            let res: IteratorResult<unknown, unknown>;
+            try {
+              res = gen[kind](arg);
+            } catch (err) {
+              completed = true;
+              finish(false, err);
+              return;
+            }
+            if (res.value instanceof AwaitMark) {
+              const isRet = res.value.ret;
+              resolvePromise(res.value.v).then(
+                (val) => step(isRet && record(val) && val.done ? 'return' : 'next', val),
+                (err) => step('throw', err),
+              );
+              return;
+            }
+            if (res.done) {
+              completed = true;
+              resolvePromise(res.value).then(
+                (val) => finish(true, { value: val, done: true }),
+                (err) => finish(false, err),
+              );
+              return;
+            }
+            resolvePromise(res.value).then(
+              (val) => finish(true, { value: val, done: false }),
+              (err) => step('throw', err),
+            );
+          };
+          const drain = () => {
+            if (queue.length === 0) {
+              busy = false;
+              return;
+            }
+            busy = true;
+            const req = queue[0];
+            if (req.kind === 'return') {
+              if (!started || completed) {
+                completed = true;
+                resolvePromise(req.arg).then(
+                  (val) => finish(true, { value: val, done: true }),
+                  (err) => finish(false, err),
+                );
+                return;
+              }
+              resolvePromise(req.arg).then(
+                (val) => step('return', val),
+                (err) => step('throw', err),
+              );
+              return;
+            }
+            if (completed) {
+              if (req.kind === 'throw') finish(false, req.arg);
+              else finish(true, { value: undefined, done: true });
+              return;
+            }
+            if (!started && req.kind === 'throw') {
+              completed = true;
+              finish(false, req.arg);
+              return;
+            }
+            started = true;
+            step(req.kind, req.arg);
+          };
+          const push = (kind: Kind, arg: unknown) =>
+            createPromise((resolve, reject) => {
+              queue.push({ kind, arg, resolve, reject });
+              if (!busy) drain();
+            });
+          const iter = Object.create(asyncGenInstanceProto) as Record<string, Callback>;
+          iter.next = (arg?: unknown) => push('next', arg);
+          iter.throw = (arg?: unknown) => push('throw', arg);
+          iter.return = (arg?: unknown) => push('return', arg);
+          return iter;
+        },
+        u: (stack: DisposeItem[], value: unknown, isAsync: number) => {
+          if (value === null || value === undefined) {
+            if (isAsync) stack.push({ a: true, s: false, fn: undefined, v: undefined });
+            return value;
+          }
+          if (typeof value !== 'object' && typeof value !== 'function')
+            throw new TypeError('Object expected');
+          const target = value as Record<symbol, unknown>;
+          let method: unknown;
+          let syncFallback = false;
+          if (isAsync) {
+            method = target[asyncDisposeSymbol];
+            if (method === undefined || method === null) {
+              method = target[disposeSymbol];
+              syncFallback = true;
+            }
+          } else {
+            method = target[disposeSymbol];
+          }
+          if (typeof method !== 'function') throw new TypeError('Object not disposable');
+          stack.push({ a: Boolean(isAsync), s: syncFallback, fn: method as Callback, v: value });
+          return value;
+        },
+        dp: (stack: DisposeItem[], box: ErrBox): { v: unknown } | undefined => {
+          while (stack.length > 0) {
+            const item = stack.pop()!;
+            if (!item.a) {
+              try {
+                Reflect.apply(item.fn!, item.v, []);
+              } catch (err) {
+                recordDisposeError(box, err);
+              }
+              continue;
+            }
+            if (!item.fn) return { v: undefined };
+            try {
+              const res = Reflect.apply(item.fn, item.v, []);
+              return { v: item.s ? undefined : res };
+            } catch (err) {
+              recordDisposeError(box, err);
+            }
+          }
+          return undefined;
+        },
+        de: recordDisposeError,
+        df: (box: ErrBox): void => {
+          if (box[0]) throw box[1];
+        },
+      };
+    })();
+  }
   /**
    * Node's MessagePort and BroadcastChannel are handles: their listeners run in
    * the context that created the channel, not the one that registered or posted.
@@ -674,19 +1076,18 @@ export function createAsyncContext() {
     },
   };
   function install() {
-    const { ContextPromise, guest } = installContextPromise<Resource>(capture, {
+    const installed = installContextPromise<Resource>(capture, {
       create: (promise, parent) => createResource('PROMISE', promise, parent?.frame.id),
       run: (owner, fn, args) => runIn(owner, fn, undefined, args),
       adopt: (owner) => ({ frame: { ...owner.frame, stores: current.stores }, type: owner.type }),
-      settled: (owner) => {
-        if (owner.frame.stores !== current.stores)
-          owner.frame = { ...owner.frame, stores: current.stores };
-        if (enabledHooks.length) emit('promiseResolve', owner.frame.id);
-      },
+      settled: settleResource,
     });
+    const { ContextPromise, guest } = installed;
     guestPromise = guest;
     resolvePromise = (value) => ContextPromise.resolve(value);
     createPromise = (executor) => new ContextPromise(executor);
+    awaitOutcome = installed.awaitOutcome;
+    createDeferred = installed.createDeferred;
     // Node implements queueMicrotask with an AsyncResource of type Microtask.
     globalThis.queueMicrotask = (fn) => {
       if (typeof fn !== 'function')

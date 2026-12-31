@@ -47,3 +47,4 @@ declare module 'statuses' {
 // Replaced by esbuild `define` in scripts/build.mjs (false in production builds,
 // true only in separate --instrument-counters builds).
 declare const __INBROWSER_BENCH_COUNTERS__: boolean;
+declare const __INBROWSER_NATIVE_AWAIT__: boolean;

@@ -136,6 +136,7 @@ const guestInternal = (file) =>
   file === 'sync-wait-worker.ts' ||
   file === 'worker-threads.ts' ||
   file === 'context-compiler.ts' ||
+  file === 'context-native-await.ts' ||
   file.startsWith('builtins/') ||
   file.startsWith('node-internal/') ||
   file.startsWith('test-runner/');

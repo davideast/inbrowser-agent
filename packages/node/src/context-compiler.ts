@@ -19,10 +19,12 @@ import {
 } from './context-compiler-buffer';
 import { CONTEXT_ESBUILD_WASM_VERSION } from './context-esbuild-version';
 import { createLoweredMarks, markLowered } from './context-lowered';
+import { compileNativeAwait } from './context-native-await';
 import { prepareContextSource, prepareModuleSource } from './context-source';
 import { type ScriptOrigin, createScriptMaps, formatStack } from './context-stack';
 import { decoder, encoder, fault } from './protocol';
 import { resourceLimits } from './resource-policy';
+import { setLoweredFunctionKind } from './util-inspect';
 
 /** What compiled module bodies call; implemented by the process's async context. */
 export interface ModuleRuntime {
@@ -32,6 +34,7 @@ export interface ModuleRuntime {
   suspend(value: unknown): unknown;
   resume(suspension: never): unknown;
   forAwait(iterable: unknown): unknown;
+  nativeAwait?: Record<string, unknown>;
 }
 
 /**
@@ -52,8 +55,80 @@ export const CONTEXT_HELPER_PREFIX = '__contextEval_';
 
 const HostWorker = globalThis.Worker;
 
+function createNativeAwaitCompiler(modules: ModuleRuntime) {
+  const { contextSourceBytes: sourceLimit, contextOutputBytes: outputLimit } =
+    resourceLimits().modules;
+  const scripts = createScriptMaps(resourceLimits().modules.contextSourceMapBytes);
+  Object.defineProperty(Error, 'prepareStackTrace', {
+    configurable: true,
+    writable: true,
+    value: (error: unknown, sites: Parameters<typeof formatStack>[1]) =>
+      formatStack(error, sites, scripts.locate),
+  });
+  const markedKinds = new WeakMap<object, 'AsyncFunction' | 'AsyncGeneratorFunction'>();
+  setLoweredFunctionKind((value) => markedKinds.get(value));
+  const helper = CONTEXT_HELPER_PREFIX + crypto.randomUUID().replaceAll('-', '');
+  const nativeEval = globalThis.eval;
+  Object.defineProperty(globalThis, helper, {
+    value: Object.assign(
+      (callee: unknown, value: unknown) =>
+        callee === nativeEval && typeof value === 'string'
+          ? compile(value, 'eval', { generated: true })
+          : value,
+      {
+        indirect: (value: unknown) =>
+          typeof value === 'string'
+            ? nativeEval(compile(value, 'eval', { generated: true }))
+            : value,
+        import: () =>
+          Promise.reject(
+            fault('ENOSYS', 'Dynamic import inside eval or Function code is not implemented'),
+          ),
+        ...createLoweredMarks(helper, (fn, kind) => markedKinds.set(fn, kind)),
+        m: modules.enter,
+        l: modules.leave,
+        s: modules.suspend,
+        r: modules.resume,
+        f: modules.forAwait,
+        ...modules.nativeAwait,
+      },
+    ),
+  });
+  function checkLimit(text: string, limit: number, isOutput: boolean) {
+    if (text.length * 3 <= limit) return;
+    const actual = encoder.encode(text).length;
+    if (actual > limit)
+      throw isOutput ? replyTooLarge(limit, actual) : sourceTooLarge(limit, actual);
+  }
+  function compile(source: string, _filename: string, options: CompileOptions = {}): string {
+    if (source.length * 3 > sourceLimit && /\b(?:async|await|eval)\b/.test(source)) {
+      checkLimit(source, sourceLimit, false);
+    }
+    const compiled = compileNativeAwait(source, helper, {
+      module: options.module,
+      generated: options.generated,
+      skipEval: options.vmEvalHandled === true,
+      trackEdits: options.script !== undefined,
+    });
+    if (!compiled.skipped) checkLimit(compiled.source, outputLimit, true);
+    if (options.module !== undefined) modules.define(options.module, compiled.topLevelAwait);
+    if (options.script) {
+      // Pass empty text so a guest file's own inline sourceMappingURL is never
+      // misread as a compiler-generated map; `edits` maps positions directly.
+      scripts.register(options.script.name, '', {
+        lineOffset: options.script.lineOffset,
+        firstLineShift: 0,
+        edits: compiled.edits,
+      });
+    }
+    return compiled.source;
+  }
+  return Object.assign(compile, { adjust: scripts.adjust });
+}
+
 /** A process owns its compiler Worker. A timed-out channel is never reused. */
 export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: string) {
+  if (__INBROWSER_NATIVE_AWAIT__) return createNativeAwaitCompiler(modules);
   const worker = new HostWorker(new URL('context-compiler-worker.js', import.meta.url), {
     type: 'module',
   });

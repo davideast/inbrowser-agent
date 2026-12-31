@@ -170,7 +170,7 @@ function injectedHelpers(outputTree: Node, input: string, module: boolean): Map<
 }
 
 /** The comment that ends the text of a lowered method of kind `kind`. */
-const methodMark = (runtime: string, kind: 'a' | 'g') => `/*${runtime}.${kind}*/`;
+export const methodMark = (runtime: string, kind: 'a' | 'g') => `/*${runtime}.${kind}*/`;
 
 /**
  * `runtime` names the process global whose `a`, `g`, `k`, `n`, `c`, `o`
@@ -493,7 +493,10 @@ export function markLowered(
  * uncurried: a guest that replaces Function.prototype.toString or a Reflect
  * method neither breaks marking nor observes a call native would not make.
  */
-export function createLoweredMarks(runtime: string) {
+export function createLoweredMarks(
+  runtime: string,
+  onMark?: (fn: object, kind: 'AsyncFunction' | 'AsyncGeneratorFunction') => void,
+) {
   // call.bind(call)(method, self, ...args) is method.call(self, ...args); the
   // type only states that.
   const uncurry = Function.prototype.call.bind(Function.prototype.call) as <T>(
@@ -523,21 +526,23 @@ export function createLoweredMarks(runtime: string) {
     a: getPrototypeOf(async () => {}) as object,
     g: getPrototypeOf(async function* () {}) as object,
   };
-  const nameDescriptor = (value: string): PropertyDescriptor => {
+  const dataDescriptor = (value: string | number): PropertyDescriptor => {
     const descriptor: PropertyDescriptor = create(null);
     descriptor.configurable = true;
     descriptor.value = value;
     return descriptor;
   };
   const mark =
-    (prototype: object) =>
-    (fn: unknown, name?: string, force?: boolean): unknown => {
+    (prototype: object, label: 'AsyncFunction' | 'AsyncGeneratorFunction') =>
+    (fn: unknown, name?: string, force?: boolean, length?: number): unknown => {
       if (typeof fn === 'function') {
         setPrototypeOf(fn, prototype);
+        onMark?.(fn, label);
         // A function's own `name` is a data property; reading it calls nothing.
         // The descriptor has no prototype, so inherited `get`/`set` are not read.
         if (name !== undefined && (force === true || fn.name === ''))
-          defineProperty(fn, 'name', nameDescriptor(name));
+          defineProperty(fn, 'name', dataDescriptor(name));
+        if (length !== undefined) defineProperty(fn, 'length', dataDescriptor(length));
       }
       return fn;
     };
@@ -556,13 +561,22 @@ export function createLoweredMarks(runtime: string) {
       const fn = ownValue(target, keys[index]);
       if (typeof fn !== 'function' || getPrototypeOf(fn) !== functionPrototype) continue;
       const text = uncurry(sourceOf, fn);
-      if (uncurry(endsWith, text, endings.a)) setPrototypeOf(fn, prototypes.a);
-      else if (uncurry(endsWith, text, endings.g)) setPrototypeOf(fn, prototypes.g);
+      if (uncurry(endsWith, text, endings.a)) {
+        setPrototypeOf(fn, prototypes.a);
+        onMark?.(fn, 'AsyncFunction');
+      } else if (uncurry(endsWith, text, endings.g)) {
+        setPrototypeOf(fn, prototypes.g);
+        onMark?.(fn, 'AsyncGeneratorFunction');
+      }
     }
   };
   return {
-    a: mark(prototypes.a),
-    g: mark(prototypes.g),
+    a: mark(prototypes.a, 'AsyncFunction'),
+    g: mark(prototypes.g, 'AsyncGeneratorFunction'),
+    rn: (fn: unknown, name: string): unknown => {
+      if (typeof fn === 'function') defineProperty(fn, 'name', dataDescriptor(name));
+      return fn;
+    },
     k: (value: unknown): PropertyKey => (key = toKey(value)),
     n: (): string => {
       // ownKeys yields only strings and symbols.

@@ -17,6 +17,20 @@ export interface PromiseTracker<Owner> {
   settled(owner: Owner): void;
 }
 
+/** Settled box returned to native-await suspension without an extra `.then` tick. */
+export interface PromiseOutcome {
+  ok: boolean;
+  value: unknown;
+}
+
+const noop = () => {};
+function makeOutcome(ok: boolean, value: unknown): PromiseOutcome {
+  const out = Object.create(null) as PromiseOutcome;
+  out.ok = ok;
+  out.value = value;
+  return out;
+}
+
 /** Native promises schedule reactions; boxed values keep thenable adoption under context control. */
 export function installContextPromise<Owner>(
   capture: (fn: Callback) => Callback,
@@ -24,7 +38,14 @@ export function installContextPromise<Owner>(
 ) {
   const NativePromise = globalThis.Promise;
   const nativeThen = NativePromise.prototype.then;
+  const nativeResolve = NativePromise.resolve.bind(NativePromise);
   const enqueue = globalThis.queueMicrotask.bind(globalThis);
+  const nullOutcome = __INBROWSER_NATIVE_AWAIT__
+    ? nativeResolve(makeOutcome(true, null))
+    : undefined;
+  const undefOutcome = __INBROWSER_NATIVE_AWAIT__
+    ? nativeResolve(makeOutcome(true, undefined))
+    : undefined;
   type Box = { value: unknown };
   // The engine promise behind each guest promise only schedules reactions. Its
   // species keeps the promises that scheduling derives out of the guest's sight.
@@ -38,24 +59,33 @@ export function installContextPromise<Owner>(
   // The engine reports an unhandled rejection against the scheduling promise.
   // This names the guest promise it stands for and the resource that owns it.
   const guests = new WeakMap<object, { promise: object; owner: Owner }>();
+  let awaitOutcome: (
+    value: unknown,
+    asyncOwner?: Owner,
+  ) => { outcome: Promise<PromiseOutcome>; owner: Owner } = () => {
+    throw fault('EPROTO', 'Native-await promise bridge is disabled');
+  };
+  let createDeferred: () => {
+    promise: object;
+    resolve: Callback;
+    reject: Callback;
+    owner: Owner;
+  } = () => {
+    throw fault('EPROTO', 'Native-await promise bridge is disabled');
+  };
   class ContextPromise {
-    #native: Promise<Box>;
+    #native: Promise<Box> | undefined;
     #owner: Owner;
+    #outcome: PromiseOutcome | undefined;
+    #waiters: Array<(outcome: PromiseOutcome) => void> | undefined;
+    #handled = false;
     constructor(executor: unknown) {
       if (!callable(executor)) throw new TypeError('Promise resolver is not a function');
-      const owner = tracker.create(this, parent);
+      const ownerParent = parent;
       parent = undefined;
+      const owner = tracker.create(this, ownerParent);
       this.#owner = owner;
-      this.#native = new SchedulingPromise<Box>((settleFulfilled, settleRejected) => {
-        // Hooks observe settlement, not the call that started resolution.
-        const fulfill = (box: Box) => {
-          tracker.settled(owner);
-          settleFulfilled(box);
-        };
-        const reject = (error: unknown) => {
-          tracker.settled(owner);
-          settleRejected(error);
-        };
+      const runExecutor = (fulfill: (value: unknown) => void, reject: (error: unknown) => void) => {
         let resolved = false;
         const adopt = (value: unknown): void => {
           if (value === this) {
@@ -104,7 +134,7 @@ export function installContextPromise<Owner>(
               return;
             }
           }
-          fulfill({ value });
+          fulfill(value);
         };
         try {
           executor(
@@ -127,8 +157,93 @@ export function installContextPromise<Owner>(
             reject(error);
           }
         }
-      });
-      guests.set(this.#native, { promise: this, owner });
+      };
+      if (__INBROWSER_NATIVE_AWAIT__) {
+        const settle = (ok: boolean, value: unknown) => {
+          const outcome = makeOutcome(ok, value);
+          this.#outcome = outcome;
+          tracker.settled(owner);
+          if (!ok && !this.#handled) {
+            // Allocate the engine promise only for unhandled rejections so
+            // unhandledrejection/rejectionhandled keep exact engine timing.
+            const native = new SchedulingPromise<Box>((_res, rej) => rej(value));
+            this.#native = native;
+            guests.set(native, { promise: this, owner });
+          }
+          const waiters = this.#waiters;
+          if (waiters) {
+            this.#waiters = undefined;
+            for (let i = 0; i < waiters.length; i++) waiters[i](outcome);
+          }
+        };
+        runExecutor(
+          (value) => settle(true, value),
+          (error) => settle(false, error),
+        );
+      } else {
+        const native = new SchedulingPromise<Box>((settleFulfilled, settleRejected) => {
+          // Hooks observe settlement, not the call that started resolution.
+          runExecutor(
+            (value) => {
+              tracker.settled(owner);
+              settleFulfilled({ value });
+            },
+            (error) => {
+              tracker.settled(owner);
+              settleRejected(error);
+            },
+          );
+        });
+        this.#native = native;
+        guests.set(native, { promise: this, owner });
+      }
+    }
+    #markHandled() {
+      if (this.#handled) return;
+      this.#handled = true;
+      if (this.#native) Reflect.apply(nativeThen, this.#native, [undefined, noop]);
+    }
+    static {
+      if (__INBROWSER_NATIVE_AWAIT__) {
+        awaitOutcome = (value: unknown, asyncOwner?: Owner) => {
+          if (value === null || (typeof value !== 'object' && !callable(value))) {
+            const outcome =
+              value === null
+                ? nullOutcome!
+                : value === undefined
+                  ? undefOutcome!
+                  : nativeResolve(makeOutcome(true, value));
+            const owner = tracker.create({}, asyncOwner);
+            tracker.settled(owner);
+            return { outcome, owner };
+          }
+          let target: ContextPromise;
+          if (#native in value && value.constructor === ContextPromise) {
+            target = value as ContextPromise;
+          } else {
+            parent = asyncOwner;
+            target = new ContextPromise((resolve: Callback) => resolve(value));
+          }
+          target.#markHandled();
+          if (target.#outcome !== undefined) {
+            return { outcome: nativeResolve(target.#outcome), owner: target.#owner };
+          }
+          const outcome = new NativePromise<PromiseOutcome>((resolve) => {
+            if (!target.#waiters) target.#waiters = [resolve];
+            else target.#waiters.push(resolve);
+          });
+          return { outcome, owner: target.#owner };
+        };
+        createDeferred = () => {
+          let resolve!: Callback;
+          let reject!: Callback;
+          const promise = new ContextPromise((res: Callback, rej: Callback) => {
+            resolve = res;
+            reject = rej;
+          });
+          return { promise, resolve, reject, owner: promise.#owner };
+        };
+      }
     }
     // Engine promises reach guest code from host APIs and from the runtime's own
     // async functions. They pass this constructor's brand checks, and their
@@ -157,6 +272,32 @@ export function installContextPromise<Owner>(
       // only runs in a later job, after `derived` has been assigned.
       parent = this.#owner;
       const derived: ContextPromise = new ContextPromise((resolve: Callback, reject: Callback) => {
+        if (__INBROWSER_NATIVE_AWAIT__) {
+          this.#markHandled();
+          const react = (outcome: PromiseOutcome) =>
+            tracker.run(
+              derived.#owner,
+              () => {
+                try {
+                  if (outcome.ok) resolve(onFulfilled ? onFulfilled(outcome.value) : outcome.value);
+                  else if (onRejected) resolve(onRejected(outcome.value));
+                  else reject(outcome.value);
+                } catch (caught) {
+                  reject(caught);
+                }
+              },
+              [],
+            );
+          const settled = this.#outcome;
+          if (settled !== undefined) {
+            enqueue(() => react(settled));
+          } else {
+            const waiter = (outcome: PromiseOutcome) => enqueue(() => react(outcome));
+            if (!this.#waiters) this.#waiters = [waiter];
+            else this.#waiters.push(waiter);
+          }
+          return;
+        }
         Reflect.apply(nativeThen, this.#native, [
           (value: unknown) =>
             tracker.run(
@@ -246,5 +387,7 @@ export function installContextPromise<Owner>(
     ContextPromise,
     /** The guest promise and owner behind a scheduling promise the engine reported. */
     guest: (native: object) => guests.get(native),
+    awaitOutcome,
+    createDeferred,
   };
 }

@@ -182,6 +182,8 @@ async function runBuild() {
   } = resolveBuildOptions(process.argv.slice(2), process.env, pkgRoot);
   const req = createRequire(import.meta.url);
   const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
+  const enableNativeAwait =
+    process.argv.includes('--native-await') || process.env.INBROWSER_NODE_NATIVE_AWAIT === '1';
 
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
@@ -190,6 +192,7 @@ async function runBuild() {
     'process.env.NODE_DEBUG': 'false',
     'process.env.NODE_ENV': '"production"',
     __INBROWSER_BENCH_COUNTERS__: instrumentCounters ? 'true' : 'false',
+    __INBROWSER_NATIVE_AWAIT__: enableNativeAwait ? 'true' : 'false',
   };
 
   const sharedBundleOptions = {

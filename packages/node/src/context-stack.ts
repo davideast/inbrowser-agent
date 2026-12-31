@@ -20,6 +20,8 @@ export interface ScriptOrigin {
    * before any insertion. No insertion contains a line break.
    */
   insertions?: ReadonlyMap<number, readonly number[]>;
+  /** In-process compiler span edits mapping compiled positions back to input. */
+  edits?: readonly PostEdit[];
 }
 
 /**
@@ -192,9 +194,11 @@ export function createScriptMaps(limit: number) {
       const encoded =
         comment < 0 ? undefined : compiled.slice(comment + MAP_COMMENT.length).split('\n', 1)[0];
       const previous = scripts.get(name);
-      if (previous) retained -= name.length + (previous.encoded?.length ?? 0);
+      if (previous)
+        retained -=
+          name.length + (previous.encoded?.length ?? 0) + (previous.edits?.length ?? 0) * 64;
       scripts.delete(name);
-      const size = name.length + (encoded?.length ?? 0);
+      const size = name.length + (encoded?.length ?? 0) + (origin.edits?.length ?? 0) * 64;
       if (retained + size > limit) return;
       retained += size;
       scripts.set(name, { ...origin, encoded });
@@ -222,6 +226,8 @@ export function createScriptMaps(limit: number) {
         [generatedLine, column] = unapplyPostEdits(script.postEdits, generatedLine, column);
       const inserted = script.insertions?.get(generatedLine);
       if (inserted) column = removeInsertions(inserted, column);
+      if (script.edits)
+        [generatedLine, column] = unapplyPostEdits(script.edits, generatedLine, column);
       let position: Position;
       if (script.encoded === undefined) position = { line: generatedLine + 1, column };
       else {
