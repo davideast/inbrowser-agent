@@ -345,29 +345,29 @@ export const FASTIFY_NOISE_FLOOR_ABS_STEPS: Readonly<Record<string, number>> = O
 /**
  * Per-metric minimum effect thresholds for `--scenario fastify`, derived via
  * `deriveAbNoiseFloor` (with `FASTIFY_NOISE_FLOOR_ABS_STEPS`) from a 6-pair
- * (12-run, ABBAABBAABBA) same-dist A/A run on 2027-01-01 (commit a8f061e,
- * Chromium 145.0.7632.6, Node v24.23.0, linux-x64, 24 CPUs, 1m load 3.98-5.88,
- * 0 load warnings, 18/18 "no conclusion").
+ * (12-run, ABBAABBAABBA) same-dist A/A run on 2027-01-01 (commit 0b6c8d2,
+ * Chromium 145.0.7632.6, runner Node v24.16.0, linux-x64, 24 CPUs, 1m load
+ * 1.81-5.20, 0 load warnings, 18/18 "no conclusion").
  */
 export const FASTIFY_AB_MIN_EFFECTS: Readonly<Record<string, ScenarioMinEffect>> = {
-  server_ready: { abs: 43, pct: 0.8 },
-  get_json_c1_rps: { abs: 12, pct: 3.6 },
-  get_json_c1_p50_ms: { abs: 0.2, pct: 4.8 },
-  get_json_c1_p95_ms: { abs: 0.3, pct: 3.9 },
-  get_json_c1_p99_ms: { abs: 0.5, pct: 7.7 },
-  get_json_c6_rps: { abs: 50, pct: 5.9 },
-  get_json_c6_p50_ms: { abs: 0.6, pct: 6.7 },
-  get_json_c6_p95_ms: { abs: 2.1, pct: 3.9 },
-  get_json_c6_p99_ms: { abs: 2.6, pct: 11.8 },
-  post_echo_c6_rps: { abs: 36, pct: 2.9 },
-  post_echo_c6_p50_ms: { abs: 0.2, pct: 1.4 },
-  post_echo_c6_p95_ms: { abs: 0.8, pct: 5.2 },
-  post_echo_c6_p99_ms: { abs: 2.1, pct: 8.1 },
-  get_payload_c6_rps: { abs: 28, pct: 3.9 },
-  get_payload_c6_p50_ms: { abs: 0.5, pct: 6.7 },
-  get_payload_c6_p95_ms: { abs: 0.7, pct: 4.9 },
-  get_payload_c6_p99_ms: { abs: 0.6, pct: 1.3 },
-  peak_pss_bytes: { abs: 6 * 1024 * 1024, pct: 0.8 },
+  server_ready: { abs: 101, pct: 1.1 },
+  get_json_c1_rps: { abs: 12, pct: 3.8 },
+  get_json_c1_p50_ms: { abs: 0.1, pct: 3 },
+  get_json_c1_p95_ms: { abs: 0.6, pct: 9.6 },
+  get_json_c1_p99_ms: { abs: 0.9, pct: 14.8 },
+  get_json_c6_rps: { abs: 45, pct: 5.3 },
+  get_json_c6_p50_ms: { abs: 0.4, pct: 6.3 },
+  get_json_c6_p95_ms: { abs: 0.6, pct: 5.7 },
+  get_json_c6_p99_ms: { abs: 0.8, pct: 3.6 },
+  post_echo_c6_rps: { abs: 23, pct: 3.1 },
+  post_echo_c6_p50_ms: { abs: 0.3, pct: 4 },
+  post_echo_c6_p95_ms: { abs: 1.7, pct: 12.8 },
+  post_echo_c6_p99_ms: { abs: 1.7, pct: 5.2 },
+  get_payload_c6_rps: { abs: 47, pct: 6.6 },
+  get_payload_c6_p50_ms: { abs: 0.5, pct: 5.9 },
+  get_payload_c6_p95_ms: { abs: 0.7, pct: 5 },
+  get_payload_c6_p99_ms: { abs: 1.9, pct: 9.8 },
+  peak_pss_bytes: { abs: 18 * 1024 * 1024, pct: 2.8 },
 };
 
 export function isFastifyReadyLine(line: string, port: number): boolean {
@@ -756,24 +756,25 @@ export const EDIT_SESSION_AB_METRICS: readonly ScenarioMetricDefinition[] =
 /**
  * Per-metric minimum effect thresholds for `--scenario edit-session` (default
  * 30 edits), derived via `deriveAbNoiseFloor` from a 4-pair (8-run, ABBAABBA)
- * same-dist A/A run on 2027-01-01 (commit a8f061e, Chromium 145.0.7632.6, Node
- * v24.23.0, linux-x64, 24 CPUs, 1m load 2.55-5.50, 0 load warnings, 13/13
- * "no conclusion"). Signed metrics use `pct: 0` (absolute-only gate).
+ * same-dist A/A run on 2027-01-01 (commit 0b6c8d2, Chromium 145.0.7632.6,
+ * runner Node v24.16.0, linux-x64, 24 CPUs, 1m load 1.98-2.66, 0 load
+ * warnings, 13/13 "no conclusion"). Signed metrics use `pct: 0` (absolute-only
+ * gate).
  */
 export const EDIT_SESSION_AB_MIN_EFFECTS: Readonly<Record<string, ScenarioMinEffect>> = {
-  edit_p50_ms: { abs: 22, pct: 3.1 },
-  edit_p95_ms: { abs: 64, pct: 8 },
-  edit_p99_ms: { abs: 222, pct: 15.7 },
-  edit_early_median_ms: { abs: 27, pct: 3.8 },
-  edit_late_median_ms: { abs: 21, pct: 3.1 },
-  edit_drift_ms: { abs: 13, pct: 0 },
-  edit_total_ms: { abs: 938, pct: 5.4 },
-  peak_pss_bytes: { abs: 33 * 1024 * 1024, pct: 1.4 },
-  pss_after_warmup_bytes: { abs: 10 * 1024 * 1024, pct: 0.3 },
-  pss_after_edits_bytes: { abs: 35 * 1024 * 1024, pct: 1.6 },
-  pss_settled_bytes: { abs: 33 * 1024 * 1024, pct: 1.4 },
-  pss_growth_bytes: { abs: 50 * 1024 * 1024, pct: 0 },
-  pss_slope_bytes_per_edit: { abs: 719 * 1024, pct: 0 },
+  edit_p50_ms: { abs: 17, pct: 7.6 },
+  edit_p95_ms: { abs: 52, pct: 3.4 },
+  edit_p99_ms: { abs: 102, pct: 7.1 },
+  edit_early_median_ms: { abs: 27, pct: 11.4 },
+  edit_late_median_ms: { abs: 13, pct: 6.3 },
+  edit_drift_ms: { abs: 26, pct: 0 },
+  edit_total_ms: { abs: 285, pct: 5.1 },
+  peak_pss_bytes: { abs: 34 * 1024 * 1024, pct: 2.5 },
+  pss_after_warmup_bytes: { abs: 11 * 1024 * 1024, pct: 1 },
+  pss_after_edits_bytes: { abs: 34 * 1024 * 1024, pct: 2.5 },
+  pss_settled_bytes: { abs: 52 * 1024 * 1024, pct: 3.8 },
+  pss_growth_bytes: { abs: 54 * 1024 * 1024, pct: 0 },
+  pss_slope_bytes_per_edit: { abs: 1846 * 1024, pct: 0 },
 };
 
 export interface EditRecord {

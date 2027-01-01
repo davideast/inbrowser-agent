@@ -7,13 +7,13 @@
     "fastify": "5.12.9"
   },
   "measured": {
-    "commit": "a8f061e",
+    "commit": "0b6c8d2",
     "date": "2027-01-01",
     "chromium": "145.0.7632.6",
-    "node": "v24.23.0",
+    "node": "v24.16.0",
     "platform": "linux-x64",
     "cpus": 24,
-    "trials": 3,
+    "trials": 5,
     "toleranceMultiplier": 2,
     "toleranceRule": "ceil(max(max - value, value - min) * 2) where value = round(median); 0 when all trials match"
   },
@@ -21,46 +21,46 @@
   "phases": {
     "server_ready": {
       "esbuild_sources": {
-        "value": 23,
+        "value": 0,
         "tolerance": 0,
-        "min": 23,
-        "max": 23
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_in": {
-        "value": 296706,
+        "value": 0,
         "tolerance": 0,
-        "min": 296706,
-        "max": 296706
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_out": {
-        "value": 890310,
+        "value": 0,
         "tolerance": 0,
-        "min": 890310,
-        "max": 890310
+        "min": 0,
+        "max": 0
       },
       "prepare_module_source_calls": {
-        "value": 1,
+        "value": 0,
         "tolerance": 0,
-        "min": 1,
-        "max": 1
+        "min": 0,
+        "max": 0
       },
       "prepare_context_source_calls": {
-        "value": 23,
+        "value": 0,
         "tolerance": 0,
-        "min": 23,
-        "max": 23
+        "min": 0,
+        "max": 0
       },
       "mark_lowered_calls": {
-        "value": 23,
+        "value": 0,
         "tolerance": 0,
-        "min": 23,
-        "max": 23
+        "min": 0,
+        "max": 0
       },
       "esbuild_workers_started": {
-        "value": 1,
+        "value": 0,
         "tolerance": 0,
-        "min": 1,
-        "max": 1
+        "min": 0,
+        "max": 0
       },
       "guest_processes_started": {
         "value": 1,

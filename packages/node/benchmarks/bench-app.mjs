@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
 import {
   AB_MIN_EFFECTS,
+  ASTRO_CLI_ENTRY,
   BENCH_COUNTERS_GLOBAL,
   CACHE_DIRS,
   COUNTS_REGRESSION_EXIT_CODE,
@@ -28,8 +29,6 @@ import {
   PHASE_DEFINITIONS,
   PROCESS_ROLES,
   START_SEMANTICS_SUMMARY,
-  TAB_BOOT_WRAPPER,
-  TAB_BOOT_WRAPPER_PATH,
   UPDATED_HEADING,
   UPDATED_INDEX_ASTRO,
   WORKAROUNDS,
@@ -918,8 +917,7 @@ function buildHostHtml(previewPort) {
 
   const COUNTERS_GLOBAL = ${JSON.stringify(BENCH_COUNTERS_GLOBAL)};
   const PREVIEW_PORT = ${previewPort};
-  const BOOT_WRAPPER_PATH = ${JSON.stringify(TAB_BOOT_WRAPPER_PATH)};
-  const BOOT_WRAPPER = ${JSON.stringify(TAB_BOOT_WRAPPER)};
+  const ASTRO_ENTRY = ${JSON.stringify(ASTRO_CLI_ENTRY)};
   const THREAD_WORKER_PATH = ${JSON.stringify(`/app/${THREAD_WORKER_NAME}`)};
   const THREAD_WORKER_SOURCE = ${JSON.stringify(THREAD_WORKER_SOURCE)};
   const THREAD_RUNNER_PATH = ${JSON.stringify(`/app/${THREAD_RUNNER_NAME}`)};
@@ -1047,7 +1045,6 @@ function buildHostHtml(previewPort) {
       bytes = null;
       if (options.mountAstroHelpers !== false) {
         await container.mount({
-          [BOOT_WRAPPER_PATH]: BOOT_WRAPPER,
           [THREAD_WORKER_PATH]: THREAD_WORKER_SOURCE,
           [THREAD_RUNNER_PATH]: THREAD_RUNNER_SOURCE,
         });
@@ -1147,7 +1144,7 @@ function buildHostHtml(previewPort) {
       };
 
       beginPhase(readyPhase);
-      const child = await container.spawn('node', [BOOT_WRAPPER_PATH, ...args], {
+      const child = await container.spawn('node', [ASTRO_ENTRY, ...args], {
         cwd: '/app',
         env,
       });
@@ -1875,7 +1872,7 @@ function cleanNodeEnv() {
 
 async function startNodeAstro({ oracleBin, siteDir, port, verbose, onSpawn }) {
   const tSpawn = performance.now();
-  const child = spawn(oracleBin, ['./node_modules/astro/bin/astro.mjs', ...astroDevArgs(port)], {
+  const child = spawn(oracleBin, [ASTRO_CLI_ENTRY, ...astroDevArgs(port)], {
     cwd: siteDir,
     env: cleanNodeEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
