@@ -60,6 +60,8 @@ export interface LifecycleHost {
     thrown(error: unknown, fn: () => void): void;
     /** The guest promise behind an engine promise and the frame that created it. */
     promise(native: object): { promise: object; run(fn: () => void): void } | undefined;
+    /** True when `native` is an internal promise abandoned by a stack overflow. */
+    isOrphan?(native: object): boolean;
   };
   /** Worker threads exit with 1 (after error emission) rather than 7 when uncaught handlers throw. */
   isThread?: boolean;
@@ -431,6 +433,7 @@ export function createLifecycle(host: LifecycleHost) {
 
   /** The engine reported `native` as rejected with no handler. */
   function rejected(reason: unknown, native: object): void {
+    if (host.context?.isOrphan?.(native)) return;
     const owner = host.context?.promise(native);
     const promise = owner?.promise ?? native;
     const id = ++rejections;

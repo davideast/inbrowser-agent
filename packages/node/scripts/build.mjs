@@ -38,6 +38,7 @@ export function resolveBuildOptions(argv, env, pkgRoot, cwd = process.cwd()) {
   const defaultDistDir = path.join(pkgRoot, 'dist');
   let enableSourcemaps = env.INBROWSER_NODE_SOURCEMAPS === '1';
   let includeContextWasm = env.INBROWSER_NODE_CONTEXT_WASM === '1';
+  let enableNativeAwait = env.INBROWSER_NODE_NATIVE_AWAIT === '1';
   let instrumentCounters = false;
   let outdirArg = null;
 
@@ -45,6 +46,7 @@ export function resolveBuildOptions(argv, env, pkgRoot, cwd = process.cwd()) {
     const arg = argv[i];
     if (arg === '--sourcemap') enableSourcemaps = true;
     else if (arg === '--include-context-wasm') includeContextWasm = true;
+    else if (arg === '--native-await') enableNativeAwait = true;
     else if (arg === '--instrument-counters') instrumentCounters = true;
     else if (arg === '--outdir') {
       const next = argv[++i];
@@ -82,6 +84,7 @@ export function resolveBuildOptions(argv, env, pkgRoot, cwd = process.cwd()) {
   return {
     enableSourcemaps,
     includeContextWasm,
+    enableNativeAwait,
     instrumentCounters,
     outDir,
     isDefaultDist,
@@ -176,14 +179,13 @@ async function runBuild() {
   const {
     enableSourcemaps,
     includeContextWasm,
+    enableNativeAwait,
     instrumentCounters,
     outDir: distDir,
     isDefaultDist,
   } = resolveBuildOptions(process.argv.slice(2), process.env, pkgRoot);
   const req = createRequire(import.meta.url);
   const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
-  const enableNativeAwait =
-    process.argv.includes('--native-await') || process.env.INBROWSER_NODE_NATIVE_AWAIT === '1';
 
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });

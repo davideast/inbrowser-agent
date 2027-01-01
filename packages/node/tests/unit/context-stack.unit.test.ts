@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { createScriptMaps, decodeMappings, formatStack } from '../../src/context-stack';
+import {
+  buildPostEdits,
+  createScriptMaps,
+  decodeMappings,
+  formatStack,
+} from '../../src/context-stack';
 
 const inline = (mappings: string) =>
   'compiled();\n//# sourceMappingURL=data:application/json;base64,' +
@@ -107,6 +112,42 @@ describe('createScriptMaps', () => {
     scripts.register('guest:/b.js', 'changed();', { lineOffset: 1, firstLineShift: 0 });
     expect(scripts.locate('guest:/b.js', 4, 2)).toEqual({ line: 3, column: 2 });
     expect(scripts.locate('guest:/unknown.js', 1, 1)).toBeUndefined();
+  });
+
+  it('builds and queries 10k edits on a 2 MiB single-line input in linear time', () => {
+    const before = 'x'.repeat(2 * 1024 * 1024);
+    const raw = Array.from({ length: 10_000 }, (_, i) => ({
+      start: i * 200,
+      end: i * 200 + 2,
+      text: 'abcd',
+    }));
+    const t0 = performance.now();
+    const edits = buildPostEdits(before, raw);
+    const scripts = createScriptMaps(16 * 1024 * 1024);
+    scripts.register('guest:/min.js', '', { lineOffset: 0, firstLineShift: 0, edits });
+    // Each edit adds 2 columns; verify start, middle, inside-edit, and tail lookups.
+    expect(scripts.locate('guest:/min.js', 1, 1)).toEqual({ line: 1, column: 1 });
+    expect(scripts.locate('guest:/min.js', 1, 3)).toEqual({ line: 1, column: 1 });
+    expect(scripts.locate('guest:/min.js', 1, 5)).toEqual({ line: 1, column: 3 });
+    expect(scripts.locate('guest:/min.js', 1, 5000 * 200 + 5000 * 2 + 10)).toEqual({
+      line: 1,
+      column: 5000 * 200 + 8,
+    });
+    expect(scripts.locate('guest:/min.js', 1, 2_000_000 + 20_000 + 1)).toEqual({
+      line: 1,
+      column: 2_000_001,
+    });
+    // Adjacent deletion + insertion sharing the same generated (line, col).
+    const adj = buildPostEdits('abcdef', [
+      { start: 1, end: 3, text: '' },
+      { start: 3, end: 3, text: 'XYZ' },
+    ]);
+    scripts.register('guest:/adj.js', '', { lineOffset: 0, firstLineShift: 0, edits: adj });
+    expect(scripts.locate('guest:/adj.js', 1, 1)).toEqual({ line: 1, column: 1 });
+    expect(scripts.locate('guest:/adj.js', 1, 2)).toEqual({ line: 1, column: 4 });
+    expect(scripts.locate('guest:/adj.js', 1, 5)).toEqual({ line: 1, column: 4 });
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(200);
   });
 });
 

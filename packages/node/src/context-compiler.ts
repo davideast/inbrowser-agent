@@ -54,6 +54,11 @@ export interface CompileOptions {
 export const CONTEXT_HELPER_PREFIX = '__contextEval_';
 
 const HostWorker = globalThis.Worker;
+const reflectApply = Reflect.apply;
+const weakMapGet = WeakMap.prototype.get;
+const weakMapSet = WeakMap.prototype.set;
+const RE_SOURCE_LIMIT = /\b(?:async|await|eval)\b/;
+const RE_SOURCE_LIMIT_GENERATED = /\b(?:async|await|eval|import)\b/;
 
 function createNativeAwaitCompiler(modules: ModuleRuntime) {
   const { contextSourceBytes: sourceLimit, contextOutputBytes: outputLimit } =
@@ -66,7 +71,13 @@ function createNativeAwaitCompiler(modules: ModuleRuntime) {
       formatStack(error, sites, scripts.locate),
   });
   const markedKinds = new WeakMap<object, 'AsyncFunction' | 'AsyncGeneratorFunction'>();
-  setLoweredFunctionKind((value) => markedKinds.get(value));
+  setLoweredFunctionKind(
+    (value) =>
+      reflectApply(weakMapGet, markedKinds, [value]) as
+        | 'AsyncFunction'
+        | 'AsyncGeneratorFunction'
+        | undefined,
+  );
   const helper = CONTEXT_HELPER_PREFIX + crypto.randomUUID().replaceAll('-', '');
   const nativeEval = globalThis.eval;
   Object.defineProperty(globalThis, helper, {
@@ -84,7 +95,9 @@ function createNativeAwaitCompiler(modules: ModuleRuntime) {
           Promise.reject(
             fault('ENOSYS', 'Dynamic import inside eval or Function code is not implemented'),
           ),
-        ...createLoweredMarks(helper, (fn, kind) => markedKinds.set(fn, kind)),
+        ...createLoweredMarks(helper, (fn, kind) => {
+          reflectApply(weakMapSet, markedKinds, [fn, kind]);
+        }),
         m: modules.enter,
         l: modules.leave,
         s: modules.suspend,
@@ -101,7 +114,8 @@ function createNativeAwaitCompiler(modules: ModuleRuntime) {
       throw isOutput ? replyTooLarge(limit, actual) : sourceTooLarge(limit, actual);
   }
   function compile(source: string, _filename: string, options: CompileOptions = {}): string {
-    if (source.length * 3 > sourceLimit && /\b(?:async|await|eval)\b/.test(source)) {
+    const limitRe = options.generated ? RE_SOURCE_LIMIT_GENERATED : RE_SOURCE_LIMIT;
+    if (source.length * 3 > sourceLimit && limitRe.test(source)) {
       checkLimit(source, sourceLimit, false);
     }
     const compiled = compileNativeAwait(source, helper, {
@@ -128,7 +142,8 @@ function createNativeAwaitCompiler(modules: ModuleRuntime) {
 
 /** A process owns its compiler Worker. A timed-out channel is never reused. */
 export async function createContextCompiler(modules: ModuleRuntime, wasmURL?: string) {
-  if (__INBROWSER_NATIVE_AWAIT__) return createNativeAwaitCompiler(modules);
+  if (typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__)
+    return createNativeAwaitCompiler(modules);
   const worker = new HostWorker(new URL('context-compiler-worker.js', import.meta.url), {
     type: 'module',
   });

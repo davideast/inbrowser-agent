@@ -23,7 +23,7 @@ const RE_ASYNC_EVAL = /\b(?:async|await|eval)\b/;
 const RE_ASYNC_IMPORT = /\b(?:async|await|import)\b/;
 const RE_ASYNC_EVAL_IMPORT = /\b(?:async|await|eval|import)\b/;
 const RE_INLINE_MAP =
-  /(?:^|\n)([ \t]*\/\/[#@][ \t]*sourceMappingURL=data:application\/json;(?:charset=[A-Za-z0-9._-]+;)?base64,)([A-Za-z0-9+/=]{256,})/g;
+  /(?:^|[\n\r\u2028\u2029])([ \t]*\/\/[#@][ \t]*sourceMappingURL=data:application\/json;(?:charset=[A-Za-z0-9._-]+;)?base64,)([A-Za-z0-9+/=]{256,})/g;
 
 interface StrippedMap {
   /** Offset in stripped `text` where the base64 payload was removed. */
@@ -105,6 +105,9 @@ const REGEX_KEYWORDS = new Set([
   'else',
   'export',
   'default',
+  'break',
+  'continue',
+  'debugger',
 ]);
 const AMBIG_KEYWORDS = new Set(['of', 'yield', 'await']);
 const COND_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
@@ -176,6 +179,7 @@ export function mayNeedContextRewrite(
   while (i < len) {
     const c = text.charCodeAt(i);
     if (c <= 32 || c === 0xa0 || c === 0xfeff || c === 0x2028 || c === 0x2029) {
+      if (slash === SLASH_DIV && isLineBreak(c)) slash = SLASH_AMBIG;
       i++;
       continue;
     }
@@ -218,11 +222,20 @@ export function mayNeedContextRewrite(
       if (next === 47) {
         i += 2;
         while (i < len && !isLineBreak(text.charCodeAt(i))) i++;
+        if (slash === SLASH_DIV) slash = SLASH_AMBIG;
         continue;
       }
       if (next === 42) {
         const end = text.indexOf('*/', i + 2);
         if (end < 0) return true;
+        if (slash === SLASH_DIV) {
+          for (let j = i + 2; j < end; j++) {
+            if (isLineBreak(text.charCodeAt(j))) {
+              slash = SLASH_AMBIG;
+              break;
+            }
+          }
+        }
         i = end + 2;
         continue;
       }
@@ -320,7 +333,7 @@ export function mayNeedContextRewrite(
             j++;
           if (j < len) {
             const nc = text.charCodeAt(j);
-            if (nc === 40 || nc === 46 || nc === 47) return true;
+            if (nc === 40 || nc === 46 || nc === 47 || nc >= 0x80) return true;
           }
         }
       }
@@ -353,22 +366,36 @@ export function mayNeedContextRewrite(
     }
     // Numbers (including hex/bin/oct/bigint/separators/exponents).
     if (isDigit(c) || (c === 46 && i + 1 < len && isDigit(text.charCodeAt(i + 1)))) {
-      const isHex =
-        c === 48 &&
-        i + 1 < len &&
-        (text.charCodeAt(i + 1) === 120 || text.charCodeAt(i + 1) === 88);
+      let sawDot = c === 46;
+      let sawExp = false;
+      let isHex = false;
+      let isNonDecimal = false;
       i++;
+      if (c === 48 && i < len) {
+        const p = text.charCodeAt(i) | 32;
+        if (p === 120 || p === 98 || p === 111) {
+          isNonDecimal = true;
+          isHex = p === 120;
+          i++;
+        }
+      }
       while (i < len) {
         const ch = text.charCodeAt(i);
-        if (isIdentPart(ch) || ch === 46) {
-          if (
-            !isHex &&
-            (ch === 101 || ch === 69) &&
-            i + 1 < len &&
-            (text.charCodeAt(i + 1) === 43 || text.charCodeAt(i + 1) === 45)
-          )
-            i++;
+        if (isDigit(ch) || ch === 95) {
           i++;
+        } else if (isHex && ((ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102))) {
+          i++;
+        } else if (ch === 46) {
+          if (sawDot || sawExp || isNonDecimal) break;
+          sawDot = true;
+          i++;
+        } else if (!isNonDecimal && !sawExp && (ch === 101 || ch === 69)) {
+          sawExp = true;
+          i++;
+          if (i < len && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i++;
+        } else if (ch === 110) {
+          i++;
+          break;
         } else break;
       }
       slash = SLASH_DIV;
@@ -481,11 +508,13 @@ export function mayNeedContextRewrite(
   return false;
 }
 
+const RE_WS = /\s/;
+
 function skipTrivia(text: string, pos: number): number {
   const len = text.length;
   while (pos < len) {
     const c = text.charCodeAt(pos);
-    if (c <= 32 || c === 0xa0 || c === 0xfeff || c === 0x2028 || c === 0x2029) {
+    if (c === 32 || (c >= 9 && c <= 13) || (c >= 0x80 && RE_WS.test(text[pos]))) {
       pos++;
     } else if (c === 47 && text.charCodeAt(pos + 1) === 47) {
       pos += 2;
@@ -510,10 +539,34 @@ function findChar(text: string, pos: number, ch: string): number {
   return p;
 }
 
-function hashbangEnd(text: string): number {
-  if (!text.startsWith('#!')) return 0;
-  const nl = text.indexOf('\n');
-  return nl < 0 ? text.length : nl + 1;
+function hashbangEnd(text: string): { pos: number; needsNl: boolean } {
+  if (!text.startsWith('#!')) return { pos: 0, needsNl: false };
+  for (let i = 2; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (isLineBreak(c)) {
+      return {
+        pos: c === 13 && text.charCodeAt(i + 1) === 10 ? i + 2 : i + 1,
+        needsNl: false,
+      };
+    }
+  }
+  return { pos: text.length, needsNl: true };
+}
+
+function shiftOffsets(value: unknown, delta: number, seen: Set<Node>): void {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) shiftOffsets(value[i], delta, seen);
+    return;
+  }
+  if (!isNode(value) || seen.has(value)) return;
+  seen.add(value);
+  value.start -= delta;
+  value.end -= delta;
+  for (const key in value) {
+    if (key === 'type' || key === 'start' || key === 'end') continue;
+    const child = value[key];
+    if (typeof child === 'object' && child !== null) shiftOffsets(child, delta, seen);
+  }
 }
 
 function parseSource(text: string, module: boolean): Node {
@@ -528,18 +581,40 @@ function parseSource(text: string, module: boolean): Node {
     }) as unknown as Node;
   } catch (error) {
     if (module) throw error;
-    // CJS and Function bodies are wrapped in a function by the loader, so a
-    // top-level `using` is valid there even though script parsing rejects it.
-    if (/\busing\b/.test(text)) {
+    // CJS and Function bodies are wrapped in a function by the loader, so
+    // top-level `using` and `new.target` are valid there while preserving
+    // sloppy-mode parsing (unlike `sourceType: 'module'`).
+    if (/\b(?:using|new)\b/.test(text)) {
       try {
-        return parse(text, {
+        const hb = hashbangEnd(text);
+        const prefix = '(function(){';
+        const wrapped = text.slice(0, hb.pos) + prefix + text.slice(hb.pos) + '\n})';
+        const parsed = parse(wrapped, {
           ecmaVersion: 'latest',
-          sourceType: 'module',
-          allowReturnOutsideFunction: true,
-          allowAwaitOutsideFunction: false,
+          sourceType: 'script',
           allowHashBang: true,
           preserveParens: true,
         }) as unknown as Node;
+        const stmts = Array.isArray(parsed.body) ? parsed.body : [];
+        const expr =
+          stmts.length === 1 && isNode(stmts[0]) ? unwrapExpr(stmts[0].expression) : undefined;
+        const fnBody =
+          expr &&
+          expr.type === 'FunctionExpression' &&
+          expr.end === wrapped.length - 1 &&
+          isNode(expr.body)
+            ? expr.body
+            : undefined;
+        if (fnBody && Array.isArray(fnBody.body)) {
+          shiftOffsets(fnBody.body, prefix.length, new Set());
+          return {
+            type: 'Program',
+            start: 0,
+            end: text.length,
+            sourceType: 'script',
+            body: fnBody.body,
+          };
+        }
       } catch {
         throw error;
       }
@@ -564,6 +639,30 @@ function collectPatternNames(pattern: unknown, out: Set<string>): void {
       collectPatternNames(isNode(prop) && prop.type === 'Property' ? prop.value : prop, out);
   else if (pattern.type === 'AssignmentPattern') collectPatternNames(pattern.left, out);
   else if (pattern.type === 'RestElement') collectPatternNames(pattern.argument, out);
+}
+
+function isAllIdentParams(params: unknown[]): boolean {
+  for (const p of params) {
+    if (!isNode(p) || p.type !== 'Identifier') return false;
+  }
+  return true;
+}
+
+function hasUseStrict(stmts: unknown): boolean {
+  if (!Array.isArray(stmts)) return false;
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (isNode(s) && s.type === 'ExpressionStatement' && typeof s.directive === 'string') {
+      if (s.directive === 'use strict') return true;
+    } else break;
+  }
+  return false;
+}
+
+function unwrapLabeled(stmt: unknown): Node | undefined {
+  let cur = stmt;
+  while (isNode(cur) && cur.type === 'LabeledStatement') cur = cur.body;
+  return isNode(cur) ? cur : undefined;
 }
 
 function isSimpleParams(params: unknown[]): boolean {
@@ -638,8 +737,12 @@ interface AsyncFrame {
   kind: 'fn' | 'gen' | 'mod' | 'none';
   ctx: string;
   hasAwait: boolean;
+  bodyHasAwaitUsing: boolean;
   returns: { node: Node; depth: number }[];
   vars: Set<string>;
+  /** Sloppy simple-parameter names mapped to the outer function's `arguments`. */
+  mappedParams?: Set<string>;
+  varDecls?: { node: Node; parent: Node | undefined; depth: number }[];
   /** Enclosing async generator's super-helper names (inherited by arrows). */
   superCtx?: { get: string; set: string; used: boolean };
 }
@@ -648,6 +751,7 @@ const NONE_FRAME: AsyncFrame = {
   kind: 'none',
   ctx: '',
   hasAwait: false,
+  bodyHasAwaitUsing: false,
   returns: [],
   vars: new Set(),
 };
@@ -680,9 +784,10 @@ export function compileNativeAwait(
   const isModule = options.module !== undefined;
   const checkEval = !options.skipEval;
   const checkImport = options.generated === true;
-  const prologue = isModule ? `${helper}.m(${options.module});` : '';
   const { text, maps } = stripInlineSourceMaps(source);
-  const prologueAt = isModule ? hashbangEnd(text) : 0;
+  const hb = hashbangEnd(text);
+  const prologueAt = isModule ? hb.pos : 0;
+  const prologue = isModule ? `${hb.needsNl ? '\n' : ''}${helper}.m(${options.module});` : '';
 
   const plain = (skipped: boolean): NativeAwaitResult => {
     if (!isModule) return { source, topLevelAwait: false, skipped };
@@ -703,7 +808,9 @@ export function compileNativeAwait(
   const toOrig = (pos: number): number => {
     if (maps.length === 0) return pos;
     let shift = 0;
-    for (let i = 0; i < maps.length && maps[i].at < pos; i++) shift += maps[i].len;
+    // `maps[i].at` sits inside a comment/string/template right after `base64,`,
+    // so only EOF (`pos === text.length`) can equal it and belongs after the payload.
+    for (let i = 0; i < maps.length && maps[i].at <= pos; i++) shift += maps[i].len;
     return pos + shift;
   };
   const origSlice = (start: number, end: number): string =>
@@ -755,7 +862,7 @@ export function compileNativeAwait(
         ? findChar(text, body.start + 6, '{') + 1
         : body.type !== 'Program'
           ? body.start + 1
-          : hashbangEnd(text);
+          : hb.pos;
     let sawDirective = false;
     for (const item of statements) {
       if (
@@ -781,7 +888,10 @@ export function compileNativeAwait(
     depth: number;
     text: string;
   }[] = [];
-  const containers = new Map<Node, { depth: number; pub: boolean; stat: string; inst: string }>();
+  const containers = new Map<
+    Node,
+    { depth: number; pub: boolean; stat: string; inst: string; paren: boolean }
+  >();
   const deferredForAwait: {
     outerStart: number;
     labels: string;
@@ -794,9 +904,12 @@ export function compileNativeAwait(
     outer: Node;
     ep: Node | undefined;
     epDepth: number;
+    mutate: boolean;
+    paren: boolean;
     ctx: { get: string; set: string };
   }[] = [];
   const handledForAwait = new Set<Node>();
+  const strippedForVars = new Set<Node>();
   // Active ancestor chain (excludes the node currently being visited).
   const stack: Node[] = [];
 
@@ -811,10 +924,30 @@ export function compileNativeAwait(
     return { outer, parent: idx >= 0 ? stack[idx] : undefined, parentDepth: idx };
   };
 
+  const inNewCallee = (node: Node, parentIdx: number): boolean => {
+    let cur = node;
+    let idx = parentIdx;
+    while (idx >= 0) {
+      const anc = stack[idx];
+      if (anc.type === 'ParenthesizedExpression') return false;
+      if (
+        (anc.type === 'MemberExpression' && anc.object === cur) ||
+        (anc.type === 'TaggedTemplateExpression' && anc.tag === cur)
+      ) {
+        cur = anc;
+        idx--;
+        continue;
+      }
+      return anc.type === 'NewExpression' && anc.callee === cur;
+    }
+    return false;
+  };
+
   const rootFrame: AsyncFrame = {
     kind: isModule ? 'mod' : 'none',
     ctx: '',
     hasAwait: false,
+    bodyHasAwaitUsing: false,
     returns: [],
     vars: new Set(),
   };
@@ -861,6 +994,7 @@ export function compileNativeAwait(
     }
     if (!hasAwaitUsing) return;
     frame.hasAwait = true;
+    if (isFnBody) frame.bodyHasAwaitUsing = true;
     const st = fresh('st');
     const de = fresh('de');
     for (let i = 0; i < stmts.length; i++) {
@@ -889,10 +1023,11 @@ export function compileNativeAwait(
     varFrame: AsyncFrame | undefined,
     evalKind: EvalKind,
     inAsyncBody: boolean,
+    strict: boolean,
   ): void => {
     if (Array.isArray(value)) {
       for (let i = 0; i < value.length; i++)
-        visit(value[i], scope, scopeDepth, frame, varFrame, evalKind, inAsyncBody);
+        visit(value[i], scope, scopeDepth, frame, varFrame, evalKind, inAsyncBody, strict);
       return;
     }
     if (!isNode(value)) return;
@@ -963,7 +1098,7 @@ export function compileNativeAwait(
 
     if (ty === 'ParenthesizedExpression') {
       stack.push(node);
-      visit(node.expression, scope, scopeDepth, frame, varFrame, evalKind, inAsyncBody);
+      visit(node.expression, scope, scopeDepth, frame, varFrame, evalKind, inAsyncBody, strict);
       stack.pop();
       return;
     }
@@ -994,7 +1129,15 @@ export function compileNativeAwait(
       if (frame.superCtx && isNode(node.object) && node.object.type === 'Super') {
         frame.superCtx.used = true;
         const { outer, parent: ep, parentDepth } = unwrapParent(node);
-        deferredSuper.push({ node, outer, ep, epDepth: parentDepth, ctx: frame.superCtx });
+        deferredSuper.push({
+          node,
+          outer,
+          ep,
+          epDepth: parentDepth,
+          mutate: evalKind === 'mutate',
+          paren: inNewCallee(node, depth - 1),
+          ctx: frame.superCtx,
+        });
       }
     }
 
@@ -1002,6 +1145,7 @@ export function compileNativeAwait(
     if (ty === 'VariableDeclaration') {
       if (node.kind === 'var' && varFrame && Array.isArray(node.declarations)) {
         for (const d of node.declarations) if (isNode(d)) collectPatternNames(d.id, varFrame.vars);
+        if (varFrame.varDecls) varFrame.varDecls.push({ node, parent, depth });
       }
       if (node.kind === 'await using' && frame.kind === 'mod') {
         throw fault('ENOSYS', 'Top-level await using is unsupported in experimental async context');
@@ -1015,7 +1159,22 @@ export function compileNativeAwait(
       ty === 'ArrowFunctionExpression'
     ) {
       if (ty === 'FunctionDeclaration' && isNode(node.id) && typeof node.id.name === 'string') {
-        const owner = parent?.type === 'SwitchCase' ? parent : scope;
+        let owner: Node | undefined;
+        if (parent?.type === 'SwitchCase') {
+          owner = parent;
+        } else if (
+          parent === scope ||
+          ((parent?.type === 'ExportNamedDeclaration' ||
+            parent?.type === 'ExportDefaultDeclaration') &&
+            scope?.type === 'Program')
+        ) {
+          owner = scope;
+        } else if (parent?.type === 'LabeledStatement' && scope) {
+          let idx = depth - 1;
+          while (idx >= 0 && stack[idx].type === 'LabeledStatement') idx--;
+          const above = idx >= 0 ? stack[idx] : undefined;
+          if (above === scope || above?.type === 'SwitchCase') owner = above;
+        }
         if (owner) {
           let names = declared.get(owner);
           if (!names) {
@@ -1031,15 +1190,16 @@ export function compileNativeAwait(
       const params = Array.isArray(node.params) ? node.params : [];
       const body = node.body;
       if (!isNode(body)) throw fault('EPROTO', 'Missing function body');
+      const fnStrict = strict || (body.type === 'BlockStatement' && hasUseStrict(body.body));
 
       if (!isAsync) {
         const childFrame =
           isArrow && frame.superCtx ? { ...NONE_FRAME, superCtx: frame.superCtx } : NONE_FRAME;
         stack.push(node);
         if (isNode(node.id))
-          visit(node.id, scope, scopeDepth, childFrame, undefined, 'bind', false);
-        visit(params, scope, scopeDepth, childFrame, undefined, 'bind', false);
-        visit(body, scope, scopeDepth, childFrame, undefined, 'expr', false);
+          visit(node.id, scope, scopeDepth, childFrame, undefined, 'bind', false, fnStrict);
+        visit(params, scope, scopeDepth, childFrame, undefined, 'bind', false, fnStrict);
+        visit(body, scope, scopeDepth, childFrame, undefined, 'expr', false, fnStrict);
         stack.pop();
         return;
       }
@@ -1056,29 +1216,50 @@ export function compileNativeAwait(
           : isArrow
             ? frame.superCtx
             : undefined;
+      let mappedParams: Set<string> | undefined;
+      if (!isGen && !isArrow && !fnStrict && params.length > 0 && isAllIdentParams(params)) {
+        mappedParams = new Set<string>();
+        for (const p of params) collectPatternNames(p, mappedParams);
+      }
       const childFrame: AsyncFrame = {
         kind: isGen ? 'gen' : 'fn',
         ctx: ctxName,
         hasAwait: false,
+        bodyHasAwaitUsing: false,
         returns: [],
         vars: new Set(),
+        mappedParams,
+        varDecls: mappedParams ? [] : undefined,
         superCtx,
       };
-      const paramFrame = !isGen && superCtx ? { ...NONE_FRAME, superCtx } : NONE_FRAME;
+      const paramFrame = superCtx ? { ...NONE_FRAME, superCtx } : NONE_FRAME;
       stack.push(node);
-      if (isNode(node.id)) visit(node.id, scope, scopeDepth, paramFrame, undefined, 'bind', false);
-      visit(params, scope, scopeDepth, paramFrame, undefined, 'bind', false);
-      visit(body, scope, scopeDepth, childFrame, childFrame, 'expr', true);
+      if (isNode(node.id))
+        visit(node.id, scope, scopeDepth, paramFrame, undefined, 'bind', false, fnStrict);
+      visit(params, scope, scopeDepth, paramFrame, undefined, 'bind', false, fnStrict);
+      visit(body, scope, scopeDepth, childFrame, childFrame, 'expr', true, fnStrict);
       stack.pop();
 
-      emitAsyncFunction(node, parent, scope, scopeDepth, params, body, childFrame, isMethod, depth);
+      emitAsyncFunction(
+        node,
+        parent,
+        scope,
+        scopeDepth,
+        params,
+        body,
+        childFrame,
+        isMethod,
+        depth,
+        strict,
+        fnStrict,
+      );
       return;
     }
 
     // Class static blocks open a new scope and have no enclosing async/var/super frame.
     if (ty === 'StaticBlock') {
       stack.push(node);
-      visit(node.body, node, depth, NONE_FRAME, undefined, 'expr', false);
+      visit(node.body, node, depth, NONE_FRAME, undefined, 'expr', false, true);
       stack.pop();
       return;
     }
@@ -1087,8 +1268,9 @@ export function compileNativeAwait(
     // while computed keys evaluate in the enclosing scope.
     if (ty === 'PropertyDefinition') {
       stack.push(node);
-      visit(node.key, scope, scopeDepth, frame, varFrame, 'expr', false);
-      if (node.value) visit(node.value, scope, scopeDepth, NONE_FRAME, undefined, 'expr', false);
+      visit(node.key, scope, scopeDepth, frame, varFrame, 'expr', false, true);
+      if (node.value)
+        visit(node.value, scope, scopeDepth, NONE_FRAME, undefined, 'expr', false, true);
       stack.pop();
       return;
     }
@@ -1109,7 +1291,7 @@ export function compileNativeAwait(
         closeAt(arg.end, depth, '))');
       }
       stack.push(node);
-      visit(arg, scope, scopeDepth, frame, varFrame, 'expr', false);
+      visit(arg, scope, scopeDepth, frame, varFrame, 'expr', false, strict);
       stack.pop();
       return;
     }
@@ -1123,9 +1305,17 @@ export function compileNativeAwait(
       }
     }
 
-    // `return` belonging to an async (non-generator) function.
-    if (ty === 'ReturnStatement' && frame.kind === 'fn') {
-      frame.returns.push({ node, depth });
+    // `return` belonging to an async function or async generator.
+    if (ty === 'ReturnStatement') {
+      if (frame.kind === 'fn') {
+        frame.returns.push({ node, depth });
+      } else if (frame.kind === 'gen' && isNode(node.argument)) {
+        // ECMAScript awaits `return expr` inside an async generator before
+        // unwinding enclosing try/catch/finally blocks.
+        openAt(node.start + 6, depth, ` (yield ${helper}.aw(`, 0);
+        openAt(node.argument.start, depth, '(', 1);
+        closeAt(node.argument.end, depth, ')))', 0);
+      }
     }
 
     // Labeled `for await` chain.
@@ -1214,6 +1404,7 @@ export function compileNativeAwait(
     const opensScope = ty === 'Program' || ty === 'BlockStatement';
     const nextScope = opensScope ? node : scope;
     const nextScopeDepth = opensScope ? depth : scopeDepth;
+    const nextStrict = strict || ty === 'ClassDeclaration' || ty === 'ClassExpression';
     stack.push(node);
     for (const key in node) {
       if (key === 'type' || key === 'start' || key === 'end') continue;
@@ -1221,7 +1412,7 @@ export function compileNativeAwait(
       const child = node[key];
       if (typeof child !== 'object' || child === null) continue;
       let nextKind: EvalKind = 'expr';
-      if (checkEval) {
+      if (checkEval || frame.superCtx) {
         if (
           (ty === 'VariableDeclarator' && key === 'id') ||
           ((ty === 'ClassDeclaration' || ty === 'ClassExpression') && key === 'id') ||
@@ -1248,9 +1439,15 @@ export function compileNativeAwait(
           nextKind = evalKind;
         }
       }
-      visit(child, nextScope, nextScopeDepth, frame, varFrame, nextKind, false);
+      visit(child, nextScope, nextScopeDepth, frame, varFrame, nextKind, false, nextStrict);
     }
     stack.pop();
+  };
+
+  const makeDummies = (len: number, unmapArgs: boolean): string => {
+    const list = Array.from({ length: len }, () => fresh('d'));
+    if (unmapArgs) list.push(`...${fresh('r')}`);
+    return list.join(',');
   };
 
   const emitAsyncFunction = (
@@ -1263,6 +1460,8 @@ export function compileNativeAwait(
     frame: AsyncFrame,
     isMethod: boolean,
     depth: number,
+    outerStrict: boolean,
+    fnStrict: boolean,
   ): void => {
     const bodyDepth = depth + 1;
     const ty = node.type;
@@ -1270,60 +1469,134 @@ export function compileNativeAwait(
     const isArrow = ty === 'ArrowFunctionExpression';
     const isBlock = body.type === 'BlockStatement';
     const kind: 'a' | 'g' = isGen ? 'g' : 'a';
-    const simple = isGen || isSimpleParams(params);
+    const simple = !isGen && isSimpleParams(params);
     const len = simple ? 0 : expectedLength(params);
     const guard = !isArrow && !isMethod ? `if(new.target)${helper}.x(new.target);` : '';
+    const mappedParams = frame.mappedParams;
 
-    // Preserve parameter values when a body `var` shares a parameter name.
+    // In sloppy simple-parameter async functions, keep `var` declarations that
+    // share a parameter name targeting the outer mapped parameter binding.
+    const hoistedVars = new Set<string>();
+    if (mappedParams && frame.varDecls && frame.varDecls.length > 0) {
+      for (const { node: decl, parent: dp, depth: dd } of frame.varDecls) {
+        const decls = decl.declarations;
+        if (!Array.isArray(decls) || decls.length === 0 || !isNode(decls[0])) continue;
+        const bound = new Set<string>();
+        for (const d of decls) if (isNode(d)) collectPatternNames(d.id, bound);
+        let hitsMapped = false;
+        for (const nm of bound) {
+          if (mappedParams.has(nm)) {
+            hitsMapped = true;
+            break;
+          }
+        }
+        if (!hitsMapped) continue;
+        for (const nm of bound) if (!mappedParams.has(nm)) hoistedVars.add(nm);
+        if ((dp?.type === 'ForInStatement' || dp?.type === 'ForOfStatement') && dp.left === decl) {
+          if (dp.type === 'ForOfStatement' && dp.await === true) {
+            strippedForVars.add(decl);
+          } else if (isNode(decls[0].id) && !isNode(decls[0].init)) {
+            add(decl.start, decls[0].id.start, '', 0);
+          } else {
+            throw fault(
+              'ENOSYS',
+              'Initialized for-in var shadowing a mapped parameter is unsupported in experimental async context',
+            );
+          }
+        } else {
+          const hasInit = decls.some((d) => isNode(d) && isNode(d.init));
+          if (!hasInit) {
+            add(
+              decl.start,
+              decl.end,
+              dp?.type === 'ForStatement' && dp.init === decl ? '' : ';',
+              0,
+            );
+          } else {
+            add(decl.start, decls[0].start, 'void(', 0);
+            for (const d of decls) {
+              if (isNode(d) && !isNode(d.init)) add(d.start, d.end, '0', 0);
+            }
+            const last = decls[decls.length - 1] as Node;
+            closeAt(last.end, dd, ')', 0);
+          }
+        }
+      }
+    }
+
+    // Preserve parameter (and sloppy `arguments`) values when a body `var`
+    // shadows them inside the inner arrow. Async generators keep their
+    // parameters directly on the inner `function*`, so they need no copy.
     const collidingParams: string[] = [];
-    if (isBlock && frame.vars.size > 0 && params.length > 0 && (simple || frame.hasAwait)) {
-      const pnames = new Set<string>();
-      for (const p of params) collectPatternNames(p, pnames);
-      for (const name of pnames) if (frame.vars.has(name)) collidingParams.push(name);
+    if (!isGen && isBlock && frame.vars.size > 0) {
+      const pnames = mappedParams ?? new Set<string>();
+      if (!mappedParams && params.length > 0) {
+        for (const p of params) collectPatternNames(p, pnames);
+      }
+      if (!mappedParams && params.length > 0 && (simple || frame.hasAwait)) {
+        for (const name of pnames) if (frame.vars.has(name)) collidingParams.push(name);
+      }
+      if (!isArrow && !fnStrict && frame.vars.has('arguments') && !pnames.has('arguments')) {
+        collidingParams.push('arguments');
+      }
     }
     let paramSave = '';
     let paramRestore = '';
-    if (collidingParams.length > 0) {
+    if (collidingParams.length > 0 || hoistedVars.size > 0) {
       const saves: string[] = [];
       const restores: string[] = [];
       for (const name of collidingParams) {
         const tmp = fresh('p');
         saves.push(`${tmp}=${name}`);
         restores.push(`${name}=${tmp}`);
+        hoistedVars.delete(name);
       }
-      paramSave = `const ${saves.join(',')};`;
-      paramRestore = `var ${restores.join(',')};`;
+      for (const name of hoistedVars) restores.push(name);
+      if (saves.length > 0) paramSave = `const ${saves.join(',')};`;
+      if (restores.length > 0) paramRestore = `var ${restores.join(',')};`;
     }
 
-    // Handle `function g()` colliding with another `function g()` or `var g`
-    // when an awaiting async function body is wrapped in `try { ... }`.
+    // Hoist top-level `function g()` (including sloppy labeled ones) out of
+    // block-lexical `try { ... }` wrapping when it collides with another
+    // `function g()` or `var g`, in sloppy mode (for Annex B and direct `eval`
+    // `var` semantics), or when it shadows a sloppy mapped parameter.
     let fnHoist = '';
-    if (!isGen && frame.hasAwait && isBlock && Array.isArray(body.body)) {
+    const wrappedInTry = (!isGen && frame.hasAwait) || (isGen && frame.bodyHasAwaitUsing);
+    if (isBlock && Array.isArray(body.body) && (wrappedInTry || mappedParams)) {
       const counts = new Map<string, number>();
       for (const st of body.body) {
-        if (isNode(st) && st.type === 'FunctionDeclaration' && isNode(st.id)) {
-          const nm = String(st.id.name);
+        const inner = unwrapLabeled(st);
+        if (inner && inner.type === 'FunctionDeclaration' && isNode(inner.id)) {
+          const nm = String(inner.id.name);
           counts.set(nm, (counts.get(nm) ?? 0) + 1);
         }
       }
       if (counts.size > 0) {
         const lastAlias = new Map<string, string>();
         for (const st of body.body) {
-          if (isNode(st) && st.type === 'FunctionDeclaration' && isNode(st.id)) {
-            const nm = String(st.id.name);
-            if ((counts.get(nm) ?? 0) > 1 || frame.vars.has(nm)) {
+          const inner = unwrapLabeled(st);
+          if (inner && inner.type === 'FunctionDeclaration' && isNode(inner.id)) {
+            const nm = String(inner.id.name);
+            const shouldHoist =
+              (wrappedInTry && (!fnStrict || (counts.get(nm) ?? 0) > 1 || frame.vars.has(nm))) ||
+              Boolean(mappedParams?.has(nm));
+            if (shouldHoist) {
               const alias = fresh('fn');
-              add(st.id.start, st.id.end, alias, 0);
+              add(inner.id.start, inner.id.end, alias, 0);
               lastAlias.set(nm, alias);
             }
           }
         }
         if (lastAlias.size > 0) {
-          const parts: string[] = [];
+          const varParts: string[] = [];
+          const assignParts: string[] = [];
           for (const [nm, alias] of lastAlias) {
-            parts.push(`${nm}=${helper}.rn(${alias},${JSON.stringify(nm)})`);
+            const expr = `${nm}=${helper}.rn(${alias},${JSON.stringify(nm)})`;
+            if (mappedParams?.has(nm)) assignParts.push(expr);
+            else varParts.push(expr);
           }
-          fnHoist = `var ${parts.join(',')};`;
+          if (varParts.length > 0) fnHoist += `var ${varParts.join(',')};`;
+          if (assignParts.length > 0) fnHoist += `${assignParts.join(',')};`;
         }
       }
     }
@@ -1345,16 +1618,15 @@ export function compileNativeAwait(
         p = skipTrivia(text, p + 6);
       }
       const afterAsync = p + 5;
-      // Keep ASI after a preceding class field without a semicolon:
-      // `class C { a = 1\n async [k]() {} }` must not become `a = 1[k]()`.
-      const needSemi =
-        parent.type === 'MethodDefinition' && parent.static !== true && parent.computed === true;
+      // Keep ASI after a preceding class field without a semicolon (e.g.
+      // `async [k]()`, `async in()`, `async instanceof()`, `async *in()`).
+      const needSemi = parent.type === 'MethodDefinition' && parent.static !== true;
       add(p, afterAsync, needSemi ? ';' : '', 0);
       if (isGen) {
         const star = findChar(text, afterAsync, '*');
         add(star, star + 1, ' ', 0);
       }
-      paramsOpen = node.start;
+      paramsOpen = findChar(text, node.start, '(');
     } else if (isArrow) {
       const afterAsync = node.start + 5;
       if (simple) {
@@ -1381,7 +1653,7 @@ export function compileNativeAwait(
       paramsOpen = findChar(text, afterId, '(');
     }
 
-    if (!simple && !isArrow) {
+    if (!simple && !isArrow && !isGen) {
       const last = params[params.length - 1] as Node;
       paramsClose = findChar(text, last.end, ')') + 1;
     }
@@ -1395,19 +1667,26 @@ export function compileNativeAwait(
     const markSuffix = isMethod && !isPrivateMethod ? methodMark(helper, kind) : '';
 
     if (isGen) {
-      const stmts = Array.isArray(body.body) ? body.body : [];
-      const { pos, semi } = scopeStart(body, stmts);
+      // Keep the original parameter list on the inner `function*` so `new g()`
+      // rejects before evaluating defaults and `arguments` keeps exact mapping
+      // and `callee` semantics.
+      const dummies = makeDummies(len, false);
+      const strictPrefix = !outerStrict && fnStrict ? "'use strict';" : '';
       const superDecl =
         frame.superCtx && frame.superCtx.used
           ? `const ${frame.superCtx.get}=(k)=>super[k],${frame.superCtx.set}=(k,v)=>(super[k]=v);`
           : '';
-      wrapBody(
-        pos,
-        body.end - 1,
+      openAt(
+        paramsOpen,
         depth,
-        `${semi ? ';' : ''}${guard}${superDecl}${paramSave}return ${helper}.ag(this,arguments,function*(){${paramRestore}`,
-        `});${markSuffix}`,
+        `(${dummies}){${strictPrefix}${guard}${superDecl}return ${helper}.ag(this,arguments,function*`,
+        2,
       );
+      closeAt(body.end, depth, `);${markSuffix}}`, 2);
+      if (fnHoist) {
+        const stmts = Array.isArray(body.body) ? body.body : [];
+        openAt(scopeStart(body, stmts).pos, bodyDepth, fnHoist, 2);
+      }
     } else if (!frame.hasAwait) {
       // Zero-await async function: execute synchronously inside a ContextPromise.
       if (isArrow) {
@@ -1439,10 +1718,21 @@ export function compileNativeAwait(
           `${semi ? ';' : ''}${guard}${paramSave}return ${helper}.sy(()=>{${paramRestore}`,
           `});${markSuffix}`,
         );
+        if (fnHoist) openAt(pos, bodyDepth, fnHoist, 2);
       } else {
-        const dummies = Array.from({ length: len }, () => fresh('d')).join(',');
-        openAt(paramsOpen, depth, `(${dummies}){${guard}return ${helper}.sya(arguments,`, 2);
+        const dummies = makeDummies(len, !fnStrict);
+        openAt(
+          paramsOpen,
+          depth,
+          `(${dummies}){${guard}${paramSave}return ${helper}.sya(arguments,`,
+          2,
+        );
         openAt(paramsClose, depth, '=>', 2);
+        if (paramRestore) {
+          const stmts = Array.isArray(body.body) ? body.body : [];
+          const { pos, semi } = scopeStart(body, stmts);
+          openAt(pos, depth, `${semi ? ';' : ''}${paramRestore}`, 2);
+        }
         closeAt(body.end, depth, `);${markSuffix}}`, 2);
       }
     } else {
@@ -1458,7 +1748,11 @@ export function compileNativeAwait(
           closeAt(ret.start + 6, rd, ` ${helper}.v(${c})`, 0);
         }
       }
-      const tryClose = `;${helper}.v(${c})}catch(${e}){${helper}.er(${c},${e})}finally{${helper}.en(${c})}`;
+      // Record failure and clear `pending` via direct property writes (zero
+      // call frames) so a stack overflow inside `await` or `en()` can never
+      // leave `ctx.pending` set or turn a rejection into a fulfillment.
+      const catchFinally = `catch(${e}){${c}.failed=true;${c}.v=${e}}finally{${c}.pending=void 0;${helper}.en(${c})}`;
+      const tryClose = `;${helper}.v(${c})}${catchFinally}`;
       if (isArrow) {
         if (simple) {
           if (isBlock) {
@@ -1474,12 +1768,7 @@ export function compileNativeAwait(
             if (fnHoist) openAt(pos, bodyDepth, fnHoist, 2);
           } else {
             openAt(body.start, depth, `${helper}.fn(async(${c})=>{try{${helper}.v(${c},(`, 2);
-            closeAt(
-              body.end,
-              depth,
-              `))}catch(${e}){${helper}.er(${c},${e})}finally{${helper}.en(${c})}})`,
-              2,
-            );
+            closeAt(body.end, depth, `))}${catchFinally}})`, 2);
           }
         } else if (isBlock) {
           const stmts = Array.isArray(body.body) ? body.body : [];
@@ -1492,12 +1781,7 @@ export function compileNativeAwait(
           closeAt(body.end, depth, wrapClose, 2);
         } else {
           openAt(body.start, depth, `(async()=>{try{${helper}.v(${c},(`, 2);
-          closeAt(
-            body.end,
-            depth,
-            `))}catch(${e}){${helper}.er(${c},${e})}finally{${helper}.en(${c})}})())`,
-            2,
-          );
+          closeAt(body.end, depth, `))}${catchFinally}})())`, 2);
         }
       } else if (simple) {
         const stmts = Array.isArray(body.body) ? body.body : [];
@@ -1513,7 +1797,7 @@ export function compileNativeAwait(
       } else {
         const stmts = Array.isArray(body.body) ? body.body : [];
         const { pos, semi } = scopeStart(body, stmts);
-        const dummies = Array.from({ length: len }, () => fresh('d')).join(',');
+        const dummies = makeDummies(len, !fnStrict);
         const wrapOpen = paramSave ? `=>{${paramSave}return(async()=>` : '=>(async()=>';
         const wrapClose = paramSave ? ')();});' : ')());';
         openAt(
@@ -1536,19 +1820,49 @@ export function compileNativeAwait(
       if (synthName && scope) {
         const stmts = Array.isArray(scope.body) ? scope.body : [];
         const { pos } = scopeStart(scope, stmts);
-        addScopeMark(pos, scopeDepth, `${mark}(${synthName},"default",true);`);
-      } else if (name && scope && parent) {
+        addScopeMark(pos, scopeDepth, `void ${mark}(${synthName},"default",true);`);
+      } else if (name && isNode(node.id) && scope && parent) {
         const stmts = Array.isArray(scope.body) ? scope.body : [];
-        const stmt = `${mark}(${name});`;
+        const stmt = `void ${mark}(${name});`;
+        const scopeParent = scopeDepth > 0 ? stack[scopeDepth - 1] : undefined;
+        const isPlainBlock =
+          scope.type === 'BlockStatement' &&
+          scopeParent?.type !== 'FunctionDeclaration' &&
+          scopeParent?.type !== 'FunctionExpression' &&
+          scopeParent?.type !== 'ArrowFunctionExpression';
         if (parent.type === 'SwitchCase') {
-          declarations.push({
-            node,
-            scope: parent,
-            name,
-            at: node.start,
-            depth: depth - 1,
-            text: stmt,
-          });
+          const at =
+            Array.isArray(parent.consequent) && isNode(parent.consequent[0])
+              ? parent.consequent[0].start
+              : node.start;
+          if (!outerStrict) {
+            const alias = fresh('fn');
+            add(node.id.start, node.id.end, alias, 0);
+            addScopeMark(
+              at,
+              depth - 1,
+              `let ${name}=${mark}(${alias},${JSON.stringify(name)},true);`,
+            );
+          } else {
+            declarations.push({
+              node,
+              scope: parent,
+              name,
+              at,
+              depth: depth - 1,
+              text: stmt,
+            });
+          }
+        } else if (parent === scope && isPlainBlock && !outerStrict) {
+          // Async function declarations in blocks never Annex-B-hoist to an
+          // enclosing `var`, unlike the plain `function` shell we emit.
+          const alias = fresh('fn');
+          add(node.id.start, node.id.end, alias, 0);
+          addScopeMark(
+            scopeStart(scope, stmts).pos,
+            scopeDepth,
+            `let ${name}=${mark}(${alias},${JSON.stringify(name)},true);`,
+          );
         } else if (
           parent === scope ||
           ((parent.type === 'ExportNamedDeclaration' ||
@@ -1573,6 +1887,7 @@ export function compileNativeAwait(
           pub: false,
           stat: '',
           inst: '',
+          paren: container.type !== 'ClassBody' && inNewCallee(container, depth - 3),
         };
         if (isPrivateMethod && isNode(parent.key) && typeof parent.key.name === 'string') {
           const call = `${mark}(this.#${parent.key.name});`;
@@ -1591,7 +1906,7 @@ export function compileNativeAwait(
         const anonymous = isArrow || !isNode(node.id);
         const name = anonymous ? inferredName(outer, ep) : undefined;
         const needLen = isArrow && !simple && len > 0;
-        const isNewCallee = ep?.type === 'NewExpression' && ep.callee === outer;
+        const isNewCallee = inNewCallee(node, depth - 1);
         const openParen = isNewCallee ? '(' : '';
         const closeParen = isNewCallee ? ')' : '';
         const lenArg = needLen ? `,false,${len}` : '';
@@ -1611,7 +1926,16 @@ export function compileNativeAwait(
     }
   };
 
-  visit(tree, undefined, 0, rootFrame, undefined, 'expr', false);
+  visit(
+    tree,
+    undefined,
+    0,
+    rootFrame,
+    undefined,
+    'expr',
+    false,
+    isModule || hasUseStrict(tree.body),
+  );
 
   // Hoisted declaration marks and class/object method marks.
   for (const { node, scope, name, at, depth, text: stmt } of declarations) {
@@ -1629,8 +1953,8 @@ export function compileNativeAwait(
       if (info.inst) s += `#${helper}_pm=(${info.inst.replaceAll(';', ',')}0);`;
       openAt(container.start + 1, info.depth, s, 3);
     } else {
-      openAt(container.start, info.depth, `${helper}.o(`, 0);
-      closeAt(container.end, info.depth, ')', 5);
+      openAt(container.start, info.depth, `${info.paren ? '(' : ''}${helper}.o(`, 0);
+      closeAt(container.end, info.depth, info.paren ? '))' : ')', 5);
     }
   }
 
@@ -1661,7 +1985,7 @@ export function compileNativeAwait(
   // Rewrite `super` inside async generator methods (innermost first).
   if (deferredSuper.length > 0) {
     deferredSuper.sort((a, b) => b.node.start - a.node.start);
-    for (const { node, outer, ep, epDepth, ctx } of deferredSuper) {
+    for (const { node, outer, ep, epDepth, mutate, paren, ctx } of deferredSuper) {
       const prop = node.property;
       if (!isNode(prop)) continue;
       const computed = node.computed === true;
@@ -1685,15 +2009,22 @@ export function compileNativeAwait(
           'ENOSYS',
           'Update or delete on super in async generator is unsupported in experimental async context',
         );
-      } else if (ep?.type === 'CallExpression' && ep.callee === outer && !ep.optional) {
-        const args = Array.isArray(ep.arguments) ? ep.arguments : [];
-        const open = findChar(text, outer.end, '(');
+      } else if (mutate) {
+        throw fault(
+          'ENOSYS',
+          'Destructuring or for-loop assignment to super in async generator is unsupported in experimental async context',
+        );
+      } else if (
+        (ep?.type === 'CallExpression' && ep.callee === outer) ||
+        (ep?.type === 'TaggedTemplateExpression' && ep.tag === outer)
+      ) {
         if (computed) replacedRanges.push([node.start, node.end]);
-        add(node.start, node.end, `${ctx.get}(${keyExpr}).call`, 0);
-        openAt(open + 1, epDepth, args.length > 0 ? 'this,' : 'this', 0);
+        const expr = `${helper}.sb(${ctx.get}(${keyExpr}),this)`;
+        add(node.start, node.end, paren ? `(${expr})` : expr, 0);
       } else {
         if (computed) replacedRanges.push([node.start, node.end]);
-        add(node.start, node.end, `${ctx.get}(${keyExpr})`, 0);
+        const expr = `${ctx.get}(${keyExpr})`;
+        add(node.start, node.end, paren ? `(${expr})` : expr, 0);
       }
     }
   }
@@ -1713,35 +2044,50 @@ export function compileNativeAwait(
       const step = fresh('t');
       const err = fresh('e');
       const caught = fresh('k');
+      const val = fresh('v');
       let bind: string;
       let bindClose = '';
+      let tdz = '';
       if (left.type === 'VariableDeclaration') {
         const decls = left.declarations;
         if (!Array.isArray(decls) || !isNode(decls[0]) || !isNode(decls[0].id))
           throw fault('EPROTO', 'Missing for-await binding');
         const idText = renderSpan(decls[0].id.start, decls[0].id.end);
+        if (left.kind !== 'var') {
+          const names = new Set<string>();
+          collectPatternNames(decls[0].id, names);
+          if (names.size > 0) tdz = [...names].join(',');
+        }
         if (left.kind === 'await using') {
           const st = fresh('st');
           const de = fresh('de');
-          bind = `const ${st}=[],${de}=[0];try{const ${idText}=${helper}.u(${st},${step}.value,1);`;
+          bind = `const ${st}=[],${de}=[0];try{const ${idText}=${helper}.u(${st},${val},1);`;
           bindClose = disposeFooter(frame, st, de);
+        } else if (strippedForVars.has(left)) {
+          bind = `(${idText}=${val});`;
         } else {
-          bind = `${String(left.kind)} ${idText}=${step}.value;`;
+          bind = `${String(left.kind)} ${idText}=${val};`;
         }
       } else {
-        bind = `(${renderSpan(left.start, left.end)}=${step}.value);`;
+        bind = `(${renderSpan(left.start, left.end)}=${val});`;
       }
-      const rhs = renderSpan(right.start, right.end);
-      const header =
-        `{const ${it}=${helper}.f(${rhs});let ${more},${step},${err};` +
-        `try{${labels}for(;${more}=!(${step}=${emitAwait(frame, `${it}.next()`)}).done;${more}=false){${bind}`;
+      // Leave `right` in place so stack positions inside the iterable expression
+      // stay exact, and keep lexical bindings in TDZ while `right` evaluates.
+      const preRhs = tdz ? `{let ${it};{${it}=${helper}.f(` : `{const ${it}=${helper}.f(`;
+      const postRhs =
+        (tdz ? `);let ${tdz};}` : ');') +
+        `let ${more},${step},${err};` +
+        `try{${labels}for(;!(${step}=${emitAwait(frame, `${it}.next()`)}).done;${more}=false){` +
+        `const ${val}=${step}.value;${more}=true;${bind}`;
       const footer =
         `${bindClose}}}` +
         `catch(${caught}){${err}=[${caught}]}` +
         `finally{try{${more}&&(${step}=${it}.return)&&${emitAwait(frame, `${step}.call(${it})`)}}` +
         `finally{if(${err})throw ${err}[0]}}}`;
-      replacedRanges.push([outerStart, body.start]);
-      add(outerStart, body.start, header, 0);
+      replacedRanges.push([outerStart, right.start]);
+      add(outerStart, right.start, preRhs, 0);
+      replacedRanges.push([right.end, body.start]);
+      add(right.end, body.start, postRhs, 0);
       closeAt(body.end, depth, footer, 5);
     }
   }

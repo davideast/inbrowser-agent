@@ -4,28 +4,62 @@ import { fault, record } from './protocol';
 
 type Callback = (...args: unknown[]) => unknown;
 
+const objectCreate = Object.create;
+const objectAssign = Object.assign;
+const objectGetPrototypeOf = Object.getPrototypeOf;
+const objectIs = Object.is;
+const reflectApply = Reflect.apply;
+const reflectDefineProperty = Reflect.defineProperty;
+const weakMapGet = WeakMap.prototype.get;
+const weakMapSet = WeakMap.prototype.set;
+const weakSetAdd = WeakSet.prototype.add;
+const weakSetHas = WeakSet.prototype.has;
+const NativeWeakSet = WeakSet;
+const NativeError = Error;
+const NativeRangeError = RangeError;
+const NativeTypeError = TypeError;
+
+function isObjectLike(value: unknown): value is Record<string, unknown> {
+  return (typeof value === 'object' && value !== null) || typeof value === 'function';
+}
+
 const disposeSymbol: symbol =
   typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('Symbol.dispose');
-const asyncDisposeSymbol: symbol = __INBROWSER_NATIVE_AWAIT__
-  ? typeof Symbol.asyncDispose === 'symbol'
-    ? Symbol.asyncDispose
-    : Symbol.for('Symbol.asyncDispose')
-  : disposeSymbol;
-const NativeSuppressedError = __INBROWSER_NATIVE_AWAIT__
-  ? (
-      globalThis as {
-        SuppressedError?: new (error: unknown, suppressed: unknown, message?: string) => Error;
-      }
-    ).SuppressedError
-  : undefined;
-const asyncGenInstanceProto = __INBROWSER_NATIVE_AWAIT__
-  ? (Object.create(
-      Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())) as object,
-    ) as object)
-  : (null as unknown as object);
+const asyncDisposeSymbol: symbol =
+  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
+    ? typeof Symbol.asyncDispose === 'symbol'
+      ? Symbol.asyncDispose
+      : Symbol.for('Symbol.asyncDispose')
+    : disposeSymbol;
+const NativeSuppressedError =
+  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
+    ? (
+        globalThis as {
+          SuppressedError?: new (error: unknown, suppressed: unknown, message?: string) => Error;
+        }
+      ).SuppressedError
+    : undefined;
+const asyncGenInstanceProto =
+  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
+    ? (objectCreate(
+        objectGetPrototypeOf(objectGetPrototypeOf((async function* () {})())) as object,
+      ) as object)
+    : (null as unknown as object);
+const syncGenProto =
+  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
+    ? (objectGetPrototypeOf(objectGetPrototypeOf((function* () {})())) as {
+        next: Callback;
+        throw: Callback;
+        return: Callback;
+      })
+    : (null as unknown as { next: Callback; throw: Callback; return: Callback });
+const syncGenMethods =
+  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
+    ? { next: syncGenProto.next, throw: syncGenProto.throw, return: syncGenProto.return }
+    : (null as unknown as { next: Callback; throw: Callback; return: Callback });
 
 function invalidArgument(message: string): TypeError {
-  return Object.assign(new TypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
+  return objectAssign(new NativeTypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
 }
 
 /**
@@ -72,6 +106,52 @@ export function createAsyncContext() {
   const hostQueue = globalThis.queueMicrotask.bind(globalThis);
   // Captured before the loader installs guest timers in this realm.
   const hostTimeout = globalThis.setTimeout.bind(globalThis);
+  const nativePromiseProto = NativePromise.prototype;
+  const nativeThen = nativePromiseProto.then;
+  const ignore = () => {};
+  // Abandoned inner native promises (and deferred cleanup callbacks) recorded
+  // when a stack overflow aborts an async shell before it can settle cleanly.
+  const orphans: unknown[] = [];
+  let lateOrphans: WeakSet<object> | undefined;
+  let drainScheduled = false;
+  let scheduleRejects: () => void = ignore;
+  let markGuestHandled: (value: unknown) => void = ignore;
+  const scheduleDrain = () => {
+    if (drainScheduled) return;
+    try {
+      hostQueue(runScheduledDrain);
+      drainScheduled = true;
+    } catch {}
+  };
+  const drainOrphans = () => {
+    while (orphans.length > 0) {
+      const item = orphans[orphans.length - 1];
+      if (typeof item === 'function') {
+        (item as () => void)();
+      } else if (typeof item === 'object' && item !== null) {
+        if (objectGetPrototypeOf(item) === nativePromiseProto) {
+          reflectApply(nativeThen, item, [undefined, ignore]);
+        } else {
+          markGuestHandled(item);
+        }
+      }
+      orphans.length--;
+    }
+    scheduleRejects();
+  };
+  const tryDrainOrphans = () => {
+    try {
+      drainOrphans();
+    } catch {
+      try {
+        scheduleDrain();
+      } catch {}
+    }
+  };
+  function runScheduledDrain() {
+    drainScheduled = false;
+    tryDrainOrphans();
+  }
   type HookCallbacks = {
     init?: Callback;
     before?: Callback;
@@ -103,12 +183,16 @@ export function createAsyncContext() {
   // two; guest timers flush before they run for the third.
   let destroyed: number[] = [];
   function flushDestroys() {
+    if (orphans.length > 0) tryDrainOrphans();
+    else scheduleRejects();
     const ids = destroyed;
     destroyed = [];
     for (const id of ids) emit('destroy', id);
   }
   function queueDestroy(id: number) {
-    if (destroyed.push(id) === 1) hostTimeout(flushDestroys, 0);
+    const idx = destroyed.length;
+    destroyed[idx] = id;
+    if (idx === 0) hostTimeout(flushDestroys, 0);
   }
   function setCurrent(frame: Frame) {
     current = frame;
@@ -135,7 +219,7 @@ export function createAsyncContext() {
     const announced = resource.type !== undefined && enabledHooks.length > 0;
     try {
       if (announced) emit('before', resource.frame.id);
-      return Reflect.apply(fn, receiver, args);
+      return reflectApply(fn, receiver, args);
     } catch (error) {
       if (native && (!escaped || escaped.error !== error)) {
         if (!escaped)
@@ -149,6 +233,11 @@ export function createAsyncContext() {
       if (resource.type !== undefined && enabledHooks.length > 0) emit('after', resource.frame.id);
       scopes--;
       current = previous;
+      if (orphans.length > 0) {
+        try {
+          tryDrainOrphans();
+        } catch {}
+      }
     }
   }
   /** A new resource of a type hooks can observe; `init` fires before it returns. */
@@ -194,12 +283,27 @@ export function createAsyncContext() {
       // defaultValue), identical values short-circuit, `finally` re-enters prior
       // even across an inner disable(), and fn is left to throw natively if non-callable.
       const prior = this.getStore();
-      if (Object.is(prior, store)) return Reflect.apply(fn as Callback, null, args);
+      if (objectIs(prior, store)) {
+        try {
+          return reflectApply(fn as Callback, null, args);
+        } finally {
+          if (orphans.length > 0) {
+            try {
+              tryDrainOrphans();
+            } catch {}
+          }
+        }
+      }
       this.enterWith(store);
       try {
-        return Reflect.apply(fn as Callback, null, args);
+        return reflectApply(fn as Callback, null, args);
       } finally {
         this.enterWith(prior);
+        if (orphans.length > 0) {
+          try {
+            tryDrainOrphans();
+          } catch {}
+        }
       }
     }
     enterWith(store: unknown) {
@@ -212,7 +316,7 @@ export function createAsyncContext() {
         typeof this === 'object' &&
         this !== null &&
         #defaultValue in this &&
-        Object.is(store, this.#defaultValue)
+        objectIs(store, this.#defaultValue)
       )
         stores.delete(this);
       else stores.set(this, store);
@@ -231,7 +335,7 @@ export function createAsyncContext() {
     }
     static snapshot() {
       return AsyncLocalStorage.bind((fn: unknown, ...args: unknown[]) =>
-        Reflect.apply(fn as Callback, undefined, args),
+        reflectApply(fn as Callback, undefined, args),
       );
     }
   }
@@ -267,7 +371,7 @@ export function createAsyncContext() {
         );
       // Node only rejects an empty type while an init hook could observe it.
       if (type.length === 0 && enabledHooks.some((callbacks) => callbacks.init))
-        throw Object.assign(new TypeError('Invalid name for async "type": '), {
+        throw objectAssign(new NativeTypeError('Invalid name for async "type": '), {
           code: 'ERR_ASYNC_TYPE',
         });
       // Property access on null throws the engine's TypeError, as it does in Node.
@@ -277,9 +381,12 @@ export function createAsyncContext() {
           : (options as { triggerAsyncId?: unknown }).triggerAsyncId;
       const trigger = supplied === undefined ? current.id : supplied;
       if (typeof trigger !== 'number' || !Number.isSafeInteger(trigger) || trigger < -1)
-        throw Object.assign(new RangeError(`Invalid triggerAsyncId value: ${String(trigger)}`), {
-          code: 'ERR_INVALID_ASYNC_ID',
-        });
+        throw objectAssign(
+          new NativeRangeError(`Invalid triggerAsyncId value: ${String(trigger)}`),
+          {
+            code: 'ERR_INVALID_ASYNC_ID',
+          },
+        );
       this.#resource = createResource(type, this, trigger);
     }
     runInAsyncScope(fn: unknown, receiver?: unknown, ...args: unknown[]) {
@@ -354,6 +461,7 @@ export function createAsyncContext() {
     resolve: Callback;
     reject: Callback;
     owner: Resource;
+    markHandled: () => void;
   } = () => {
     throw fault('EPROTO', 'Async context is not installed');
   };
@@ -405,7 +513,8 @@ export function createAsyncContext() {
         const seen = new Set<number>([id]);
         const pending = [...(dependencies.get(id) ?? [])];
         while (pending.length) {
-          const next = pending.pop();
+          const next = pending[pending.length - 1];
+          pending.length--;
           if (next === undefined || seen.has(next)) continue;
           seen.add(next);
           const order = finished.get(next);
@@ -414,7 +523,10 @@ export function createAsyncContext() {
             latest = order;
             frame = snapshot;
           }
-          pending.push(...(dependencies.get(next) ?? []));
+          const deps = dependencies.get(next);
+          if (deps) {
+            for (let i = 0; i < deps.length; i++) pending[pending.length] = deps[i];
+          }
         }
         enterUnscoped(frame);
       }
@@ -444,34 +556,38 @@ export function createAsyncContext() {
       const source = iterable as Record<symbol, unknown>;
       const asyncMethod = source[Symbol.asyncIterator];
       if (asyncMethod !== undefined && asyncMethod !== null)
-        return Reflect.apply(asyncMethod as Callback, source, []);
-      const iterator = Reflect.apply(source[Symbol.iterator] as Callback, source, []) as Record<
+        return reflectApply(asyncMethod as Callback, source, []);
+      const iterator = reflectApply(source[Symbol.iterator] as Callback, source, []) as Record<
         string,
         unknown
       >;
       const wrapped: Record<string, Callback> = {};
-      const keys = __INBROWSER_NATIVE_AWAIT__ ? ['next', 'return', 'throw'] : ['next', 'return'];
+      const keys =
+        typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
+          ? ['next', 'return', 'throw']
+          : ['next', 'return'];
       for (const key of keys) {
         const method = iterator[key];
         if (typeof method !== 'function') continue;
-        wrapped[key] = (argument: unknown) =>
+        wrapped[key] = (...args: unknown[]) =>
           createPromise((resolve: Callback, reject: Callback) => {
-            const step = Reflect.apply(method, iterator, [argument]) as {
+            const step = reflectApply(method, iterator, args) as {
               done?: boolean;
               value?: unknown;
             };
             const done = step.done;
             resolvePromise(step.value).then(
               (value) => resolve({ value, done }),
-              __INBROWSER_NATIVE_AWAIT__ && !done
+              typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' &&
+                __INBROWSER_NATIVE_AWAIT__ &&
+                key !== 'return' &&
+                !done
                 ? (error) => {
-                    const ret = iterator.return;
-                    if (typeof ret === 'function') {
-                      try {
-                        Reflect.apply(ret, iterator, []);
-                      } catch {
-                        // Original rejection wins per AsyncFromSyncIteratorContinuation.
-                      }
+                    try {
+                      const ret = iterator.return;
+                      if (typeof ret === 'function') reflectApply(ret, iterator, []);
+                    } catch {
+                      // Original rejection wins per AsyncFromSyncIteratorContinuation.
                     }
                     reject(error);
                   }
@@ -483,18 +599,8 @@ export function createAsyncContext() {
     },
     nativeAwait: undefined as Record<string, unknown> | undefined,
   };
-  if (__INBROWSER_NATIVE_AWAIT__) {
+  if (typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__) {
     modules.nativeAwait = (() => {
-      const nativeThen = NativePromise.prototype.then;
-      const ignore = () => {};
-      const orphans: unknown[] = [];
-      const drainOrphans = () => {
-        while (orphans.length > 0) {
-          const item = orphans[orphans.length - 1];
-          if (item instanceof NativePromise) Reflect.apply(nativeThen, item, [undefined, ignore]);
-          orphans.length--;
-        }
-      };
       type AsyncCtx = {
         owner: Resource;
         resolve: Callback;
@@ -506,16 +612,32 @@ export function createAsyncContext() {
         prev: Frame | undefined;
         pending: Resource | undefined;
       };
+      // mode: 0 = normal await, 1 = yield* return, 2 = yield* close before missing-throw TypeError.
       class AwaitMark {
         v: unknown;
-        ret: boolean;
-        constructor(v: unknown, ret = false) {
+        mode: 0 | 1 | 2;
+        constructor(v: unknown, mode: 0 | 1 | 2 = 0) {
           this.v = v;
-          this.ret = ret;
+          this.mode = mode;
+        }
+      }
+      class RawYield {
+        v: unknown;
+        constructor(v: unknown) {
+          this.v = v;
         }
       }
       type DisposeItem = { a: boolean; s: boolean; fn: Callback | undefined; v: unknown };
-      type ErrBox = [number, unknown?];
+      // [hasError, error, awaitFlags (1 = needsAwait, 2 = hasAwaited)]
+      type ErrBox = [number, unknown?, number?];
+      const defineMethod = (target: object, name: string, value: Callback) => {
+        const desc = objectCreate(null) as PropertyDescriptor;
+        desc.configurable = true;
+        desc.writable = true;
+        desc.enumerable = false;
+        desc.value = value;
+        reflectDefineProperty(target, name, desc);
+      };
       const closeActive = (ctx: AsyncCtx) => {
         const active = ctx.active;
         if (!active) return;
@@ -543,13 +665,13 @@ export function createAsyncContext() {
           prev: undefined,
           pending: undefined,
         };
-        return { promise: d.promise, ctx };
+        return { promise: d.promise, markHandled: d.markHandled, ctx };
       };
       const recordDisposeError = (box: ErrBox, err: unknown) => {
         if (box[0]) {
           box[1] = NativeSuppressedError
             ? new NativeSuppressedError(err, box[1], 'An error was suppressed during disposal.')
-            : Object.assign(new Error('An error was suppressed during disposal.'), {
+            : objectAssign(new NativeError('An error was suppressed during disposal.'), {
                 name: 'SuppressedError',
                 error: err,
                 suppressed: box[1],
@@ -560,58 +682,131 @@ export function createAsyncContext() {
         }
       };
       return {
-        sy: (fn: Callback) => createPromise((resolve) => resolve(fn())),
+        sy: (fn: Callback) =>
+          createPromise((resolve) => {
+            const val = fn();
+            try {
+              resolve(val);
+            } catch (err) {
+              if (typeof val === 'object' && val !== null) orphans[orphans.length] = val;
+              throw err;
+            }
+          }),
         sya: (args: ArrayLike<unknown>, fn: Callback) =>
-          createPromise((resolve) => resolve(Reflect.apply(fn, undefined, args))),
+          createPromise((resolve) => {
+            const val = reflectApply(fn, undefined, args);
+            try {
+              resolve(val);
+            } catch (err) {
+              if (typeof val === 'object' && val !== null) orphans[orphans.length] = val;
+              throw err;
+            }
+          }),
         fn: (start: (ctx: AsyncCtx) => unknown) => {
-          const { promise, ctx } = makeCtx();
+          const { promise, markHandled, ctx } = makeCtx();
           let inner: unknown;
           try {
             inner = start(ctx);
           } catch (err) {
-            ctx.reject(err);
-            ctx.done = true;
-            if (orphans.length > 0) drainOrphans();
+            try {
+              ctx.reject(err);
+              ctx.done = true;
+            } catch (rejectErr) {
+              orphans[orphans.length] = markHandled;
+              if (!drainScheduled) {
+                try {
+                  hostQueue(runScheduledDrain);
+                  drainScheduled = true;
+                } catch {}
+              }
+              throw rejectErr;
+            }
+            if (orphans.length > 0) {
+              try {
+                tryDrainOrphans();
+              } catch {}
+            }
             return promise;
           }
           if (!ctx.done && ctx.pending === undefined) {
             // Only reachable if a stack overflow aborted the async arrow before
-            // `en()` settled; record its rejected promise and unwind instead of
-            // returning a permanently pending ContextPromise.
+            // `en()` settled; record both its rejected inner promise and the
+            // abandoned shell's handler before unwinding. If `hostQueue` also
+            // overflows with zero stack left, outer unwind hooks and
+            // `lifecycle.isOrphan` drain and suppress it once stack returns.
             orphans[orphans.length] = inner;
+            orphans[orphans.length] = markHandled;
+            if (!drainScheduled) {
+              try {
+                hostQueue(runScheduledDrain);
+                drainScheduled = true;
+              } catch {}
+            }
+            throw new NativeRangeError('Maximum call stack size exceeded');
+          }
+          if (orphans.length > 0) {
             try {
-              hostQueue(drainOrphans);
+              tryDrainOrphans();
             } catch {}
-            throw new RangeError('Maximum call stack size exceeded');
           }
           return promise;
         },
         fna: (args: ArrayLike<unknown>, make: (ctx: AsyncCtx) => Callback) => {
-          const { promise, ctx } = makeCtx();
+          const { promise, markHandled, ctx } = makeCtx();
           let inner: unknown;
           try {
-            inner = Reflect.apply(make(ctx), undefined, args);
+            inner = reflectApply(make(ctx), undefined, args);
           } catch (err) {
-            ctx.reject(err);
-            ctx.done = true;
-            if (orphans.length > 0) drainOrphans();
+            try {
+              ctx.reject(err);
+              ctx.done = true;
+            } catch (rejectErr) {
+              orphans[orphans.length] = markHandled;
+              if (!drainScheduled) {
+                try {
+                  hostQueue(runScheduledDrain);
+                  drainScheduled = true;
+                } catch {}
+              }
+              throw rejectErr;
+            }
+            if (orphans.length > 0) {
+              try {
+                tryDrainOrphans();
+              } catch {}
+            }
             return promise;
           }
           if (!ctx.done && ctx.pending === undefined) {
             orphans[orphans.length] = inner;
+            orphans[orphans.length] = markHandled;
+            if (!drainScheduled) {
+              try {
+                hostQueue(runScheduledDrain);
+                drainScheduled = true;
+              } catch {}
+            }
+            throw new NativeRangeError('Maximum call stack size exceeded');
+          }
+          if (orphans.length > 0) {
             try {
-              hostQueue(drainOrphans);
+              tryDrainOrphans();
             } catch {}
-            throw new RangeError('Maximum call stack size exceeded');
           }
           return promise;
         },
         as: (ctx: AsyncCtx, value: unknown): Promise<PromiseOutcome> => {
-          const { outcome, owner } = awaitOutcome(value, ctx.owner);
-          const reaction = createResource('PROMISE', {}, owner.frame.id);
+          let awaited: { outcome: Promise<PromiseOutcome>; owner: Resource };
+          try {
+            awaited = awaitOutcome(value, ctx.owner);
+          } catch (err) {
+            if (typeof value === 'object' && value !== null) orphans[orphans.length] = value;
+            throw err;
+          }
+          const reaction = createResource('PROMISE', {}, awaited.owner.frame.id);
           if (ctx.active !== undefined) closeActive(ctx);
           ctx.pending = reaction;
-          return outcome;
+          return awaited.outcome;
         },
         ar: (ctx: AsyncCtx, outcome: PromiseOutcome): unknown => {
           const reaction = ctx.pending!;
@@ -628,31 +823,37 @@ export function createAsyncContext() {
           ctx.v = value;
           return undefined;
         },
-        er: (ctx: AsyncCtx, err: unknown): void => {
-          ctx.failed = true;
-          ctx.v = err;
-        },
         en: (ctx: AsyncCtx): void => {
+          ctx.pending = undefined;
           try {
             if (ctx.failed) ctx.reject(ctx.v);
             else ctx.resolve(ctx.v);
-            if (orphans.length > 0) drainOrphans();
             ctx.done = true;
+          } catch (err) {
+            if (!ctx.failed && typeof ctx.v === 'object' && ctx.v !== null)
+              orphans[orphans.length] = ctx.v;
+            throw err;
           } finally {
             ctx.v = undefined;
             if (ctx.active !== undefined) closeActive(ctx);
           }
+          if (orphans.length > 0) {
+            try {
+              tryDrainOrphans();
+            } catch {}
+          }
         },
+        sb: (fn: unknown, self: unknown) =>
+          typeof fn === 'function'
+            ? (...args: unknown[]) => reflectApply(fn as Callback, self, args)
+            : fn,
         aw: (value: unknown) => new AwaitMark(value),
         ad: (iter: Record<string, unknown>) => {
           let pending: 'none' | 'step' | 'ret' = 'none';
-          const pump = (kind: 'next' | 'throw' | 'return', arg: unknown) => {
+          const pump = (kind: 'next' | 'throw' | 'return', arg: unknown, method: Callback) => {
             pending = kind === 'return' ? 'ret' : 'step';
             return {
-              value: new AwaitMark(
-                Reflect.apply(iter[kind] as Callback, iter, [arg]),
-                kind === 'return',
-              ),
+              value: new AwaitMark(reflectApply(method, iter, [arg]), kind === 'return' ? 1 : 0),
               done: false,
             };
           };
@@ -660,74 +861,123 @@ export function createAsyncContext() {
             next(arg: unknown) {
               if (pending !== 'none') {
                 pending = 'none';
+                if (isObjectLike(arg) && !arg.done)
+                  return { value: new RawYield(arg.value), done: false };
                 return arg;
               }
-              return pump('next', arg);
+              return pump('next', arg, iter.next as Callback);
             },
             throw(arg: unknown) {
               if (pending !== 'none') {
                 pending = 'none';
                 throw arg;
               }
-              if (typeof iter.throw === 'function') return pump('throw', arg);
-              if (typeof iter.return === 'function') {
-                pending = 'none';
-                Reflect.apply(iter.return as Callback, iter, []);
+              const thr = iter.throw;
+              if (thr !== undefined && thr !== null) {
+                if (typeof thr !== 'function')
+                  throw new NativeTypeError('iterator.throw is not a function');
+                return pump('throw', arg, thr as Callback);
               }
-              throw new TypeError('The iterator does not provide a "throw" method.');
+              const ret = iter.return;
+              if (ret !== undefined && ret !== null) {
+                if (typeof ret !== 'function')
+                  throw new NativeTypeError('iterator.return is not a function');
+                pending = 'step';
+                return { value: new AwaitMark(reflectApply(ret, iter, []), 2), done: false };
+              }
+              throw new NativeTypeError('The iterator does not provide a "throw" method.');
+            },
+            return(arg: unknown) {
+              if (pending === 'ret') {
+                pending = 'none';
+                return arg;
+              }
+              const ret = iter.return;
+              if (ret === undefined || ret === null) return { value: arg, done: true };
+              if (typeof ret !== 'function')
+                throw new NativeTypeError('iterator.return is not a function');
+              return pump('return', arg, ret as Callback);
             },
             [Symbol.iterator]() {
               return this;
             },
           };
-          if (typeof iter.return === 'function') {
-            wrapper.return = (arg: unknown) => {
-              if (pending === 'ret') {
-                pending = 'none';
-                return arg;
-              }
-              return pump('return', arg);
-            };
-          }
           return wrapper;
         },
         ag: (self: unknown, args: ArrayLike<unknown>, genFn: Callback) => {
-          const gen = Reflect.apply(genFn, self, args) as Generator<unknown, unknown, unknown>;
+          const gen = reflectApply(genFn, self, args) as Generator<unknown, unknown, unknown>;
           type Kind = 'next' | 'throw' | 'return';
           type Req = { kind: Kind; arg: unknown; resolve: Callback; reject: Callback };
-          const queue: Req[] = [];
+          const queue: (Req | undefined)[] = [];
+          let head = 0;
           let started = false;
           let completed = false;
           let busy = false;
+          let draining = false;
+          let suspended = false;
           const finish = (ok: boolean, val: unknown) => {
-            const req = queue.shift()!;
-            if (ok) req.resolve(val);
-            else req.reject(val);
-            drain();
+            const req = queue[head]!;
+            queue[head] = undefined;
+            head++;
+            if (head === queue.length) {
+              queue.length = 0;
+              head = 0;
+            } else if (head > 1024 && head * 2 >= queue.length) {
+              const rem = queue.length - head;
+              for (let i = 0; i < rem; i++) queue[i] = queue[head + i];
+              queue.length = rem;
+              head = 0;
+            }
+            suspended = false;
+            try {
+              if (ok) req.resolve(val);
+              else req.reject(val);
+            } catch (err) {
+              if (!draining) busy = false;
+              throw err;
+            }
+            if (!draining) drain();
           };
           const step = (kind: Kind, arg: unknown) => {
             let res: IteratorResult<unknown, unknown>;
             try {
-              res = gen[kind](arg);
+              res = reflectApply(syncGenMethods[kind], gen, [arg]) as IteratorResult<
+                unknown,
+                unknown
+              >;
             } catch (err) {
               completed = true;
               finish(false, err);
               return;
             }
             if (res.value instanceof AwaitMark) {
-              const isRet = res.value.ret;
+              const mode = res.value.mode;
               resolvePromise(res.value.v).then(
-                (val) => step(isRet && record(val) && val.done ? 'return' : 'next', val),
+                (val) => {
+                  if (mode === 2) {
+                    step(
+                      'throw',
+                      new NativeTypeError(
+                        isObjectLike(val)
+                          ? 'The iterator does not provide a "throw" method.'
+                          : 'Iterator result is not an object',
+                      ),
+                    );
+                    return;
+                  }
+                  step(mode === 1 && isObjectLike(val) && val.done ? 'return' : 'next', val);
+                },
                 (err) => step('throw', err),
               );
               return;
             }
+            if (res.value instanceof RawYield) {
+              finish(true, { value: res.value.v, done: false });
+              return;
+            }
             if (res.done) {
               completed = true;
-              resolvePromise(res.value).then(
-                (val) => finish(true, { value: val, done: true }),
-                (err) => finish(false, err),
-              );
+              finish(true, { value: res.value, done: true });
               return;
             }
             resolvePromise(res.value).then(
@@ -736,58 +986,63 @@ export function createAsyncContext() {
             );
           };
           const drain = () => {
-            if (queue.length === 0) {
-              busy = false;
-              return;
-            }
+            if (draining) return;
+            draining = true;
             busy = true;
-            const req = queue[0];
-            if (req.kind === 'return') {
-              if (!started || completed) {
-                completed = true;
-                resolvePromise(req.arg).then(
-                  (val) => finish(true, { value: val, done: true }),
-                  (err) => finish(false, err),
-                );
-                return;
+            try {
+              while (head < queue.length) {
+                const req = queue[head]!;
+                suspended = true;
+                if (req.kind === 'return') {
+                  if (!started || completed) {
+                    completed = true;
+                    resolvePromise(req.arg).then(
+                      (val) => finish(true, { value: val, done: true }),
+                      (err) => finish(false, err),
+                    );
+                  } else {
+                    resolvePromise(req.arg).then(
+                      (val) => step('return', val),
+                      (err) => step('throw', err),
+                    );
+                  }
+                } else if (completed) {
+                  if (req.kind === 'throw') finish(false, req.arg);
+                  else finish(true, { value: undefined, done: true });
+                } else if (!started && req.kind === 'throw') {
+                  completed = true;
+                  finish(false, req.arg);
+                } else {
+                  started = true;
+                  step(req.kind, req.arg);
+                }
+                if (suspended) return;
               }
-              resolvePromise(req.arg).then(
-                (val) => step('return', val),
-                (err) => step('throw', err),
-              );
-              return;
+              busy = false;
+            } catch (err) {
+              if (!suspended) busy = false;
+              throw err;
+            } finally {
+              draining = false;
             }
-            if (completed) {
-              if (req.kind === 'throw') finish(false, req.arg);
-              else finish(true, { value: undefined, done: true });
-              return;
-            }
-            if (!started && req.kind === 'throw') {
-              completed = true;
-              finish(false, req.arg);
-              return;
-            }
-            started = true;
-            step(req.kind, req.arg);
           };
           const push = (kind: Kind, arg: unknown) =>
             createPromise((resolve, reject) => {
-              queue.push({ kind, arg, resolve, reject });
+              queue[queue.length] = { kind, arg, resolve, reject };
               if (!busy) drain();
             });
-          const iter = Object.create(asyncGenInstanceProto) as Record<string, Callback>;
-          iter.next = (arg?: unknown) => push('next', arg);
-          iter.throw = (arg?: unknown) => push('throw', arg);
-          iter.return = (arg?: unknown) => push('return', arg);
+          const iter = objectCreate(asyncGenInstanceProto) as Record<string, Callback>;
+          defineMethod(iter, 'next', (arg?: unknown) => push('next', arg));
+          defineMethod(iter, 'throw', (arg?: unknown) => push('throw', arg));
+          defineMethod(iter, 'return', (arg?: unknown) => push('return', arg));
           return iter;
         },
         u: (stack: DisposeItem[], value: unknown, isAsync: number) => {
           if (value === null || value === undefined) {
-            if (isAsync) stack.push({ a: true, s: false, fn: undefined, v: undefined });
+            if (isAsync) stack[stack.length] = { a: true, s: false, fn: undefined, v: undefined };
             return value;
           }
-          if (typeof value !== 'object' && typeof value !== 'function')
-            throw new TypeError('Object expected');
+          if (!isObjectLike(value)) throw new NativeTypeError('Object expected');
           const target = value as Record<symbol, unknown>;
           let method: unknown;
           let syncFallback = false;
@@ -800,29 +1055,45 @@ export function createAsyncContext() {
           } else {
             method = target[disposeSymbol];
           }
-          if (typeof method !== 'function') throw new TypeError('Object not disposable');
-          stack.push({ a: Boolean(isAsync), s: syncFallback, fn: method as Callback, v: value });
+          if (typeof method !== 'function') throw new NativeTypeError('Object not disposable');
+          stack[stack.length] = {
+            a: Boolean(isAsync),
+            s: syncFallback,
+            fn: method as Callback,
+            v: value,
+          };
           return value;
         },
         dp: (stack: DisposeItem[], box: ErrBox): { v: unknown } | undefined => {
+          let flags = box[2] ?? 0;
           while (stack.length > 0) {
-            const item = stack.pop()!;
+            const item = stack[stack.length - 1];
+            stack.length--;
             if (!item.a) {
               try {
-                Reflect.apply(item.fn!, item.v, []);
+                reflectApply(item.fn!, item.v, []);
               } catch (err) {
                 recordDisposeError(box, err);
               }
               continue;
             }
-            if (!item.fn) return { v: undefined };
+            if (!item.fn) {
+              flags |= 1;
+              continue;
+            }
             try {
-              const res = Reflect.apply(item.fn, item.v, []);
+              const res = reflectApply(item.fn, item.v, []);
+              box[2] = flags | 2;
               return { v: item.s ? undefined : res };
             } catch (err) {
               recordDisposeError(box, err);
             }
           }
+          if ((flags & 1) !== 0 && (flags & 2) === 0) {
+            box[2] = flags | 2;
+            return { v: undefined };
+          }
+          box[2] = flags;
           return undefined;
         },
         de: recordDisposeError,
@@ -840,19 +1111,19 @@ export function createAsyncContext() {
   function bindTarget(target: EventTarget, handlers: string[]) {
     const scope = capture((fn: unknown, receiver: unknown, args: unknown) =>
       // Only called below, with a callable and its argument list.
-      Reflect.apply(fn as Callback, receiver, args as unknown[]),
+      reflectApply(fn as Callback, receiver, args as unknown[]),
     );
     const wrappers = new WeakMap<object, EventListener>();
     const wrap = (listener: unknown): unknown => {
       if (typeof listener !== 'function' && !record(listener)) return listener;
-      let wrapper = wrappers.get(listener);
+      let wrapper = reflectApply(weakMapGet, wrappers, [listener]) as EventListener | undefined;
       if (!wrapper) {
         wrapper = function (this: unknown, event: Event) {
           if (typeof listener === 'function') return scope(listener, this, [event]);
           const handle = listener.handleEvent;
           if (typeof handle === 'function') scope(handle, listener, [event]);
         };
-        wrappers.set(listener, wrapper);
+        reflectApply(weakMapSet, wrappers, [listener, wrapper]);
       }
       return wrapper;
     };
@@ -862,7 +1133,7 @@ export function createAsyncContext() {
         configurable: true,
         writable: true,
         value(type: string, listener: unknown, options?: unknown) {
-          return Reflect.apply(addEventListener, this, [type, wrap(listener), options]);
+          return reflectApply(addEventListener, this, [type, wrap(listener), options]);
         },
       },
       removeEventListener: {
@@ -870,8 +1141,10 @@ export function createAsyncContext() {
         writable: true,
         value(type: string, listener: unknown, options?: unknown) {
           const wrapper =
-            typeof listener === 'function' || record(listener) ? wrappers.get(listener) : undefined;
-          return Reflect.apply(removeEventListener, this, [type, wrapper ?? listener, options]);
+            typeof listener === 'function' || record(listener)
+              ? (reflectApply(weakMapGet, wrappers, [listener]) as EventListener | undefined)
+              : undefined;
+          return reflectApply(removeEventListener, this, [type, wrapper ?? listener, options]);
         },
       },
     });
@@ -889,7 +1162,7 @@ export function createAsyncContext() {
         get: () => assigned,
         set(value: unknown) {
           assigned = typeof value === 'function' || record(value) ? value : null;
-          Reflect.apply(setter, target, [typeof value === 'function' ? wrap(value) : value]);
+          reflectApply(setter, target, [typeof value === 'function' ? wrap(value) : value]);
         },
       });
     }
@@ -948,7 +1221,7 @@ export function createAsyncContext() {
       }
     }
     const resourceOf = (emitter: object) => {
-      const resource = resources.get(emitter);
+      const resource = reflectApply(weakMapGet, resources, [emitter]) as AsyncResource | undefined;
       if (!resource)
         throw Object.assign(
           new TypeError('Value of "this" must be of type EventEmitterAsyncResource'),
@@ -974,7 +1247,10 @@ export function createAsyncContext() {
           name = supplied || new.target.name;
         }
         super(record(options) ? options : undefined);
-        resources.set(this, new EventEmitterReferencingAsyncResource(this, name, options));
+        reflectApply(weakMapSet, resources, [
+          this,
+          new EventEmitterReferencingAsyncResource(this, name, options),
+        ]);
       }
       emit(event: string | symbol, ...args: unknown[]): boolean {
         // Truthiness of the listener result is the emitter's own return value.
@@ -1074,6 +1350,22 @@ export function createAsyncContext() {
         }
       );
     },
+    /** True when `native` is an internal promise abandoned by a stack overflow. */
+    isOrphan(native: object): boolean {
+      if (lateOrphans && reflectApply(weakSetHas, lateOrphans, [native])) return true;
+      if (orphans.length === 0) return false;
+      if (!lateOrphans) lateOrphans = new NativeWeakSet();
+      let found = false;
+      for (let i = 0; i < orphans.length; i++) {
+        const item = orphans[i];
+        if (typeof item === 'object' && item !== null) {
+          reflectApply(weakSetAdd, lateOrphans, [item]);
+          if (item === native) found = true;
+        }
+      }
+      tryDrainOrphans();
+      return found;
+    },
   };
   function install() {
     const installed = installContextPromise<Resource>(capture, {
@@ -1081,6 +1373,12 @@ export function createAsyncContext() {
       run: (owner, fn, args) => runIn(owner, fn, undefined, args),
       adopt: (owner) => ({ frame: { ...owner.frame, stores: current.stores }, type: owner.type }),
       settled: settleResource,
+      drain: () => {
+        if (orphans.length > 0) tryDrainOrphans();
+      },
+      onOverflow: (retry) => {
+        orphans[orphans.length] = retry;
+      },
     });
     const { ContextPromise, guest } = installed;
     guestPromise = guest;
@@ -1088,6 +1386,11 @@ export function createAsyncContext() {
     createPromise = (executor) => new ContextPromise(executor);
     awaitOutcome = installed.awaitOutcome;
     createDeferred = installed.createDeferred;
+    scheduleRejects = installed.scheduleRejects;
+    markGuestHandled = installed.markHandled;
+    // Eagerly touch the drain path once so stack-overflow recovery does not
+    // pay lazy-compilation stack frames on first overflow.
+    tryDrainOrphans();
     // Node implements queueMicrotask with an AsyncResource of type Microtask.
     globalThis.queueMicrotask = (fn) => {
       if (typeof fn !== 'function')

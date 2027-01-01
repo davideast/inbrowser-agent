@@ -53,6 +53,31 @@ export interface PostEdit {
   fec: number;
 }
 
+const RE_NON_LF = /[\r\u2028\u2029]/;
+const RE_LINE_BREAK = /\r\n|\r|\n|\u2028|\u2029/g;
+
+function advanceText(text: string): [number, number] {
+  const len = text.length;
+  if (len === 0) return [0, 0];
+  if (!RE_NON_LF.test(text)) {
+    let lines = 0;
+    let lastEnd = 0;
+    for (let i = text.indexOf('\n', 0); i >= 0; i = text.indexOf('\n', i + 1)) {
+      lines++;
+      lastEnd = i + 1;
+    }
+    return [lines, len - lastEnd];
+  }
+  let lines = 0;
+  let lastEnd = 0;
+  RE_LINE_BREAK.lastIndex = 0;
+  for (let m = RE_LINE_BREAK.exec(text); m !== null; m = RE_LINE_BREAK.exec(text)) {
+    lines++;
+    lastEnd = m.index + m[0].length;
+  }
+  return [lines, len - lastEnd];
+}
+
 /** Builds reverse-map spans for non-overlapping edits applied to `before`. */
 export function buildPostEdits(
   before: string,
@@ -66,18 +91,43 @@ export function buildPostEdits(
   let bc = 0;
   let fl = 0;
   let fc = 0;
-  const advance = (text: string, from: number, to: number): [number, number] => {
+  // Monotonic line-break cursor keeps scanning O(before.length + edits.length)
+  // even on large single-line minified inputs.
+  const hasNonLf = RE_NON_LF.test(before);
+  let nextNl = hasNonLf ? -1 : before.indexOf('\n', 0);
+  const brRe = hasNonLf ? /\r\n|\r|\n|\u2028|\u2029/g : undefined;
+  let nextBr = brRe ? brRe.exec(before) : null;
+  const advanceBefore = (from: number, to: number): [number, number] => {
+    if (to <= from) return [0, 0];
     let lines = 0;
-    let lastNl = -1;
-    for (let i = text.indexOf('\n', from); i >= 0 && i < to; i = text.indexOf('\n', i + 1)) {
-      lines++;
-      lastNl = i;
+    let lastEnd = from;
+    if (!brRe) {
+      while (nextNl >= 0 && nextNl < to) {
+        lines++;
+        lastEnd = nextNl + 1;
+        nextNl = before.indexOf('\n', nextNl + 1);
+      }
+      return [lines, to - lastEnd];
     }
-    return [lines, lastNl < 0 ? to - from : to - lastNl - 1];
+    while (nextBr !== null && nextBr.index < to) {
+      const end = nextBr.index + nextBr[0].length;
+      if (end > to) {
+        // Edit boundary splits a CRLF pair; count CR here and leave LF next.
+        lines++;
+        lastEnd = to;
+        brRe.lastIndex = to;
+        nextBr = brRe.exec(before);
+        break;
+      }
+      lines++;
+      lastEnd = end;
+      nextBr = brRe.exec(before);
+    }
+    return [lines, to - lastEnd];
   };
   for (const e of sorted) {
     if (e.start < pos) continue;
-    const [gl, gc] = advance(before, pos, e.start);
+    const [gl, gc] = advanceBefore(pos, e.start);
     if (gl > 0) {
       bl += gl;
       fl += gl;
@@ -91,12 +141,12 @@ export function buildPostEdits(
     const sbc = bc;
     const sfl = fl;
     const sfc = fc;
-    const [rl, rc] = advance(before, e.start, e.end);
+    const [rl, rc] = advanceBefore(e.start, e.end);
     if (rl > 0) {
       bl += rl;
       bc = rc;
     } else bc += rc;
-    const [il, ic] = advance(e.text, 0, e.text.length);
+    const [il, ic] = advanceText(e.text);
     if (il > 0) {
       fl += il;
       fc = ic;
@@ -113,17 +163,23 @@ function unapplyPostEdits(
   col1: number,
 ): [number, number] {
   const fc = col1 - 1;
-  let lineDelta = 0;
-  let lastEndLine = -1;
-  let lastColDelta = 0;
-  for (const e of edits) {
-    if (line0 < e.fl || (line0 === e.fl && fc < e.fc)) break;
-    if (line0 < e.fel || (line0 === e.fel && fc < e.fec)) return [e.bl, e.bc + 1];
-    lineDelta = e.fel - e.bel;
-    lastEndLine = e.fel;
-    lastColDelta = e.fec - e.bec;
+  let lo = 0;
+  let hi = edits.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const e = edits[mid];
+    if (e.fl < line0 || (e.fl === line0 && e.fc <= fc)) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return [line0 - lineDelta, (line0 === lastEndLine ? fc - lastColDelta : fc) + 1];
+  if (found < 0) return [line0, col1];
+  const e = edits[found];
+  if (line0 < e.fel || (line0 === e.fel && fc < e.fec)) return [e.bl, e.bc + 1];
+  return [line0 - (e.fel - e.bel), (line0 === e.fel ? fc - (e.fec - e.bec) : fc) + 1];
 }
 
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';

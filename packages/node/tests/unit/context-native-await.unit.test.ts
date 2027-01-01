@@ -46,6 +46,32 @@ describe('stripInlineSourceMaps', () => {
     expect(compiled.source).toContain(payload);
     expectParses(compiled.source);
   });
+
+  it('appends the TLA leave hook after an EOF inline source map without a trailing newline', () => {
+    const payload = 'A'.repeat(300) + '==';
+    const tlaNoNl = `await 1;\n//# sourceMappingURL=data:application/json;base64,${payload}`;
+    const res = compileNativeAwait(tlaNoNl, H, { module: 1, trackEdits: true });
+    expect(res.source.endsWith(`base64,${payload}\n;${H}.l(1);`)).toBe(true);
+    expectParses(res.source, true);
+
+    const tlaWithNl = `${tlaNoNl}\n`;
+    const resNl = compileNativeAwait(tlaWithNl, H, { module: 1, trackEdits: true });
+    expect(resNl.source.endsWith(`base64,${payload}\n\n;${H}.l(1);`)).toBe(true);
+    expectParses(resNl.source, true);
+
+    const multi =
+      `const a = \`\r\n//# sourceMappingURL=data:application/json;base64,${payload}\r\n\`;\r\n` +
+      `await 1;\r\n//# sourceMappingURL=data:application/json;base64,${payload}`;
+    const resMulti = compileNativeAwait(multi, H, { module: 2, trackEdits: true });
+    expect(resMulti.source.endsWith(`base64,${payload}\n;${H}.l(2);`)).toBe(true);
+    expect(resMulti.source.split(payload)).toHaveLength(3);
+    expectParses(resMulti.source, true);
+
+    const bareCr = `await 1;\r//# sourceMappingURL=data:application/json;base64,${payload}`;
+    const resCr = compileNativeAwait(bareCr, H, { module: 3, trackEdits: true });
+    expect(resCr.source.endsWith(`base64,${payload}\n;${H}.l(3);`)).toBe(true);
+    expectParses(resCr.source, true);
+  });
 });
 
 describe('mayNeedContextRewrite', () => {
@@ -109,6 +135,45 @@ describe('mayNeedContextRewrite', () => {
     expect(mayNeedContextRewrite('eval("1")', false, false)).toBe(false);
     expect(mayNeedContextRewrite('import("./x.mjs")', true, false)).toBe(false);
     expect(mayNeedContextRewrite('obj.import("./x.mjs")', true, true)).toBe(false);
+    expect(mayNeedContextRewrite('const x = 1.0.eval + 0x1.eval;', true, true)).toBe(false);
+  });
+
+  it('does not miss keywords after ASI regexes or numeric member accesses', () => {
+    const cases = [
+      "import foo from './foo.js'\n/[/*]/.test(foo)\nexport async function run() { return await foo() }\n/* end */",
+      "import './x.js'\n/a'/.test(s); export async function f() { return await 1 } // '",
+      "export { a } from './x.js'\n/[/*]/.test(s)\nexport async function f() { return await 1 }\n/* end */",
+      'let x\n/[/*]/.test(s)\nasync function f() { return await 1 }\n/* end */',
+      'let x\r\n/[/*]/.test(s)\r\nasync function f() { return await 1 }\r\n/* end */',
+      'let x\r/[/*]/.test(s)\rasync function f() { return await 1 }\r/* end */',
+      'let x\u2028/[/*]/.test(s)\nasync function f() { return await 1 }\n/* end */',
+      'let x\u2029/[/*]/.test(s)\nasync function f() { return await 1 }\n/* end */',
+      'let x // comment\n/[/*]/.test(s)\nasync function f() { return await 1 }\n/* end */',
+      "var x\n/a'/.test(s); async function f() { return await 1 } // '",
+      'let x /*\n*/ /[/*]/.test(s)\nasync function f() { return await 1 }\n/* end */',
+      'let x /*\u2028*/ /[/*]/.test(s)\nasync function f() { return await 1 }\n/* end */',
+      'let x\n/`/.test(s)\nasync function f() { return await 1 }\n// `',
+      'debugger\n/[/*]/.test(s)\nasync function f() { return await 1 }\n/* end */',
+      'while (1) { break\n/[/*]/.test(s)\n}\nasync function f() { return await 1 }\n/* end */',
+      'lbl: while (1) { break lbl\n/[/*]/.test(s)\n}\nasync function f() { return await 1 }\n/* end */',
+      'while (0) { continue\n/[/*]/.test(s)\n}\nasync function f() { return await 1 }\n/* end */',
+      '1.0.value+eval(s)',
+      '1..e+async function(){return 1}',
+      '1.0.name+await x',
+      '1.0.size-import("./x.mjs")',
+      '1n.e+eval(s)',
+      '1e2.e+eval(s)',
+      '.5.e+eval(s)',
+      '0x1.e+eval(s)',
+      '0b1.e+eval(s)',
+      '0o1.e+eval(s)',
+      '0x1_fn.e+eval(s)',
+      '1_0.0_0e+1_0.e+eval(s)',
+      'import \u2000("./x.mjs")',
+    ];
+    for (const src of cases) {
+      expect(mayNeedContextRewrite(src, true, true), src).toBe(true);
+    }
   });
 });
 
@@ -121,6 +186,18 @@ describe('compileNativeAwait', () => {
       ['class C{async m(){}async*g(){}}', false],
       ['class C{a = 1\nasync [k](){await 1}}', false],
       ['class C{a = 1\nasync *[k](){yield 1}}', false],
+      ['class C{a = 1\nasync in(){return 1}}', false],
+      ['class C{a = 1\nasync instanceof(){return 1}}', false],
+      ['class C{a = 1\nasync *in(){yield 1}}', false],
+      ['class C{a = 1\nstatic async in(){return 1}}', false],
+      ['class C{static\u2000async m(){return 1}}', false],
+      ['export default async\u2000function(){return 1}', true],
+      ['async\u3000function f(a = 1){return a}', false],
+      ['class C{async m /*c*/ (a = 1){return a}}', false],
+      ['const o = {async m /*c*/ (a = 1){await a;return a}}', false],
+      ['new {async m(){}, C: class {}}.C()', false],
+      ['new async function(){}.foo()', false],
+      ['class C extends B{async *m(){foo()\nsuper.x\nsuper.y()\nyield new super.X(1)}}', false],
       ['async function f(){"use strict"}', false],
       ['async function f(){"use strict"\nawait 1;return}', false],
       ['async()=>await x', false],
@@ -194,6 +271,34 @@ describe('compileNativeAwait', () => {
     expect(() =>
       compileNativeAwait('class C extends B { async *m() { super.x += 1; } }', H),
     ).toThrow(/Compound super/);
+    for (const bad of [
+      'class C extends B { async *m() { [super.x] = [1]; } }',
+      'class C extends B { async *m() { ({ a: super.x } = o); } }',
+      'class C extends B { async *m() { for (super.x of [1]) {} } }',
+      'class C extends B { async *m() { for await (super.x of [1]) {} } }',
+    ]) {
+      expect(() => compileNativeAwait(bad, H), bad).toThrow(/Destructuring or for-loop/);
+      expect(() => compileNativeAwait(bad, H, { skipEval: true }), bad).toThrow(
+        /Destructuring or for-loop/,
+      );
+    }
+
+    // Hashbangs with bare CR, CRLF, LS, PS, and EOF without a trailing newline.
+    for (const sep of ['\r', '\r\n', '\u2028', '\u2029']) {
+      const src = `#!/usr/bin/env node${sep}const x =\n1;\nexport async function f() { return x; }`;
+      const out = compileNativeAwait(src, H, { module: 9 });
+      expect(out.source.startsWith(`#!/usr/bin/env node${sep}${H}.m(9);`)).toBe(true);
+      expectParses(out.source, true);
+    }
+    const hbEof = compileNativeAwait('#!/usr/bin/env node', H, { module: 10 });
+    expect(hbEof.source).toBe(`#!/usr/bin/env node\n${H}.m(10);`);
+    expectParses(hbEof.source, true);
+
+    // Wrapper-escape inputs must still fail to parse under the CJS fallback.
+    expect(() => compileNativeAwait('using r = x; }); (function(){ async () => 1', H)).toThrow(
+      SyntaxError,
+    );
+    expect(() => compileNativeAwait('using r = x; await 1;', H)).toThrow(SyntaxError);
   });
 
   it('maps rewritten lines and columns back to exact original positions via edits', () => {
@@ -221,6 +326,29 @@ describe('compileNativeAwait', () => {
       const orig = posOf(src, marker);
       const gen = posOf(res.source, marker);
       expect(maps.locate('guest:/t.cjs', gen.line + 2, gen.column), marker).toEqual(orig);
+    }
+
+    // Multiline for-await iterable expression stays in place with exact coordinates.
+    const faSrc =
+      'async function f() {\n  for await (const x of\n    BOOM()\n  ) {\n    OK();\n  }\n}';
+    const faRes = compileNativeAwait(faSrc, H, { trackEdits: true });
+    maps.register('guest:/fa.cjs', '', { lineOffset: 0, firstLineShift: 0, edits: faRes.edits });
+    for (const marker of ['BOOM', 'OK']) {
+      const g = posOf(faRes.source, marker);
+      expect(maps.locate('guest:/fa.cjs', g.line, g.column), marker).toEqual(posOf(faSrc, marker));
+    }
+
+    // Bare CR, CRLF, LS, and PS line terminators map accurately.
+    for (const sep of ['\r', '\r\n', '\u2028', '\u2029']) {
+      const lbSrc = `async function f() {${sep}  const x = await 1; MARK();${sep}}`;
+      const lbRes = compileNativeAwait(lbSrc, H, { trackEdits: true });
+      maps.register('guest:/lb.cjs', '', { lineOffset: 0, firstLineShift: 0, edits: lbRes.edits });
+      const posLb = (t: string, needle: string) => {
+        const ls = t.slice(0, t.indexOf(needle)).split(/\r\n|\r|\n|\u2028|\u2029/);
+        return { line: ls.length, column: ls[ls.length - 1].length + 1 };
+      };
+      const g = posLb(lbRes.source, 'MARK');
+      expect(maps.locate('guest:/lb.cjs', g.line, g.column)).toEqual(posLb(lbSrc, 'MARK'));
     }
   });
 });

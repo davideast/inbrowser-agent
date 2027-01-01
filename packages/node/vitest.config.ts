@@ -2,7 +2,7 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   define: {
-    __INBROWSER_NATIVE_AWAIT__: false,
+    __INBROWSER_NATIVE_AWAIT__: true,
   },
   test: {
     include: ['tests/unit/**/*.unit.test.ts'],
