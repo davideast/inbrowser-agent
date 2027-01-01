@@ -139,6 +139,10 @@ Snapshots are local restore points for working files. They are useful for undo,
 agent checkpoints, and before/after previews. They are not commit history.
 Restore preserves `.git` so explicit Git history survives working-tree rollback.
 
+Snapshots are plain JSON and keep the exact bytes of every file. UTF-8 files are
+stored as text in `content`. Any other file is stored as base64 in `content`,
+with `encoding: 'base64'` on its entry.
+
 ## Git
 
 ```ts

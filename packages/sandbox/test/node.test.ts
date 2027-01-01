@@ -564,6 +564,35 @@ describe('@inbrowser/sandbox/node', () => {
     sandbox.destroy();
   });
 
+  for (const includeSnapshot of [true, false]) {
+    test(`serialized snapshots keep exact bytes (native snapshot: ${includeSnapshot})`, async () => {
+      const everyByte = Uint8Array.from({ length: 256 }, (_, index) => index);
+      const bom = new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69]);
+      const source = createFakeContainer({ includeSnapshot });
+      const from = await createNodeSandbox({ container: source.container, cwd: '/app' });
+      await from.fs.promises.writeFile('cart.db', everyByte);
+      await from.fs.promises.writeFile('bom.txt', bom);
+      await from.fs.promises.writeFile('note.txt', 'héllo');
+
+      const snapshot: SandboxSnapshot = JSON.parse(JSON.stringify(await from.fs.snapshot()));
+      expect(snapshot.entries.find((entry) => entry.path === '/app/note.txt')).toEqual({
+        path: '/app/note.txt',
+        type: 'file',
+        content: 'héllo',
+      });
+
+      const target = createFakeContainer({ includeSnapshot });
+      const to = await createNodeSandbox({ container: target.container, cwd: '/app' });
+      await to.fs.restore(snapshot, { clearRoot: true });
+      expect(await to.fs.promises.readFile('cart.db')).toEqual(everyByte);
+      expect(await to.fs.promises.readFile('bom.txt')).toEqual(bom);
+      expect(await to.fs.promises.readFile('note.txt', 'utf8')).toBe('héllo');
+
+      from.destroy();
+      to.destroy();
+    });
+  }
+
   test('checkpoints fall back to container.fs walk when snapshot/restore are absent', async () => {
     const harness = createFakeContainer({
       includeSnapshot: false,

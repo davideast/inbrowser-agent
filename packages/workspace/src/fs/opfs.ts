@@ -1,4 +1,5 @@
 import { basename, createFsError, dirname, joinPath, normalizePath } from './path.js';
+import { decodeSnapshotContent, encodeSnapshotContent } from './snapshot-content.js';
 import type {
   ReaddirDirent,
   WorkspaceFileEvent,
@@ -129,7 +130,7 @@ export function createOPFSFileSystem(options: OPFSFileSystemOptions = {}): Works
         for (const entry of snapshot.entries) {
           const nextPath = entry.path.replace(source, target);
           if (entry.type === 'directory') await promises.mkdir(nextPath, { recursive: true });
-          else await promises.writeFile(nextPath, entry.content ?? '');
+          else await promises.writeFile(nextPath, decodeSnapshotContent(entry));
         }
         await promises.rmdir(source, { recursive: true });
       }
@@ -145,7 +146,7 @@ export function createOPFSFileSystem(options: OPFSFileSystemOptions = {}): Works
       entries.push({
         path,
         type: entry.type,
-        ...(entry.type === 'file' ? { content: await promises.readFile(path, 'utf8') } : {}),
+        ...(entry.type === 'file' ? encodeSnapshotContent(await promises.readFile(path)) : {}),
       });
     });
     return { root: normalizedRoot, entries, createdAt: Date.now() };
@@ -184,7 +185,7 @@ export function createOPFSFileSystem(options: OPFSFileSystemOptions = {}): Works
         await promises.mkdir(entry.path, { recursive: true });
       }
       for (const entry of snapshot.entries.filter((item) => item.type === 'file')) {
-        await promises.writeFile(entry.path, entry.content ?? '');
+        await promises.writeFile(entry.path, decodeSnapshotContent(entry));
       }
     },
   };

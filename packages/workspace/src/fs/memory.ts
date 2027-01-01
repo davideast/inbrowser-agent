@@ -1,4 +1,5 @@
 import { basename, createFsError, dirname, isPathInside, joinPath, normalizePath } from './path.js';
+import { decodeSnapshotContent, encodeSnapshotContent } from './snapshot-content.js';
 import type {
   ReaddirDirent,
   WorkspaceFileEvent,
@@ -172,7 +173,7 @@ export function createMemoryFileSystem(options: MemoryFileSystemOptions = {}): W
         entries.push({
           path,
           type: entry.type,
-          ...(entry.type === 'file' ? { content: new TextDecoder().decode(entry.data) } : {}),
+          ...(entry.type === 'file' ? encodeSnapshotContent(entry.data) : {}),
         });
       }
       return { root: normalizedRoot, entries, createdAt: Date.now() };
@@ -189,7 +190,7 @@ export function createMemoryFileSystem(options: MemoryFileSystemOptions = {}): W
         await promises.mkdir(entry.path, { recursive: true });
       }
       for (const entry of snapshot.entries.filter((item) => item.type === 'file')) {
-        await promises.writeFile(entry.path, entry.content ?? '');
+        await promises.writeFile(entry.path, decodeSnapshotContent(entry));
       }
     },
   };

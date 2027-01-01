@@ -172,6 +172,14 @@ Checkpoint records include `id`, `createdAt`, `snapshot`, and optional
 `label`, `parentId`, `turnId`, `messageId`, `toolCallId`, `reason`, `summary`,
 and `metadata`.
 
+`snapshot` is plain JSON and keeps the exact bytes of every file, so it can be
+saved or restored into another sandbox. UTF-8 files are stored as text in
+`content`. Any other file is stored as base64 in `content`, with
+`encoding: 'base64'` on its entry. A custom `ContainerSession` must follow the
+same rule in `snapshot()` and `restore()`. File modes and symlinks are not part
+of this format, so they are kept only when a checkpoint is restored in the
+sandbox that created it.
+
 Reasons are:
 
 ```ts

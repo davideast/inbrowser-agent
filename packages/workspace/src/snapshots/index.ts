@@ -1,5 +1,6 @@
 import type { WorkspaceFileSystem, WorkspaceSnapshot } from '../fs/index.js';
 import { dirname, joinPath, normalizePath, relativePath } from '../fs/path.js';
+import { decodeSnapshotContent } from '../fs/snapshot-content.js';
 
 export interface WorkspaceSnapshotRecord {
   id: string;
@@ -125,7 +126,7 @@ async function restoreWorkingTree(
     await fs.promises.mkdir(entry.path, { recursive: true });
   }
   for (const entry of snapshot.entries.filter((item) => item.type === 'file')) {
-    await fs.promises.writeFile(entry.path, entry.content ?? '');
+    await fs.promises.writeFile(entry.path, decodeSnapshotContent(entry));
   }
 }
 

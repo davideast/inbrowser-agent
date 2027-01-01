@@ -35,6 +35,8 @@ export interface SandboxSnapshotEntry {
   path: string;
   type: 'file' | 'directory';
   content?: string;
+  /** Set when `content` is base64 because the bytes are not valid UTF-8. Absent means text. */
+  encoding?: 'base64';
 }
 
 export interface SandboxSnapshot {
