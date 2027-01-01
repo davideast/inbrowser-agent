@@ -3,6 +3,15 @@
 // a sync generator driven by the runtime's ContextPromise-backed queue.
 // Pure string-to-string AST transform (no eval, no Function, no host APIs).
 import { parse } from 'acorn';
+import {
+  BENCH_CONTEXT_REWRITE_BYTES_IN,
+  BENCH_CONTEXT_REWRITE_BYTES_OUT,
+  BENCH_CONTEXT_REWRITE_PARSED,
+  BENCH_CONTEXT_REWRITE_REWRITTEN,
+  BENCH_CONTEXT_REWRITE_SOURCES,
+  recordBenchCounter,
+  recordBenchUtf8Bytes,
+} from './bench-counters';
 import { methodMark } from './context-lowered';
 import { type PostEdit, buildPostEdits } from './context-stack';
 import { fault } from './protocol';
@@ -801,8 +810,15 @@ export function compileNativeAwait(
     return { source: out, topLevelAwait: false, edits, skipped };
   };
 
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_SOURCES);
+  }
   if (!mayNeedContextRewrite(text, checkEval, checkImport)) return plain(true);
 
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_PARSED);
+    recordBenchUtf8Bytes(BENCH_CONTEXT_REWRITE_BYTES_IN, source);
+  }
   const tree = parseSource(text, isModule);
 
   const toOrig = (pos: number): number => {
@@ -2144,7 +2160,14 @@ export function compileNativeAwait(
     }
   }
 
-  if (edits.length === 0 && !rootFrame.hasAwait) return plain(false);
+  if (edits.length === 0 && !rootFrame.hasAwait) {
+    if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+      const result = plain(false);
+      recordBenchUtf8Bytes(BENCH_CONTEXT_REWRITE_BYTES_OUT, result.source);
+      return result;
+    }
+    return plain(false);
+  }
 
   if (isModule) {
     add(prologueAt, prologueAt, prologue, -3_000_000_000);
@@ -2178,6 +2201,10 @@ export function compileNativeAwait(
   }
   out += source.slice(toOrig(cur));
 
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_REWRITTEN);
+    recordBenchUtf8Bytes(BENCH_CONTEXT_REWRITE_BYTES_OUT, out);
+  }
   return {
     source: out,
     topLevelAwait: rootFrame.hasAwait,

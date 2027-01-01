@@ -20,6 +20,7 @@ export const FIXTURE_INSTALL_ARGS = [
 
 export const FIXTURE_INSTALLED_MARKER = '.inbrowser-bench-installed.json';
 export const INSTRUMENTED_MARKER = '.inbrowser-instrumented.json';
+export const BENCH_COUNTERS_VERSION = 2;
 export const BENCH_COUNTERS_GLOBAL = '__inbrowserBenchCounters';
 export const BENCH_COUNTERS_MESSAGE = 'bench-counters';
 
@@ -63,13 +64,11 @@ export function astroDevArgs(port: number): string[] {
 }
 
 export const SCALAR_METRIC_NAMES = [
-  'esbuild_sources',
-  'esbuild_bytes_in',
-  'esbuild_bytes_out',
-  'prepare_module_source_calls',
-  'prepare_context_source_calls',
-  'mark_lowered_calls',
-  'esbuild_workers_started',
+  'context_rewrite_sources',
+  'context_rewrite_parsed',
+  'context_rewrite_rewritten',
+  'context_rewrite_bytes_in',
+  'context_rewrite_bytes_out',
   'guest_processes_started',
   'guest_threads_started',
   'modules_served',
@@ -178,7 +177,7 @@ export const START_SEMANTICS_SUMMARY = [
 ] as const;
 
 export const MEMORY_ACCOUNTING_SUMMARY =
-  'Peak memory sums Pss from /proc/<pid>/smaps_rollup across the entire Chromium process tree rooted at the launched browser PID (sampled periodically on the production build only). PSS counts private pages in full and splits shared pages across mapping processes to avoid double-counting. Processes are grouped by argv --type=: browser (root, no --type), renderer (host tab including kernel/guest/esbuild Workers, preview tab, and Service Worker renderers), gpu (--type=gpu-process), utility (--type=utility, e.g. network and storage services), zygote (--type=zygote), crashpad (chrome_crashpad_handler / --type=crashpad-handler), and other. All roles are included in total PSS. Node reference PSS covers only the Node server process tree, excluding the separate client browser.';
+  'Peak memory sums Pss from /proc/<pid>/smaps_rollup across the entire Chromium process tree rooted at the launched browser PID (sampled periodically on the production build only). PSS counts private pages in full and splits shared pages across mapping processes to avoid double-counting. Processes are grouped by argv --type=: browser (root, no --type), renderer (host tab including kernel/guest Workers, preview tab or iframe, and Service Worker renderers), gpu (--type=gpu-process), utility (--type=utility, e.g. network and storage services), zygote (--type=zygote), crashpad (chrome_crashpad_handler / --type=crashpad-handler), and other. All roles are included in total PSS. Node reference PSS covers only the Node server process tree, excluding the separate client browser.';
 
 // ---------------------------------------------------------------------------
 // Build-kind verification
@@ -942,6 +941,266 @@ export function evaluateLoadWarnings(
   return { maxLoad, highLoadLabels, minLoad1, maxLoad1, warnings };
 }
 
+// ---------------------------------------------------------------------------
+// CPU calibration probe and load-average cooldown (isomorphic)
+// ---------------------------------------------------------------------------
+
+/** Default iteration count for the deterministic pure-CPU LCG probe. */
+export const DEFAULT_CPU_CAL_ITERATIONS = 200_000_000;
+/** Exact 32-bit signed LCG output after DEFAULT_CPU_CAL_ITERATIONS starting at x = 1. */
+export const EXPECTED_CPU_CAL_SINK = -1393913343;
+/** Default timeout (seconds) when --cooldown-load is enabled. */
+export const DEFAULT_COOLDOWN_TIMEOUT_S = 120;
+/** Default polling interval (ms) for --cooldown-load (matches Linux 5s loadavg cadence). */
+export const DEFAULT_COOLDOWN_POLL_MS = 5000;
+/**
+ * Exit code returned by `bench:app` when `--skip-if-slow` is set and a host
+ * health gate triggers (pre-run/post-run CPU calibration above `--max-cal-ms`,
+ * calibration drift above `--cal-drift-pct`, or `--cooldown-load` timeout).
+ * Harness/integrity errors (1) and `--check` regressions (2) take precedence.
+ */
+export const HOST_UNHEALTHY_EXIT_CODE = 3;
+
+export interface CpuCalibrationSample {
+  ms: number;
+  sink: number;
+  iterations: number;
+}
+
+export interface CpuCalibrationOptions {
+  iterations?: number;
+  now?: () => number;
+}
+
+/**
+ * Runs a deterministic pure-CPU LCG loop to detect host CPU throttling or
+ * silent VM slowdowns invisible to `os.loadavg()`. Uses `(x * 1664525 +
+ * 1013904223) | 0` (exact in IEEE-754 double since `|x| * 1664525 < 2^52`) and
+ * verifies `sink` at the default iteration count so the loop cannot be
+ * eliminated as dead code.
+ */
+export function runCpuCalibration(options: CpuCalibrationOptions = {}): CpuCalibrationSample {
+  const iterations = options.iterations ?? DEFAULT_CPU_CAL_ITERATIONS;
+  if (!Number.isInteger(iterations) || iterations < 1) {
+    throw new RangeError(`iterations must be an integer >= 1 (got ${iterations})`);
+  }
+  const now = options.now ?? (() => performance.now());
+  const t0 = now();
+  let x = 1;
+  for (let i = 0; i < iterations; i++) {
+    x = (x * 1664525 + 1013904223) | 0;
+  }
+  const elapsed = now() - t0;
+  if (iterations === DEFAULT_CPU_CAL_ITERATIONS && x !== EXPECTED_CPU_CAL_SINK) {
+    throw new Error(`CPU calibration sink mismatch: expected ${EXPECTED_CPU_CAL_SINK}, got ${x}`);
+  }
+  return {
+    ms: round(Math.max(0, elapsed), 2),
+    sink: x,
+    iterations,
+  };
+}
+
+export interface CpuCalibrationReport {
+  iterations: number;
+  before: CpuCalibrationSample;
+  after: CpuCalibrationSample | null;
+  /** Signed drift ((after - before) / before * 100), or null when `after` is absent. */
+  drift_pct: number | null;
+  /** Absolute drift (|after - before| / before * 100), or null when `after` is absent. */
+  abs_drift_pct: number | null;
+  max_cal_ms: number | null;
+  max_drift_pct: number | null;
+  before_slow: boolean;
+  after_slow: boolean;
+  drift_exceeded: boolean;
+  skipped: boolean;
+  warnings: string[];
+}
+
+export interface EvaluateCpuCalibrationParams {
+  before: CpuCalibrationSample;
+  after: CpuCalibrationSample | null;
+  maxCalMs?: number | null;
+  maxDriftPct?: number | null;
+  skipped?: boolean;
+}
+
+export function evaluateCpuCalibration(params: EvaluateCpuCalibrationParams): CpuCalibrationReport {
+  const maxCalMs = params.maxCalMs ?? null;
+  const maxDriftPct = params.maxDriftPct ?? null;
+  if (maxCalMs !== null && (!Number.isFinite(maxCalMs) || maxCalMs <= 0)) {
+    throw new RangeError(`maxCalMs must be a positive finite number (got ${maxCalMs})`);
+  }
+  if (maxDriftPct !== null && (!Number.isFinite(maxDriftPct) || maxDriftPct <= 0)) {
+    throw new RangeError(`maxDriftPct must be a positive finite number (got ${maxDriftPct})`);
+  }
+  const { before, after } = params;
+  const skipped = params.skipped ?? false;
+  const rawDriftPct =
+    after !== null && before.ms > 0 ? ((after.ms - before.ms) / before.ms) * 100 : null;
+  const rawAbsDriftPct = rawDriftPct !== null ? Math.abs(rawDriftPct) : null;
+  const driftPct = rawDriftPct !== null ? round(rawDriftPct, 2) : null;
+  const absDriftPct = rawAbsDriftPct !== null ? round(rawAbsDriftPct, 2) : null;
+
+  const beforeSlow = maxCalMs !== null && before.ms > maxCalMs;
+  const afterSlow = maxCalMs !== null && after !== null && after.ms > maxCalMs;
+  const driftExceeded =
+    maxDriftPct !== null && rawAbsDriftPct !== null && rawAbsDriftPct > maxDriftPct;
+
+  const warnings: string[] = [];
+  if (beforeSlow && maxCalMs !== null) {
+    const action = skipped
+      ? 'skipping before browser launch (--skip-if-slow)'
+      : 'continuing (no runs dropped)';
+    warnings.push(
+      `Pre-run CPU calibration ${before.ms.toFixed(2)} ms exceeded --max-cal-ms ${maxCalMs.toFixed(2)} ms; ${action}.`,
+    );
+  }
+  if (afterSlow && after !== null && maxCalMs !== null) {
+    warnings.push(
+      `Post-run CPU calibration ${after.ms.toFixed(2)} ms exceeded --max-cal-ms ${maxCalMs.toFixed(2)} ms; all completed runs kept.`,
+    );
+  }
+  if (driftExceeded && rawDriftPct !== null && rawAbsDriftPct !== null && maxDriftPct !== null) {
+    const sign = rawDriftPct > 0 ? '+' : '';
+    warnings.push(
+      `CPU calibration drift ${sign}${rawDriftPct.toFixed(2)}% (|drift|=${rawAbsDriftPct.toFixed(2)}%) exceeded --cal-drift-pct ${maxDriftPct.toFixed(2)}%; all completed runs kept.`,
+    );
+  }
+
+  return {
+    iterations: before.iterations,
+    before,
+    after,
+    drift_pct: driftPct,
+    abs_drift_pct: absDriftPct,
+    max_cal_ms: maxCalMs,
+    max_drift_pct: maxDriftPct,
+    before_slow: beforeSlow,
+    after_slow: afterSlow,
+    drift_exceeded: driftExceeded,
+    skipped,
+    warnings,
+  };
+}
+
+export interface LoadCooldownDeps {
+  readLoad1: () => number;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+}
+
+export interface LoadCooldownOptions {
+  label: string;
+  targetLoad: number;
+  timeoutMs: number;
+  pollIntervalMs?: number;
+  onWait?: (info: {
+    label: string;
+    load1: number;
+    targetLoad: number;
+    remainingMs: number;
+    poll: number;
+  }) => void;
+}
+
+export interface LoadCooldownEntry {
+  label: string;
+  targetLoad: number;
+  timeoutMs: number;
+  initialLoad1: number;
+  finalLoad1: number;
+  waitedMs: number;
+  polls: number;
+  timedOut: boolean;
+}
+
+export interface LoadCooldownReport {
+  target_load: number;
+  timeout_s: number;
+  poll_interval_ms: number;
+  total_waited_ms: number;
+  timed_out_count: number;
+  entries: LoadCooldownEntry[];
+}
+
+/**
+ * Waits until the 1-minute load average drops to or below `targetLoad` or
+ * `timeoutMs` elapses. All host I/O (loadavg, clock, sleep) is injected via
+ * `deps` so callers and unit tests stay isomorphic and deterministic.
+ */
+export async function waitForLoadCooldown(
+  options: LoadCooldownOptions,
+  deps: LoadCooldownDeps,
+): Promise<LoadCooldownEntry> {
+  const { label, targetLoad, timeoutMs } = options;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_COOLDOWN_POLL_MS;
+  if (!Number.isFinite(targetLoad) || targetLoad <= 0) {
+    throw new RangeError(`targetLoad must be a positive finite number (got ${targetLoad})`);
+  }
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new RangeError(`timeoutMs must be a non-negative finite number (got ${timeoutMs})`);
+  }
+  if (!Number.isFinite(pollIntervalMs) || pollIntervalMs <= 0) {
+    throw new RangeError(`pollIntervalMs must be a positive finite number (got ${pollIntervalMs})`);
+  }
+
+  const start = deps.now();
+  const rawInitial = deps.readLoad1();
+  let current = rawInitial;
+  let polls = 1;
+
+  while (current > targetLoad) {
+    const remaining = timeoutMs - (deps.now() - start);
+    if (remaining <= 0) break;
+    const waitMs = Math.min(pollIntervalMs, remaining);
+    options.onWait?.({
+      label,
+      load1: round(current, 2),
+      targetLoad,
+      remainingMs: Math.round(remaining),
+      poll: polls,
+    });
+    await deps.sleep(waitMs);
+    current = deps.readLoad1();
+    polls += 1;
+  }
+
+  return {
+    label,
+    targetLoad,
+    timeoutMs,
+    initialLoad1: round(rawInitial, 2),
+    finalLoad1: round(current, 2),
+    waitedMs: round(Math.max(0, deps.now() - start), 1),
+    polls,
+    timedOut: current > targetLoad,
+  };
+}
+
+export function summarizeLoadCooldown(
+  targetLoad: number,
+  timeoutS: number,
+  pollIntervalMs: number,
+  entries: readonly LoadCooldownEntry[],
+): LoadCooldownReport {
+  let totalWaited = 0;
+  let timedOutCount = 0;
+  for (const entry of entries) {
+    totalWaited += entry.waitedMs;
+    if (entry.timedOut) timedOutCount += 1;
+  }
+  return {
+    target_load: targetLoad,
+    timeout_s: timeoutS,
+    poll_interval_ms: pollIntervalMs,
+    total_waited_ms: round(totalWaited, 1),
+    timed_out_count: timedOutCount,
+    entries: [...entries],
+  };
+}
+
 export interface AbRunSample {
   runIndex: number;
   pairIndex: number;
@@ -1524,7 +1783,7 @@ export function deriveAbNoiseFloor(
       abs = stepped === 0 ? 0 : Number(stepped.toPrecision(12));
     } else if (a.metric.endsWith('_bytes')) {
       abs = Math.ceil(rawAbs / mib) * mib;
-    } else if (a.metric.endsWith('_bytes_per_edit')) {
+    } else if (a.metric.endsWith('_bytes_per_edit') || a.metric.endsWith('_bytes_per_round')) {
       abs = Math.ceil(rawAbs / kib) * kib;
     } else {
       abs = Math.ceil(rawAbs);
@@ -1572,6 +1831,7 @@ export interface CountsBaselineFixture {
   lockSha256: string;
   scenario?: string;
   edits?: number;
+  rounds?: number;
   astro?: string;
   vite?: string;
   rolldown?: string;
@@ -1752,6 +2012,7 @@ export interface CheckCountsOptions {
   actualLockSha256?: string;
   actualScenario?: string;
   actualEdits?: number;
+  actualRounds?: number;
   tightenCommand?: string;
 }
 
@@ -1793,6 +2054,15 @@ export function checkCountsAgainstBaseline(
   ) {
     errors.push(
       `Edit count mismatch: baseline=${baseline.fixture.edits}, actual=${options.actualEdits}`,
+    );
+  }
+  if (
+    options.actualRounds !== undefined &&
+    baseline.fixture.rounds !== undefined &&
+    baseline.fixture.rounds !== options.actualRounds
+  ) {
+    errors.push(
+      `Round count mismatch: baseline=${baseline.fixture.rounds}, actual=${options.actualRounds}`,
     );
   }
 
@@ -1964,7 +2234,8 @@ function isGlobalBaselineError(err: string): boolean {
     err.startsWith('Unsupported baseline schemaVersion:') ||
     err.startsWith('Fixture lockfile mismatch:') ||
     err.startsWith('Scenario mismatch:') ||
-    err.startsWith('Edit count mismatch:')
+    err.startsWith('Edit count mismatch:') ||
+    err.startsWith('Round count mismatch:')
   );
 }
 
@@ -2196,6 +2467,22 @@ export function resolveCountsCheckExitCode(params: {
   return 0;
 }
 
+/**
+ * Combines harness, `--check` regression, and `--skip-if-slow` host-health
+ * outcomes into a single `bench:app` exit code with precedence 1 > 2 > 3 > 0.
+ */
+export function resolveBenchExitCode(params: {
+  hasHarnessFailure: boolean;
+  hasCountsRegression: boolean;
+  hostUnhealthy: boolean;
+  skipIfSlow: boolean;
+}): 0 | 1 | typeof COUNTS_REGRESSION_EXIT_CODE | typeof HOST_UNHEALTHY_EXIT_CODE {
+  if (params.hasHarnessFailure) return 1;
+  if (params.hasCountsRegression) return COUNTS_REGRESSION_EXIT_CODE;
+  if (params.skipIfSlow && params.hostUnhealthy) return HOST_UNHEALTHY_EXIT_CODE;
+  return 0;
+}
+
 function isTrialsCheckResult(
   result: CountsCheckResult | CountsTrialsCheckResult,
 ): result is CountsTrialsCheckResult {
@@ -2288,6 +2575,8 @@ export function formatCheckReport(result: CountsCheckResult | CountsTrialsCheckR
 }
 
 export interface CheckSummaryMarkdownOptions {
+  scenario?: string;
+  skippedReason?: string | null;
   failedTrials?: ReadonlyArray<{ label: string; error: string }>;
 }
 
@@ -2297,8 +2586,15 @@ export function formatCheckSummaryMarkdown(
   options: CheckSummaryMarkdownOptions = {},
 ): string {
   const failedTrials = options.failedTrials ?? [];
-  const lines: string[] = ['### bench:app work counts', ''];
+  const heading = options.scenario
+    ? `### bench:app work counts (${options.scenario})`
+    : '### bench:app work counts';
+  const lines: string[] = [heading, ''];
   if (!result) {
+    if (options.skippedReason && failedTrials.length === 0) {
+      lines.push(`Status: **SKIPPED (unhealthy host)** -- ${options.skippedReason}`);
+      return `${lines.join('\n')}\n`;
+    }
     lines.push('Status: **FAIL (harness error)** -- no completed counts check.');
     for (const ft of failedTrials) {
       lines.push(`- \`${ft.label}\` failed: ${ft.error.split('\n')[0]}`);

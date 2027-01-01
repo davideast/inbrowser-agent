@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   AB_MIN_EFFECTS,
   type AbRunSample,
@@ -13,8 +13,14 @@ import {
   COUNTS_REGRESSION_EXIT_CODE,
   type CountsBaseline,
   type CountsBaselineFixture,
+  DEFAULT_COOLDOWN_POLL_MS,
+  DEFAULT_COOLDOWN_TIMEOUT_S,
+  DEFAULT_CPU_CAL_ITERATIONS,
   DEFAULT_MAX_CHECK_TRIALS,
+  EXPECTED_CPU_CAL_SINK,
+  HOST_UNHEALTHY_EXIT_CODE,
   INSTRUMENTED_MARKER,
+  BENCH_COUNTERS_VERSION as LIB_BENCH_COUNTERS_VERSION,
   MIN_AB_PAIRS_FOR_VERDICT,
   PHASE_DEFINITIONS,
   type PhaseCountsInput,
@@ -36,6 +42,7 @@ import {
   deriveAbNoiseFloor,
   deriveCountsBaseline,
   detectInstrumentedDist,
+  evaluateCpuCalibration,
   evaluateLoadWarnings,
   formatCheckReport,
   formatCheckSummaryMarkdown,
@@ -47,7 +54,9 @@ import {
   parseProcStatPpid,
   parseSmapsRollup,
   parseViteDepsLine,
+  resolveBenchExitCode,
   resolveCountsCheckExitCode,
+  runCpuCalibration,
   sampleProcessTreePss,
   sampleStdDev,
   shouldRetryCountsCheck,
@@ -55,8 +64,17 @@ import {
   shouldSkipFixtureFile,
   studentTCritical,
   studentTTwoSidedPValue,
+  summarizeLoadCooldown,
+  waitForLoadCooldown,
 } from '../../benchmarks/bench-app-lib';
 import {
+  CONTAINER_CHURN_AB_METRICS,
+  CONTAINER_CHURN_AB_MIN_EFFECTS,
+  CONTAINER_CHURN_METRICS,
+  CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS,
+  type ChurnPssCheckpoint,
+  type ChurnRoundTimingRecord,
+  DEFAULT_CONTAINER_CHURN_ROUNDS,
   DEFAULT_EDIT_SESSION_EDITS,
   EDIT_SESSION_AB_METRICS,
   EDIT_SESSION_AB_MIN_EFFECTS,
@@ -67,35 +85,45 @@ import {
   FASTIFY_LOAD_PHASES,
   FASTIFY_METRICS,
   FASTIFY_NOISE_FLOOR_ABS_STEPS,
+  MIN_CONTAINER_CHURN_ROUNDS,
   MIN_EDIT_SESSION_EDITS,
   type PssCheckpoint,
   SCENARIO_BASELINE_FILES,
   SCENARIO_NAMES,
+  buildContainerChurnCountPhases,
   buildEditIndexAstro,
   buildEditSessionCountPhases,
   buildFastifyEchoBody,
+  churnPhaseForRound,
+  computeChurnCountsDelta,
   computeEditCountsDelta,
   editPhaseForIndex,
   isFastifyReadyLine,
   isScenarioName,
   olsSlope,
+  partitionContainerChurn,
   partitionEditSession,
   percentile,
+  summarizeContainerChurnLatencies,
+  summarizeContainerChurnMemoryCurve,
   summarizeEditMemoryCurve,
   summarizeEditSessionLatencies,
   summarizeHttpLoadPhase,
 } from '../../benchmarks/bench-scenarios-lib';
 // @ts-expect-error plain .mjs script without type declarations
-import { resolveBuildOptions } from '../../scripts/build.mjs';
+import { INSTRUMENTED_COUNTERS_VERSION, resolveBuildOptions } from '../../scripts/build.mjs';
 import {
-  BENCH_ESBUILD_BYTES_IN,
-  BENCH_ESBUILD_BYTES_OUT,
-  BENCH_ESBUILD_SOURCES,
-  BENCH_ESBUILD_WORKERS_STARTED,
+  BENCH_CONTEXT_REWRITE_BYTES_IN,
+  BENCH_CONTEXT_REWRITE_BYTES_OUT,
+  BENCH_CONTEXT_REWRITE_PARSED,
+  BENCH_CONTEXT_REWRITE_REWRITTEN,
+  BENCH_CONTEXT_REWRITE_SOURCES,
+  BENCH_COUNTERS_VERSION,
   BENCH_GUEST_PROCESSES_STARTED,
   BENCH_GUEST_THREADS_STARTED,
   BENCH_MAX_EPOCH,
   BENCH_MODULES_SERVED,
+  BENCH_SCALAR_NAMES,
   BENCH_SYSCALL_OPS,
   createBenchCountersBuffer,
   createBenchCountersHandle,
@@ -103,6 +131,7 @@ import {
   recordBenchCounter,
   recordBenchSyscall,
 } from '../../src/bench-counters';
+import { compileNativeAwait } from '../../src/context-native-await';
 
 const pkgRoot = fileURLToPath(new URL('../..', import.meta.url));
 const countersModulePath = path.join(pkgRoot, 'src/bench-counters.ts');
@@ -692,21 +721,21 @@ describe('bench-app baseline derivation and --check', () => {
   it('derives tolerances from measured run-to-run variation and rejects < 2 trials or overflow', () => {
     const t1 = {
       server_ready: makePhaseCounts({
-        scalars: { esbuild_sources: 237, esbuild_workers_started: 3 },
+        scalars: { context_rewrite_parsed: 237, context_rewrite_rewritten: 200 },
         syscalls: { 'fs.statSync': 8000, 'fs.openSync': 10 },
         distinctPaths: { 'fs.statSync': 1200 },
       }),
     };
     const t2 = {
       server_ready: makePhaseCounts({
-        scalars: { esbuild_sources: 237, esbuild_workers_started: 3 },
+        scalars: { context_rewrite_parsed: 237, context_rewrite_rewritten: 200 },
         syscalls: { 'fs.statSync': 8010, 'fs.openSync': 10 },
         distinctPaths: { 'fs.statSync': 1200 },
       }),
     };
     const t3 = {
       server_ready: makePhaseCounts({
-        scalars: { esbuild_sources: 237, esbuild_workers_started: 3 },
+        scalars: { context_rewrite_parsed: 237, context_rewrite_rewritten: 200 },
         syscalls: { 'fs.statSync': 8025, 'fs.openSync': 10 },
         distinctPaths: { 'fs.statSync': 1204 },
       }),
@@ -729,7 +758,7 @@ describe('bench-app baseline derivation and --check', () => {
     ).toThrow(/unknown syscall/);
 
     const baseline = deriveCountsBaseline([t1, t2, t3], FIXTURE_META, MEASURED_META);
-    expect(baseline.phases.server_ready!.esbuild_sources).toEqual({
+    expect(baseline.phases.server_ready!.context_rewrite_parsed).toEqual({
       value: 237,
       tolerance: 0,
       min: 237,
@@ -755,7 +784,7 @@ describe('bench-app baseline derivation and --check', () => {
       [
         {
           server_ready: makePhaseCounts({
-            scalars: { esbuild_sources: 100 },
+            scalars: { context_rewrite_parsed: 100 },
             syscalls: { 'fs.statSync': 500, 'fs.lstatSync': 10 },
             distinctPaths: { 'fs.statSync': 200 },
           }),
@@ -765,7 +794,7 @@ describe('bench-app baseline derivation and --check', () => {
         },
         {
           server_ready: makePhaseCounts({
-            scalars: { esbuild_sources: 100 },
+            scalars: { context_rewrite_parsed: 100 },
             syscalls: { 'fs.statSync': 510, 'fs.lstatSync': 10 },
             distinctPaths: { 'fs.statSync': 200 },
           }),
@@ -784,7 +813,7 @@ describe('bench-app baseline derivation and --check', () => {
     const atBound = checkCountsAgainstBaseline(
       {
         server_ready: makePhaseCounts({
-          scalars: { esbuild_sources: 100 },
+          scalars: { context_rewrite_parsed: 100 },
           syscalls: { 'fs.statSync': 515, 'fs.lstatSync': 10 },
           distinctPaths: { 'fs.statSync': 200 },
         }),
@@ -804,7 +833,7 @@ describe('bench-app baseline derivation and --check', () => {
     const improved = checkCountsAgainstBaseline(
       {
         server_ready: makePhaseCounts({
-          scalars: { esbuild_sources: 0 },
+          scalars: { context_rewrite_parsed: 0 },
           syscalls: { 'fs.statSync': 400 },
           distinctPaths: { 'fs.statSync': 200 },
         }),
@@ -814,7 +843,7 @@ describe('bench-app baseline derivation and --check', () => {
     );
     expect(improved.ok).toBe(true);
     expect(improved.improvements.map((i) => i.metric).sort()).toEqual([
-      'esbuild_sources',
+      'context_rewrite_parsed',
       'syscalls.fs.lstatSync',
       'syscalls.fs.statSync',
       'syscalls.total',
@@ -826,7 +855,7 @@ describe('bench-app baseline derivation and --check', () => {
     const bad = checkCountsAgainstBaseline(
       {
         server_ready: makePhaseCounts({
-          scalars: { esbuild_sources: 101 },
+          scalars: { context_rewrite_parsed: 101 },
           syscalls: { 'fs.statSync': 516, 'fs.lstatSync': 10, 'fs.unlinkSync': 2 },
           distinctPaths: { 'fs.statSync': 200 },
           pathTableOverflow: 3,
@@ -837,7 +866,7 @@ describe('bench-app baseline derivation and --check', () => {
     );
     expect(bad.ok).toBe(false);
     expect(bad.regressions.map((r) => r.metric).sort()).toEqual([
-      'esbuild_sources',
+      'context_rewrite_parsed',
       'syscalls.fs.statSync',
       'syscalls.fs.unlinkSync',
       'syscalls.total',
@@ -854,36 +883,41 @@ describe('bench-app baseline derivation and --check', () => {
   it('aggregates median counts while summing overflow flags', () => {
     const agg = aggregateMedianCounts([
       {
-        p: makePhaseCounts({ scalars: { esbuild_sources: 10 }, syscalls: { 'fs.statSync': 100 } }),
+        p: makePhaseCounts({
+          scalars: { context_rewrite_parsed: 10 },
+          syscalls: { 'fs.statSync': 100 },
+        }),
       },
       {
         p: makePhaseCounts({
-          scalars: { esbuild_sources: 20 },
+          scalars: { context_rewrite_parsed: 20 },
           syscalls: { 'fs.statSync': 300 },
           pathTableOverflow: 2,
         }),
       },
       {
-        p: makePhaseCounts({ scalars: { esbuild_sources: 15 }, syscalls: { 'fs.statSync': 200 } }),
+        p: makePhaseCounts({
+          scalars: { context_rewrite_parsed: 15 },
+          syscalls: { 'fs.statSync': 200 },
+        }),
       },
     ]);
-    expect(agg.p!.scalars.esbuild_sources).toBe(15);
+    expect(agg.p!.scalars.context_rewrite_parsed).toBe(15);
     expect(agg.p!.syscalls['fs.statSync']).toBe(200);
     expect(agg.p!.pathTableOverflow).toBe(2);
   });
 
   it('passes on retry for the CI extra-Rolldown-thread reload_start_page spike and fails on persistent regressions', () => {
-    // Exact reload_start_page baseline and extra-thread trial from CI run 52861557830
-    // (7 vs 6 guest threads: +10 esbuild sources, +1 Worker, +196 syscalls, 19 regressions).
+    // reload_start_page baseline and extra-thread trial from CI run 52861557830,
+    // adapted to v2 context_rewrite_* scalars (7 vs 6 guest threads: +10 parsed
+    // sources, +196 syscalls, 17 regressions).
     const cleanReload = makePhaseCounts({
       scalars: {
-        esbuild_sources: 389,
-        esbuild_bytes_in: 9164635,
-        esbuild_bytes_out: 14267260,
-        prepare_module_source_calls: 6,
-        prepare_context_source_calls: 389,
-        mark_lowered_calls: 389,
-        esbuild_workers_started: 6,
+        context_rewrite_sources: 500,
+        context_rewrite_parsed: 389,
+        context_rewrite_rewritten: 350,
+        context_rewrite_bytes_in: 9164635,
+        context_rewrite_bytes_out: 14267260,
         guest_processes_started: 0,
         guest_threads_started: 6,
         modules_served: 130,
@@ -918,13 +952,11 @@ describe('bench-app baseline derivation and --check', () => {
     });
     const ciExtraThreadReload = makePhaseCounts({
       scalars: {
-        esbuild_sources: 399,
-        esbuild_bytes_in: 9752930,
-        esbuild_bytes_out: 15999789,
-        prepare_module_source_calls: 7,
-        prepare_context_source_calls: 399,
-        mark_lowered_calls: 399,
-        esbuild_workers_started: 7,
+        context_rewrite_sources: 512,
+        context_rewrite_parsed: 399,
+        context_rewrite_rewritten: 359,
+        context_rewrite_bytes_in: 9752930,
+        context_rewrite_bytes_out: 15999789,
         guest_processes_started: 0,
         guest_threads_started: 7,
         modules_served: 138,
@@ -955,21 +987,21 @@ describe('bench-app baseline derivation and --check', () => {
       FIXTURE_META,
       MEASURED_META,
     );
-    baseline.phases.reload_start_page!.esbuild_bytes_in = {
+    baseline.phases.reload_start_page!.context_rewrite_bytes_in = {
       value: 9164635,
       tolerance: 56,
       min: 9164635,
       max: 9164663,
     };
 
-    // Trial 1 alone fails with the exact 19 regressions and requests a retry.
+    // Trial 1 alone fails with the exact 17 regressions and requests a retry.
     const after1 = checkCountsTrialsAgainstBaseline(
       [{ label: 'counts-1', counts: { reload_start_page: ciExtraThreadReload } }],
       baseline,
       { maxTrials: DEFAULT_MAX_CHECK_TRIALS },
     );
     expect(after1.ok).toBe(false);
-    expect(after1.regressions).toHaveLength(19);
+    expect(after1.regressions).toHaveLength(17);
     expect(after1.passedOnlyOnRetry).toBe(false);
     expect(
       shouldRetryCountsCheck({
@@ -980,7 +1012,7 @@ describe('bench-app baseline derivation and --check', () => {
       }),
     ).toBe(true);
 
-    // Adding a clean trial 2 passes via best-whole-phase and marks all 19 metrics.
+    // Adding a clean trial 2 passes via best-whole-phase and marks all 17 metrics.
     const after2 = checkCountsTrialsAgainstBaseline(
       [
         { label: 'counts-1', counts: { reload_start_page: ciExtraThreadReload } },
@@ -994,9 +1026,9 @@ describe('bench-app baseline derivation and --check', () => {
     expect(after2.passedOnlyOnRetry).toBe(true);
     expect(after2.regressions).toHaveLength(0);
     expect(after2.selectedTrialByPhase.reload_start_page).toBe('counts-2');
-    expect(after2.passedOnRetry).toHaveLength(19);
+    expect(after2.passedOnRetry).toHaveLength(17);
     expect(after2.trials.map((t) => [t.label, t.regressionCount])).toEqual([
-      ['counts-1', 19],
+      ['counts-1', 17],
       ['counts-2', 0],
     ]);
     expect(after2.trials[0]!.guestThreadsByPhase.reload_start_page).toBe(7);
@@ -1013,7 +1045,7 @@ describe('bench-app baseline derivation and --check', () => {
 
     const reportText = formatCheckReport(after2);
     expect(reportText).toContain('Baseline check: PASS (on retry)');
-    expect(reportText).toContain('TRIAL    counts-1: FAIL (19 regression(s)');
+    expect(reportText).toContain('TRIAL    counts-1: FAIL (17 regression(s)');
     expect(reportText).toContain('TRIAL    counts-2: PASS (0 regression(s)');
     expect(reportText).toContain('SELECTED reload_start_page -> counts-2');
     expect(reportText).toContain(
@@ -1064,7 +1096,7 @@ describe('bench-app baseline derivation and --check', () => {
 
   it('rejects within-phase metric trade-offs and never retries or waives integrity/harness errors', () => {
     const base = makePhaseCounts({
-      scalars: { esbuild_sources: 10 },
+      scalars: { context_rewrite_parsed: 10 },
       syscalls: { 'fs.statSync': 100, 'fs.readFileSync': 100 },
     });
     const baseline = deriveCountsBaseline(
@@ -1085,7 +1117,7 @@ describe('bench-app baseline derivation and --check', () => {
           label: 'counts-1',
           counts: {
             first_page: makePhaseCounts({
-              scalars: { esbuild_sources: 10 },
+              scalars: { context_rewrite_parsed: 10 },
               syscalls: { 'fs.statSync': 150, 'fs.readFileSync': 50 },
             }),
             reload_start_page: base,
@@ -1095,7 +1127,7 @@ describe('bench-app baseline derivation and --check', () => {
           label: 'counts-2',
           counts: {
             first_page: makePhaseCounts({
-              scalars: { esbuild_sources: 10 },
+              scalars: { context_rewrite_parsed: 10 },
               syscalls: { 'fs.statSync': 50, 'fs.readFileSync': 150 },
             }),
             reload_start_page: base,
@@ -1111,7 +1143,7 @@ describe('bench-app baseline derivation and --check', () => {
     // Independent phases can each select their own clean trial, while reporting
     // the later trial's regression on the initially clean phase.
     const spiked = makePhaseCounts({
-      scalars: { esbuild_sources: 20 },
+      scalars: { context_rewrite_parsed: 20 },
       syscalls: { 'fs.statSync': 100, 'fs.readFileSync': 100, 'fs.unlinkSync': 1 },
     });
     const split = checkCountsTrialsAgainstBaseline(
@@ -1128,16 +1160,16 @@ describe('bench-app baseline derivation and --check', () => {
       reload_start_page: 'counts-2',
     });
     expect(split.passedOnRetry.map((p) => `${p.phase}.${p.metric}`).sort()).toEqual([
-      'reload_start_page.esbuild_sources',
+      'reload_start_page.context_rewrite_parsed',
       'reload_start_page.syscalls.fs.unlinkSync',
       'reload_start_page.syscalls.total',
     ]);
     expect(split.trials[1]!.regressionsByPhase).toEqual({ first_page: 3 });
-    expect(formatCheckReport(split)).toContain('first_page.esbuild_sources: 20 > 10 + 0');
+    expect(formatCheckReport(split)).toContain('first_page.context_rewrite_parsed: 20 > 10 + 0');
 
     // Overflow in trial 1 is never waived by a clean trial 2, never retried, and exits 1.
     const overflowed = makePhaseCounts({
-      scalars: { esbuild_sources: 11 },
+      scalars: { context_rewrite_parsed: 11 },
       syscalls: { 'fs.statSync': 100, 'fs.readFileSync': 100 },
       pathTableOverflow: 2,
     });
@@ -1353,20 +1385,27 @@ describe('bench-app /proc PSS sampler, fixture filter, and log parsers', () => {
 
 describe('bench-counters SharedArrayBuffer and build-boundary guards', () => {
   it('tracks per-epoch counts, exact distinct-path unions across epochs, and overflow', () => {
+    expect(BENCH_COUNTERS_VERSION).toBe(2);
+    expect(LIB_BENCH_COUNTERS_VERSION).toBe(BENCH_COUNTERS_VERSION);
+    expect(INSTRUMENTED_COUNTERS_VERSION).toBe(BENCH_COUNTERS_VERSION);
+    expect([...SCALAR_METRIC_NAMES]).toEqual([...BENCH_SCALAR_NAMES]);
     expect(BENCH_SYSCALL_OPS.length).toBeLessThanOrEqual(64);
+    expect(BENCH_SCALAR_NAMES.length + 1 + BENCH_SYSCALL_OPS.length).toBeLessThanOrEqual(64);
     const buf = createBenchCountersBuffer(16);
     expect(installBenchCounters(buf)).toBe(true);
     const handle = createBenchCountersHandle(buf);
+    expect(handle.version).toBe(2);
 
     // Idle epoch 0 does not consume path table slots.
     recordBenchSyscall('fs.statSync', ['/app/idle.js']);
     expect(handle.readMeta().pathTableUsed).toBe(0);
 
     const e1 = handle.advanceEpoch();
-    recordBenchCounter(BENCH_ESBUILD_SOURCES, 2);
-    recordBenchCounter(BENCH_ESBUILD_BYTES_IN, 500);
-    recordBenchCounter(BENCH_ESBUILD_BYTES_OUT, 1500);
-    recordBenchCounter(BENCH_ESBUILD_WORKERS_STARTED);
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_SOURCES, 5);
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_PARSED, 2);
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_REWRITTEN, 1);
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_BYTES_IN, 500);
+    recordBenchCounter(BENCH_CONTEXT_REWRITE_BYTES_OUT, 1500);
     recordBenchCounter(BENCH_GUEST_PROCESSES_STARTED);
     recordBenchCounter(BENCH_GUEST_THREADS_STARTED, 3);
     recordBenchCounter(BENCH_MODULES_SERVED, 7);
@@ -1382,10 +1421,11 @@ describe('bench-counters SharedArrayBuffer and build-boundary guards', () => {
     recordBenchSyscall('fs.statSync', ['/app/c.js']);
 
     const c1 = handle.readEpochs([e1]);
-    expect(c1.scalars.esbuild_sources).toBe(2);
-    expect(c1.scalars.esbuild_bytes_in).toBe(500);
-    expect(c1.scalars.esbuild_bytes_out).toBe(1500);
-    expect(c1.scalars.esbuild_workers_started).toBe(1);
+    expect(c1.scalars.context_rewrite_sources).toBe(5);
+    expect(c1.scalars.context_rewrite_parsed).toBe(2);
+    expect(c1.scalars.context_rewrite_rewritten).toBe(1);
+    expect(c1.scalars.context_rewrite_bytes_in).toBe(500);
+    expect(c1.scalars.context_rewrite_bytes_out).toBe(1500);
     expect(c1.scalars.guest_processes_started).toBe(1);
     expect(c1.scalars.guest_threads_started).toBe(3);
     expect(c1.scalars.modules_served).toBe(7);
@@ -1413,6 +1453,70 @@ describe('bench-counters SharedArrayBuffer and build-boundary guards', () => {
     expect(handle.readMeta().epochOverflow).toBeGreaterThan(0);
   });
 
+  it('records context_rewrite_* counters in compileNativeAwait only when enabled', () => {
+    const enc = new TextEncoder();
+    const buf = createBenchCountersBuffer(64);
+    expect(installBenchCounters(buf)).toBe(true);
+    const handle = createBenchCountersHandle(buf);
+    const helper = '__contextEval_test';
+
+    // Disabled by default when __INBROWSER_BENCH_COUNTERS__ is undefined.
+    const eOff = handle.advanceEpoch();
+    compileNativeAwait('async function f(v) { return await v; }\n', helper);
+    expect(handle.readEpochs([eOff]).scalars.context_rewrite_sources).toBe(0);
+
+    vi.stubGlobal('__INBROWSER_BENCH_COUNTERS__', true);
+    try {
+      // 1. Fast-skipped script and fast-skipped ESM module (prologue only, no parse).
+      const eSkip = handle.advanceEpoch();
+      const s1 = compileNativeAwait('const x = 1 + 2;\n', helper);
+      const s2 = compileNativeAwait('export const x = 1;\n', helper, { module: 1 });
+      expect(s1.skipped).toBe(true);
+      expect(s2.skipped).toBe(true);
+      expect(handle.readEpochs([eSkip]).scalars).toMatchObject({
+        context_rewrite_sources: 2,
+        context_rewrite_parsed: 0,
+        context_rewrite_rewritten: 0,
+        context_rewrite_bytes_in: 0,
+        context_rewrite_bytes_out: 0,
+      });
+
+      // 2. Parsed without rewrite edits (call to identifier named `async`).
+      const eNoop = handle.advanceEpoch();
+      const noopScript = 'const y = async(1);\n';
+      const noopMod = 'export const y = async(1);\n';
+      const n1 = compileNativeAwait(noopScript, helper);
+      const n2 = compileNativeAwait(noopMod, helper, { module: 2 });
+      expect(n1.skipped).toBe(false);
+      expect(n2.skipped).toBe(false);
+      expect(handle.readEpochs([eNoop]).scalars).toMatchObject({
+        context_rewrite_sources: 2,
+        context_rewrite_parsed: 2,
+        context_rewrite_rewritten: 0,
+        context_rewrite_bytes_in: enc.encode(noopScript).length + enc.encode(noopMod).length,
+        context_rewrite_bytes_out: enc.encode(n1.source).length + enc.encode(n2.source).length,
+      });
+
+      // 3. Rewritten async function with a 2-byte UTF-8 character (counts UTF-8 bytes, not UTF-16).
+      const eRw = handle.advanceEpoch();
+      const rwSrc = 'async function f(v) { return (await v) + "\u00e9"; }\n';
+      expect(enc.encode(rwSrc).length).toBe(rwSrc.length + 1);
+      const rw = compileNativeAwait(rwSrc, helper);
+      expect(rw.skipped).toBe(false);
+      const rwCounts = handle.readEpochs([eRw]).scalars;
+      expect(rwCounts).toMatchObject({
+        context_rewrite_sources: 1,
+        context_rewrite_parsed: 1,
+        context_rewrite_rewritten: 1,
+        context_rewrite_bytes_in: enc.encode(rwSrc).length,
+        context_rewrite_bytes_out: enc.encode(rw.source).length,
+      });
+      expect(rwCounts.context_rewrite_bytes_out).toBeGreaterThan(rwCounts.context_rewrite_bytes_in);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('retains counts and distinct paths written by a thread killed with worker.terminate()', async () => {
     const buf = createBenchCountersBuffer(256);
     const handle = createBenchCountersHandle(buf);
@@ -1424,8 +1528,8 @@ describe('bench-counters SharedArrayBuffer and build-boundary guards', () => {
       import { workerData } from 'node:worker_threads';
       const mod = await import(workerData.modulePath);
       mod.installBenchCounters(workerData.buf);
-      mod.recordBenchCounter(mod.BENCH_ESBUILD_WORKERS_STARTED, 1);
-      mod.recordBenchCounter(mod.BENCH_ESBUILD_SOURCES, 3);
+      mod.recordBenchCounter(mod.BENCH_CONTEXT_REWRITE_REWRITTEN, 1);
+      mod.recordBenchCounter(mod.BENCH_CONTEXT_REWRITE_SOURCES, 3);
       mod.recordBenchSyscall('fs.lstatSync', ['/app/a']);
       mod.recordBenchSyscall('fs.lstatSync', ['/app/a']);
       mod.recordBenchSyscall('fs.lstatSync', ['/app/b']);
@@ -1446,8 +1550,8 @@ describe('bench-counters SharedArrayBuffer and build-boundary guards', () => {
     await worker.terminate();
 
     const snap = handle.readEpochs([epoch]);
-    expect(snap.scalars.esbuild_workers_started).toBe(1);
-    expect(snap.scalars.esbuild_sources).toBe(3);
+    expect(snap.scalars.context_rewrite_rewritten).toBe(1);
+    expect(snap.scalars.context_rewrite_sources).toBe(3);
     expect(snap.syscalls['fs.lstatSync']).toBe(3);
     expect(snap.distinctPaths['fs.lstatSync']).toBe(2);
   });
@@ -1684,6 +1788,16 @@ describe('bench-app A/B directionality, signed metrics, and scenario baselines',
           ]),
         },
         {
+          metric: 'pss_slope_bytes_per_round',
+          signed: true,
+          runs: makeAbRuns([
+            { base: 0, head: 256.4 * kib },
+            { base: 10 * kib, head: -246.4 * kib },
+            { base: 0, head: 100 * kib },
+            { base: 0, head: -100 * kib },
+          ]),
+        },
+        {
           metric: 'get_json_c1_p50_ms',
           runs: makeAbRuns([
             { base: 2.0, head: 2.12 },
@@ -1720,6 +1834,8 @@ describe('bench-app A/B directionality, signed metrics, and scenario baselines',
     expect(fByName.get('pss_growth_bytes')!.minEffect).toEqual({ abs: 2 * mib, pct: 0 });
     // |diffs| = [5, 5, 10.2, 10.2] KiB -> median 7.6 -> ceil 8 KiB; signed -> pct 0.
     expect(fByName.get('pss_slope_bytes_per_edit')!.minEffect).toEqual({ abs: 8 * kib, pct: 0 });
+    // |diffs| = [100, 100, 256.4, 256.4] KiB -> median 178.2 -> ceil 179 KiB; signed -> pct 0.
+    expect(fByName.get('pss_slope_bytes_per_round')!.minEffect).toEqual({ abs: 179 * kib, pct: 0 });
     // |diffs| = [0.12, 0.12, 0.15, 0.15] -> median 0.135 -> ceil to 0.1 = 0.2; pct 6.75 -> 6.8.
     expect(fByName.get('get_json_c1_p50_ms')!.minEffect).toEqual({ abs: 0.2, pct: 6.8 });
     // Zero diff produces +0, never -0.
@@ -1728,12 +1844,12 @@ describe('bench-app A/B directionality, signed metrics, and scenario baselines',
     expect(fByName.get('weird_metric')!.minEffect.pct).toBe(0);
 
     expect(() =>
-      deriveAbNoiseFloor([aa[2]!], { absStepByMetric: { get_json_c1_p50_ms: 0 } }),
+      deriveAbNoiseFloor([aa[3]!], { absStepByMetric: { get_json_c1_p50_ms: 0 } }),
     ).toThrow(RangeError);
   });
 
-  it('rejects scenario and edit-count baseline mismatches and supports fastify baselines', () => {
-    const sample = { server_ready: makePhaseCounts({ scalars: { esbuild_sources: 12 } }) };
+  it('rejects scenario, edit-count, and round-count baseline mismatches and supports fastify baselines', () => {
+    const sample = { server_ready: makePhaseCounts({ scalars: { context_rewrite_parsed: 12 } }) };
     const astroBaseline = deriveCountsBaseline([sample, sample], FIXTURE_META, MEASURED_META);
     const wrongScenario = checkCountsTrialsAgainstBaseline(
       [
@@ -1768,6 +1884,32 @@ describe('bench-app A/B directionality, signed metrics, and scenario baselines',
     expect(wrongEdits.ok).toBe(false);
     expect(wrongEdits.errors).toEqual(['Edit count mismatch: baseline=30, actual=12']);
 
+    const churnBaseline = deriveCountsBaseline(
+      [sample, sample],
+      {
+        name: 'fastify-http',
+        lockSha256: 'c'.repeat(64),
+        scenario: 'container-churn',
+        rounds: 12,
+        fastify: '5.12.9',
+      },
+      MEASURED_META,
+    );
+    const wrongRounds = checkCountsTrialsAgainstBaseline(
+      [
+        { label: 'counts-1', counts: sample },
+        { label: 'counts-2', counts: sample },
+      ],
+      churnBaseline,
+      {
+        actualLockSha256: 'c'.repeat(64),
+        actualScenario: 'container-churn',
+        actualRounds: 6,
+      },
+    );
+    expect(wrongRounds.ok).toBe(false);
+    expect(wrongRounds.errors).toEqual(['Round count mismatch: baseline=12, actual=6']);
+
     const fastifyFixture: CountsBaselineFixture = {
       name: 'fastify-http',
       lockSha256: 'f'.repeat(64),
@@ -1776,7 +1918,7 @@ describe('bench-app A/B directionality, signed metrics, and scenario baselines',
     };
     const fastifyBaseline = deriveCountsBaseline([sample, sample], fastifyFixture, MEASURED_META);
     const improved = checkCountsAgainstBaseline(
-      { server_ready: makePhaseCounts({ scalars: { esbuild_sources: 5 } }) },
+      { server_ready: makePhaseCounts({ scalars: { context_rewrite_parsed: 5 } }) },
       fastifyBaseline,
       {
         actualLockSha256: fastifyFixture.lockSha256,
@@ -1792,15 +1934,17 @@ describe('bench-app A/B directionality, signed metrics, and scenario baselines',
 
 describe('bench-scenarios-lib pure helpers', () => {
   it('defines scenario registry and stays import-free for Node 24 + tsc', () => {
-    expect(SCENARIO_NAMES).toEqual(['astro', 'fastify', 'edit-session']);
+    expect(SCENARIO_NAMES).toEqual(['astro', 'fastify', 'edit-session', 'container-churn']);
     expect(isScenarioName('astro')).toBe(true);
     expect(isScenarioName('fastify')).toBe(true);
     expect(isScenarioName('edit-session')).toBe(true);
+    expect(isScenarioName('container-churn')).toBe(true);
     expect(isScenarioName('unknown')).toBe(false);
     expect(SCENARIO_BASELINE_FILES).toEqual({
       astro: 'bench-app-baseline.json',
       fastify: 'bench-fastify-baseline.json',
       'edit-session': 'bench-edit-session-baseline.json',
+      'container-churn': 'bench-container-churn-baseline.json',
     });
     const src = readFileSync(path.join(pkgRoot, 'benchmarks/bench-scenarios-lib.ts'), 'utf8');
     expect(/^\s*import\s/m.test(src)).toBe(false);
@@ -2045,12 +2189,12 @@ describe('bench-scenarios-lib pure helpers', () => {
     // Early (12) vs late (13) per-edit count delta normalizes unequal window sizes.
     const delta = computeEditCountsDelta(
       makePhaseCounts({
-        scalars: { esbuild_sources: 12 * 28 },
+        scalars: { context_rewrite_parsed: 12 * 28 },
         syscalls: { 'fs.statSync': 12 * 10, 'fs.readFileSync': 12 * 5 },
         distinctPaths: { 'fs.statSync': 8 },
       }),
       makePhaseCounts({
-        scalars: { esbuild_sources: 13 * 28 },
+        scalars: { context_rewrite_parsed: 13 * 28 },
         syscalls: { 'fs.statSync': 13 * 12, 'fs.readFileSync': 13 * 5 },
         distinctPaths: { 'fs.statSync': 10 },
       }),
@@ -2058,7 +2202,7 @@ describe('bench-scenarios-lib pure helpers', () => {
       13,
     );
     const byMetric = new Map(delta.perEdit.map((r) => [r.metric, r]));
-    expect(byMetric.get('esbuild_sources')!.deltaPerEdit).toBe(0);
+    expect(byMetric.get('context_rewrite_parsed')!.deltaPerEdit).toBe(0);
     expect(byMetric.get('syscalls.fs.statSync')).toMatchObject({
       earlyPerEdit: 10,
       latePerEdit: 12,
@@ -2075,7 +2219,206 @@ describe('bench-scenarios-lib pure helpers', () => {
     expect(signedIds).toEqual(['edit_drift_ms', 'pss_growth_bytes', 'pss_slope_bytes_per_edit']);
   });
 
-  it('defines measured minimum effects for every gated fastify and edit-session A/B metric', () => {
+  it('partitions container-churn rounds and summarizes latency, memory curve, and count deltas', () => {
+    expect(DEFAULT_CONTAINER_CHURN_ROUNDS).toBe(12);
+    expect(MIN_CONTAINER_CHURN_ROUNDS).toBe(4);
+    const p12 = partitionContainerChurn(12);
+    expect(p12).toEqual({
+      totalRounds: 12,
+      midStart: 2,
+      midEnd: 11,
+      midCount: 10,
+      postWarmupCount: 11,
+      earlyCount: 5,
+      lateCount: 6,
+      earlyEnd: 6,
+    });
+    expect(churnPhaseForRound(1, p12)).toBe('round_1');
+    expect(churnPhaseForRound(2, p12)).toBe('rounds_mid');
+    expect(churnPhaseForRound(11, p12)).toBe('rounds_mid');
+    expect(churnPhaseForRound(12, p12)).toBe('round_last');
+    expect(() => churnPhaseForRound(0, p12)).toThrow(RangeError);
+    expect(() => churnPhaseForRound(13, p12)).toThrow(RangeError);
+
+    const p4 = partitionContainerChurn(4);
+    expect(p4).toEqual({
+      totalRounds: 4,
+      midStart: 2,
+      midEnd: 3,
+      midCount: 2,
+      postWarmupCount: 3,
+      earlyCount: 1,
+      lateCount: 2,
+      earlyEnd: 2,
+    });
+    expect(() => partitionContainerChurn(3)).toThrow(RangeError);
+    expect(() => partitionContainerChurn(5.5)).toThrow(RangeError);
+
+    const phases = buildContainerChurnCountPhases(p12);
+    expect(phases.map((p) => p.id)).toEqual(['round_1', 'rounds_mid', 'round_last']);
+    expect(phases.length).toBeLessThan(BENCH_MAX_EPOCH);
+
+    const rounds: ChurnRoundTimingRecord[] = [
+      {
+        roundIndex: 1,
+        phase: 'round_1',
+        bootMountMs: 400,
+        serverReadyMs: 900,
+        requestMs: 200,
+        teardownMs: 100,
+        roundMs: 1600,
+      },
+      {
+        roundIndex: 2,
+        phase: 'rounds_mid',
+        bootMountMs: 200,
+        serverReadyMs: 700,
+        requestMs: 80,
+        teardownMs: 20,
+        roundMs: 1000,
+      },
+      {
+        roundIndex: 3,
+        phase: 'rounds_mid',
+        bootMountMs: 210,
+        serverReadyMs: 710,
+        requestMs: 90,
+        teardownMs: 30,
+        roundMs: 1040,
+      },
+      {
+        roundIndex: 4,
+        phase: 'round_last',
+        bootMountMs: 220,
+        serverReadyMs: 740,
+        requestMs: 100,
+        teardownMs: 40,
+        roundMs: 1100,
+      },
+    ];
+    const lat = summarizeContainerChurnLatencies(rounds, p4);
+    expect(lat.round1Ms).toBe(1600);
+    expect(lat.roundEarlyMedianMs).toBe(1000);
+    expect(lat.roundLateMedianMs).toBe(1070);
+    expect(lat.roundDriftMs).toBe(70);
+    expect(lat.roundP50Ms).toBe(1040);
+    expect(lat.roundTotalMs).toBe(3140);
+    expect(lat.allRoundsTotalMs).toBe(4740);
+    expect(lat.teardownP50Ms).toBe(30);
+    expect(() => summarizeContainerChurnLatencies(rounds.slice(1), p4)).toThrow(/Expected 4/);
+
+    const mib = 1024 * 1024;
+    const mkCp = (
+      label: string,
+      roundIndex: number,
+      isRoundCheckpoint: boolean,
+      totalMiB: number,
+      renMiB: number,
+    ): ChurnPssCheckpoint => ({
+      label,
+      roundIndex,
+      isRoundCheckpoint,
+      totalPssBytes: totalMiB * mib,
+      rendererPssBytes: renMiB * mib,
+      rendererProcesses: 2,
+      swapPssBytes: 0,
+      rssBytes: totalMiB * mib,
+      processCount: 5,
+      elapsedMs: roundIndex * 1000,
+    });
+    // Round 1 starts at 200 MiB; rounds 2..4 are 220, 222, 224 (+2 MiB/round post-warmup).
+    const postGc = mkCp('post_gc', 4, false, 205, 115);
+    const curve = summarizeContainerChurnMemoryCurve(
+      [
+        mkCp('baseline', 0, false, 150, 70),
+        mkCp('after_round_1', 1, true, 200, 110),
+        mkCp('after_round_2', 2, true, 220, 130),
+        mkCp('after_round_3', 3, true, 222, 131),
+        mkCp('after_round_4', 4, true, 224, 132),
+        mkCp('settled', 4, false, 218, 126),
+      ],
+      4,
+      postGc,
+    );
+    expect(curve.pssBaselineBytes).toBe(150 * mib);
+    expect(curve.pssRoundGrowthBytes).toBe(24 * mib);
+    expect(curve.pssGrowthBytes).toBe(18 * mib);
+    expect(curve.pssSettledVsBaselineBytes).toBe(68 * mib);
+    expect(curve.pssPostGcGrowthBytes).toBe(5 * mib);
+    expect(curve.pssPostGcVsBaselineBytes).toBe(55 * mib);
+    expect(curve.pssPostGcDeltaBytes).toBe(-13 * mib);
+    expect(curve.pssSlopeBytesPerRound).toBe(2 * mib);
+    expect(curve.pssSlopeMibPerRound).toBe(2);
+    // Full (1..4): x=[1,2,3,4], y=[200,220,222,224] -> sxx=5, sxy=37 -> 7.4 MiB/round.
+    expect(curve.pssSlopeFullMibPerRound).toBe(7.4);
+    expect(curve.rendererSlopeBytesPerRound).toBe(1 * mib);
+    expect(curve.rendererGrowthBytes).toBe(16 * mib);
+    expect(curve.rendererPostGcGrowthBytes).toBe(5 * mib);
+    expect(curve.fullSlopePoints).toBe(4);
+    expect(curve.postWarmupSlopePoints).toBe(3);
+    expect(summarizeContainerChurnMemoryCurve([], 4).pssSlopeBytesPerRound).toBeNull();
+
+    const delta = computeChurnCountsDelta(
+      makePhaseCounts({
+        scalars: { context_rewrite_sources: 50, guest_processes_started: 1 },
+        syscalls: { 'fs.statSync': 100 },
+        distinctPaths: { 'fs.statSync': 40 },
+      }),
+      makePhaseCounts({
+        scalars: { context_rewrite_sources: 500, guest_processes_started: 10 },
+        syscalls: { 'fs.statSync': 1005 },
+        distinctPaths: { 'fs.statSync': 40 },
+      }),
+      makePhaseCounts({
+        scalars: { context_rewrite_sources: 50, guest_processes_started: 1 },
+        syscalls: { 'fs.statSync': 102 },
+        distinctPaths: { 'fs.statSync': 41 },
+      }),
+      10,
+    );
+    const byMetric = new Map(delta.perRound.map((r) => [r.metric, r]));
+    expect(byMetric.get('context_rewrite_sources')).toMatchObject({
+      round1: 50,
+      midPerRound: 50,
+      roundLast: 50,
+      deltaMidVsFirst: 0,
+      deltaLastVsFirst: 0,
+      ratioLastVsFirst: 1,
+    });
+    expect(byMetric.get('syscalls.fs.statSync')).toMatchObject({
+      round1: 100,
+      midPerRound: 100.5,
+      roundLast: 102,
+      deltaMidVsFirst: 0.5,
+      deltaLastVsFirst: 2,
+      ratioLastVsFirst: 1.02,
+    });
+    expect(delta.distinctPaths).toEqual([
+      {
+        op: 'fs.statSync',
+        round1Distinct: 40,
+        midDistinct: 40,
+        roundLastDistinct: 41,
+        deltaLastVsFirst: 1,
+      },
+    ]);
+    expect(() =>
+      computeChurnCountsDelta(makePhaseCounts(), makePhaseCounts(), makePhaseCounts(), 0),
+    ).toThrow(RangeError);
+
+    expect(CONTAINER_CHURN_AB_METRICS).toHaveLength(12);
+    expect(
+      CONTAINER_CHURN_METRICS.some((m) => m.id === 'pss_slope_full_bytes_per_round' && !m.abGated),
+    ).toBe(true);
+    expect(CONTAINER_CHURN_AB_METRICS.filter((m) => m.signed).map((m) => m.id)).toEqual([
+      'round_drift_ms',
+      'pss_round_growth_bytes',
+      'pss_growth_bytes',
+      'pss_slope_bytes_per_round',
+    ]);
+  });
+
+  it('defines measured minimum effects for every gated fastify, edit-session, and container-churn A/B metric', () => {
     expect(Object.keys(FASTIFY_AB_MIN_EFFECTS).sort()).toEqual(
       FASTIFY_AB_METRICS.map((m) => m.id).sort(),
     );
@@ -2094,5 +2437,282 @@ describe('bench-scenarios-lib pure helpers', () => {
       if (def.signed) expect(eff.pct).toBe(0);
       else expect(eff.pct).toBeGreaterThan(0);
     }
+
+    expect(CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS).toEqual({ teardown_p50_ms: 0.1 });
+    expect(Object.keys(CONTAINER_CHURN_AB_MIN_EFFECTS).sort()).toEqual(
+      CONTAINER_CHURN_AB_METRICS.map((m) => m.id).sort(),
+    );
+    for (const def of CONTAINER_CHURN_AB_METRICS) {
+      const eff = CONTAINER_CHURN_AB_MIN_EFFECTS[def.id]!;
+      expect(eff.abs).toBeGreaterThan(0);
+      if (def.signed) expect(eff.pct).toBe(0);
+      else expect(eff.pct).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe('bench-app CPU calibration, load cooldown, and exit-code gating', () => {
+  it('runs deterministic LCG CPU calibration and evaluates thresholds and drift', () => {
+    expect(DEFAULT_CPU_CAL_ITERATIONS).toBe(200_000_000);
+    expect(EXPECTED_CPU_CAL_SINK).toBe(-1393913343);
+    expect(HOST_UNHEALTHY_EXIT_CODE).toBe(3);
+
+    const ticks = [100, 112.345];
+    let idx = 0;
+    const one = runCpuCalibration({ iterations: 1, now: () => ticks[idx++]! });
+    expect(one).toEqual({ ms: 12.35, sink: 1015568748, iterations: 1 });
+
+    const a = runCpuCalibration({ iterations: 1000 });
+    const b = runCpuCalibration({ iterations: 1000 });
+    expect(a.sink).toBe(b.sink);
+    expect(a.iterations).toBe(1000);
+    expect(a.ms).toBeGreaterThanOrEqual(0);
+    expect(() => runCpuCalibration({ iterations: 0 })).toThrow(RangeError);
+    expect(() => runCpuCalibration({ iterations: -5 })).toThrow(RangeError);
+    expect(() => runCpuCalibration({ iterations: 1.5 })).toThrow(RangeError);
+
+    // Exact boundary values do not trigger warnings.
+    const clean = evaluateCpuCalibration({
+      before: { ms: 1000, sink: 1, iterations: 1000 },
+      after: { ms: 1100, sink: 1, iterations: 1000 },
+      maxCalMs: 1100,
+      maxDriftPct: 10,
+    });
+    expect(clean.drift_pct).toBe(10);
+    expect(clean.abs_drift_pct).toBe(10);
+    expect(clean.before_slow).toBe(false);
+    expect(clean.after_slow).toBe(false);
+    expect(clean.drift_exceeded).toBe(false);
+    expect(clean.warnings).toEqual([]);
+
+    // Pre-run slow (warn-only vs skipped) and negative post-run drift.
+    const preWarn = evaluateCpuCalibration({
+      before: { ms: 2000, sink: 1, iterations: 1000 },
+      after: null,
+      maxCalMs: 1500,
+      skipped: false,
+    });
+    expect(preWarn.before_slow).toBe(true);
+    expect(preWarn.drift_pct).toBeNull();
+    expect(preWarn.warnings[0]).toContain('continuing (no runs dropped)');
+
+    const preSkip = evaluateCpuCalibration({
+      before: { ms: 2000, sink: 1, iterations: 1000 },
+      after: null,
+      maxCalMs: 1500,
+      skipped: true,
+    });
+    expect(preSkip.skipped).toBe(true);
+    expect(preSkip.warnings[0]).toContain('skipping before browser launch');
+
+    const drifted = evaluateCpuCalibration({
+      before: { ms: 2000, sink: 1, iterations: 1000 },
+      after: { ms: 1600, sink: 1, iterations: 1000 },
+      maxCalMs: 1500,
+      maxDriftPct: 10,
+    });
+    expect(drifted.before_slow).toBe(true);
+    expect(drifted.after_slow).toBe(true);
+    expect(drifted.drift_pct).toBe(-20);
+    expect(drifted.abs_drift_pct).toBe(20);
+    expect(drifted.drift_exceeded).toBe(true);
+    expect(drifted.warnings).toHaveLength(3);
+
+    expect(() =>
+      evaluateCpuCalibration({
+        before: { ms: 100, sink: 1, iterations: 10 },
+        after: null,
+        maxCalMs: 0,
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      evaluateCpuCalibration({
+        before: { ms: 100, sink: 1, iterations: 10 },
+        after: null,
+        maxDriftPct: -1,
+      }),
+    ).toThrow(RangeError);
+  });
+
+  it('waits for load cooldown deterministically with injected clock, sleep, and loadavg', async () => {
+    expect(DEFAULT_COOLDOWN_TIMEOUT_S).toBe(120);
+    expect(DEFAULT_COOLDOWN_POLL_MS).toBe(5000);
+
+    // Already at or below target: zero sleeps.
+    let clock = 1000;
+    const sleeps1: number[] = [];
+    const immediate = await waitForLoadCooldown(
+      { label: 'pre-run', targetLoad: 2, timeoutMs: 30_000, pollIntervalMs: 5000 },
+      {
+        readLoad1: () => 2.0,
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps1.push(ms);
+          clock += ms;
+        },
+      },
+    );
+    expect(sleeps1).toEqual([]);
+    expect(immediate).toEqual({
+      label: 'pre-run',
+      targetLoad: 2,
+      timeoutMs: 30_000,
+      initialLoad1: 2,
+      finalLoad1: 2,
+      waitedMs: 0,
+      polls: 1,
+      timedOut: false,
+    });
+
+    // Drops below target after two polls (2.004 is still strictly > 2.0 before rounding).
+    clock = 0;
+    const loads = [3.5, 2.004, 1.8];
+    let li = 0;
+    const sleeps2: number[] = [];
+    const waits: number[] = [];
+    const settled = await waitForLoadCooldown(
+      {
+        label: 'before-pair-2',
+        targetLoad: 2,
+        timeoutMs: 30_000,
+        pollIntervalMs: 5000,
+        onWait: (info) => waits.push(info.poll),
+      },
+      {
+        readLoad1: () => loads[Math.min(li++, loads.length - 1)]!,
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps2.push(ms);
+          clock += ms;
+        },
+      },
+    );
+    expect(sleeps2).toEqual([5000, 5000]);
+    expect(waits).toEqual([1, 2]);
+    expect(settled).toMatchObject({
+      initialLoad1: 3.5,
+      finalLoad1: 1.8,
+      waitedMs: 10_000,
+      polls: 3,
+      timedOut: false,
+    });
+
+    // Timeout clamps final sleep to remaining budget.
+    clock = 0;
+    const sleeps3: number[] = [];
+    const timedOut = await waitForLoadCooldown(
+      { label: 'before-pair-3', targetLoad: 2, timeoutMs: 12_000, pollIntervalMs: 5000 },
+      {
+        readLoad1: () => 4.2,
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps3.push(ms);
+          clock += ms;
+        },
+      },
+    );
+    expect(sleeps3).toEqual([5000, 5000, 2000]);
+    expect(timedOut).toMatchObject({
+      waitedMs: 12_000,
+      polls: 4,
+      timedOut: true,
+    });
+
+    // Zero timeout checks once without sleeping.
+    const sleeps4: number[] = [];
+    const zero = await waitForLoadCooldown(
+      { label: 'zero', targetLoad: 2, timeoutMs: 0, pollIntervalMs: 5000 },
+      {
+        readLoad1: () => 5,
+        now: () => 0,
+        sleep: async (ms) => {
+          sleeps4.push(ms);
+        },
+      },
+    );
+    expect(sleeps4).toEqual([]);
+    expect(zero.timedOut).toBe(true);
+    expect(zero.polls).toBe(1);
+
+    const summary = summarizeLoadCooldown(2, 30, 5000, [immediate, settled, timedOut]);
+    expect(summary).toMatchObject({
+      target_load: 2,
+      timeout_s: 30,
+      poll_interval_ms: 5000,
+      total_waited_ms: 22_000,
+      timed_out_count: 1,
+    });
+    expect(summary.entries).toHaveLength(3);
+
+    const noopDeps = { readLoad1: () => 0, now: () => 0, sleep: async () => {} };
+    await expect(
+      waitForLoadCooldown({ label: 'x', targetLoad: 0, timeoutMs: 1000 }, noopDeps),
+    ).rejects.toThrow(RangeError);
+    await expect(
+      waitForLoadCooldown({ label: 'x', targetLoad: 1, timeoutMs: -1 }, noopDeps),
+    ).rejects.toThrow(RangeError);
+    await expect(
+      waitForLoadCooldown(
+        { label: 'x', targetLoad: 1, timeoutMs: 1000, pollIntervalMs: 0 },
+        noopDeps,
+      ),
+    ).rejects.toThrow(RangeError);
+  });
+
+  it('resolves exit codes with precedence 1 > 2 > 3 > 0 and formats scenario/skipped summaries', () => {
+    expect(
+      resolveBenchExitCode({
+        hasHarnessFailure: false,
+        hasCountsRegression: false,
+        hostUnhealthy: false,
+        skipIfSlow: true,
+      }),
+    ).toBe(0);
+    expect(
+      resolveBenchExitCode({
+        hasHarnessFailure: false,
+        hasCountsRegression: false,
+        hostUnhealthy: true,
+        skipIfSlow: false,
+      }),
+    ).toBe(0);
+    expect(
+      resolveBenchExitCode({
+        hasHarnessFailure: false,
+        hasCountsRegression: false,
+        hostUnhealthy: true,
+        skipIfSlow: true,
+      }),
+    ).toBe(HOST_UNHEALTHY_EXIT_CODE);
+    expect(
+      resolveBenchExitCode({
+        hasHarnessFailure: false,
+        hasCountsRegression: true,
+        hostUnhealthy: true,
+        skipIfSlow: true,
+      }),
+    ).toBe(COUNTS_REGRESSION_EXIT_CODE);
+    expect(
+      resolveBenchExitCode({
+        hasHarnessFailure: true,
+        hasCountsRegression: true,
+        hostUnhealthy: true,
+        skipIfSlow: true,
+      }),
+    ).toBe(1);
+
+    const skippedMd = formatCheckSummaryMarkdown(null, {
+      scenario: 'fastify',
+      skippedReason: 'Pre-run CPU calibration 2500.00 ms exceeded --max-cal-ms 1600.00 ms.',
+    });
+    expect(skippedMd).toContain('### bench:app work counts (fastify)');
+    expect(skippedMd).toContain('Status: **SKIPPED (unhealthy host)**');
+
+    const failedMd = formatCheckSummaryMarkdown(null, {
+      scenario: 'fastify',
+      skippedReason: 'cooldown timed out',
+      failedTrials: [{ label: 'counts-1', error: 'boom' }],
+    });
+    expect(failedMd).toContain('Status: **FAIL (harness error)**');
   });
 });

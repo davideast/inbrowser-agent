@@ -17,6 +17,7 @@ export const STRIPPABLE_WASM_CUSTOM_SECTIONS = new Set(['name', 'producers']);
 
 /** Marker written only into --instrument-counters output directories (never dist/). */
 export const INSTRUMENTED_MARKER = '.inbrowser-instrumented.json';
+export const INSTRUMENTED_COUNTERS_VERSION = 2;
 export const DEFAULT_INSTRUMENTED_OUTDIR = '.dist-instrumented';
 
 function canonicalizePath(targetPath) {
@@ -421,7 +422,7 @@ async function runBuild() {
   if (instrumentCounters) {
     await writeFile(
       path.join(distDir, INSTRUMENTED_MARKER),
-      `${JSON.stringify({ instrumented: true, countersVersion: 1, define: '__INBROWSER_BENCH_COUNTERS__' }, null, 2)}\n`,
+      `${JSON.stringify({ instrumented: true, countersVersion: INSTRUMENTED_COUNTERS_VERSION, define: '__INBROWSER_BENCH_COUNTERS__' }, null, 2)}\n`,
     );
     return;
   }

@@ -14,6 +14,10 @@ import {
   stripAnsi,
 } from './bench-app-lib.ts';
 import {
+  CONTAINER_CHURN_METRICS,
+  CONTAINER_CHURN_SETTLE_MS,
+  CONTAINER_CHURN_WORKER_DRAIN_POLL_MS,
+  CONTAINER_CHURN_WORKER_DRAIN_TIMEOUT_MS,
   EDIT_SESSION_METRICS,
   EDIT_SESSION_SETTLE_MS,
   FASTIFY_COUNT_PHASES,
@@ -25,11 +29,15 @@ import {
   FASTIFY_PAYLOAD_LAST_BYTE,
   FASTIFY_READY_HEADING,
   FASTIFY_WARMUP_SPECS,
+  buildContainerChurnCountPhases,
   buildEditIndexAstro,
   buildEditSessionCountPhases,
   buildFastifyEchoBody,
+  churnPhaseForRound,
   editPhaseForIndex,
   isFastifyReadyLine,
+  summarizeContainerChurnLatencies,
+  summarizeContainerChurnMemoryCurve,
   summarizeEditMemoryCurve,
   summarizeEditSessionLatencies,
   summarizeHttpLoadPhase,
@@ -39,7 +47,7 @@ const FASTIFY_PHASE_TIMEOUT_MS = 120_000;
 const POST_GC_TIMEOUT_MS = 10_000;
 const POST_GC_SETTLE_MS = 200;
 const POST_GC_SCOPE =
-  'page-targets-only (host and preview page main threads via Playwright newCDPSession; excludes dedicated kernel/guest/esbuild Workers and Service Workers)';
+  'page-targets-only (host and preview page main threads via Playwright newCDPSession; excludes dedicated kernel/guest Workers and Service Workers)';
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -1253,7 +1261,462 @@ export async function runEditSessionNodeTrial(
 }
 
 // ---------------------------------------------------------------------------
-// Formatting and reporting helpers for `fastify` and `edit-session`
+// Scenario 3: Sequential BrowserContainer churn (`container-churn`)
+// ---------------------------------------------------------------------------
+
+function toChurnPssCheckpoint(sample, { label, roundIndex, isRoundCheckpoint, elapsedMs }) {
+  return {
+    label,
+    roundIndex,
+    isRoundCheckpoint,
+    totalPssBytes: sample.totalPssBytes,
+    rendererPssBytes: sample.byRole.renderer.pssBytes,
+    rendererProcesses: sample.byRole.renderer.processes,
+    swapPssBytes: sample.totalSwapPssBytes,
+    rssBytes: sample.totalRssBytes,
+    processCount: sample.processCount,
+    elapsedMs: round(elapsedMs, 1),
+  };
+}
+
+async function readCdpTargetCounts(browserCdp) {
+  if (!browserCdp) return null;
+  try {
+    const { targetInfos } = await browserCdp.send('Target.getTargets');
+    let workers = 0;
+    let sharedWorkers = 0;
+    let serviceWorkers = 0;
+    let iframes = 0;
+    let pages = 0;
+    for (const info of targetInfos ?? []) {
+      if (info.type === 'worker') workers += 1;
+      else if (info.type === 'shared_worker') sharedWorkers += 1;
+      else if (info.type === 'service_worker') serviceWorkers += 1;
+      else if (info.type === 'iframe') iframes += 1;
+      else if (info.type === 'page') pages += 1;
+    }
+    return { workers, sharedWorkers, serviceWorkers, iframes, pages };
+  } catch {
+    return null;
+  }
+}
+
+async function snapshotChurnWorkers(page, context, browserCdp, extra = {}) {
+  const sws = context.serviceWorkers();
+  let previewServiceWorkers = 0;
+  let rootServiceWorkers = 0;
+  for (const sw of sws) {
+    if (sw.url().includes('__inbrowser_preview_sw.js')) previewServiceWorkers += 1;
+    else rootServiceWorkers += 1;
+  }
+  const dom = await page.evaluate(() => window.bench.readHostDomState());
+  const cdpTargets = await readCdpTargetCounts(browserCdp);
+  return {
+    pageWorkers: page.workers().length,
+    ...extra,
+    serviceWorkers: sws.length,
+    rootServiceWorkers,
+    previewServiceWorkers,
+    hostIframes: dom.hostIframes,
+    bridgeIframes: dom.bridgeIframes,
+    previewIframes: dom.previewIframes,
+    hostSwRegistrations: dom.hostSwRegistrations,
+    cdpTargets,
+  };
+}
+
+async function serveFastifyPreviewIframe(page, previewUrl, roundIndex, pageTimeoutMs) {
+  const frameName = `bench-preview-${roundIndex}`;
+  const reqId = `churn-r${roundIndex}`;
+  await page.evaluate(({ url, name }) => window.bench.mountPreviewFrame(url, name), {
+    url: previewUrl,
+    name: frameName,
+  });
+  const frameLoc = page.frameLocator(`iframe[name="${frameName}"]`);
+  await frameLoc
+    .locator('h1', { hasText: new RegExp(`^${FASTIFY_READY_HEADING}$`) })
+    .waitFor({ state: 'visible', timeout: pageTimeoutMs });
+  const frame = page.frame({ name: frameName });
+  if (!frame) {
+    throw new Error(`Round ${roundIndex}: preview iframe "${frameName}" not found after load`);
+  }
+  await withTimeout(
+    frame.evaluate(async (expectedReqId) => {
+      const res = await fetch('/json', {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { 'x-bench-req-id': expectedReqId },
+      });
+      const text = await res.text();
+      if (res.status !== 200) {
+        throw new Error(`${expectedReqId}: GET /json status ${res.status} (expected 200)`);
+      }
+      const hdr = res.headers.get('x-bench-req-id');
+      if (hdr !== expectedReqId) {
+        throw new Error(`${expectedReqId}: GET /json header x-bench-req-id=${String(hdr)}`);
+      }
+      const data = JSON.parse(text);
+      if (
+        !data ||
+        data.ok !== true ||
+        data.reqId !== expectedReqId ||
+        data.route !== 'json' ||
+        data.service !== 'fastify-http' ||
+        !Array.isArray(data.items) ||
+        data.items.length !== 4
+      ) {
+        throw new Error(`${expectedReqId}: GET /json unexpected body: ${text.slice(0, 160)}`);
+      }
+    }, reqId),
+    30_000,
+    `container-churn round ${roundIndex} GET /json`,
+  );
+}
+
+function buildContainerChurnMetrics(latencySummary, memorySummary, memory, settledWorkers) {
+  const metrics = {
+    round_1_ms: latencySummary.round1Ms,
+    round_p50_ms: latencySummary.roundP50Ms,
+    round_p95_ms: latencySummary.roundP95Ms,
+    round_drift_ms: latencySummary.roundDriftMs,
+    round_total_ms: latencySummary.roundTotalMs,
+    teardown_p50_ms: latencySummary.teardownP50Ms,
+    peak_pss_bytes: memory ? memory.peakPssBytes : null,
+    pss_baseline_bytes: memorySummary.pssBaselineBytes,
+    pss_after_round_1_bytes: memorySummary.pssAfterRound1Bytes,
+    pss_after_round_n_bytes: memorySummary.pssAfterRoundNBytes,
+    pss_settled_bytes: memorySummary.pssSettledBytes,
+    pss_round_growth_bytes: memorySummary.pssRoundGrowthBytes,
+    pss_growth_bytes: memorySummary.pssGrowthBytes,
+    pss_slope_bytes_per_round: memorySummary.pssSlopeBytesPerRound,
+    pss_slope_full_bytes_per_round: memorySummary.pssSlopeFullBytesPerRound,
+    pss_post_gc_bytes: memorySummary.pssPostGcBytes,
+    pss_post_gc_growth_bytes: memorySummary.pssPostGcGrowthBytes,
+    retained_page_workers: settledWorkers ? settledWorkers.pageWorkers : null,
+    retained_preview_sws: settledWorkers ? settledWorkers.previewServiceWorkers : null,
+    retained_host_iframes: settledWorkers ? settledWorkers.hostIframes : null,
+  };
+  const timingsMs = {
+    round_1_ms: metrics.round_1_ms,
+    round_p50_ms: metrics.round_p50_ms,
+    round_p95_ms: metrics.round_p95_ms,
+    round_drift_ms: metrics.round_drift_ms,
+    round_total_ms: metrics.round_total_ms,
+    teardown_p50_ms: metrics.teardown_p50_ms,
+  };
+  return { metrics, timingsMs };
+}
+
+export async function runContainerChurnTabTrial(
+  harness,
+  { label, distDir, servers, port, kind, memoryIntervalMs, verbose, partition },
+) {
+  const collectCounts = kind === 'counts';
+  const collectTiming = kind === 'timing';
+  if (collectCounts) harness.assertInstrumentedDist(distDir);
+  if (collectTiming) harness.assertProductionDist(distDir, label);
+
+  servers.setDistDir(distDir);
+  const loadBefore = harness.readLoadAvg();
+  const trackMemory = collectTiming && harness.canSampleProcPss();
+  const { browser, rootPid } = await harness.launchChromiumWithPid(trackMemory);
+  const chromiumVersion = browser.version();
+  const sampler = trackMemory ? harness.startPssSampler(rootPid, memoryIntervalMs) : null;
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  let browserCdp = null;
+  try {
+    browserCdp = await browser.newBrowserCDPSession();
+  } catch {
+    browserCdp = null;
+  }
+  if (verbose) {
+    page.on('console', (msg) => console.log(`[host ${msg.type()}] ${msg.text()}`));
+    page.on('pageerror', (err) => console.log(`[host pageerror] ${err.stack ?? err.message}`));
+  }
+
+  const hostUrl = `http://localhost:${port}/`;
+  const wasmUrl = servers.hasEsbuildWasm ? `http://localhost:${port}/esbuild.wasm` : null;
+  const readyLine = `LISTENING http://127.0.0.1:${FASTIFY_GUEST_PORT}`;
+  const tTrial = performance.now();
+  const checkpoints = [];
+  const roundTimings = [];
+  const roundLifecycle = [];
+  let memory = null;
+  let activeRound = 0;
+
+  const recordCheckpoint = async (cpLabel, roundIndex, isRoundCheckpoint) => {
+    if (!sampler) return null;
+    const sample = await sampler.snapshot();
+    if (!sample) return null;
+    const cp = toChurnPssCheckpoint(sample, {
+      label: cpLabel,
+      roundIndex,
+      isRoundCheckpoint,
+      elapsedMs: performance.now() - tTrial,
+    });
+    checkpoints.push(cp);
+    return cp;
+  };
+
+  try {
+    sampler?.setPhase('baseline');
+    await page.goto(hostUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+    await page.waitForFunction(() => Boolean(window.bench), { timeout: 30_000 });
+    const pageToken = await page.evaluate(() => {
+      const token = crypto.randomUUID();
+      window.__benchPageToken = token;
+      return token;
+    });
+    const baselineWorkers = await snapshotChurnWorkers(page, context, browserCdp);
+    await recordCheckpoint('baseline', 0, false);
+
+    let currentPhase = null;
+    for (let k = 1; k <= partition.totalRounds; k++) {
+      activeRound = k;
+      const phase = churnPhaseForRound(k, partition);
+      if (phase !== currentPhase) {
+        if (currentPhase !== null) await page.evaluate(() => window.bench.endPhase());
+        await page.evaluate((p) => window.bench.beginPhase(p), phase);
+        currentPhase = phase;
+      }
+      sampler?.setPhase(`round_${k}`);
+
+      const boot = await page.evaluate(
+        (u) => window.bench.bootAndMount(u, { mountAstroHelpers: false }),
+        wasmUrl,
+      );
+      if (boot.hasCounters !== collectCounts) {
+        throw new Error(
+          `Runtime counter mismatch for ${label} round ${k}: expected hasCounters=${collectCounts}, got ${boot.hasCounters}`,
+        );
+      }
+
+      const started = await page.evaluate((cfg) => window.bench.startScript(cfg), {
+        scriptPath: '/app/server.mjs',
+        args: [String(FASTIFY_GUEST_PORT)],
+        env: {},
+        readyLine,
+        readyPhase: null,
+        timeoutMs: harness.READY_TIMEOUT_MS,
+        verbose,
+      });
+
+      const tReq = performance.now();
+      const previewUrl = await page.evaluate((p) => window.bench.preview(p), FASTIFY_GUEST_PORT);
+      await serveFastifyPreviewIframe(page, previewUrl, k, harness.PAGE_TIMEOUT_MS);
+      const requestMs = performance.now() - tReq;
+
+      // Observe live workers and kernel resources before removing the preview
+      // iframe and tearing down the container (outside round latency timers).
+      const workersBefore = await snapshotChurnWorkers(page, context, browserCdp);
+      const resourcesBefore = await page.evaluate(() => window.bench.readResources());
+
+      await page.evaluate(() => window.bench.removePreviewFrame());
+      const td = await page.evaluate(() =>
+        window.bench.teardown({ preservePhase: true, readResourcesAfter: true }),
+      );
+
+      // Wait briefly for async CDP worker-close events so terminated workers
+      // are not misreported as leaked, while keeping a strict 1s ceiling.
+      const pageWorkersImmediate = page.workers().length;
+      const tDrain = performance.now();
+      while (
+        page.workers().length > 0 &&
+        performance.now() - tDrain < CONTAINER_CHURN_WORKER_DRAIN_TIMEOUT_MS
+      ) {
+        await sleep(CONTAINER_CHURN_WORKER_DRAIN_POLL_MS);
+      }
+      const workerDrainMs = round(performance.now() - tDrain, 1);
+      const workersAfter = await snapshotChurnWorkers(page, context, browserCdp, {
+        pageWorkersImmediate,
+        workerDrainMs,
+      });
+
+      const observedToken = await page.evaluate(() => window.__benchPageToken);
+      if (observedToken !== pageToken) {
+        throw new Error(`Host page unexpectedly reloaded during round ${k}`);
+      }
+
+      const cp = await recordCheckpoint(`after_round_${k}`, k, true);
+      const bootMountMs = round(boot.bootMountMs, 2);
+      const serverReadyMs = round(started.readyMs, 2);
+      const reqMs = round(requestMs, 2);
+      const teardownMs = round(td.teardownMs, 2);
+      const roundMs = round(boot.bootMountMs + started.readyMs + requestMs + td.teardownMs, 2);
+      roundTimings.push({
+        roundIndex: k,
+        phase,
+        bootMountMs,
+        serverReadyMs,
+        requestMs: reqMs,
+        teardownMs,
+        roundMs,
+      });
+      roundLifecycle.push({
+        roundIndex: k,
+        phase,
+        workersBefore,
+        workersAfter,
+        resourcesBefore,
+        resourcesAfter: td.resourcesAfter,
+        ...(collectTiming
+          ? {
+              bootMountMs,
+              serverReadyMs,
+              requestMs: reqMs,
+              teardownMs,
+              roundMs,
+              pssAfterBytes: cp ? cp.totalPssBytes : null,
+              rendererPssAfterBytes: cp ? cp.rendererPssBytes : null,
+            }
+          : {}),
+      });
+    }
+
+    if (currentPhase !== null) {
+      await page.evaluate(() => window.bench.endPhase());
+    }
+
+    let settledWorkers = null;
+    let postGc = null;
+    let postGcCheckpoint = null;
+    let postGcWorkers = null;
+    if (collectTiming) {
+      sampler?.setPhase('settle');
+      await sleep(CONTAINER_CHURN_SETTLE_MS);
+      await recordCheckpoint('settled', partition.totalRounds, false);
+      settledWorkers = await snapshotChurnWorkers(page, context, browserCdp);
+      // Stop periodic sampling before CDP GC so post-GC never affects peak_pss_bytes or settled PSS.
+      memory = sampler ? await sampler.stop() : null;
+      if (sampler) {
+        const rawPostGc = await collectPostGcSnapshot(
+          context,
+          [page],
+          sampler,
+          partition.totalRounds,
+          tTrial,
+        );
+        if (rawPostGc.checkpoint) {
+          const c = rawPostGc.checkpoint;
+          postGcCheckpoint = {
+            label: 'post_gc',
+            roundIndex: partition.totalRounds,
+            isRoundCheckpoint: false,
+            totalPssBytes: c.totalPssBytes,
+            rendererPssBytes: c.rendererPssBytes,
+            rendererProcesses: c.rendererProcesses,
+            swapPssBytes: c.swapPssBytes,
+            rssBytes: c.rssBytes,
+            processCount: c.processCount,
+            elapsedMs: c.elapsedMs,
+          };
+        }
+        postGc = { ...rawPostGc, checkpoint: postGcCheckpoint };
+        postGcWorkers = await snapshotChurnWorkers(page, context, browserCdp);
+      }
+    }
+
+    const countPhaseNames = buildContainerChurnCountPhases(partition).map((p) => p.id);
+    const countsRead = collectCounts
+      ? await page.evaluate((names) => window.bench.readCounts(names), countPhaseNames)
+      : null;
+
+    const loadAfter = harness.readLoadAvg();
+    const latencySummary = collectTiming
+      ? summarizeContainerChurnLatencies(roundTimings, partition)
+      : null;
+    const memorySummary = collectTiming
+      ? summarizeContainerChurnMemoryCurve(checkpoints, partition.totalRounds, postGcCheckpoint)
+      : null;
+    const built = collectTiming
+      ? buildContainerChurnMetrics(latencySummary, memorySummary, memory, settledWorkers)
+      : null;
+
+    return {
+      label,
+      kind,
+      ok: true,
+      chromiumVersion,
+      loadBefore,
+      loadAfter,
+      timingsMs: built ? built.timingsMs : null,
+      metrics: built ? built.metrics : null,
+      timingMeta: collectTiming
+        ? {
+            trialWallMs: round(performance.now() - tTrial, 2),
+            settleMs: CONTAINER_CHURN_SETTLE_MS,
+            singleHostPageVerified: true,
+            partition,
+            baselineWorkers,
+            settledWorkers,
+            postGcWorkers,
+            latencySummary,
+            rounds: roundLifecycle,
+            memoryCurve: checkpoints,
+            memorySummary,
+            postGc,
+          }
+        : null,
+      memory: collectTiming ? memory : null,
+      memoryUnavailableReason:
+        collectTiming && !trackMemory
+          ? '/proc/<pid>/smaps_rollup is unavailable on this host'
+          : null,
+      counts: countsRead ? countsRead.phases : null,
+      countsMeta: countsRead
+        ? {
+            page1: countsRead.meta,
+            singleHostPageVerified: true,
+            partition,
+            baselineWorkers,
+            rounds: roundLifecycle,
+          }
+        : null,
+    };
+  } catch (err) {
+    if (!memory && sampler) memory = await sampler.stop();
+    let tail = '';
+    try {
+      const st = await page.evaluate(() => window.bench?.getScriptState?.());
+      if (st?.logs?.length) tail = `\nLast Fastify logs:\n${st.logs.slice(-15).join('\n')}`;
+    } catch {}
+    await page
+      .evaluate(async () => {
+        try {
+          window.bench?.removePreviewFrame?.();
+        } catch {}
+        try {
+          await window.bench?.teardown?.();
+        } catch {}
+      })
+      .catch(() => {});
+    const roundNote = activeRound > 0 ? ` (round ${activeRound}/${partition.totalRounds})` : '';
+    return {
+      label,
+      kind,
+      ok: false,
+      error: `${err instanceof Error ? err.message : String(err)}${roundNote}${tail}`,
+      chromiumVersion,
+      loadBefore,
+      loadAfter: harness.readLoadAvg(),
+      timingsMs: null,
+      metrics: null,
+      timingMeta: null,
+      memory: collectTiming ? memory : null,
+      memoryUnavailableReason: null,
+      counts: null,
+      countsMeta: null,
+    };
+  } finally {
+    if (browserCdp) await browserCdp.detach().catch(() => {});
+    await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting and reporting helpers for additional scenarios
 // ---------------------------------------------------------------------------
 
 function fmtMiB(bytes, signed = false) {
@@ -1279,13 +1742,23 @@ export function formatMetricValue(value, unit, signed = false) {
     const kSign = signed && kib > 0 ? '+' : '';
     return `${kSign}${kib.toFixed(1)} KiB/edit`;
   }
+  if (unit === 'bytes_per_round') {
+    const mib = value / (1024 * 1024);
+    const mSign = signed && mib > 0 ? '+' : '';
+    return `${mSign}${mib.toFixed(2)} MiB/round`;
+  }
+  if (unit === 'count') {
+    return `${sign}${Number.isInteger(value) ? String(value) : value.toFixed(1)}`;
+  }
   return `${sign}${value}`;
 }
 
 export function abUnitSpec(unit) {
   if (unit === 'bytes') return { divisor: 1024 * 1024, label: 'MiB', digits: 1 };
   if (unit === 'bytes_per_edit') return { divisor: 1024, label: 'KiB/edit', digits: 1 };
+  if (unit === 'bytes_per_round') return { divisor: 1024 * 1024, label: 'MiB/round', digits: 2 };
   if (unit === 'rps') return { divisor: 1, label: 'req/s', digits: 1 };
+  if (unit === 'count') return { divisor: 1, label: '', digits: 0 };
   return { divisor: 1, label: 'ms', digits: 2 };
 }
 
@@ -1332,6 +1805,18 @@ export function formatScenarioRunSummary(scenario, res) {
       `peakPSS=${fmtMiB(res.memory?.peakPssBytes)}`
     );
   }
+  if (scenario === 'container-churn') {
+    return (
+      `round_p50=${formatMetricValue(m.round_p50_ms, 'ms')}, ` +
+      `teardown_p50=${formatMetricValue(m.teardown_p50_ms, 'ms')}, ` +
+      `peakPSS=${fmtMiB(res.memory?.peakPssBytes)}, ` +
+      `growth=${fmtMiB(m.pss_growth_bytes, true)}, ` +
+      `slope=${formatMetricValue(m.pss_slope_bytes_per_round, 'bytes_per_round', true)}, ` +
+      `workers=${m.retained_page_workers ?? 'n/a'}, ` +
+      `previewSW=${m.retained_preview_sws ?? 'n/a'}, ` +
+      `iframes=${m.retained_host_iframes ?? 'n/a'}`
+    );
+  }
   return (
     `ready=${formatMetricValue(m.server_ready, 'ms')}, ` +
     `edit_p50=${formatMetricValue(m.edit_p50_ms, 'ms')}, ` +
@@ -1352,17 +1837,18 @@ export function printScenarioTimingAndMemory({
   orderedRuns,
 }) {
   const runsInOrder = orderedRuns ?? [...tabRuns, ...(nodeRuns ?? [])];
+  const colWidth = Math.max(26, ...comparison.map((r) => r.metric.length));
   console.log(`\n=== Metrics: ${scenario} (production build: ${distDir}) ===`);
   console.log(`Order: ${runsInOrder.map((r) => r.label).join(', ')}`);
   console.log(
-    `${'Metric'.padEnd(26)} ${'Tab median'.padStart(20)} ${`Node ${nodeVersion ?? ''}`.trim().padStart(20)} ${'Tab/Node'.padStart(9)}  Note`,
+    `${'Metric'.padEnd(colWidth)} ${'Tab median'.padStart(20)} ${`Node ${nodeVersion ?? ''}`.trim().padStart(20)} ${'Tab/Node'.padStart(9)}  Note`,
   );
   for (const row of comparison) {
     const ratioStr = row.tabToNodeRatio !== null ? `${row.tabToNodeRatio.toFixed(2)}x` : 'n/a';
     const tabStr = formatMetricValue(row.tabMedian, row.unit, row.signed);
     const nodeStr = formatMetricValue(row.nodeMedian, row.unit, row.signed);
     console.log(
-      `${row.metric.padEnd(26)} ${tabStr.padStart(20)} ${nodeStr.padStart(20)} ${ratioStr.padStart(9)}  ${row.note ?? ''}`,
+      `${row.metric.padEnd(colWidth)} ${tabStr.padStart(20)} ${nodeStr.padStart(20)} ${ratioStr.padStart(9)}  ${row.note ?? ''}`,
     );
   }
 
@@ -1437,6 +1923,72 @@ export function printScenarioTimingAndMemory({
         );
       }
     }
+    if (scenario === 'container-churn' && r.timingMeta) {
+      if (r.timingMeta.memoryCurve?.length) {
+        const curve = r.timingMeta.memoryCurve
+          .map(
+            (cp) => `${cp.label}=${fmtMiB(cp.totalPssBytes)} (ren=${fmtMiB(cp.rendererPssBytes)})`,
+          )
+          .join(', ');
+        console.log(`    curve: ${curve}`);
+      }
+      const pg = r.timingMeta.postGc;
+      if (pg) {
+        const pgStr = pg.ok
+          ? `${fmtMiB(pg.checkpoint.totalPssBytes)} (ren=${fmtMiB(pg.checkpoint.rendererPssBytes)}, targets=${pg.targetsCollected})`
+          : `failed (${pg.error})`;
+        console.log(`    post_gc [host page target only, not in settled/peak]: ${pgStr}`);
+      }
+      const ms = r.timingMeta.memorySummary;
+      if (ms) {
+        console.log(
+          `    growth: rN-r1=${fmtMiB(ms.pssRoundGrowthBytes, true)}, ` +
+            `settled-r1=${fmtMiB(ms.pssGrowthBytes, true)}, ` +
+            `post_gc-r1=${fmtMiB(ms.pssPostGcGrowthBytes, true)}, ` +
+            `post_gc-settled=${fmtMiB(ms.pssPostGcDeltaBytes, true)}, ` +
+            `slope(1..N)=${formatMetricValue(ms.pssSlopeFullBytesPerRound, 'bytes_per_round', true)}, ` +
+            `slope(2..N)=${formatMetricValue(ms.pssSlopeBytesPerRound, 'bytes_per_round', true)}`,
+        );
+        console.log(
+          `    renderer: settled-r1=${fmtMiB(ms.rendererGrowthBytes, true)}, ` +
+            `post_gc-r1=${fmtMiB(ms.rendererPostGcGrowthBytes, true)}, ` +
+            `slope(1..N)=${formatMetricValue(ms.rendererSlopeFullBytesPerRound, 'bytes_per_round', true)}, ` +
+            `slope(2..N)=${formatMetricValue(ms.rendererSlopeBytesPerRound, 'bytes_per_round', true)}`,
+        );
+      }
+      const sw = r.timingMeta.settledWorkers;
+      if (sw) {
+        const cdpStr = sw.cdpTargets
+          ? `, cdp(w=${sw.cdpTargets.workers}, sw=${sw.cdpTargets.serviceWorkers}, ifr=${sw.cdpTargets.iframes})`
+          : '';
+        console.log(
+          `    settled handles: pageWorkers=${sw.pageWorkers}, rootSW=${sw.rootServiceWorkers}, ` +
+            `previewSW=${sw.previewServiceWorkers}, hostIframes=${sw.hostIframes}, ` +
+            `hostSwRegs=${sw.hostSwRegistrations}${cdpStr}`,
+        );
+      }
+      const rounds = r.timingMeta.rounds ?? [];
+      if (rounds.length > 0) {
+        console.log('    per-round lifecycle (before -> after teardown):');
+        for (const rd of rounds) {
+          const rb = rd.resourcesBefore?.ok
+            ? `p=${rd.resourcesBefore.value.processes}/fd=${rd.resourcesBefore.value.descriptors}/l=${rd.resourcesBefore.value.listeners}`
+            : `err=${rd.resourcesBefore?.code ?? 'closed'}`;
+          const ra = rd.resourcesAfter?.ok
+            ? `OPEN(p=${rd.resourcesAfter.value.processes})`
+            : `closed(${rd.resourcesAfter?.code ?? 'err'})`;
+          console.log(
+            `      r${String(rd.roundIndex).padStart(2)}: ` +
+              `workers ${rd.workersBefore.pageWorkers}->${rd.workersAfter.pageWorkers} (imm=${rd.workersAfter.pageWorkersImmediate}), ` +
+              `previewSW ${rd.workersBefore.previewServiceWorkers}->${rd.workersAfter.previewServiceWorkers}, ` +
+              `iframes ${rd.workersBefore.hostIframes}->${rd.workersAfter.hostIframes}, ` +
+              `res ${rb}->${ra}, ` +
+              `pss=${fmtMiB(rd.pssAfterBytes)}, ` +
+              `round=${rd.roundMs.toFixed(0)}ms (td=${rd.teardownMs.toFixed(0)}ms)`,
+          );
+        }
+      }
+    }
   }
   if (nodeRuns) {
     for (const r of nodeRuns) {
@@ -1493,14 +2045,45 @@ export function printEditCountsDelta(deltaReport) {
   }
 }
 
+export function printChurnCountsDelta(deltaReport) {
+  console.log(
+    `\n=== Container-churn round_1 vs rounds_mid (n=${deltaReport.midCount}) vs round_last work counts ===`,
+  );
+  console.log(
+    `  ${'Metric'.padEnd(32)} ${'Round 1'.padStart(12)} ${'Mid/round'.padStart(12)} ${'Round last'.padStart(12)} ${'Last-First'.padStart(12)}`,
+  );
+  for (const row of deltaReport.perRound) {
+    const sign = row.deltaLastVsFirst > 0 ? '+' : '';
+    const flag = row.deltaLastVsFirst !== 0 || row.deltaMidVsFirst !== 0 ? ' *' : '';
+    console.log(
+      `  ${row.metric.padEnd(32)} ${String(row.round1).padStart(12)} ` +
+        `${row.midPerRound.toFixed(2).padStart(12)} ` +
+        `${String(row.roundLast).padStart(12)} ` +
+        `${`${sign}${row.deltaLastVsFirst}`.padStart(12)}${flag}`,
+    );
+  }
+  const changedPaths = deltaReport.distinctPaths.filter((d) => d.deltaLastVsFirst !== 0);
+  if (changedPaths.length > 0) {
+    console.log('  Distinct-path totals differing between round_1 and round_last:');
+    for (const d of changedPaths) {
+      const sign = d.deltaLastVsFirst > 0 ? '+' : '';
+      console.log(
+        `    ${d.op}: round_1=${d.round1Distinct}, mid_union=${d.midDistinct}, round_last=${d.roundLastDistinct} (${sign}${d.deltaLastVsFirst})`,
+      );
+    }
+  } else {
+    console.log('  Distinct-path totals: identical between round_1 and round_last.');
+  }
+}
+
 export function buildAdditionalAbMetrics(scenario, runs) {
   const baseRuns = runs.filter((r) => r.arm === 'base');
   const headRuns = runs.filter((r) => r.arm === 'head');
   const items = [];
-  const push = (metric, unit, getter) => {
+  const push = (metric, unit, getter, signed = false) => {
     const baseMedian = medianOf(baseRuns, getter);
     const headMedian = medianOf(headRuns, getter);
-    items.push({ metric, unit, baseMedian, headMedian });
+    items.push({ metric, unit, signed, baseMedian, headMedian });
   };
   if (scenario === 'fastify') {
     for (const spec of FASTIFY_LOAD_PHASES) {
@@ -1518,6 +2101,21 @@ export function buildAdditionalAbMetrics(scenario, runs) {
       'bytes',
       (r) => r.timingMeta?.postGc?.checkpoint?.totalPssBytes ?? null,
     );
+  } else if (scenario === 'container-churn') {
+    push('round_1_ms', 'ms', (r) => r.metrics?.round_1_ms);
+    push('round_max_ms', 'ms', (r) => r.timingMeta?.latencySummary?.roundMaxMs);
+    push('pss_baseline_bytes', 'bytes', (r) => r.metrics?.pss_baseline_bytes);
+    push(
+      'pss_slope_full_bytes_per_round',
+      'bytes_per_round',
+      (r) => r.metrics?.pss_slope_full_bytes_per_round,
+      true,
+    );
+    push('pss_post_gc_bytes', 'bytes', (r) => r.metrics?.pss_post_gc_bytes);
+    push('pss_post_gc_growth_bytes', 'bytes', (r) => r.metrics?.pss_post_gc_growth_bytes, true);
+    push('retained_page_workers', 'count', (r) => r.metrics?.retained_page_workers);
+    push('retained_preview_sws', 'count', (r) => r.metrics?.retained_preview_sws);
+    push('retained_host_iframes', 'count', (r) => r.metrics?.retained_host_iframes);
   }
   return items;
 }
@@ -1525,5 +2123,6 @@ export function buildAdditionalAbMetrics(scenario, runs) {
 export function scenarioMetricDefs(scenario) {
   if (scenario === 'fastify') return FASTIFY_METRICS;
   if (scenario === 'edit-session') return EDIT_SESSION_METRICS;
+  if (scenario === 'container-churn') return CONTAINER_CHURN_METRICS;
   return null;
 }
