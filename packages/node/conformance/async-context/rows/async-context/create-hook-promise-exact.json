@@ -1,0 +1,13 @@
+{
+  "id": "async-context#create-hook-promise-exact",
+  "surface": "async-context",
+  "title": "Exact createHook PROMISE event sequence across async/await",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/create-hook-promise-exact.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Diverged in Chromium against Node v24.23.0: zero and rejectCaught match, and event order matches, but the wrapper PROMISE created for awaiting a non-promise uses the current executionAsyncId as trigger (i:2<0, i:5<3) instead of the async function promise (i:2<1, i:5<1)."
+}

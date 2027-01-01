@@ -1,0 +1,13 @@
+{
+  "id": "async-context#stack-traces-lines",
+  "surface": "async-context",
+  "title": "Stack trace line numbers inside async functions, CJS, and after await",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/stack-traces-lines.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: line numbers for sync, before/after await, same-line await, for-await, catch, finally, and async arrow frames, plus ALS store."
+}

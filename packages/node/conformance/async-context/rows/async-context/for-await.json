@@ -1,0 +1,13 @@
+{
+  "id": "async-context#for-await",
+  "surface": "async-context",
+  "title": "for await loops: break, continue, throw, return, labels, and sync iterables",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/for-await.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: sync iterables of promises, break/throw/return calling iterator.return(), error precedence, next() rejection, labeled break/continue, destructuring, var hoisting, per-iteration closures, and enterWith."
+}

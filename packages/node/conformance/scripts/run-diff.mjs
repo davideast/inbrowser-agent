@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { chromium } from '@playwright/test';
+import { chromium, firefox } from '@playwright/test';
 
 const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
@@ -36,8 +36,12 @@ function parseArgs(argv) {
   const opts = {
     oracleBin: process.env.NODE_ORACLE_BIN || defaultOracleBin,
     port: Number(process.env.PORT) || 4680,
+    rowsDir: rowsRoot,
+    browser: 'chromium',
+    bootOptions: null,
     validateOnly: false,
     strict: false,
+    strictNoRegress: false,
     filter: null,
     jsonOut: null,
   };
@@ -45,10 +49,22 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === '--validate-only') opts.validateOnly = true;
     else if (arg === '--strict') opts.strict = true;
-    else if (arg === '--filter' && argv[i + 1]) opts.filter = argv[++i];
+    else if (arg === '--strict-no-regress') opts.strictNoRegress = true;
+    else if (arg === '--rows-dir' && argv[i + 1]) opts.rowsDir = path.resolve(argv[++i]);
+    else if (arg === '--browser' && argv[i + 1]) {
+      const b = argv[++i];
+      if (b !== 'chromium' && b !== 'firefox') throw new Error(`Unsupported --browser: ${b}`);
+      opts.browser = b;
+    } else if (arg === '--boot-options' && argv[i + 1]) {
+      const parsed = JSON.parse(argv[++i]);
+      if (!isPlainObject(parsed)) throw new Error('--boot-options must be a JSON object');
+      opts.bootOptions = parsed;
+    } else if (arg === '--filter' && argv[i + 1]) opts.filter = argv[++i];
     else if (arg === '--oracle' && argv[i + 1]) opts.oracleBin = argv[++i];
     else if (arg === '--port' && argv[i + 1]) opts.port = Number(argv[++i]);
     else if (arg === '--json-out' && argv[i + 1]) opts.jsonOut = path.resolve(argv[++i]);
+    else if (arg === '--') continue;
+    else throw new Error(`Unknown arg: ${arg}`);
   }
   return opts;
 }
@@ -66,14 +82,15 @@ async function collectRowFiles(dir) {
   return results.sort();
 }
 
-async function loadAndValidateRows() {
-  const files = await collectRowFiles(rowsRoot);
+async function loadAndValidateRows(activeRowsRoot = rowsRoot) {
+  const probeBase = path.dirname(activeRowsRoot);
+  const files = await collectRowFiles(activeRowsRoot);
   const rows = [];
   const errors = [];
   const seenIds = new Set();
 
   for (const file of files) {
-    const rel = path.relative(rowsRoot, file).replaceAll('\\', '/');
+    const rel = path.relative(activeRowsRoot, file).replaceAll('\\', '/');
     const parts = rel.split('/');
     if (parts.length !== 2) {
       errors.push(`${rel}: expected rows/<surface>/<slug>.json`);
@@ -123,7 +140,7 @@ async function loadAndValidateRows() {
       errors.push(`${rel}: previewOptions must be an object`);
     }
     if (data.probe !== undefined && data.probe !== null) {
-      const probePath = path.join(conformanceRoot, data.probe);
+      const probePath = path.join(probeBase, data.probe);
       if (typeof data.probe !== 'string' || !data.probe.startsWith('probes/')) {
         errors.push(`${rel}: probe must live under probes/`);
       } else if (!existsSync(probePath)) {
@@ -190,12 +207,13 @@ async function runNativeProbe(oracleBin, probeEntry, probeFiles, cwdName, extraE
   }
 }
 
-async function loadProbeSpec(relProbe) {
-  const full = path.join(conformanceRoot, relProbe);
+async function loadProbeSpec(relProbe, probeBase = conformanceRoot) {
+  const full = path.join(probeBase, relProbe);
   const source = await readFile(full, 'utf8');
-  const sidecarPath = full.replace(/\.m?js$/, '.files.json');
-  const files = { '/work/probe.mjs': source };
-  let entry = '/work/probe.mjs';
+  const ext = path.extname(full) || '.mjs';
+  const sidecarPath = full.replace(/\.[cm]?js$/, '.files.json');
+  let entry = `/work/probe${ext}`;
+  const files = { [entry]: source };
   if (existsSync(sidecarPath)) {
     const extra = JSON.parse(await readFile(sidecarPath, 'utf8'));
     if (extra.entry) entry = extra.entry;
@@ -253,8 +271,14 @@ function compareOutputs(nativeRes, browserRes, mode = 'stdout-json', expectedExi
   return { match: true, reason: null };
 }
 
-function resolveBootOptions(rawBootOptions, { previewPort, contextCompilerWasmURL }) {
-  const boot = rawBootOptions ? structuredClone(rawBootOptions) : {};
+function resolveBootOptions(
+  rawBootOptions,
+  { previewPort, contextCompilerWasmURL, extraBootOptions },
+) {
+  const boot = {
+    ...(rawBootOptions ? structuredClone(rawBootOptions) : {}),
+    ...(extraBootOptions ? structuredClone(extraBootOptions) : {}),
+  };
   if (boot.asyncContext === 'experimental' && contextCompilerWasmURL) {
     boot.contextCompilerWasmURL = contextCompilerWasmURL;
   }
@@ -661,6 +685,7 @@ async function runHttpPreviewRow({
   port,
   previewPort,
   contextCompilerWasmURL,
+  extraBootOptions,
   entry,
   files,
 }) {
@@ -675,6 +700,7 @@ async function runHttpPreviewRow({
   const bootOptions = resolveBootOptions(row.bootOptions, {
     previewPort,
     contextCompilerWasmURL,
+    extraBootOptions,
   });
   const previewCallOptions = isPlainObject(row.previewOptions?.preview)
     ? row.previewOptions.preview
@@ -849,7 +875,8 @@ async function runHttpPreviewRow({
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const { rows, errors } = await loadAndValidateRows();
+  const probeBase = path.dirname(opts.rowsDir);
+  const { rows, errors } = await loadAndValidateRows(opts.rowsDir);
   if (errors.length > 0) {
     console.error('Registry validation failed:\n' + errors.join('\n'));
     process.exit(1);
@@ -861,6 +888,7 @@ async function main() {
 
   const probeResults = {};
   const mismatches = [];
+  const newlyMatching = [];
 
   if (!opts.validateOnly && probeRows.length > 0) {
     if (!existsSync(opts.oracleBin)) {
@@ -899,11 +927,12 @@ async function main() {
     activeServer = server;
     try {
       await waitForServer(baseUrl);
-      browser = await chromium.launch({ headless: true });
+      const launcher = opts.browser === 'firefox' ? firefox : chromium;
+      browser = await launcher.launch({ headless: true });
       const context = await browser.newContext({ baseURL: baseUrl });
-      const needsContextWasm = probeRows.some(
-        (r) => r.bootOptions && r.bootOptions.asyncContext === 'experimental',
-      );
+      const needsContextWasm =
+        opts.bootOptions?.asyncContext === 'experimental' ||
+        probeRows.some((r) => r.bootOptions && r.bootOptions.asyncContext === 'experimental');
       const contextCompilerWasmURL = needsContextWasm
         ? await ensureContextCompilerWasmRoute(context)
         : undefined;
@@ -913,7 +942,7 @@ async function main() {
       for (const row of probeRows) {
         let timer;
         const outcomePromise = (async () => {
-          const { entry, files } = await loadProbeSpec(row.probe);
+          const { entry, files } = await loadProbeSpec(row.probe, probeBase);
           const harness = row.harness || 'guest';
           if (harness === 'outbound-fetch-egress') {
             return runOutboundFetchEgressRow({
@@ -935,6 +964,7 @@ async function main() {
               port: opts.port,
               previewPort,
               contextCompilerWasmURL,
+              extraBootOptions: opts.bootOptions,
               entry,
               files,
             });
@@ -942,6 +972,7 @@ async function main() {
           const bootOptions = resolveBootOptions(row.bootOptions, {
             previewPort,
             contextCompilerWasmURL,
+            extraBootOptions: opts.bootOptions,
           });
           const nRes = await runNativeProbe(opts.oracleBin, entry, files, '/work');
           const bRes = await runGuestBrowserProbe(page, {
@@ -983,8 +1014,11 @@ async function main() {
         if (row.status === 'conforms' && !cmp.match) {
           mismatches.push(`${row.id}: declared "conforms" but diverged -> ${cmp.reason}`);
         }
-        if (opts.strict && row.status === 'diverged' && cmp.match) {
-          mismatches.push(`${row.id}: declared "diverged" but probe now matches oracle!`);
+        if (row.status === 'diverged' && cmp.match) {
+          newlyMatching.push(row.id);
+          if (opts.strict) {
+            mismatches.push(`${row.id}: declared "diverged" but probe now matches oracle!`);
+          }
         }
       }
       await context.close();
@@ -1024,8 +1058,24 @@ async function main() {
     conformance_pct:
       trackedRows > 0 ? Number(((conformingRows / trackedRows) * 100).toFixed(2)) : 0,
     mismatches,
+    ...(newlyMatching.length > 0 ? { newly_matching: newlyMatching } : {}),
     probeResults,
   };
+
+  if (opts.strictNoRegress) {
+    if (trackedRows === 0) mismatches.push('strict-no-regress: no tracked rows found');
+    if (unverifiedRows > 0) {
+      mismatches.push(`strict-no-regress: ${unverifiedRows} unverified row(s) declared`);
+    }
+    if (opts.filter && probeRows.length === 0) {
+      mismatches.push(`strict-no-regress: --filter "${opts.filter}" matched no probe rows`);
+    }
+    if (!opts.validateOnly && !opts.filter && summary.probes_executed !== trackedRows) {
+      mismatches.push(
+        `strict-no-regress: probes_executed ${summary.probes_executed} !== tracked_rows ${trackedRows}`,
+      );
+    }
+  }
 
   if (opts.strict) {
     if (trackedRows === 0) mismatches.push('strict: no tracked rows found');

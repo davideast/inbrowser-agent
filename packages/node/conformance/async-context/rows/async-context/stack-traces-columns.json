@@ -1,0 +1,13 @@
+{
+  "id": "async-context#stack-traces-columns",
+  "surface": "async-context",
+  "title": "Stack trace column numbers inside async functions and after await",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/stack-traces-columns.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Diverged in Chromium against Node v24.23.0: all four line/column positions (plain, afterAwait, sameLine, inArg) match, but hasInnerName and hasOuterAsyncFrame are false because lowered frames are anonymous and lack async stack stitching."
+}

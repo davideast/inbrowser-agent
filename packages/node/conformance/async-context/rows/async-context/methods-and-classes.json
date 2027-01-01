@@ -1,0 +1,13 @@
+{
+  "id": "async-context#methods-and-classes",
+  "surface": "async-context",
+  "title": "Class and object async methods, private/static/computed, super, and fields",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/methods-and-classes.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: class/object async methods, private/static/computed methods, super getters and calls, async fields, async generator method, logical-assignment inferred names, and named async function expressions."
+}

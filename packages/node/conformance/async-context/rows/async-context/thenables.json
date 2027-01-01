@@ -1,0 +1,13 @@
+{
+  "id": "async-context#thenables",
+  "surface": "async-context",
+  "title": "Custom thenables, nested thenables, throwing then getters, and ALS",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/thenables.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: sync/async thenables, throwing then() and double-call, throwing then getter, nested thenables with enterWith, returning a thenable before/after await, callable thenable, and non-thenables."
+}

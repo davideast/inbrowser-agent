@@ -18,10 +18,31 @@ export function upstreamTreeDir() {
   return path.join(upstreamCacheRoot(), `node-${UPSTREAM_VERSION}`);
 }
 
-export async function ensureUpstream({ quiet = false } = {}) {
+const REQUIRED_SUBPATHS = [
+  'LICENSE',
+  'test/common',
+  'test/parallel',
+  'test/async-hooks',
+  'test/sqlite/next-db.js',
+];
+
+function hasMarker(marker) {
+  return fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === UPSTREAM_SHA256;
+}
+
+function missingSubpaths(tree, subpaths) {
+  return subpaths.filter((rel) => !fs.existsSync(path.join(tree, rel)));
+}
+
+export async function ensureUpstream({ quiet = false, includeAsyncHooks = false } = {}) {
   const tree = upstreamTreeDir();
   const marker = path.join(tree, '.complete');
-  if (fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === UPSTREAM_SHA256) {
+  const needed = includeAsyncHooks
+    ? REQUIRED_SUBPATHS
+    : REQUIRED_SUBPATHS.filter((rel) => rel !== 'test/async-hooks');
+  const markerOk = hasMarker(marker);
+  const missing = markerOk ? missingSubpaths(tree, needed) : REQUIRED_SUBPATHS;
+  if (markerOk && missing.length === 0) {
     return tree;
   }
   const cache = upstreamCacheRoot();
@@ -41,24 +62,37 @@ export async function ensureUpstream({ quiet = false } = {}) {
     fs.writeFileSync(tmp, buf);
     fs.mkdirSync(extractDir, { recursive: true });
     const base = `node-${UPSTREAM_VERSION}`;
+    const toExtract = markerOk ? missing : REQUIRED_SUBPATHS;
     execFileSync('tar', [
       '-xzf',
       tmp,
       '-C',
       extractDir,
-      `${base}/LICENSE`,
-      `${base}/test/common`,
-      `${base}/test/parallel`,
-      `${base}/test/sqlite/next-db.js`,
+      ...toExtract.map((rel) => `${base}/${rel}`),
     ]);
-    fs.writeFileSync(path.join(extractDir, base, '.complete'), `${UPSTREAM_SHA256}\n`);
-    try {
-      fs.renameSync(path.join(extractDir, base), tree);
-    } catch {
-      // Lost a race to another fetcher, or partial prior tree.
-      if (!(fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === UPSTREAM_SHA256)) {
-        fs.rmSync(tree, { recursive: true, force: true });
+    if (markerOk) {
+      // Populate only the missing subpaths in place so concurrent readers of
+      // an existing cached test/parallel tree are not disturbed.
+      for (const rel of toExtract) {
+        const dest = path.join(tree, rel);
+        if (fs.existsSync(dest)) continue;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        try {
+          fs.renameSync(path.join(extractDir, base, rel), dest);
+        } catch (err) {
+          if (!fs.existsSync(dest)) throw err;
+        }
+      }
+    } else {
+      fs.writeFileSync(path.join(extractDir, base, '.complete'), `${UPSTREAM_SHA256}\n`);
+      try {
         fs.renameSync(path.join(extractDir, base), tree);
+      } catch {
+        // Lost a race to another fetcher, or partial prior tree.
+        if (!hasMarker(marker)) {
+          fs.rmSync(tree, { recursive: true, force: true });
+          fs.renameSync(path.join(extractDir, base), tree);
+        }
       }
     }
     if (!quiet) console.error(`Extracted to ${tree}`);
@@ -70,6 +104,6 @@ export async function ensureUpstream({ quiet = false } = {}) {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
-  await ensureUpstream();
+  await ensureUpstream({ includeAsyncHooks: true });
   console.log(upstreamTreeDir());
 }

@@ -1,0 +1,13 @@
+{
+  "id": "async-context#sync-throw-vs-reject",
+  "surface": "async-context",
+  "title": "Synchronous throw vs rejected promise in async functions and async generators",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/sync-throw-vs-reject.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: sync throw vs rejection across async functions, arrows, methods, run(), enterWith before/after await, async generator body throw (rejects on next), and async generator parameter default throw (sync)."
+}
