@@ -56,6 +56,35 @@ import {
   studentTCritical,
   studentTTwoSidedPValue,
 } from '../../benchmarks/bench-app-lib';
+import {
+  DEFAULT_EDIT_SESSION_EDITS,
+  EDIT_SESSION_AB_METRICS,
+  EDIT_SESSION_AB_MIN_EFFECTS,
+  type EditRecord,
+  FASTIFY_AB_METRICS,
+  FASTIFY_AB_MIN_EFFECTS,
+  FASTIFY_COUNT_PHASES,
+  FASTIFY_LOAD_PHASES,
+  FASTIFY_METRICS,
+  FASTIFY_NOISE_FLOOR_ABS_STEPS,
+  MIN_EDIT_SESSION_EDITS,
+  type PssCheckpoint,
+  SCENARIO_BASELINE_FILES,
+  SCENARIO_NAMES,
+  buildEditIndexAstro,
+  buildEditSessionCountPhases,
+  buildFastifyEchoBody,
+  computeEditCountsDelta,
+  editPhaseForIndex,
+  isFastifyReadyLine,
+  isScenarioName,
+  olsSlope,
+  partitionEditSession,
+  percentile,
+  summarizeEditMemoryCurve,
+  summarizeEditSessionLatencies,
+  summarizeHttpLoadPhase,
+} from '../../benchmarks/bench-scenarios-lib';
 // @ts-expect-error plain .mjs script without type declarations
 import { resolveBuildOptions } from '../../scripts/build.mjs';
 import {
@@ -1476,6 +1505,597 @@ describe('bench-counters SharedArrayBuffer and build-boundary guards', () => {
         reasons: [],
       });
       expect(existsSync(path.join(distDir, 'types/bench-counters.d.ts'))).toBe(false);
+    }
+  });
+});
+
+describe('bench-app A/B directionality, signed metrics, and scenario baselines', () => {
+  it('supports higher-is-better metrics in analyzePairedAb and mixed analyzePairedAbSuite', () => {
+    const up = analyzePairedAb(
+      'get_json_c6_rps',
+      makeAbRuns([
+        { base: 500, head: 650 },
+        { base: 510, head: 665 },
+        { base: 495, head: 640 },
+        { base: 505, head: 655 },
+      ]),
+      0.95,
+      { direction: 'higher', minEffect: { abs: 50, pct: 5 } },
+    );
+    expect(up.direction).toBe('higher');
+    expect(up.signed).toBe(false);
+    expect(up.ci!.low).toBeGreaterThan(0);
+    expect(up.verdict).toBe('improved');
+    expect(up.verdictReason).toContain('higher is better');
+
+    const down = analyzePairedAb(
+      'get_json_c6_rps',
+      makeAbRuns([
+        { base: 500, head: 350 },
+        { base: 510, head: 355 },
+        { base: 495, head: 345 },
+        { base: 505, head: 350 },
+      ]),
+      0.95,
+      { direction: 'higher', minEffect: { abs: 50, pct: 5 } },
+    );
+    expect(down.ci!.high).toBeLessThan(0);
+    expect(down.verdict).toBe('regressed');
+    expect(down.verdictReason).toContain('higher is better');
+
+    // Mixed suite preserves directionality after Holm-Bonferroni adjustment.
+    const suite = analyzePairedAbSuite(
+      [
+        {
+          metric: 'get_json_c6_rps',
+          direction: 'higher',
+          runs: makeAbRuns([
+            { base: 400, head: 600 },
+            { base: 405, head: 610 },
+            { base: 395, head: 595 },
+            { base: 400, head: 605 },
+          ]),
+        },
+        {
+          metric: 'post_echo_c6_rps',
+          direction: 'higher',
+          runs: makeAbRuns([
+            { base: 400, head: 250 },
+            { base: 405, head: 255 },
+            { base: 395, head: 245 },
+            { base: 400, head: 248 },
+          ]),
+        },
+        {
+          metric: 'get_json_c6_p50_ms',
+          runs: makeAbRuns([
+            { base: 10, head: 6 },
+            { base: 10.1, head: 6.1 },
+            { base: 9.9, head: 5.9 },
+            { base: 10, head: 6.05 },
+          ]),
+        },
+        {
+          metric: 'tiny_rps',
+          direction: 'higher',
+          runs: makeAbRuns(Array.from({ length: 4 }, () => ({ base: 1000, head: 1005 }))),
+        },
+      ],
+      {
+        minEffects: {
+          get_json_c6_rps: { abs: 20, pct: 5 },
+          post_echo_c6_rps: { abs: 20, pct: 5 },
+          get_json_c6_p50_ms: { abs: 0.5, pct: 5 },
+          tiny_rps: { abs: 20, pct: 5 },
+        },
+      },
+    );
+    const byName = new Map(suite.map((a) => [a.metric, a]));
+    expect(byName.get('get_json_c6_rps')!.verdict).toBe('improved');
+    expect(byName.get('post_echo_c6_rps')!.verdict).toBe('regressed');
+    expect(byName.get('get_json_c6_p50_ms')!.direction).toBe('lower');
+    expect(byName.get('get_json_c6_p50_ms')!.verdict).toBe('improved');
+    expect(byName.get('tiny_rps')!.verdictLabel).toBe('no conclusion (below minimum effect)');
+
+    expect(() =>
+      analyzePairedAb('x', makeAbRuns([{ base: 1, head: 2 }]), 0.95, {
+        direction: 'sideways' as 'lower',
+      }),
+    ).toThrow(RangeError);
+  });
+
+  it('handles signed and non-positive/near-zero bases cleanly in A/B and deriveAbNoiseFloor', () => {
+    // Near-zero positive and negative bases on a signed metric never emit pct.
+    const driftWorse = analyzePairedAb(
+      'edit_drift_ms',
+      makeAbRuns([
+        { base: 0.2, head: 40.2 },
+        { base: -10, head: 31 },
+        { base: 0, head: 39 },
+        { base: -5, head: 35 },
+      ]),
+      0.95,
+      { signed: true, minEffect: { abs: 15, pct: 0 } },
+    );
+    expect(driftWorse.signed).toBe(true);
+    expect(driftWorse.pairs.every((p) => p.pct === null)).toBe(true);
+    expect(driftWorse.medianPct).toBeNull();
+    expect(driftWorse.meetsMinEffect).toBe(true);
+    expect(driftWorse.verdict).toBe('regressed');
+
+    const driftBelowMin = analyzePairedAb(
+      'edit_drift_ms',
+      makeAbRuns(Array.from({ length: 4 }, () => ({ base: -2, head: -7 }))),
+      0.95,
+      { signed: true, minEffect: { abs: 15, pct: 0 } },
+    );
+    expect(driftBelowMin.verdictLabel).toBe('no conclusion (below minimum effect)');
+    expect(driftBelowMin.verdictReason).toBe(
+      'below minimum effect (requires |median| and |mean| >= 15)',
+    );
+
+    const growthBetter = analyzePairedAb(
+      'pss_growth_bytes',
+      makeAbRuns([
+        { base: 50, head: -10 },
+        { base: 48, head: -12 },
+        { base: 52, head: -8 },
+        { base: 50, head: -11 },
+      ]),
+      0.95,
+      { signed: true, minEffect: { abs: 10, pct: 0 } },
+    );
+    expect(growthBetter.verdict).toBe('improved');
+
+    // Unsigned metric with a non-positive base omits pct on those pairs instead of inverting sign,
+    // and deriveAbNoiseFloor sets pct=0 so a single tiny positive base cannot explode the floor.
+    const mixedUnsigned = analyzePairedAb(
+      'weird_metric',
+      makeAbRuns([
+        { base: -10, head: 10 },
+        { base: 0, head: 5 },
+        { base: 0.01, head: 10.01 },
+        { base: -2, head: -7 },
+      ]),
+    );
+    expect(mixedUnsigned.pairs[0]!.pct).toBeNull();
+    expect(mixedUnsigned.pairs[1]!.pct).toBeNull();
+    expect(mixedUnsigned.pairs[2]!.pct).toBeCloseTo(100_000, 3);
+
+    const kib = 1024;
+    const mib = 1024 * 1024;
+    const aa = analyzePairedAbSuite(
+      [
+        {
+          metric: 'pss_growth_bytes',
+          signed: true,
+          runs: makeAbRuns([
+            { base: -5 * mib, head: -2.5 * mib },
+            { base: 1 * mib, head: -1.5 * mib },
+            { base: 0, head: 1 * mib },
+            { base: 2 * mib, head: 1 * mib },
+          ]),
+        },
+        {
+          metric: 'pss_slope_bytes_per_edit',
+          signed: true,
+          runs: makeAbRuns([
+            { base: 100 * kib, head: 110.2 * kib },
+            { base: -20 * kib, head: -30.2 * kib },
+            { base: 50 * kib, head: 55 * kib },
+            { base: 50 * kib, head: 45 * kib },
+          ]),
+        },
+        {
+          metric: 'get_json_c1_p50_ms',
+          runs: makeAbRuns([
+            { base: 2.0, head: 2.12 },
+            { base: 2.0, head: 1.88 },
+            { base: 2.0, head: 2.15 },
+            { base: 2.0, head: 1.85 },
+          ]),
+        },
+        {
+          metric: 'zero_step_ms',
+          runs: makeAbRuns(Array.from({ length: 4 }, () => ({ base: 5, head: 5 }))),
+        },
+        {
+          metric: 'quarter_step_ms',
+          runs: makeAbRuns([
+            { base: 10, head: 10.2 },
+            { base: 10, head: 9.8 },
+            { base: 10, head: 10.2 },
+            { base: 10, head: 9.8 },
+          ]),
+        },
+      ],
+      { minEffects: {} },
+    );
+    const floors = deriveAbNoiseFloor([...aa, mixedUnsigned], {
+      absStepByMetric: {
+        ...FASTIFY_NOISE_FLOOR_ABS_STEPS,
+        zero_step_ms: 0.1,
+        quarter_step_ms: 0.25,
+      },
+    });
+    const fByName = new Map(floors.map((f) => [f.metric, f]));
+    // |diffs| = [1, 1, 2.5, 2.5] MiB -> median 1.75 -> ceil 2 MiB; signed -> pct 0.
+    expect(fByName.get('pss_growth_bytes')!.minEffect).toEqual({ abs: 2 * mib, pct: 0 });
+    // |diffs| = [5, 5, 10.2, 10.2] KiB -> median 7.6 -> ceil 8 KiB; signed -> pct 0.
+    expect(fByName.get('pss_slope_bytes_per_edit')!.minEffect).toEqual({ abs: 8 * kib, pct: 0 });
+    // |diffs| = [0.12, 0.12, 0.15, 0.15] -> median 0.135 -> ceil to 0.1 = 0.2; pct 6.75 -> 6.8.
+    expect(fByName.get('get_json_c1_p50_ms')!.minEffect).toEqual({ abs: 0.2, pct: 6.8 });
+    // Zero diff produces +0, never -0.
+    expect(Object.is(fByName.get('zero_step_ms')!.minEffect.abs, 0)).toBe(true);
+    expect(fByName.get('quarter_step_ms')!.minEffect.abs).toBe(0.25);
+    expect(fByName.get('weird_metric')!.minEffect.pct).toBe(0);
+
+    expect(() =>
+      deriveAbNoiseFloor([aa[2]!], { absStepByMetric: { get_json_c1_p50_ms: 0 } }),
+    ).toThrow(RangeError);
+  });
+
+  it('rejects scenario and edit-count baseline mismatches and supports fastify baselines', () => {
+    const sample = { server_ready: makePhaseCounts({ scalars: { esbuild_sources: 12 } }) };
+    const astroBaseline = deriveCountsBaseline([sample, sample], FIXTURE_META, MEASURED_META);
+    const wrongScenario = checkCountsTrialsAgainstBaseline(
+      [
+        { label: 'counts-1', counts: sample },
+        { label: 'counts-2', counts: sample },
+      ],
+      astroBaseline,
+      { actualLockSha256: FIXTURE_META.lockSha256, actualScenario: 'edit-session' },
+    );
+    expect(wrongScenario.ok).toBe(false);
+    expect(wrongScenario.errors).toEqual([
+      'Scenario mismatch: baseline=astro, actual=edit-session',
+    ]);
+
+    const editBaseline = deriveCountsBaseline(
+      [sample, sample],
+      { ...FIXTURE_META, scenario: 'edit-session', edits: 30 },
+      MEASURED_META,
+    );
+    const wrongEdits = checkCountsTrialsAgainstBaseline(
+      [
+        { label: 'counts-1', counts: sample },
+        { label: 'counts-2', counts: sample },
+      ],
+      editBaseline,
+      {
+        actualLockSha256: FIXTURE_META.lockSha256,
+        actualScenario: 'edit-session',
+        actualEdits: 12,
+      },
+    );
+    expect(wrongEdits.ok).toBe(false);
+    expect(wrongEdits.errors).toEqual(['Edit count mismatch: baseline=30, actual=12']);
+
+    const fastifyFixture: CountsBaselineFixture = {
+      name: 'fastify-http',
+      lockSha256: 'f'.repeat(64),
+      scenario: 'fastify',
+      fastify: '5.12.9',
+    };
+    const fastifyBaseline = deriveCountsBaseline([sample, sample], fastifyFixture, MEASURED_META);
+    const improved = checkCountsAgainstBaseline(
+      { server_ready: makePhaseCounts({ scalars: { esbuild_sources: 5 } }) },
+      fastifyBaseline,
+      {
+        actualLockSha256: fastifyFixture.lockSha256,
+        actualScenario: 'fastify',
+        tightenCommand:
+          'bun run --cwd packages/node bench:app -- --scenario fastify --mode counts --trials 3 --write-baseline',
+      },
+    );
+    expect(improved.ok).toBe(true);
+    expect(improved.tightenHint).toContain('--scenario fastify');
+  });
+});
+
+describe('bench-scenarios-lib pure helpers', () => {
+  it('defines scenario registry and stays import-free for Node 24 + tsc', () => {
+    expect(SCENARIO_NAMES).toEqual(['astro', 'fastify', 'edit-session']);
+    expect(isScenarioName('astro')).toBe(true);
+    expect(isScenarioName('fastify')).toBe(true);
+    expect(isScenarioName('edit-session')).toBe(true);
+    expect(isScenarioName('unknown')).toBe(false);
+    expect(SCENARIO_BASELINE_FILES).toEqual({
+      astro: 'bench-app-baseline.json',
+      fastify: 'bench-fastify-baseline.json',
+      'edit-session': 'bench-edit-session-baseline.json',
+    });
+    const src = readFileSync(path.join(pkgRoot, 'benchmarks/bench-scenarios-lib.ts'), 'utf8');
+    expect(/^\s*import\s/m.test(src)).toBe(false);
+  });
+
+  it('computes linear-interpolated percentiles and numerically stable OLS slopes', () => {
+    const input = [40, 10, 30, 20];
+    expect(percentile(input, 0)).toBe(10);
+    expect(percentile(input, 50)).toBe(median(input));
+    expect(percentile(input, 100)).toBe(40);
+    expect(input).toEqual([40, 10, 30, 20]); // not mutated
+    expect(percentile([42], 99)).toBe(42);
+    const seq = Array.from({ length: 101 }, (_, i) => i);
+    expect(percentile(seq, 95)).toBe(95);
+    expect(percentile(seq, 99)).toBe(99);
+    expect(percentile([1, 2, 3, 4, 5], 25)).toBe(2);
+    expect(percentile([0, 10], 95)).toBeCloseTo(9.5, 12);
+    expect(() => percentile([], 50)).toThrow(RangeError);
+    expect(() => percentile([1], -1)).toThrow(RangeError);
+    expect(() => percentile([1], 101)).toThrow(RangeError);
+    expect(() => percentile([1, Number.NaN], 50)).toThrow(RangeError);
+
+    // Exact positive, negative, zero, and noisy OLS slopes with a 2 GiB offset.
+    const offset = 2 * 1024 * 1024 * 1024;
+    const pts = [5, 10, 15, 20, 25, 30].map((x) => ({ x, y: offset + 512 * 1024 * x }));
+    expect(olsSlope(pts)).toBeCloseTo(512 * 1024, 6);
+    expect(
+      olsSlope([
+        { x: 1, y: 100 },
+        { x: 5, y: 60 },
+        { x: 6, y: 50 },
+      ]),
+    ).toBeCloseTo(-10, 12);
+    expect(
+      olsSlope([
+        { x: 5, y: offset },
+        { x: 10, y: offset },
+        { x: 15, y: offset },
+      ]),
+    ).toBe(0);
+    // (1, 1), (2, 3), (3, 2), (4, 5): meanX=2.5, meanY=2.75, sxx=5, sxy=5.5 -> 1.1.
+    expect(
+      olsSlope([
+        { x: 1, y: 1 },
+        { x: 2, y: 3 },
+        { x: 3, y: 2 },
+        { x: 4, y: 5 },
+      ]),
+    ).toBeCloseTo(1.1, 12);
+    expect(() => olsSlope([{ x: 1, y: 2 }])).toThrow(RangeError);
+    expect(() =>
+      olsSlope([
+        { x: 5, y: 10 },
+        { x: 5, y: 20 },
+      ]),
+    ).toThrow(RangeError);
+    expect(() =>
+      olsSlope([
+        { x: 1, y: 1 },
+        { x: 2, y: Number.POSITIVE_INFINITY },
+      ]),
+    ).toThrow(RangeError);
+  });
+
+  it('builds fastify payloads, parses ready lines, summarizes load phases, and keeps A/B family non-redundant', () => {
+    expect(isFastifyReadyLine('LISTENING http://127.0.0.1:3000\n', 3000)).toBe(true);
+    expect(isFastifyReadyLine('LISTENING http://127.0.0.1:3001', 3000)).toBe(false);
+
+    const body = buildFastifyEchoBody(7);
+    const encoded = JSON.stringify(body);
+    expect(encoded.length).toBeGreaterThanOrEqual(980);
+    expect(encoded.length).toBeLessThanOrEqual(1080);
+    expect(body.seq).toBe(7);
+    expect(() => buildFastifyEchoBody(-1)).toThrow(RangeError);
+
+    const spec = { ...FASTIFY_LOAD_PHASES[0]!, requests: 5 };
+    const summary = summarizeHttpLoadPhase(spec, {
+      totalMs: 250,
+      latenciesMs: [10, 20, 30, 40, 100],
+      bytesSent: 0,
+      bytesReceived: 500,
+    });
+    expect(summary).toMatchObject({
+      id: 'get_json_c1',
+      requests: 5,
+      totalMs: 250,
+      rps: 20,
+      minMs: 10,
+      p50Ms: 30,
+      p95Ms: 88,
+      p99Ms: 97.6,
+      maxMs: 100,
+    });
+    expect(() =>
+      summarizeHttpLoadPhase(spec, {
+        totalMs: 100,
+        latenciesMs: [1, 2],
+        bytesSent: 0,
+        bytesReceived: 0,
+      }),
+    ).toThrow(/expected 5/);
+    expect(() =>
+      summarizeHttpLoadPhase(spec, {
+        totalMs: 0,
+        latenciesMs: [1, 2, 3, 4, 5],
+        bytesSent: 0,
+        bytesReceived: 0,
+      }),
+    ).toThrow(RangeError);
+
+    // *_total_ms is reported in FASTIFY_METRICS but excluded from FASTIFY_AB_METRICS.
+    expect(FASTIFY_METRICS.some((m) => m.id.endsWith('_total_ms'))).toBe(true);
+    expect(FASTIFY_AB_METRICS.some((m) => m.id.endsWith('_total_ms'))).toBe(false);
+    const rpsMetrics = FASTIFY_AB_METRICS.filter((m) => m.id.endsWith('_rps'));
+    expect(rpsMetrics).toHaveLength(FASTIFY_LOAD_PHASES.length);
+    expect(rpsMetrics.every((m) => m.direction === 'higher')).toBe(true);
+    expect(FASTIFY_COUNT_PHASES.map((p) => p.id)).toEqual([
+      'server_ready',
+      'warmup',
+      'get_json_c1',
+      'get_json_c6',
+      'post_echo_c6',
+      'get_payload_c6',
+    ]);
+    expect(FASTIFY_COUNT_PHASES.length).toBeLessThan(BENCH_MAX_EPOCH);
+  });
+
+  it('partitions edit sessions, builds deterministic Astro edits, and summarizes latency, memory, and count deltas', () => {
+    expect(DEFAULT_EDIT_SESSION_EDITS).toBe(30);
+    expect(MIN_EDIT_SESSION_EDITS).toBe(6);
+    const p30 = partitionEditSession(30);
+    expect(p30).toEqual({
+      totalEdits: 30,
+      warmupCount: 5,
+      measuredCount: 25,
+      earlyCount: 12,
+      lateCount: 13,
+      warmupEnd: 5,
+      earlyEnd: 17,
+      periodicCheckpointEdits: [10, 15, 20, 25],
+    });
+    expect(editPhaseForIndex(1, p30)).toBe('edits_warmup');
+    expect(editPhaseForIndex(5, p30)).toBe('edits_warmup');
+    expect(editPhaseForIndex(6, p30)).toBe('edits_early');
+    expect(editPhaseForIndex(17, p30)).toBe('edits_early');
+    expect(editPhaseForIndex(18, p30)).toBe('edits_late');
+    expect(editPhaseForIndex(30, p30)).toBe('edits_late');
+    expect(() => editPhaseForIndex(0, p30)).toThrow(RangeError);
+    expect(() => editPhaseForIndex(31, p30)).toThrow(RangeError);
+
+    const p6 = partitionEditSession(6);
+    expect(p6).toMatchObject({
+      warmupCount: 1,
+      earlyCount: 2,
+      lateCount: 3,
+      periodicCheckpointEdits: [5],
+    });
+    expect(partitionEditSession(12).periodicCheckpointEdits).toEqual([5, 10]);
+    expect(() => partitionEditSession(5)).toThrow(RangeError);
+    expect(() => partitionEditSession(10.5)).toThrow(RangeError);
+
+    const countPhases = buildEditSessionCountPhases(p30);
+    expect(countPhases.map((p) => p.id)).toEqual([
+      'server_ready',
+      'first_page',
+      'edits_warmup',
+      'edits_early',
+      'edits_late',
+    ]);
+    expect(countPhases.length).toBeLessThan(BENCH_MAX_EPOCH);
+
+    const edit4 = buildEditIndexAstro(4);
+    expect(edit4.heading).toBe('Edit 4');
+    expect(edit4.expectedTotal).toBe(95); // (1+2+3+4+5)*4 + 35
+    expect(edit4.source).toContain('<h1>Edit 4</h1>');
+    expect(edit4.source).toBe(buildEditIndexAstro(4).source);
+    expect(() => buildEditIndexAstro(0)).toThrow(RangeError);
+
+    const edits: EditRecord[] = [
+      { editIndex: 1, phase: 'edits_warmup', editMs: 900, readyForNextMs: 950, reloaded: true },
+      { editIndex: 2, phase: 'edits_early', editMs: 200, readyForNextMs: 240, reloaded: true },
+      { editIndex: 3, phase: 'edits_early', editMs: 300, readyForNextMs: 340, reloaded: true },
+      { editIndex: 4, phase: 'edits_late', editMs: 100, readyForNextMs: 130, reloaded: true },
+      { editIndex: 5, phase: 'edits_late', editMs: 150, readyForNextMs: 180, reloaded: true },
+      { editIndex: 6, phase: 'edits_late', editMs: 250, readyForNextMs: 280, reloaded: true },
+    ];
+    const lat = summarizeEditSessionLatencies(edits, p6);
+    expect(lat.warmupMedianMs).toBe(900);
+    expect(lat.editEarlyMedianMs).toBe(250);
+    expect(lat.editLateMedianMs).toBe(150);
+    expect(lat.editDriftMs).toBe(-100);
+    expect(lat.editP50Ms).toBe(200);
+    expect(lat.editTotalMs).toBe(1000);
+    expect(lat.allEditsTotalMs).toBe(1900);
+    expect(lat.postWarmupReadyTotalMs).toBe(1170);
+    expect(() => summarizeEditSessionLatencies(edits.slice(1), p6)).toThrow(/Expected 6/);
+
+    // Memory curve: slope uses only includeInSlope checkpoints; growth uses settled - warmup.
+    const mib = 1024 * 1024;
+    const mkCp = (
+      label: string,
+      editIndex: number,
+      includeInSlope: boolean,
+      totalMiB: number,
+      renMiB: number | null,
+    ): PssCheckpoint => ({
+      label,
+      editIndex,
+      includeInSlope,
+      totalPssBytes: totalMiB * mib,
+      rendererPssBytes: renMiB === null ? null : renMiB * mib,
+      rendererProcesses: renMiB === null ? null : 2,
+      swapPssBytes: 0,
+      rssBytes: totalMiB * mib,
+      processCount: 5,
+      elapsedMs: editIndex * 1000,
+    });
+    const curve = summarizeEditMemoryCurve([
+      mkCp('after_first_page', 0, false, 500, 400),
+      mkCp('after_warmup', 5, true, 1000, 800),
+      mkCp('after_edit_10', 10, true, 1010, 805),
+      mkCp('after_edits', 15, true, 1020, 810),
+      mkCp('settled', 15, false, 990, 795),
+    ]);
+    expect(curve.pssAfterFirstPageBytes).toBe(500 * mib);
+    expect(curve.pssGrowthBytes).toBe(-10 * mib);
+    expect(curve.pssSlopeBytesPerEdit).toBe(2 * mib);
+    expect(curve.rendererGrowthBytes).toBe(-5 * mib);
+    expect(curve.rendererSlopeBytesPerEdit).toBe(1 * mib);
+    expect(curve.slopePoints).toBe(3);
+
+    const nodeCurve = summarizeEditMemoryCurve([
+      mkCp('after_warmup', 5, true, 200, null),
+      mkCp('after_edits', 15, true, 210, null),
+      mkCp('settled', 15, false, 205, null),
+    ]);
+    expect(nodeCurve.rendererGrowthBytes).toBeNull();
+    expect(nodeCurve.rendererSlopeBytesPerEdit).toBeNull();
+    expect(nodeCurve.pssGrowthBytes).toBe(5 * mib);
+    expect(summarizeEditMemoryCurve([]).pssSlopeBytesPerEdit).toBeNull();
+
+    // Early (12) vs late (13) per-edit count delta normalizes unequal window sizes.
+    const delta = computeEditCountsDelta(
+      makePhaseCounts({
+        scalars: { esbuild_sources: 12 * 28 },
+        syscalls: { 'fs.statSync': 12 * 10, 'fs.readFileSync': 12 * 5 },
+        distinctPaths: { 'fs.statSync': 8 },
+      }),
+      makePhaseCounts({
+        scalars: { esbuild_sources: 13 * 28 },
+        syscalls: { 'fs.statSync': 13 * 12, 'fs.readFileSync': 13 * 5 },
+        distinctPaths: { 'fs.statSync': 10 },
+      }),
+      12,
+      13,
+    );
+    const byMetric = new Map(delta.perEdit.map((r) => [r.metric, r]));
+    expect(byMetric.get('esbuild_sources')!.deltaPerEdit).toBe(0);
+    expect(byMetric.get('syscalls.fs.statSync')).toMatchObject({
+      earlyPerEdit: 10,
+      latePerEdit: 12,
+      deltaPerEdit: 2,
+      ratio: 1.2,
+    });
+    expect(byMetric.get('syscalls.total')!.deltaPerEdit).toBe(2);
+    expect(delta.distinctPaths).toEqual([
+      { op: 'fs.statSync', earlyDistinct: 8, lateDistinct: 10, delta: 2 },
+    ]);
+
+    // Signed metrics in EDIT_SESSION_AB_METRICS are explicitly flagged.
+    const signedIds = EDIT_SESSION_AB_METRICS.filter((m) => m.signed).map((m) => m.id);
+    expect(signedIds).toEqual(['edit_drift_ms', 'pss_growth_bytes', 'pss_slope_bytes_per_edit']);
+  });
+
+  it('defines measured minimum effects for every gated fastify and edit-session A/B metric', () => {
+    expect(Object.keys(FASTIFY_AB_MIN_EFFECTS).sort()).toEqual(
+      FASTIFY_AB_METRICS.map((m) => m.id).sort(),
+    );
+    for (const def of FASTIFY_AB_METRICS) {
+      const eff = FASTIFY_AB_MIN_EFFECTS[def.id]!;
+      expect(eff.abs).toBeGreaterThan(0);
+      expect(eff.pct).toBeGreaterThan(0);
+    }
+
+    expect(Object.keys(EDIT_SESSION_AB_MIN_EFFECTS).sort()).toEqual(
+      EDIT_SESSION_AB_METRICS.map((m) => m.id).sort(),
+    );
+    for (const def of EDIT_SESSION_AB_METRICS) {
+      const eff = EDIT_SESSION_AB_MIN_EFFECTS[def.id]!;
+      expect(eff.abs).toBeGreaterThan(0);
+      if (def.signed) expect(eff.pct).toBe(0);
+      else expect(eff.pct).toBeGreaterThan(0);
     }
   });
 });

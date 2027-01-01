@@ -6,7 +6,9 @@
 development server in Chromium with `asyncContext: 'experimental'`, compares it
 against ordinary Node v24.23.0 on the same installed `wasm32` packages, and
 records deterministic work counts for CI (targeting issues #243, #244, and
-#245).
+#245). Pass `--scenario astro|fastify|edit-session` (default `astro`) to select
+the additional HTTP-load and long-editing-session scenarios documented under
+[Additional scenarios](#additional-scenarios) below.
 
 ### How to run
 
@@ -282,3 +284,222 @@ Each run records 1m/5m/15m load averages before and after. Runs above
 `--max-load` (default `max(2, cpus * 0.25)`) or wide load swings emit warnings,
 and no run is ever dropped silently: high-load runs remain in the calculation
 and failed runs are listed as incomplete pairs with a non-zero exit code.
+
+When booting a container, `bench:app` inspects the loaded `/engine/runtime.js`
+module namespace and passes `contextCompilerWasmURL` only when
+`CONTEXT_ESBUILD_WASM_VERSION` is exported. It resolves and serves
+`esbuild-wasm/esbuild.wasm` (falling back to `packages/workspace/package.json`
+if `packages/node` does not list it) only when at least one tested output
+directory contains `context-compiler-worker.js`, so builds with and without the
+esbuild context compiler can be run and A/B-compared directly.
+
+## Additional scenarios
+
+`--scenario` selects the workload and its default counts baseline (override with
+`--baseline FILE`, or pass `[FILE]` directly to `--check` / `--write-baseline`).
+Baselines record `fixture.scenario` (and `fixture.edits` for `edit-session`) so
+`--check` rejects cross-scenario or mismatched-edit-count comparisons. Neither
+`fastify` nor `edit-session` is wired into `.github/workflows/ci.yml` yet.
+
+| Scenario | Fixture | Default baseline | A/B family size |
+| --- | --- | --- | ---: |
+| `astro` (default) | `fixtures/astro-one-page/` | `bench-app-baseline.json` | 11 |
+| `fastify` | `fixtures/fastify-http/` | `bench-fastify-baseline.json` | 18 |
+| `edit-session` | `fixtures/astro-one-page/` | `bench-edit-session-baseline.json` | 13 |
+
+```bash
+# Fastify HTTP server under load
+bun run --cwd packages/node bench:app -- --scenario fastify --mode counts --check
+bun run --cwd packages/node bench:app -- --scenario fastify --mode timing --trials 3 --json-out /tmp/bench-fastify.json
+bun run --cwd packages/node bench:app -- --scenario fastify --base-dist /path/to/base/dist --head-dist /path/to/head/dist --pairs 6
+
+# Long Astro editing session (default --edits 30, minimum 6)
+bun run --cwd packages/node bench:app -- --scenario edit-session --mode counts --check
+bun run --cwd packages/node bench:app -- --scenario edit-session --mode timing --trials 3 --json-out /tmp/bench-edit.json
+bun run --cwd packages/node bench:app -- --scenario edit-session --edits 12 --mode timing --trials 1
+bun run --cwd packages/node bench:app -- --scenario edit-session --base-dist /path/to/base/dist --head-dist /path/to/head/dist --pairs 4
+```
+
+### A/B directionality and signed metrics
+
+`analyzePairedAb` and `analyzePairedAbSuite` accept two optional per-metric
+flags (defaulting to `direction: 'lower'` and `signed: false`, so `astro` is
+unchanged):
+
+- `direction: 'higher'` (used for `*_rps`): `diff` remains `head - base`, so
+  `ci.low > 0` is `improved` and `ci.high < 0` is `regressed`.
+- `signed: true` (used for `edit_drift_ms`, `pss_growth_bytes`, and
+  `pss_slope_bytes_per_edit`): omits relative percentage change (`pct = null`,
+  `medianPct = null`) so zero-crossing or near-zero baselines never produce
+  inverted or divergent percentages. Unsigned metrics also omit `pct` on any
+  pair with `base <= 0`. `deriveAbNoiseFloor` sets `minEffect.pct = 0` for
+  signed metrics (or whenever any pair has `base <= 0`), so the minimum-effect
+  gate checks only `|medianDiff| >= abs` and `|meanDiff| >= abs`.
+
+### HTTP server under load (`--scenario fastify`)
+
+- **Fixture:** `fixtures/fastify-http/` pins `fastify` `5.12.9` with a
+  checked-in `package-lock.json` and `server.mjs`, installed outside the repo
+  into `${XDG_CACHE_HOME:-~/.cache}/inbrowser-bench-app/fastify-http-<sha>`
+  with `npm ci --cpu=wasm32 --os=linux --ignore-scripts`. Runs unmodified with
+  zero workarounds and `asyncContext: 'experimental'`.
+- **Routes and correctness checks:** an `onRequest` hook runs
+  `requestContext.run({ reqId }, done)` using `AsyncLocalStorage` and the
+  `x-bench-req-id` header. Every handler awaits a microtask before reading the
+  store, sets `cache-control: no-store` and `x-bench-req-id`, and the client
+  fails the trial on any status, header, `reqId`, body, or byte-length mismatch:
+  - `GET /`: minimal HTML page so the client executes same-origin `fetch()`.
+  - `GET /json`: small JSON object (`200`, `{ ok, reqId, route, service, items }`).
+  - `POST /echo`: ~1 KiB JSON body (1,019 bytes at `seq=0`) validated by a
+    Fastify JSON schema (Ajv), returning `201` with `{ ok, reqId, echo }`.
+  - `GET /payload`: deterministic 64 KiB (`65,536`-byte) ASCII payload
+    (`application/octet-stream`), checking exact length and boundary bytes.
+- **Phases (fixed counts for deterministic `--mode counts`):**
+  - `server_ready`: spawn `node /app/server.mjs 3000` until
+    `LISTENING http://127.0.0.1:3000`.
+  - `warmup` (excluded from timings; informational in counts baseline): load
+    `GET /`, verify one invalid `POST /echo` returns `400`, and send 18 requests
+    per route at `c=6` (warming all 6 keep-alive sockets on Node).
+  - `get_json_c1`: 500 requests, concurrency 1.
+  - `get_json_c6`: 2,400 requests, concurrency 6.
+  - `post_echo_c6`: 1,200 requests, concurrency 6 (~1 KiB body).
+  - `get_payload_c6`: 900 requests, concurrency 6 (64 KiB response).
+- **Metrics:** reports `server_ready`, per-phase `*_total_ms`, `*_rps` (higher
+  is better), `*_p50_ms`, `*_p95_ms`, `*_p99_ms` (plus `minMs`/`maxMs` and byte
+  counts in `timingMeta.loadPhases`), `peak_pss_bytes`, and point-in-time
+  `pss_before_load_bytes` / `pss_after_load_bytes` (with renderer-only values on
+  the tab). The A/B Holm family (`m = 18`) gates `server_ready`, `*_rps`,
+  `*_p50_ms`, `*_p95_ms`, `*_p99_ms`, and `peak_pss_bytes`; `*_total_ms` is
+  still printed and saved in `report.ab.additionalMetrics` (along with
+  `*_max_ms` and before/after PSS) but excluded from Holm because it is
+  strictly `N * 1000 / rps`.
+- **Caveats:**
+  - **Why `c=6`:** Chromium caps HTTP/1.1 connections at 6 per origin, so
+    higher concurrency queues in Chromium's socket pool against Node while the
+    tab's preview Service Worker intercepts `fetch()` without a TCP socket cap.
+    (A quick Node loopback check at `c=6` vs `c=12` was flat at ~907 vs ~933
+    req/s.)
+  - **Client-perceived `fetch()`:** both sides drive load with same-origin
+    Chromium `fetch(..., { cache: 'no-store' })` (both pages report
+    `crossOriginIsolated === false`, matching timer resolution). This includes
+    Chromium `fetch`/NetworkService and Playwright CDP overhead on Node and
+    Service Worker + preview-relay overhead on the tab; it is not a raw
+    `undici`/`autocannon` server-only benchmark.
+  - **PSS accounting:** tab PSS covers the full Chromium process tree (including
+    the preview client tab and Service Worker); Node PSS covers only the Node
+    server tree. `pss_after_load_bytes` is sampled right after `get_payload_c6`
+    without an idle or GC settle, so it includes uncollected transient buffers.
+  - **Work counts:** `server_ready` is 100% deterministic (0 tolerance across 3
+    trials). `warmup` and the four load phases currently record all zeros
+    because `src/bench-counters.ts` does not track preview HTTP/IPC messages.
+
+#### Measured `fastify` A/A noise floor
+
+`FASTIFY_AB_MIN_EFFECTS` in `bench-scenarios-lib.ts` is derived via
+`deriveAbNoiseFloor` (with `FASTIFY_NOISE_FLOOR_ABS_STEPS`, rounding
+`*_p{50,95,99}_ms` up to `0.1 ms` instead of `1 ms`) from a 6-pair (12-run,
+`ABBAABBAABBA`) same-`dist` A/A run on 2027-01-01 (commit `a8f061e`, Chromium
+`145.0.7632.6`, Node `v24.23.0`, `linux-x64`, 24 CPUs, 1m load `3.98` to `5.88`,
+0 load warnings, 12/12 runs OK). All 18 metrics reported
+`no conclusion (CI includes zero)` (raw `p >= 0.0546`, `p_holm >= 0.9834`)
+before applying the minimum-effect gate. Run #10 (pair 5 head, load
+`4.96 -> 5.66`) dipped on `get_json_c6` (507.9 req/s) and `post_echo_c6`
+(567.4 req/s) and was kept in the calculation.
+
+| Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `server_ready` | 2298.7 ms | 12.1 ms | 42.2 ms | 18.1 ms | 194.7 ms | 78.3 ms | 43 ms & 0.8% |
+| `get_json_c1_rps` | 303.9 req/s | 11.0 req/s | 11.2 req/s | 11.0 req/s | 23.8 req/s | 11.5 req/s | 12 req/s & 3.6% |
+| `get_json_c1_p50_ms` | 3.20 ms | 0.15 ms | 0.13 ms | 0.15 ms | 0.40 ms | 0.21 ms | 0.2 ms & 4.8% |
+| `get_json_c1_p95_ms` | 3.80 ms | 0.15 ms | 0.21 ms | 0.15 ms | 0.50 ms | 0.24 ms | 0.3 ms & 3.9% |
+| `get_json_c1_p99_ms` | 5.41 ms | 0.46 ms | 0.38 ms | 0.46 ms | 0.80 ms | 0.38 ms | 0.5 ms & 7.7% |
+| `get_json_c6_rps` | 838.5 req/s | 3.4 req/s | 49.6 req/s | 48.3 req/s | 320.2 req/s | 139.4 req/s | 50 req/s & 5.9% |
+| `get_json_c6_p50_ms` | 6.65 ms | 0.00 ms | 0.51 ms | 0.45 ms | 3.30 ms | 1.43 ms | 0.6 ms & 6.7% |
+| `get_json_c6_p95_ms` | 10.35 ms | 0.20 ms | 2.03 ms | 0.40 ms | 12.61 ms | 5.21 ms | 2.1 ms & 3.9% |
+| `get_json_c6_p99_ms` | 21.76 ms | 0.75 ms | 0.26 ms | 2.55 ms | 5.30 ms | 3.30 ms | 2.6 ms & 11.8% |
+| `post_echo_c6_rps` | 748.8 req/s | 21.6 req/s | 35.8 req/s | 21.6 req/s | 138.0 req/s | 54.1 req/s | 36 req/s & 2.9% |
+| `post_echo_c6_p50_ms` | 7.40 ms | 0.05 ms | 0.18 ms | 0.10 ms | 0.70 ms | 0.31 ms | 0.2 ms & 1.4% |
+| `post_echo_c6_p95_ms` | 11.61 ms | 0.35 ms | 0.80 ms | 0.54 ms | 5.81 ms | 2.61 ms | 0.8 ms & 5.2% |
+| `post_echo_c6_p99_ms` | 20.45 ms | 0.25 ms | 1.86 ms | 2.03 ms | 9.81 ms | 4.91 ms | 2.1 ms & 8.1% |
+| `get_payload_c6_rps` | 728.0 req/s | 1.2 req/s | 3.6 req/s | 27.9 req/s | 51.9 req/s | 34.3 req/s | 28 req/s & 3.9% |
+| `get_payload_c6_p50_ms` | 7.40 ms | 0.00 ms | 0.02 ms | 0.50 ms | 0.60 ms | 0.49 ms | 0.5 ms & 6.7% |
+| `get_payload_c6_p95_ms` | 14.16 ms | 0.12 ms | 0.37 ms | 0.70 ms | 2.70 ms | 1.27 ms | 0.7 ms & 4.9% |
+| `get_payload_c6_p99_ms` | 24.75 ms | 0.22 ms | 0.53 ms | 0.29 ms | 2.18 ms | 0.87 ms | 0.6 ms & 1.3% |
+| `peak_pss_bytes` | 738.4 MiB | 0.8 MiB | 0.2 MiB | 5.4 MiB | 12.9 MiB | 8.0 MiB | 6 MiB & 0.8% |
+
+### Long editing session (`--scenario edit-session`)
+
+- **Fixture:** reuses `fixtures/astro-one-page/` (same install cache and
+  `WORKAROUNDS` as `astro`, no second install). On Node, `finally` always
+  restores `src/pages/index.astro` to `<h1>Hello from Astro</h1>` and clears
+  `.astro` and `node_modules/.vite`.
+- **Edit loop:** boots Astro cold, loads `GET /`, waits for
+  `<h1>Hello from Astro</h1>`, `load`, `[vite] connected`, and dep-bundling
+  settle, then runs `N` sequential edits (default `30`, `--edits N`, min `6`).
+  Each edit writes deterministic, timestamp-free source with a small frontmatter
+  computation and `<h1>Edit k</h1>`, times write-to-exact-`<h1>`-visible,
+  verifies the computed `data-total` attribute, and waits for `load` plus a
+  `[vite] connected` event belonging to the current main-frame navigation
+  (reset on `framenavigated` and `[vite] connecting`) before starting edit
+  `k + 1`.
+- **Counter phases (5 epochs, well below the 63-epoch cap):** `server_ready`,
+  `first_page`, `edits_warmup` (`floor(N / 6)`, 5 at `N = 30`), `edits_early`
+  (first half of the remainder, 12), and `edits_late` (second half, 13).
+  `--mode counts` prints an early-vs-late per-edit delta check (saved in
+  `report.counts.editDelta`) so `O(N)` syscall, module, or rewrite growth
+  stands out; `distinct_paths` are set unions and are compared as raw window
+  totals. (At `N = 30`, 1-digit edits #6-#9 vs 2-digit edits #18-#30 produce a
+  deterministic `+2.00` bytes/edit difference in `esbuild_bytes_in` and
+  `esbuild_bytes_out`.)
+- **Metrics:** the A/B Holm family (`m = 13`) gates post-warmup edit latency
+  (`edit_p50_ms`, `edit_p95_ms`, `edit_p99_ms`, `edit_early_median_ms`,
+  `edit_late_median_ms`, signed `edit_drift_ms = late - early`, and
+  `edit_total_ms` = sum of post-warmup edit-to-visible latencies) plus memory
+  (`peak_pss_bytes`, `pss_after_warmup_bytes`, `pss_after_edits_bytes`,
+  `pss_settled_bytes`, signed `pss_growth_bytes = settled - after_warmup`, and
+  signed `pss_slope_bytes_per_edit`, the centered OLS slope across the
+  post-warmup checkpoints `after_warmup`, every 5th edit, and `after_edits`).
+  `server_ready`, `first_page`, `edit_max_ms`, and `pss_post_gc_bytes` are
+  reported outside the Holm family, and the full per-edit array plus checkpoint
+  curve (including `rendererPssBytes` on the tab) are saved in `timingMeta`.
+- **Caveats:**
+  - **PSS accounting and GC sawtooth:** checkpoint snapshots run outside edit
+    latency timers (including a 2,000 ms idle settle before `settled`). Tab
+    absolute PSS (whole Chromium tree) is not like-for-like with Node (server
+    tree only); compare growth and slope for retention signals. Natural V8 GC
+    cycles can drop PSS by ~100+ MiB between checkpoints, so `pss_growth_bytes`
+    can be negative.
+  - **Optional `post_gc` snapshot:** on the tab, after `settled` is recorded
+    and the periodic PSS sampler is stopped (so neither `pss_settled_bytes` nor
+    `peak_pss_bytes` is mutated), `bench:app` runs CDP
+    `HeapProfiler.collectGarbage` via Playwright's `newCDPSession` on the host
+    and preview **page targets only** (followed by a 200 ms pause and an
+    unrecorded PSS snapshot). It does **not** trigger GC in dedicated
+    kernel/guest/esbuild Workers or Service Workers.
+
+#### Measured `edit-session` A/A noise floor
+
+`EDIT_SESSION_AB_MIN_EFFECTS` in `bench-scenarios-lib.ts` is derived via
+`deriveAbNoiseFloor` (default 30 edits; `*_bytes` rounded up to whole MiB,
+`*_bytes_per_edit` rounded up to whole KiB, signed metrics given `pct: 0`) from
+a 4-pair (8-run, `ABBAABBA`) same-`dist` A/A run on 2027-01-01 (commit
+`a8f061e`, Chromium `145.0.7632.6`, Node `v24.23.0`, `linux-x64`, 24 CPUs, 1m
+load `2.55` to `5.50`, 0 load warnings, 8/8 runs OK). All 13 metrics reported
+`no conclusion (CI includes zero)` (raw `p >= 0.0612`, `p_holm >= 0.7956`)
+before applying the minimum-effect gate.
+
+| Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `edit_p50_ms` | 671.7 ms | 20.5 ms | 21.1 ms | 20.5 ms | 52.4 ms | 25.4 ms | 22 ms & 3.1% |
+| `edit_p95_ms` | 759.6 ms | 24.1 ms | 26.3 ms | 63.2 ms | 228.3 ms | 138.6 ms | 64 ms & 8.0% |
+| `edit_p99_ms` | 978.9 ms | 102.5 ms | 221.2 ms | 151.9 ms | 1280.8 ms | 707.7 ms | 222 ms & 15.7% |
+| `edit_early_median_ms` | 673.4 ms | 25.3 ms | 26.2 ms | 25.3 ms | 48.9 ms | 17.9 ms | 27 ms & 3.8% |
+| `edit_late_median_ms` | 677.0 ms | 15.4 ms | 14.1 ms | 20.3 ms | 46.3 ms | 27.7 ms | 21 ms & 3.1% |
+| `edit_drift_ms` | 8.5 ms | 9.9 ms | 12.1 ms | 9.9 ms | 26.1 ms | 10.1 ms | 13 ms (abs only) |
+| `edit_total_ms` | 17152.6 ms | 494.1 ms | 72.5 ms | 937.9 ms | 1647.8 ms | 1219.0 ms | 938 ms & 5.4% |
+| `peak_pss_bytes` | 2337.0 MiB | 15.9 MiB | 2.1 MiB | 32.1 MiB | 62.6 MiB | 45.2 MiB | 33 MiB & 1.4% |
+| `pss_after_warmup_bytes` | 2216.0 MiB | 5.7 MiB | 9.8 MiB | 5.7 MiB | 32.6 MiB | 16.0 MiB | 10 MiB & 0.3% |
+| `pss_after_edits_bytes` | 2290.2 MiB | 29.5 MiB | 24.4 MiB | 34.7 MiB | 61.1 MiB | 37.4 MiB | 35 MiB & 1.6% |
+| `pss_settled_bytes` | 2287.8 MiB | 30.3 MiB | 25.1 MiB | 32.2 MiB | 61.1 MiB | 35.7 MiB | 33 MiB & 1.4% |
+| `pss_growth_bytes` | 63.3 MiB | 49.2 MiB | 34.9 MiB | 49.2 MiB | 67.3 MiB | 41.5 MiB | 50 MiB (abs only) |
+| `pss_slope_bytes_per_edit` | 4486.8 KiB/edit | 476.0 KiB/edit | 60.8 KiB/edit | 718.4 KiB/edit | 1953.8 KiB/edit | 1279.7 KiB/edit | 719 KiB/edit (abs only) |

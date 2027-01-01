@@ -1016,10 +1016,13 @@ export const AB_MIN_EFFECTS: Readonly<Record<string, AbMinEffect>> = {
   peak_pss_bytes: { abs: 72 * 1024 * 1024, pct: 3.2 },
 };
 
+export type AbDirection = 'lower' | 'higher';
 export type AbVerdict = 'improved' | 'regressed' | 'no conclusion';
 
 export interface AbMetricAnalysis {
   metric: string;
+  direction: AbDirection;
+  signed: boolean;
   totalPairs: number;
   completePairs: number;
   minPairsForVerdict: number;
@@ -1047,17 +1050,32 @@ export interface AbMetricAnalysis {
 export interface AnalyzePairedAbOptions {
   minPairs?: number;
   minEffect?: AbMinEffect | null;
+  /** Whether lower or higher values are better (default: 'lower'). */
+  direction?: AbDirection;
+  /**
+   * True for signed/zero-crossing metrics (such as drift, growth, or slope).
+   * Omits relative percentage changes (`pct = null`) so A/B gates strictly on
+   * absolute differences.
+   */
+  signed?: boolean;
 }
 
 export interface AbSuiteEntry {
   metric: string;
   runs: readonly AbRunSample[];
+  direction?: AbDirection;
+  signed?: boolean;
 }
 
 export interface AnalyzePairedAbSuiteOptions {
   confidence?: number;
   minPairs?: number;
   minEffects?: Readonly<Record<string, AbMinEffect>>;
+}
+
+export interface DeriveAbNoiseFloorOptions {
+  /** Optional per-metric rounding step for `minEffect.abs` (e.g. 0.1 for sub-10ms latencies). */
+  absStepByMetric?: Readonly<Record<string, number>>;
 }
 
 export interface AbNoiseFloorEntry {
@@ -1089,6 +1107,7 @@ function checkMinEffect(
 }
 
 function decideAbVerdict(params: {
+  direction: AbDirection;
   completePairs: number;
   minPairs: number;
   confidence: number;
@@ -1100,6 +1119,7 @@ function decideAbVerdict(params: {
   meetsMinEffect: boolean | null;
 }): { verdict: AbVerdict; verdictLabel: string; verdictReason: string } {
   const {
+    direction,
     completePairs,
     minPairs,
     confidence,
@@ -1153,34 +1173,43 @@ function decideAbVerdict(params: {
     };
   }
   if (minEffect && meetsMinEffect === false) {
+    const pctClause = minEffect.pct > 0 ? ` and |median%| >= ${minEffect.pct}%` : '';
     return {
       verdict: 'no conclusion',
       verdictLabel: 'no conclusion (below minimum effect)',
-      verdictReason: `below minimum effect (requires |median| and |mean| >= ${minEffect.abs} and |median%| >= ${minEffect.pct}%)`,
+      verdictReason: `below minimum effect (requires |median| and |mean| >= ${minEffect.abs}${pctClause})`,
     };
   }
+  const minNote = minEffect ? ', meets minimum effect' : '';
   if (ci.high < 0) {
+    const verdict: AbVerdict = direction === 'higher' ? 'regressed' : 'improved';
+    const dirNote = direction === 'higher' ? 'head lower, higher is better' : 'head lower';
     return {
-      verdict: 'improved',
-      verdictLabel: 'improved',
-      verdictReason: `${pct}% CI is strictly below zero, Holm p < ${alpha.toFixed(4)} (m=${familySize})${minEffect ? ', meets minimum effect' : ''} (head lower)`,
+      verdict,
+      verdictLabel: verdict,
+      verdictReason: `${pct}% CI is strictly below zero, Holm p < ${alpha.toFixed(4)} (m=${familySize})${minNote} (${dirNote})`,
     };
   }
+  const verdict: AbVerdict = direction === 'higher' ? 'improved' : 'regressed';
+  const dirNote = direction === 'higher' ? 'head higher, higher is better' : 'head higher';
   return {
-    verdict: 'regressed',
-    verdictLabel: 'regressed',
-    verdictReason: `${pct}% CI is strictly above zero, Holm p < ${alpha.toFixed(4)} (m=${familySize})${minEffect ? ', meets minimum effect' : ''} (head higher)`,
+    verdict,
+    verdictLabel: verdict,
+    verdictReason: `${pct}% CI is strictly above zero, Holm p < ${alpha.toFixed(4)} (m=${familySize})${minNote} (${dirNote})`,
   };
 }
 
 /**
- * Computes paired A/B differences (head - base, lower is better), a two-sided
- * paired Student's t confidence interval, and a two-sided p-value. High-load
- * runs are never dropped. Incomplete/failed pairs are reported explicitly.
- * Refuses a verdict below `minPairs` (default `MIN_AB_PAIRS_FOR_VERDICT = 4`),
- * when the CI includes zero (`low <= 0 <= high`), when `p >= 1 - confidence`,
- * or when an optional `minEffect` is not met. For multi-metric comparisons,
- * call `analyzePairedAbSuite` so Holm-Bonferroni correction and default
+ * Computes paired A/B differences (head - base; `direction` defaults to
+ * `'lower'`), a two-sided paired Student's t confidence interval, and a
+ * two-sided p-value. High-load runs are never dropped. Incomplete/failed pairs
+ * are reported explicitly. Relative `pct` is `null` when `signed` is true or
+ * when `base <= 0` so zero-crossing metrics never emit inverted or divergent
+ * percentages. Refuses a verdict below `minPairs` (default
+ * `MIN_AB_PAIRS_FOR_VERDICT = 4`), when the CI includes zero
+ * (`low <= 0 <= high`), when `p >= 1 - confidence`, or when an optional
+ * `minEffect` is not met. For multi-metric comparisons, call
+ * `analyzePairedAbSuite` so Holm-Bonferroni correction and default
  * `AB_MIN_EFFECTS` are applied across the full metric family.
  */
 export function analyzePairedAb(
@@ -1196,6 +1225,11 @@ export function analyzePairedAb(
   if (!Number.isInteger(minPairs) || minPairs < 2) {
     throw new RangeError(`minPairs must be an integer >= 2 (got ${minPairs})`);
   }
+  const direction: AbDirection = options.direction ?? 'lower';
+  if (direction !== 'lower' && direction !== 'higher') {
+    throw new RangeError(`direction must be "lower" or "higher" (got ${String(direction)})`);
+  }
+  const signed = options.signed ?? false;
   const minEffect = options.minEffect ?? null;
   const alpha = 1 - confidence;
   const byPair = new Map<number, { base?: AbRunSample; head?: AbRunSample }>();
@@ -1233,7 +1267,7 @@ export function analyzePairedAb(
     const baseVal = base.value as number;
     const headVal = head.value as number;
     const diff = headVal - baseVal;
-    const pct = baseVal !== 0 ? (diff / baseVal) * 100 : null;
+    const pct = !signed && baseVal > 0 ? (diff / baseVal) * 100 : null;
     pairs.push({
       pairIndex,
       pairOrder: base.pairOrder,
@@ -1247,6 +1281,7 @@ export function analyzePairedAb(
 
   if (pairs.length === 0) {
     const decision = decideAbVerdict({
+      direction,
       completePairs: 0,
       minPairs,
       confidence,
@@ -1259,6 +1294,8 @@ export function analyzePairedAb(
     });
     return {
       metric,
+      direction,
+      signed,
       totalPairs: pairIndices.length,
       completePairs: 0,
       minPairsForVerdict: minPairs,
@@ -1293,6 +1330,7 @@ export function analyzePairedAb(
 
   if (pairs.length < 2) {
     const decision = decideAbVerdict({
+      direction,
       completePairs: pairs.length,
       minPairs,
       confidence,
@@ -1305,6 +1343,8 @@ export function analyzePairedAb(
     });
     return {
       metric,
+      direction,
+      signed,
       totalPairs: pairIndices.length,
       completePairs: pairs.length,
       minPairsForVerdict: minPairs,
@@ -1352,6 +1392,7 @@ export function analyzePairedAb(
   }
 
   const decision = decideAbVerdict({
+    direction,
     completePairs: pairs.length,
     minPairs,
     confidence,
@@ -1365,6 +1406,8 @@ export function analyzePairedAb(
 
   return {
     metric,
+    direction,
+    signed,
     totalPairs: pairIndices.length,
     completePairs: pairs.length,
     minPairsForVerdict: minPairs,
@@ -1406,6 +1449,8 @@ export function analyzePairedAbSuite(
     analyzePairedAb(entry.metric, entry.runs, confidence, {
       minPairs,
       minEffect: minEffects[entry.metric] ?? null,
+      direction: entry.direction,
+      signed: entry.signed,
     }),
   );
   const pValues = raw.map((a) => a.pValue);
@@ -1414,6 +1459,7 @@ export function analyzePairedAbSuite(
   return raw.map((a, i) => {
     const adjustedPValue = adjusted[i] ?? null;
     const decision = decideAbVerdict({
+      direction: a.direction,
       completePairs: a.completePairs,
       minPairs,
       confidence,
@@ -1437,11 +1483,18 @@ export function analyzePairedAbSuite(
  * Derives per-metric noise-floor statistics and minimum-effect thresholds from
  * a same-dist A/A run (requires >= `MIN_AB_PAIRS_FOR_VERDICT` complete pairs
  * per metric). Sets `abs = ceil(max(|medianDiff|, |meanDiff|, median(|diff|)))`
- * (rounded up to whole MiB for `*_bytes` metrics) and
- * `pct = ceil(max(|medianPct|, median(|pct|)) * 10) / 10`.
+ * (rounded up to whole MiB for `*_bytes`, whole KiB for `*_bytes_per_edit`, or
+ * an explicit `absStepByMetric` step) and
+ * `pct = ceil(max(|medianPct|, median(|pct|)) * 10) / 10` (`0` for signed
+ * metrics or when any pair has `base <= 0`).
  */
-export function deriveAbNoiseFloor(analyses: readonly AbMetricAnalysis[]): AbNoiseFloorEntry[] {
+export function deriveAbNoiseFloor(
+  analyses: readonly AbMetricAnalysis[],
+  options: DeriveAbNoiseFloorOptions = {},
+): AbNoiseFloorEntry[] {
+  const kib = 1024;
   const mib = 1024 * 1024;
+  const absStepByMetric = options.absStepByMetric ?? {};
   return analyses.map((a) => {
     if (
       a.completePairs < MIN_AB_PAIRS_FOR_VERDICT ||
@@ -1454,21 +1507,38 @@ export function deriveAbNoiseFloor(analyses: readonly AbMetricAnalysis[]): AbNoi
         `deriveAbNoiseFloor requires at least ${MIN_AB_PAIRS_FOR_VERDICT} complete pairs for ${a.metric} (got ${a.completePairs})`,
       );
     }
+    const omitPct = a.signed || a.pairs.some((p) => p.base <= 0);
     const absDiffs = a.pairs.map((p) => Math.abs(p.diff));
-    const absPcts = a.pairs
-      .map((p) => p.pct)
-      .filter((p): p is number => p !== null)
-      .map(Math.abs);
+    const absPcts = omitPct
+      ? []
+      : a.pairs
+          .map((p) => p.pct)
+          .filter((p): p is number => p !== null)
+          .map(Math.abs);
     const absMedianDiff = Math.abs(a.medianDiff);
     const absMeanDiff = Math.abs(a.meanDiff);
     const medianAbsDiff = median(absDiffs);
     const maxAbsDiff = Math.max(...absDiffs);
-    const absMedianPct = a.medianPct !== null ? Math.abs(a.medianPct) : 0;
+    const absMedianPct = !omitPct && a.medianPct !== null ? Math.abs(a.medianPct) : 0;
     const medianAbsPct = absPcts.length > 0 ? median(absPcts) : 0;
     const maxAbsPct = absPcts.length > 0 ? Math.max(...absPcts) : 0;
     const rawAbs = Math.max(absMedianDiff, absMeanDiff, medianAbsDiff);
-    const abs = a.metric.endsWith('_bytes') ? Math.ceil(rawAbs / mib) * mib : Math.ceil(rawAbs);
-    const pct = Math.ceil(Math.max(absMedianPct, medianAbsPct) * 10) / 10;
+    const customStep = absStepByMetric[a.metric];
+    let abs: number;
+    if (customStep !== undefined) {
+      if (!Number.isFinite(customStep) || customStep <= 0) {
+        throw new RangeError(`absStep for ${a.metric} must be positive finite (got ${customStep})`);
+      }
+      const stepped = rawAbs <= 0 ? 0 : Math.ceil(rawAbs / customStep - 1e-12) * customStep;
+      abs = stepped === 0 ? 0 : Number(stepped.toPrecision(12));
+    } else if (a.metric.endsWith('_bytes')) {
+      abs = Math.ceil(rawAbs / mib) * mib;
+    } else if (a.metric.endsWith('_bytes_per_edit')) {
+      abs = Math.ceil(rawAbs / kib) * kib;
+    } else {
+      abs = Math.ceil(rawAbs);
+    }
+    const pct = omitPct ? 0 : Math.ceil(Math.max(absMedianPct, medianAbsPct) * 10) / 10;
     return {
       metric: a.metric,
       pairs: a.completePairs,
@@ -1509,9 +1579,12 @@ export interface BaselineMetricEntry {
 export interface CountsBaselineFixture {
   name: string;
   lockSha256: string;
-  astro: string;
-  vite: string;
-  rolldown: string;
+  scenario?: string;
+  edits?: number;
+  astro?: string;
+  vite?: string;
+  rolldown?: string;
+  fastify?: string;
 }
 
 export interface CountsBaselineMeasured {
@@ -1686,6 +1759,9 @@ export interface CountsCheckResult {
 
 export interface CheckCountsOptions {
   actualLockSha256?: string;
+  actualScenario?: string;
+  actualEdits?: number;
+  tightenCommand?: string;
 }
 
 export function checkCountsAgainstBaseline(
@@ -1709,6 +1785,23 @@ export function checkCountsAgainstBaseline(
     errors.push(
       `Fixture lockfile mismatch: baseline=${baseline.fixture.lockSha256.slice(0, 12)}, ` +
         `actual=${options.actualLockSha256.slice(0, 12)}`,
+    );
+  }
+  if (options.actualScenario !== undefined) {
+    const baselineScenario = baseline.fixture.scenario ?? 'astro';
+    if (baselineScenario !== options.actualScenario) {
+      errors.push(
+        `Scenario mismatch: baseline=${baselineScenario}, actual=${options.actualScenario}`,
+      );
+    }
+  }
+  if (
+    options.actualEdits !== undefined &&
+    baseline.fixture.edits !== undefined &&
+    baseline.fixture.edits !== options.actualEdits
+  ) {
+    errors.push(
+      `Edit count mismatch: baseline=${baseline.fixture.edits}, actual=${options.actualEdits}`,
     );
   }
 
@@ -1795,11 +1888,13 @@ export function checkCountsAgainstBaseline(
   }
 
   const ok = errors.length === 0 && regressions.length === 0;
+  const tightenCmd =
+    options.tightenCommand ??
+    'bun run --cwd packages/node bench:app -- --mode counts --trials 5 --write-baseline';
   const tightenHint =
     improvements.length > 0
       ? `${improvements.length} metric(s) improved below baseline - tolerance. ` +
-        'Consider tightening the baseline after verifying across multiple runs: ' +
-        'bun run --cwd packages/node bench:app -- --mode counts --trials 5 --write-baseline'
+        `Consider tightening the baseline after verifying across multiple runs: ${tightenCmd}`
       : null;
 
   return {
@@ -1876,7 +1971,9 @@ export interface CheckCountsTrialsOptions extends CheckCountsOptions {
 function isGlobalBaselineError(err: string): boolean {
   return (
     err.startsWith('Unsupported baseline schemaVersion:') ||
-    err.startsWith('Fixture lockfile mismatch:')
+    err.startsWith('Fixture lockfile mismatch:') ||
+    err.startsWith('Scenario mismatch:') ||
+    err.startsWith('Edit count mismatch:')
   );
 }
 
