@@ -561,7 +561,7 @@ export function createWasiClass(deps: WasiHostDeps) {
 
       const tryDirIno = (abs: string): bigint | undefined => {
         try {
-          const st = deps.fs.lstatSync?.(abs);
+          const st = deps.fs.lstatSync?.(abs, { throwIfNoEntry: false });
           if (statFiletype(st) !== FILETYPE_DIRECTORY) return undefined;
           return statIno(st);
         } catch {
@@ -894,7 +894,14 @@ export function createWasiClass(deps: WasiHostDeps) {
           cur = cur === '/' ? '/' + desc.subSegs[i]! : cur + '/' + desc.subSegs[i]!;
           let st: unknown;
           try {
-            st = deps.fs.lstatSync?.(cur);
+            const lstat = deps.fs.lstatSync;
+            if (lstat != null) {
+              st = lstat.call(deps.fs, cur, { throwIfNoEntry: false });
+              if (st === undefined) {
+                desc.validatedEpoch = 0n;
+                return { ok: false, errno: ENOENT };
+              }
+            }
           } catch (error) {
             desc.validatedEpoch = 0n;
             return { ok: false, errno: mapErrno(error) === ENOENT ? ENOENT : ENOTCAPABLE };
@@ -1135,7 +1142,11 @@ export function createWasiClass(deps: WasiHostDeps) {
           if (!isInsideRoot(basePath, hp)) return { ok: false, errno: ENOTCAPABLE };
           let st: unknown;
           try {
-            st = deps.fs.lstatSync?.(hp);
+            const lstat = deps.fs.lstatSync;
+            if (lstat != null) {
+              st = lstat.call(deps.fs, hp, { throwIfNoEntry: false });
+              if (st === undefined) return { ok: false, errno: ENOENT };
+            }
           } catch (error) {
             return { ok: false, errno: mapErrno(error) };
           }
@@ -1216,11 +1227,18 @@ export function createWasiClass(deps: WasiHostDeps) {
           }
 
           let st: unknown;
+          let lstatErr: number | undefined;
           try {
-            st = deps.fs.lstatSync?.(hp);
+            const lstat = deps.fs.lstatSync;
+            if (lstat != null) {
+              st = lstat.call(deps.fs, hp, { throwIfNoEntry: false });
+              if (st === undefined) lstatErr = ENOENT;
+            }
           } catch (error) {
-            const err = mapErrno(error);
-            if (err === ENOENT && isLast && allowMissingFinal) {
+            lstatErr = mapErrno(error);
+          }
+          if (lstatErr !== undefined) {
+            if (lstatErr === ENOENT && isLast && allowMissingFinal) {
               relSegs.push(seg);
               return {
                 ok: true,
@@ -1234,7 +1252,7 @@ export function createWasiClass(deps: WasiHostDeps) {
                 isDot: false,
               };
             }
-            return { ok: false, errno: err };
+            return { ok: false, errno: lstatErr };
           }
           const ft = statFiletype(st);
           if (ft === FILETYPE_SYMBOLIC_LINK && (!isLast || effFollow)) {

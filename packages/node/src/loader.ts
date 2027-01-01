@@ -479,9 +479,10 @@ export function createLoader(
       }
     }
     try {
-      const stat = withFsQuery(() => fs.statSync(name));
+      const stat = withFsQuery(() => fs.statSync(name, { throwIfNoEntry: false }));
       let kind: StatKind = 'other';
-      if (record(stat) && typeof stat.isFile === 'function' && stat.isFile()) kind = 'file';
+      if (stat === undefined) kind = 'missing';
+      else if (record(stat) && typeof stat.isFile === 'function' && stat.isFile()) kind = 'file';
       else if (!record(stat) || typeof stat.isDirectory !== 'function' || stat.isDirectory())
         kind = 'dir';
       if (
