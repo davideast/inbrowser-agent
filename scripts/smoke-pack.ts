@@ -149,6 +149,7 @@ const SPECS: PackSpec[] = [
       /^package\/src\//,
       /^package\/tests?\//,
       /^package\/vendor\//,
+      /^package\/dist\/context-compiler-worker\.js$/,
       /^package\/dist\/context-esbuild\.wasm$/,
       /\.js\.map$/,
       /tsconfig.*\.json$/,

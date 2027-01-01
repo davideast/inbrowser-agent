@@ -1279,8 +1279,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // two-turn window intact so unreferenced timer churn cannot starve drain,
     // while starting a fresh two-turn window on every alive -> idle transition.
     idleTimer = hostSetTimeout(() => {
-      if (exitPosted || isAlive()) {
-        idleTimer = undefined;
+      idleTimer = undefined;
+      if (exitPosted) return;
+      const flushed = asyncContext?.flushDestroys() === true;
+      if (exitPosted || isAlive() || idleTimer !== undefined) return;
+      if (flushed) {
+        idle();
         return;
       }
       idleTimer = hostSetTimeout(() => {

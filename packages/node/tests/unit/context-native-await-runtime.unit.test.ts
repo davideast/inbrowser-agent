@@ -6,6 +6,7 @@ import {
   replyTooLarge,
   sourceTooLarge,
 } from '../../src/context-compiler';
+import { installContextPromise } from '../../src/context-promise';
 import { LimitError } from '../../src/errors';
 import { createLifecycle } from '../../src/process-lifecycle';
 import {
@@ -506,6 +507,19 @@ describe('native-await runtime execution', () => {
         head,
       ).toBe('ReferenceError');
     }
+    for (const body of [
+      'for await (let x of [() => x]) { return x(); }',
+      'for await (const x of [() => x]) { return x(); }',
+      'for await (let { a } of [{ a: () => a }]) { return a(); }',
+    ]) {
+      expect(
+        await run(`
+          async function f() { ${body} }
+          return f().catch(e => e.name);
+        `),
+        body,
+      ).toBe('ReferenceError');
+    }
 
     await new SavedPromise((r) => setTimeout(r, 10));
     expect(unhandled.length).toBe(uhBefore);
@@ -754,6 +768,586 @@ describe('native-await runtime execution', () => {
       expect(() => tiny('async function f(){return await 1}', 'a.cjs')).toThrow(LimitError);
     } finally {
       installResourcePolicy(DEFAULT_RESOURCE_POLICY);
+    }
+  });
+
+  it('hoists async functions across switch cases without TDZ or Annex B leaks', async () => {
+    expect(
+      await run('switch (1) { case 1: return f(); case 2: async function f() { return 42; } }'),
+    ).toBe(42);
+    expect(
+      await run(
+        'switch (2) { case 1: async function f() { return 42; } break; case 2: return f(); }',
+      ),
+    ).toBe(42);
+    expect(
+      await run(
+        'switch (1) { case (f(), 1): return f.name; case 2: async function f() { return 42; } }',
+      ),
+    ).toBe('f');
+    expect(
+      await run('switch (1) { default: return f(); case 2: async function f() { return 42; } }'),
+    ).toBe(42);
+    expect(await run('switch (1) { default: return f(); async function f() { return 42; } }')).toBe(
+      42,
+    );
+    expect(
+      await run(
+        'var f = 2; switch (f) { case 1: return 1; case 2: async function f() { return 42; } return f(); }',
+      ),
+    ).toBe(42);
+    expect(
+      await run(`
+        var f = 'outer', cap;
+        switch ((cap = () => f, 1)) { case 1: async function f() { return 'inner'; } return [cap(), f.name]; }
+      `),
+    ).toEqual(['outer', 'f']);
+    expect(
+      await run(
+        'switch (1) { case 1: f = 99; case 2: async function f() { return 42; } return f; }',
+      ),
+    ).toBe(99);
+    expect(
+      await run('switch (1) { case (f = 10, 2): break; case 1: async function f() {} return f; }'),
+    ).toBe(10);
+    expect(
+      await run(
+        'function outer() { var f = "keep"; switch (1) { case 1: async function f() { return 1; } } return f; } return outer();',
+      ),
+    ).toBe('keep');
+    expect(
+      await run(`
+        let out = 0;
+        lbl: switch (1 /* { */) {
+          case 1:
+            out = 1;
+            for (let i = 0; i < 1; i++) break lbl;
+            out = 2;
+          case 2:
+            async function f() { return 42; }
+        }
+        return out;
+      `),
+    ).toBe(1);
+    expect(
+      await run(`
+        async function run() {
+          switch (await 2) {
+            case 1: async function* g() { yield 7; } break;
+            case 2: return [g[Symbol.toStringTag], (await g().next()).value];
+          }
+        }
+        return run();
+      `),
+    ).toEqual(['AsyncGeneratorFunction', 7]);
+    expect(
+      await run(`
+        const fns = [];
+        for (let i = 0; i < 2; i++) {
+          switch (1) {
+            case 1: fns.push(() => f()); break;
+            case 2: async function f() { return i; }
+          }
+        }
+        return Promise.all(fns.map((fn) => fn()));
+      `),
+    ).toEqual([0, 1]);
+    expect(
+      new Function('code', 'return eval(code);')(
+        compile('switch (1) { default: async function f() {} }', 'sw-eval.cjs'),
+      ),
+    ).toBeUndefined();
+    expect(
+      await run(`
+        'use strict';
+        async function run() {
+          switch (1) {
+            case 1: return [f[Symbol.toStringTag], await f()];
+            case 2: async function f() { return 42; }
+          }
+        }
+        return run();
+      `),
+    ).toEqual(['AsyncFunction', 42]);
+    expect(
+      await run(`
+        'use strict';
+        switch (1) {
+          case (f[Symbol.toStringTag] === 'AsyncFunction' ? 1 : 0): return 'ok';
+          case 2: async function f() {}
+        }
+      `),
+    ).toBe('ok');
+    expect(
+      await run(
+        "'use strict'; switch (1) { default: return f[Symbol.toStringTag]; async function f() {} }",
+      ),
+    ).toBe('AsyncFunction');
+  });
+
+  it('keeps hoisted function declarations over zero-await paramRestore and fixes mapped var syntax', async () => {
+    expect(
+      await run(
+        "'use strict'; async function f(a) { var a; function a() {} return typeof a; } return f(1);",
+      ),
+    ).toBe('function');
+    expect(
+      await run(
+        "'use strict'; const f = async (a) => { var a; function a() {} return typeof a; }; return f(1);",
+      ),
+    ).toBe('function');
+    expect(
+      await run(
+        "'use strict'; async function f(a) { var a; async function a() {} return [typeof a, a[Symbol.toStringTag]]; } return f(1);",
+      ),
+    ).toEqual(['function', 'AsyncFunction']);
+    expect(
+      await run(
+        'async function f() { var arguments; function arguments() {} return typeof arguments; } return f(1);',
+      ),
+    ).toBe('function');
+    expect(
+      await run(
+        'async function f() { var arguments; l: function arguments() {} return typeof arguments; } return f(1);',
+      ),
+    ).toBe('function');
+    expect(
+      await run(
+        'async function f(a = 1) { var arguments; function arguments() {} return typeof arguments; } return f(1);',
+      ),
+    ).toBe('function');
+    expect(
+      await run(
+        'async function f(a) { var a = 1, arguments; function arguments() {} return [a, typeof arguments]; } return f(0);',
+      ),
+    ).toEqual([1, 'function']);
+    expect(
+      await run(
+        "'use strict'; async function f(a) { var a; if (false) { function a() {} } return typeof a; } return f(1);",
+      ),
+    ).toBe('number');
+
+    // Mapped-param `for (var let/async of)` and ASI after uninitialized trailing declarator.
+    expect(
+      await run(
+        'async function f(let, async) { for (var let of [1, 2]) {} for (var async of [3, 4]) {} return [let, async, arguments[0], arguments[1]]; } return f(0, 0);',
+      ),
+    ).toEqual([2, 4, 2, 4]);
+    expect(
+      await run(`
+        async function f(a) {
+          let hits = 0;
+          const x = () => { hits++; };
+          var a = 1, b
+          (x)()
+          var a = 2, c
+          [1].forEach(() => { hits++; })
+          var a = 3, d
+          /x/.test('x')
+          for (var a = 0, e; a < 3; a++) {}
+          var a = 4, g /* c */;
+          return [a, arguments[0], b, c, d, e, g, hits];
+        }
+        return f(0);
+      `),
+    ).toEqual([4, 4, undefined, undefined, undefined, undefined, undefined, 2]);
+  });
+
+  it('handles throwing yield* return getters and throwing p.constructor in async generators', async () => {
+    const uhBefore = unhandled.length;
+    expect(
+      await run(`
+        async function check(doneVal, valFn) {
+          let dc = 0, vc = 0;
+          const inner = {
+            [Symbol.asyncIterator]() {
+              return {
+                next: () => Promise.resolve({ value: 1, done: false }),
+                return: () => Promise.resolve({
+                  get done() { dc++; return doneVal; },
+                  get value() { vc++; return valFn(); },
+                }),
+              };
+            },
+          };
+          async function* g() { yield* inner; }
+          const it = g();
+          await it.next();
+          const r = await it.return();
+          return { done: r.done, isP: r.value instanceof Promise, val: r.value instanceof Promise ? null : r.value, dc, vc };
+        }
+        return Promise.all([check(true, () => 99), check(false, () => Promise.resolve(77))]);
+      `),
+    ).toEqual([
+      { done: true, isP: false, val: 99, dc: 1, vc: 1 },
+      { done: false, isP: true, val: null, dc: 1, vc: 1 },
+    ]);
+
+    expect(
+      await run(`
+        async function check(which) {
+          const inner = {
+            [Symbol.asyncIterator]() {
+              return {
+                next: () => Promise.resolve({ value: 1, done: false }),
+                return: () => Promise.resolve(
+                  which === 'done'
+                    ? { get done() { throw 'db'; } }
+                    : { done: which === 'value-true', get value() { throw 'vb'; } },
+                ),
+              };
+            },
+          };
+          async function* g() { try { yield* inner; } catch (e) { return 'caught:' + e; } }
+          const it = g();
+          await it.next();
+          return [await it.return(), await it.next()];
+        }
+        return Promise.all([check('done'), check('value-true'), check('value-false')]);
+      `),
+    ).toEqual([
+      [
+        { value: 'caught:db', done: true },
+        { value: undefined, done: true },
+      ],
+      [
+        { value: 'caught:vb', done: true },
+        { value: undefined, done: true },
+      ],
+      [
+        { value: 'caught:vb', done: true },
+        { value: undefined, done: true },
+      ],
+    ]);
+
+    expect(
+      await run(`
+        const badP = (tag, failOn = 1) => {
+          const p = Promise.resolve(1);
+          let n = 0;
+          Object.defineProperty(p, 'constructor', {
+            get() {
+              if (++n >= failOn) throw tag;
+              return Promise;
+            },
+          });
+          return p;
+        };
+        async function main() {
+          async function* g1() { yield 1; }
+          const it1 = g1();
+          const unstarted = [await it1.return(badP('c1')).catch((e) => 'rej:' + e), await it1.next()];
+
+          async function* g2() { try { yield 1; } catch (e) { yield 'caught:' + e; } return 'end'; }
+          const it2 = g2();
+          await it2.next();
+          const caught = [await it2.return(badP('c2')), await it2.next()];
+
+          let fin = false;
+          async function* g3() { try { yield 1; } finally { fin = true; } }
+          const it3 = g3();
+          await it3.next();
+          const withFin = [await it3.return(badP('c3')).catch((e) => 'rej:' + e), await it3.next(), fin];
+
+          let rel;
+          const gate = new Promise((r) => { rel = r; });
+          async function* g4() { await gate; try { yield 1; } catch (e) { return 'caught:' + e; } }
+          const it4 = g4();
+          const p0 = it4.next();
+          const p1 = it4.return(badP('c4')).catch((e) => 'rej:' + e);
+          const p2 = it4.next();
+          rel();
+          const queued = await Promise.all([p0, p1, p2]);
+
+          async function* g5() {}
+          const it5 = g5();
+          await it5.next();
+          const done = [await it5.return(badP('cc')).catch((e) => 'rej:' + e), await it5.next()];
+
+          async function* g6() {
+            try { await badP('ca'); } catch (e) { yield 'a:' + e; }
+            try { yield badP('cy'); } catch (e) { yield 'y:' + e; }
+            try { await badP('c2nd', 2); } catch (e) { yield 't:' + e; }
+          }
+          const it6 = g6();
+          const body = [await it6.next(), await it6.next(), await it6.next(), await it6.next()];
+
+          return { unstarted, caught, withFin, queued, done, body };
+        }
+        return main();
+      `),
+    ).toEqual({
+      unstarted: ['rej:c1', { value: undefined, done: true }],
+      caught: [
+        { value: 'caught:c2', done: false },
+        { value: 'end', done: true },
+      ],
+      withFin: ['rej:c3', { value: undefined, done: true }, true],
+      queued: [
+        { value: 1, done: false },
+        { value: 'caught:c4', done: true },
+        { value: undefined, done: true },
+      ],
+      done: ['rej:cc', { value: undefined, done: true }],
+      body: [
+        { value: 'a:ca', done: false },
+        { value: 'y:cy', done: false },
+        { value: 't:c2nd', done: false },
+        { value: undefined, done: true },
+      ],
+    });
+
+    await new SavedPromise((r) => setTimeout(r, 10));
+    expect(unhandled.length).toBe(uhBefore);
+  });
+
+  it('drops hostile orphans without spinning the microtask queue', async () => {
+    const uhBefore = unhandled.length;
+    const na = ac.modules.nativeAwait as { fn: (s: () => unknown) => unknown };
+    const { proxy: revoked, revoke } = Proxy.revocable({}, {});
+    revoke();
+    const errProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('proto-err');
+        },
+      },
+    );
+    let rangeCalls = 0;
+    const rangeProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          rangeCalls++;
+          throw new RangeError('proto-range');
+        },
+      },
+    );
+    const fakePromise = Object.create(SavedPromise.prototype) as object;
+    const behind = SavedPromise.reject(new Error('behind'));
+
+    expect(() => na.fn(() => behind)).toThrow(RangeError);
+    expect(() => na.fn(() => revoked)).toThrow(RangeError);
+    expect(() => na.fn(() => errProxy)).toThrow(RangeError);
+    expect(() => na.fn(() => fakePromise)).toThrow(RangeError);
+    const als = new ac.hooks.AsyncLocalStorage();
+    expect(() => als.run('k', () => na.fn(() => rangeProxy))).toThrow(RangeError);
+    // Unwind (non-shallow) retained rangeProxy after one probe; the scheduled
+    // shallow drain probes it once more, drops it, and still silences `behind`.
+    expect(rangeCalls).toBe(1);
+
+    await new SavedPromise((r) => setTimeout(r, 10));
+    expect(rangeCalls).toBe(2);
+    expect(ac.flushDestroys()).toBe(false);
+    expect(unhandled.length).toBe(uhBefore);
+  });
+
+  it('uses saved Promise.withResolvers for pending awaitOutcome', async () => {
+    const desc = Object.getOwnPropertyDescriptor(SavedPromise, 'withResolvers');
+    Object.defineProperty(SavedPromise, 'withResolvers', {
+      configurable: true,
+      writable: true,
+      value: () => {
+        throw new Error('patched withResolvers called');
+      },
+    });
+    try {
+      expect(
+        await run(`
+          let rel;
+          const p = new Promise((r) => { rel = r; });
+          const out = (async () => (await p) + 1)();
+          rel(41);
+          return out;
+        `),
+      ).toBe(42);
+    } finally {
+      if (desc) Object.defineProperty(SavedPromise, 'withResolvers', desc);
+      else delete (SavedPromise as { withResolvers?: unknown }).withResolvers;
+    }
+  });
+});
+
+describe('native-await isolated overflow hooks', () => {
+  const savedThen = savedThenDesc.value as (
+    this: Promise<unknown>,
+    onOk?: (v: unknown) => unknown,
+    onErr?: (e: unknown) => unknown,
+  ) => Promise<unknown>;
+
+  it('schedules orphan drain from sy/sya/as and reports pending flushes from flushDestroys', async () => {
+    const queued: Array<() => void> = [];
+    let failNext = 0;
+    let failAll = false;
+    globalThis.queueMicrotask = (fn: VoidFunction) => {
+      if (failAll || failNext > 0) {
+        if (failNext > 0) failNext--;
+        throw new RangeError('queue overflow');
+      }
+      queued.push(fn);
+    };
+    try {
+      const local = createAsyncContext();
+      local.install();
+      const na = local.modules.nativeAwait as {
+        sy: (fn: () => unknown) => unknown;
+        sya: (args: unknown[], fn: () => unknown) => unknown;
+        fn: (s: (ctx: unknown) => unknown) => unknown;
+        as: (ctx: unknown, value: unknown) => unknown;
+      };
+
+      const r1 = SavedPromise.reject(new Error('sy-rej'));
+      failNext = 1;
+      expect(() => na.sy(() => r1)).toThrow(RangeError);
+      expect(queued.length).toBe(1);
+      queued.shift()!();
+      expect(local.flushDestroys()).toBe(false);
+
+      const r2 = SavedPromise.reject(new Error('sya-rej'));
+      failNext = 1;
+      expect(() => na.sya([], () => r2)).toThrow(RangeError);
+      expect(queued.length).toBe(1);
+      expect(local.flushDestroys()).toBe(true);
+      queued.shift()!();
+      expect(local.flushDestroys()).toBe(false);
+
+      // as() records awaited.outcome and schedules drain if createResource throws.
+      const pending = new Promise(() => {});
+      let capturedCtx: unknown;
+      na.fn((ctx) => {
+        capturedCtx = ctx;
+        (ctx as { done: boolean }).done = true;
+        return undefined;
+      });
+      let arm = false;
+      const hook = local.hooks
+        .createHook({
+          init() {
+            if (arm) throw new Error('init-boom');
+          },
+        })
+        .enable();
+      arm = true;
+      expect(() => na.as(capturedCtx, pending)).toThrow('init-boom');
+      arm = false;
+      hook.disable();
+      expect(queued.length).toBe(1);
+      expect(local.flushDestroys()).toBe(true);
+      queued.shift()!();
+      expect(local.flushDestroys()).toBe(false);
+
+      // Zero-stack failed scheduleRejects is flushed once by flushDestroys().
+      failAll = true;
+      const late = Promise.reject(new Error('late'));
+      expect(queued.length).toBe(0);
+      failAll = false;
+      expect(local.flushDestroys()).toBe(true);
+      expect(queued.length).toBe(1);
+      late.catch(() => {});
+      while (queued.length > 0) queued.shift()!();
+      expect(local.flushDestroys()).toBe(false);
+
+      // Shallow flushDestroys() drops a RangeError-throwing Proxy without looping.
+      const rangeProxy = new Proxy(
+        {},
+        {
+          getPrototypeOf() {
+            throw new RangeError('proto-range');
+          },
+        },
+      );
+      failAll = true;
+      expect(() => na.fn(() => rangeProxy)).toThrow(RangeError);
+      failAll = false;
+      expect(local.flushDestroys()).toBe(true);
+      expect(local.flushDestroys()).toBe(false);
+    } finally {
+      restoreGlobals();
+    }
+  });
+
+  it('matches orphaned guest ContextPromise sentinels in isOrphan and guards awaitOutcome fallback', async () => {
+    const queued: Array<() => void> = [];
+    const created: object[] = [];
+    let failExecutor = false;
+    const makeFakePromise = () => {
+      class FakePromise<T> extends SavedPromise<T> {
+        constructor(
+          executor: (
+            resolve: (v: T | PromiseLike<T>) => void,
+            reject: (e?: unknown) => void,
+          ) => void,
+        ) {
+          if (failExecutor) {
+            super((_res, rej) => rej(new RangeError('exec overflow')));
+          } else {
+            super(executor);
+          }
+          created.push(this);
+        }
+      }
+      Object.defineProperty(FakePromise, 'withResolvers', {
+        configurable: true,
+        value: undefined,
+      });
+      return FakePromise;
+    };
+    try {
+      // isOrphan matches a SchedulingPromise sentinel via guestPromise(native).promise.
+      globalThis.queueMicrotask = (fn: VoidFunction) => queued.push(fn);
+      Object.defineProperty(globalThis, 'Promise', {
+        configurable: true,
+        writable: true,
+        value: makeFakePromise(),
+      });
+      const local = createAsyncContext();
+      local.install();
+      const na = local.modules.nativeAwait as { fn: (s: () => unknown) => unknown };
+      const gp = Promise.reject(new Error('guest-orphan'));
+      while (queued.length > 0) queued.shift()!();
+      const sentinel = created.find((p) => local.lifecycle.promise(p)?.promise === gp);
+      expect(sentinel).toBeDefined();
+      expect(() => na.fn(() => gp)).toThrow(RangeError);
+      // Direct match in orphans (also drains and marks gp handled, silencing sentinel).
+      expect(local.lifecycle.isOrphan(sentinel!)).toBe(true);
+      // Subsequent match via lateOrphans after orphans is empty.
+      expect(local.lifecycle.isOrphan(sentinel!)).toBe(true);
+      while (queued.length > 0) queued.shift()!();
+      restoreGlobals();
+
+      // Fallback: when withResolvers is absent and executor fails to attach,
+      // awaitOutcome records the rejected outcome and throws RangeError.
+      const FakePromise = makeFakePromise();
+      const overflows: unknown[] = [];
+      Object.defineProperty(globalThis, 'Promise', {
+        configurable: true,
+        writable: true,
+        value: FakePromise,
+      });
+      const installed = installContextPromise<number>((fn) => fn, {
+        create: () => 1,
+        run: (_o, fn, args) => fn(...args),
+        settled: () => {},
+        onOverflow: (item) => overflows.push(item),
+      });
+      let resolvePending!: (v: unknown) => void;
+      const pending = new installed.ContextPromise((res: (v: unknown) => void) => {
+        resolvePending = res;
+      });
+      failExecutor = true;
+      expect(() => installed.awaitOutcome(pending)).toThrow(RangeError);
+      failExecutor = false;
+      expect(overflows.length).toBe(1);
+      expect(overflows[0]).toBeInstanceOf(FakePromise);
+      savedThen.call(overflows[0] as Promise<unknown>, undefined, () => {});
+
+      const ok = installed.awaitOutcome(pending);
+      resolvePending(42);
+      expect(await ok.outcome).toEqual({ ok: true, value: 42 });
+    } finally {
+      failExecutor = false;
+      restoreGlobals();
     }
   });
 });

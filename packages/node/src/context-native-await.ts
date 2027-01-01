@@ -888,6 +888,7 @@ export function compileNativeAwait(
     depth: number;
     text: string;
   }[] = [];
+  const switchDecls = new Map<Node, { depth: number; names: string[]; inits: string[] }>();
   const containers = new Map<
     Node,
     { depth: number; pub: boolean; stat: string; inst: string; paren: boolean }
@@ -1496,7 +1497,13 @@ export function compileNativeAwait(
           if (dp.type === 'ForOfStatement' && dp.await === true) {
             strippedForVars.add(decl);
           } else if (isNode(decls[0].id) && !isNode(decls[0].init)) {
-            add(decl.start, decls[0].id.start, '', 0);
+            const id = decls[0].id;
+            const paren =
+              dp.type === 'ForOfStatement' &&
+              id.type === 'Identifier' &&
+              (id.name === 'let' || id.name === 'async');
+            add(decl.start, id.start, paren ? '(' : '', 0);
+            if (paren) closeAt(id.end, dd, ')', 0);
           } else {
             throw fault(
               'ENOSYS',
@@ -1518,7 +1525,9 @@ export function compileNativeAwait(
               if (isNode(d) && !isNode(d.init)) add(d.start, d.end, '0', 0);
             }
             const last = decls[decls.length - 1] as Node;
-            closeAt(last.end, dd, ')', 0);
+            const needSemi =
+              !(dp?.type === 'ForStatement' && dp.init === decl) && text[decl.end - 1] !== ';';
+            closeAt(last.end, dd, needSemi ? ');' : ')', 0);
           }
         }
       }
@@ -1529,14 +1538,31 @@ export function compileNativeAwait(
     // parameters directly on the inner `function*`, so they need no copy.
     const collidingParams: string[] = [];
     if (!isGen && isBlock && frame.vars.size > 0) {
+      const topFns = new Set<string>();
+      if (Array.isArray(body.body)) {
+        for (const st of body.body) {
+          const inner = unwrapLabeled(st);
+          if (inner && inner.type === 'FunctionDeclaration' && isNode(inner.id)) {
+            topFns.add(String(inner.id.name));
+          }
+        }
+      }
       const pnames = mappedParams ?? new Set<string>();
       if (!mappedParams && params.length > 0) {
         for (const p of params) collectPatternNames(p, pnames);
       }
       if (!mappedParams && params.length > 0 && (simple || frame.hasAwait)) {
-        for (const name of pnames) if (frame.vars.has(name)) collidingParams.push(name);
+        for (const name of pnames) {
+          if (frame.vars.has(name) && !topFns.has(name)) collidingParams.push(name);
+        }
       }
-      if (!isArrow && !fnStrict && frame.vars.has('arguments') && !pnames.has('arguments')) {
+      if (
+        !isArrow &&
+        !fnStrict &&
+        frame.vars.has('arguments') &&
+        !pnames.has('arguments') &&
+        !topFns.has('arguments')
+      ) {
         collidingParams.push('arguments');
       }
     }
@@ -1831,27 +1857,21 @@ export function compileNativeAwait(
           scopeParent?.type !== 'FunctionExpression' &&
           scopeParent?.type !== 'ArrowFunctionExpression';
         if (parent.type === 'SwitchCase') {
-          const at =
-            Array.isArray(parent.consequent) && isNode(parent.consequent[0])
-              ? parent.consequent[0].start
-              : node.start;
-          if (!outerStrict) {
-            const alias = fresh('fn');
-            add(node.id.start, node.id.end, alias, 0);
-            addScopeMark(
-              at,
-              depth - 1,
-              `let ${name}=${mark}(${alias},${JSON.stringify(name)},true);`,
-            );
-          } else {
-            declarations.push({
-              node,
-              scope: parent,
-              name,
-              at,
-              depth: depth - 1,
-              text: stmt,
-            });
+          const sw = depth >= 2 ? stack[depth - 2] : undefined;
+          if (sw?.type === 'SwitchStatement') {
+            let info = switchDecls.get(sw);
+            if (!info) {
+              info = { depth: depth - 2, names: [], inits: [] };
+              switchDecls.set(sw, info);
+            }
+            if (!outerStrict) {
+              const alias = fresh('fn');
+              add(node.id.start, node.id.end, alias, 0);
+              info.names.push(name);
+              info.inits.push(`${name}=${mark}(${alias},${JSON.stringify(name)},true)`);
+            } else {
+              info.inits.push(`${mark}(${name})`);
+            }
           }
         } else if (parent === scope && isPlainBlock && !outerStrict) {
           // Async function declarations in blocks never Annex-B-hoist to an
@@ -1941,6 +1961,36 @@ export function compileNativeAwait(
   for (const { node, scope, name, at, depth, text: stmt } of declarations) {
     if (declared.get(scope)?.get(name) === node) {
       addScopeMark(at, depth, stmt);
+    }
+  }
+  for (const [sw, info] of switchDecls) {
+    const disc = sw.discriminant;
+    const cases = sw.cases;
+    if (!isNode(disc) || !Array.isArray(cases)) continue;
+    if (info.names.length > 0) {
+      // Evaluate the discriminant outside the `let` block so `switch (f)` sees
+      // any outer `f`, while keeping the `let` bindings scoped to the switch.
+      const d = fresh('d');
+      const bodyOpen = findChar(text, disc.end, '{');
+      add(sw.start, disc.start, `{const ${d}=(`, 0);
+      add(disc.end, bodyOpen, `);{let ${info.names.join(',')};switch(${d})`, 0);
+      closeAt(sw.end, info.depth, '}}', 5);
+    }
+    // CaseBlockEvaluation always runs the first `case` test (even when
+    // `default:` precedes it) before any consequent; only a `default`-only
+    // switch jumps straight to its consequent.
+    const initExpr = info.inits.join(',');
+    const firstCase = cases.find((c): c is Node => isNode(c) && isNode(c.test));
+    if (firstCase && isNode(firstCase.test)) {
+      openAt(firstCase.test.start, info.depth + 1, `(${initExpr},(`, 0);
+      closeAt(firstCase.test.end, info.depth + 1, '))', 5);
+    } else {
+      const def = cases.find(
+        (c): c is Node => isNode(c) && Array.isArray(c.consequent) && isNode(c.consequent[0]),
+      );
+      if (def && Array.isArray(def.consequent) && isNode(def.consequent[0])) {
+        addScopeMark(def.consequent[0].start, info.depth + 1, `void(${initExpr});`);
+      }
     }
   }
   for (const [pos, entry] of scopeMarks) {
@@ -2072,10 +2122,12 @@ export function compileNativeAwait(
         bind = `(${renderSpan(left.start, left.end)}=${val});`;
       }
       // Leave `right` in place so stack positions inside the iterable expression
-      // stay exact, and keep lexical bindings in TDZ while `right` evaluates.
-      const preRhs = tdz ? `{let ${it};{${it}=${helper}.f(` : `{const ${it}=${helper}.f(`;
+      // stay exact, and break before `let` so closures created in `right` keep
+      // observing the uninitialized TDZ binding.
+      const tdzLbl = tdz ? fresh('l') : '';
+      const preRhs = tdz ? `{let ${it};${tdzLbl}:{${it}=${helper}.f(` : `{const ${it}=${helper}.f(`;
       const postRhs =
-        (tdz ? `);let ${tdz};}` : ');') +
+        (tdz ? `);break ${tdzLbl};let ${tdz};}` : ');') +
         `let ${more},${step},${err};` +
         `try{${labels}for(;!(${step}=${emitAwait(frame, `${it}.next()`)}).done;${more}=false){` +
         `const ${val}=${step}.value;${more}=true;${bind}`;

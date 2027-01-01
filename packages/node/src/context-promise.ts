@@ -17,8 +17,8 @@ export interface PromiseTracker<Owner> {
   settled(owner: Owner): void;
   /** Drains abandoned async-function promises before reporting unhandled rejections. */
   drain?(): void;
-  /** Records a retry callback when scheduling a microtask fails on stack overflow. */
-  onOverflow?(retry: () => void): void;
+  /** Records a retry callback or abandoned promise on stack overflow. */
+  onOverflow?(item: (() => void) | object): void;
 }
 
 /** Settled box returned to native-await suspension without an extra `.then` tick. */
@@ -32,6 +32,7 @@ const reflectApply = Reflect.apply;
 const reflectGet = Reflect.get;
 const weakMapGet = WeakMap.prototype.get;
 const weakMapSet = WeakMap.prototype.set;
+const NativeRangeError = RangeError;
 const NativeTypeError = TypeError;
 
 const noop = () => {};
@@ -50,6 +51,13 @@ export function installContextPromise<Owner>(
   const NativePromise = globalThis.Promise;
   const nativeThen = NativePromise.prototype.then;
   const nativeResolve = NativePromise.resolve.bind(NativePromise);
+  const rawWithResolvers: unknown = reflectGet(NativePromise, 'withResolvers');
+  const nativeWithResolvers = callable(rawWithResolvers)
+    ? (rawWithResolvers.bind(NativePromise) as () => {
+        promise: Promise<PromiseOutcome>;
+        resolve: (value: PromiseOutcome) => void;
+      })
+    : undefined;
   const enqueue = globalThis.queueMicrotask.bind(globalThis);
   const nativeAll = NativePromise.all;
   const nativeAllSettled = NativePromise.allSettled;
@@ -84,7 +92,7 @@ export function installContextPromise<Owner>(
   } = () => {
     throw fault('EPROTO', 'Native-await promise bridge is disabled');
   };
-  let markHandledValue: (value: unknown) => void = noop;
+  let markHandledValue: (value: unknown) => boolean = () => false;
   // Rejections still unhandled when this microtask runs receive an engine
   // sentinel promise (still within the same microtask checkpoint), avoiding
   // sentinel allocation on synchronously caught rejections and keeping
@@ -92,15 +100,17 @@ export function installContextPromise<Owner>(
   let pendingRejects: ContextPromise[] = [];
   let rejectsScheduled = false;
   let flushRejects: () => void = noop;
-  const scheduleRejects = () => {
-    if (rejectsScheduled || pendingRejects.length === 0) return;
+  const scheduleRejects = (): boolean => {
+    if (rejectsScheduled || pendingRejects.length === 0) return false;
     try {
       enqueue(flushRejects);
       rejectsScheduled = true;
+      return true;
     } catch {
       try {
         tracker.onOverflow?.(scheduleRejects);
       } catch {}
+      return false;
     }
   };
   class ContextPromise {
@@ -263,10 +273,12 @@ export function installContextPromise<Owner>(
       this.#handled = true;
     }
     static {
-      markHandledValue = (value: unknown) => {
+      markHandledValue = (value: unknown): boolean => {
         if (typeof value === 'object' && value !== null && #native in value) {
           (value as ContextPromise).#markHandled();
+          return true;
         }
+        return false;
       };
       flushRejects = () => {
         try {
@@ -317,10 +329,27 @@ export function installContextPromise<Owner>(
         if (target.#outcome !== undefined) {
           return { outcome: nativeResolve(target.#outcome), owner: target.#owner };
         }
-        const outcome = new NativePromise<PromiseOutcome>((resolve) => {
-          if (!target.#waiters) target.#waiters = [resolve];
-          else target.#waiters[target.#waiters.length] = resolve;
-        });
+        let outcome: Promise<PromiseOutcome>;
+        if (nativeWithResolvers) {
+          // Avoid a JS executor frame that could overflow into a rejected promise.
+          const deferred = nativeWithResolvers();
+          outcome = deferred.promise;
+          if (!target.#waiters) target.#waiters = [deferred.resolve];
+          else target.#waiters[target.#waiters.length] = deferred.resolve;
+        } else {
+          let attached = false;
+          outcome = new NativePromise<PromiseOutcome>((resolve) => {
+            if (!target.#waiters) target.#waiters = [resolve];
+            else target.#waiters[target.#waiters.length] = resolve;
+            attached = true;
+          });
+          if (!attached) {
+            try {
+              tracker.onOverflow?.(outcome);
+            } catch {}
+            throw new NativeRangeError('Maximum call stack size exceeded');
+          }
+        }
         return { outcome, owner: target.#owner };
       };
       createDeferred = () => {

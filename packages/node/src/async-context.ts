@@ -102,8 +102,8 @@ export function createAsyncContext() {
   const orphans: unknown[] = [];
   let lateOrphans: WeakSet<object> | undefined;
   let drainScheduled = false;
-  let scheduleRejects: () => void = ignore;
-  let markGuestHandled: (value: unknown) => void = ignore;
+  let scheduleRejects: () => boolean = () => false;
+  let markGuestHandled: (value: unknown) => boolean = () => false;
   const scheduleDrain = () => {
     if (drainScheduled) return;
     try {
@@ -111,34 +111,43 @@ export function createAsyncContext() {
       drainScheduled = true;
     } catch {}
   };
-  const drainOrphans = () => {
+  const drainOrphans = (shallow: boolean) => {
     while (orphans.length > 0) {
       const item = orphans[orphans.length - 1];
-      if (typeof item === 'function') {
-        (item as () => void)();
-      } else if (typeof item === 'object' && item !== null) {
-        if (objectGetPrototypeOf(item) === nativePromiseProto) {
-          reflectApply(nativeThen, item, [undefined, ignore]);
-        } else {
-          markGuestHandled(item);
+      orphans.length--;
+      // Always invoked once after the loop so a re-overflow cannot spin here.
+      if (item === scheduleRejects) continue;
+      try {
+        if (typeof item === 'function') {
+          (item as () => void)();
+        } else if (typeof item === 'object' && item !== null) {
+          if (!markGuestHandled(item) && objectGetPrototypeOf(item) === nativePromiseProto) {
+            reflectApply(nativeThen, item, [undefined, ignore]);
+          }
+        }
+      } catch (err) {
+        if (!shallow && err instanceof NativeRangeError) {
+          orphans[orphans.length] = item;
+          throw err;
         }
       }
-      orphans.length--;
     }
     scheduleRejects();
   };
-  const tryDrainOrphans = () => {
+  const tryDrainOrphans = (shallow = false) => {
     try {
-      drainOrphans();
+      drainOrphans(shallow);
     } catch {
-      try {
-        scheduleDrain();
-      } catch {}
+      if (!shallow) {
+        try {
+          scheduleDrain();
+        } catch {}
+      }
     }
   };
   function runScheduledDrain() {
     drainScheduled = false;
-    tryDrainOrphans();
+    tryDrainOrphans(true);
   }
   type HookCallbacks = {
     init?: Callback;
@@ -170,12 +179,14 @@ export function createAsyncContext() {
   // its microtasks and before any later timer. The host task covers the first
   // two; guest timers flush before they run for the third.
   let destroyed: number[] = [];
-  function flushDestroys() {
-    if (orphans.length > 0) tryDrainOrphans();
-    else scheduleRejects();
+  function flushDestroys(): boolean {
+    const hadOrphans = orphans.length > 0;
+    if (hadOrphans) tryDrainOrphans(true);
+    const scheduled = scheduleRejects();
     const ids = destroyed;
     destroyed = [];
     for (const id of ids) emit('destroy', id);
+    return hadOrphans || scheduled;
   }
   function queueDestroy(id: number) {
     const idx = destroyed.length;
@@ -667,7 +678,12 @@ export function createAsyncContext() {
             try {
               resolve(val);
             } catch (err) {
-              if (typeof val === 'object' && val !== null) orphans[orphans.length] = val;
+              if (typeof val === 'object' && val !== null) {
+                orphans[orphans.length] = val;
+                try {
+                  scheduleDrain();
+                } catch {}
+              }
               throw err;
             }
           }),
@@ -677,7 +693,12 @@ export function createAsyncContext() {
             try {
               resolve(val);
             } catch (err) {
-              if (typeof val === 'object' && val !== null) orphans[orphans.length] = val;
+              if (typeof val === 'object' && val !== null) {
+                orphans[orphans.length] = val;
+                try {
+                  scheduleDrain();
+                } catch {}
+              }
               throw err;
             }
           }),
@@ -779,12 +800,25 @@ export function createAsyncContext() {
           try {
             awaited = awaitOutcome(value, ctx.owner);
           } catch (err) {
-            if (err instanceof NativeRangeError && typeof value === 'object' && value !== null)
+            if (err instanceof NativeRangeError && typeof value === 'object' && value !== null) {
               orphans[orphans.length] = value;
+              try {
+                scheduleDrain();
+              } catch {}
+            }
             throw err;
           }
-          const reaction = createResource('PROMISE', {}, awaited.owner.frame.id);
-          if (ctx.active !== undefined) closeActive(ctx);
+          let reaction: Resource;
+          try {
+            reaction = createResource('PROMISE', {}, awaited.owner.frame.id);
+            if (ctx.active !== undefined) closeActive(ctx);
+          } catch (err) {
+            orphans[orphans.length] = awaited.outcome;
+            try {
+              scheduleDrain();
+            } catch {}
+            throw err;
+          }
           ctx.pending = reaction;
           return awaited.outcome;
         },
@@ -918,6 +952,13 @@ export function createAsyncContext() {
             }
             if (!draining) drain();
           };
+          const awaitVal = (value: unknown, onOk: Callback, onErr: Callback) => {
+            try {
+              resolvePromise(value).then(onOk, onErr);
+            } catch (err) {
+              onErr(err);
+            }
+          };
           const step = (kind: Kind, arg: unknown) => {
             let res: IteratorResult<unknown, unknown>;
             try {
@@ -932,7 +973,8 @@ export function createAsyncContext() {
             }
             if (res.value instanceof AwaitMark) {
               const mode = res.value.mode;
-              resolvePromise(res.value.v).then(
+              awaitVal(
+                res.value.v,
                 (val) => {
                   if (mode === 2) {
                     step(
@@ -945,7 +987,20 @@ export function createAsyncContext() {
                     );
                     return;
                   }
-                  step(mode === 1 && isObjectLike(val) && val.done ? 'return' : 'next', val);
+                  if (mode === 1 && isObjectLike(val)) {
+                    let done: boolean;
+                    let value: unknown;
+                    try {
+                      done = Boolean(val.done);
+                      value = val.value;
+                    } catch (err) {
+                      step('throw', err);
+                      return;
+                    }
+                    step(done ? 'return' : 'next', { value, done });
+                    return;
+                  }
+                  step('next', val);
                 },
                 (err) => step('throw', err),
               );
@@ -960,7 +1015,8 @@ export function createAsyncContext() {
               finish(true, { value: res.value, done: true });
               return;
             }
-            resolvePromise(res.value).then(
+            awaitVal(
+              res.value,
               (val) => finish(true, { value: val, done: false }),
               (err) => step('throw', err),
             );
@@ -976,12 +1032,14 @@ export function createAsyncContext() {
                 if (req.kind === 'return') {
                   if (!started || completed) {
                     completed = true;
-                    resolvePromise(req.arg).then(
+                    awaitVal(
+                      req.arg,
                       (val) => finish(true, { value: val, done: true }),
                       (err) => finish(false, err),
                     );
                   } else {
-                    resolvePromise(req.arg).then(
+                    awaitVal(
+                      req.arg,
                       (val) => step('return', val),
                       (err) => step('throw', err),
                     );
@@ -1332,7 +1390,13 @@ export function createAsyncContext() {
     },
     /** True when `native` is an internal promise abandoned by a stack overflow. */
     isOrphan(native: object): boolean {
-      if (lateOrphans && reflectApply(weakSetHas, lateOrphans, [native])) return true;
+      const guest = guestPromise(native)?.promise;
+      if (
+        lateOrphans &&
+        (reflectApply(weakSetHas, lateOrphans, [native]) ||
+          (guest !== undefined && reflectApply(weakSetHas, lateOrphans, [guest])))
+      )
+        return true;
       if (orphans.length === 0) return false;
       if (!lateOrphans) lateOrphans = new NativeWeakSet();
       let found = false;
@@ -1340,10 +1404,10 @@ export function createAsyncContext() {
         const item = orphans[i];
         if (typeof item === 'object' && item !== null) {
           reflectApply(weakSetAdd, lateOrphans, [item]);
-          if (item === native) found = true;
+          if (item === native || item === guest) found = true;
         }
       }
-      tryDrainOrphans();
+      tryDrainOrphans(true);
       return found;
     },
   };
@@ -1354,10 +1418,10 @@ export function createAsyncContext() {
       adopt: (owner) => ({ frame: { ...owner.frame, stores: current.stores }, type: owner.type }),
       settled: settleResource,
       drain: () => {
-        if (orphans.length > 0) tryDrainOrphans();
+        if (orphans.length > 0) tryDrainOrphans(true);
       },
-      onOverflow: (retry) => {
-        orphans[orphans.length] = retry;
+      onOverflow: (item) => {
+        orphans[orphans.length] = item;
       },
     });
     const { ContextPromise, guest } = installed;

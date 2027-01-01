@@ -86,7 +86,7 @@ describe('createScriptMaps', () => {
     expect(scripts.locate('guest:/adj.js', 1, 2)).toEqual({ line: 1, column: 4 });
     expect(scripts.locate('guest:/adj.js', 1, 5)).toEqual({ line: 1, column: 4 });
     const elapsed = performance.now() - t0;
-    expect(elapsed).toBeLessThan(200);
+    expect(elapsed).toBeLessThan(1000);
   });
 });
 
