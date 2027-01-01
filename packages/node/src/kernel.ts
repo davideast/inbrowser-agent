@@ -458,10 +458,29 @@ function truncateFileNode(acc: NodeAccounting, len: number): void {
   touchNode(acc);
 }
 
+const FS_EPOCH_BYTES = 8;
+// Kernel-owned canonical 64-bit VFS change counter (starts at 1n; 0n is the
+// uninitialized sentinel). Incremented synchronously on every volume mutation
+// before the mutating syscall or host RPC replies.
+let fsEpochCounter = 1n;
+
+function isFsEpochBuffer(value: unknown): value is SharedArrayBuffer {
+  return value instanceof SharedArrayBuffer && value.byteLength === FS_EPOCH_BYTES;
+}
+
+function bumpFsEpoch(): void {
+  fsEpochCounter = BigInt.asUintN(64, fsEpochCounter + 1n);
+  if (fsEpochCounter === 0n) fsEpochCounter = 1n;
+  for (const proc of processes.values()) {
+    if (proc.fsEpoch) Atomics.store(proc.fsEpoch, 0, fsEpochCounter);
+  }
+}
+
 function touchNode(acc: NodeAccounting): void {
   const now = new Date();
   acc.node._mtime = now;
   acc.node._ctime = now;
+  if (acc.vol === volume) bumpFsEpoch();
   fireChangeForNode(acc);
 }
 
@@ -593,6 +612,7 @@ function installKernelVolumePolicies() {
     tn._mtime = now;
     tn._ctime = now;
     if (name !== '.' && name !== '..' && reachableLinks.has(this)) attachSubtree(link);
+    if (name !== '.' && name !== '..' && this.vol === volume) bumpFsEpoch();
     return link;
   };
 
@@ -612,6 +632,7 @@ function installKernelVolumePolicies() {
     tn._mtime = now;
     tn._ctime = now;
     if (link !== movingLink && reachableLinks.has(link)) detachSubtree(link);
+    if (this.vol === volume) bumpFsEpoch();
   };
 
   volumeProto.deleteNode = function (this: KVol, node: KNode) {
@@ -1283,6 +1304,7 @@ function restore(value: unknown) {
     }
   }
   volume = candidate;
+  bumpFsEpoch();
 }
 
 type InputPipe = {
@@ -1331,6 +1353,7 @@ interface ProcState {
   input: InputPipe;
   inputWriter: boolean;
   flow?: Int32Array;
+  fsEpoch?: BigUint64Array;
   disposeTransport: () => void;
 }
 
@@ -1831,6 +1854,7 @@ function setTimes(owner: ProcState | undefined, op: string, args: unknown[]): vo
   node._atime = new Date(ams);
   node._mtime = new Date(mms);
   node._ctime = new Date();
+  bumpFsEpoch();
   const acc = nodeAccountings.get(node);
   if (acc) fireChangeForNode(acc);
 }
@@ -2582,6 +2606,7 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     // chmod is a metadata update: do not bump mtime or atime.
     nd.mode = (nd.mode & S_IFMT) | mode;
     nd._ctime = new Date();
+    bumpFsEpoch();
     const acc = nodeAccountings.get(nd);
     if (acc) fireChangeForNode(acc);
     return;
@@ -2597,6 +2622,7 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     const nd = volume.fds[desc.memfsFd]!.node;
     nd.mode = (nd.mode & S_IFMT) | mode;
     nd._ctime = new Date();
+    bumpFsEpoch();
     const acc = nodeAccountings.get(nd);
     if (acc) fireChangeForNode(acc);
     return;
@@ -3466,13 +3492,15 @@ function attach(
   terminal: unknown,
   flow: unknown,
   sabRequests?: unknown,
+  fsEpoch?: unknown,
 ) {
   if (
     !Number.isSafeInteger(pid) ||
     pid <= 0 ||
     processes.has(pid) ||
     shared.byteLength !== HEADER_BYTES + CAPACITY ||
-    (flow !== undefined && !isFlowBuffer(flow))
+    (flow !== undefined && !isFlowBuffer(flow)) ||
+    (fsEpoch !== undefined && !isFsEpochBuffer(fsEpoch))
   )
     throw fault('EINVAL', 'Invalid process channel');
   if (reservedPids.has(pid)) {
@@ -3576,6 +3604,10 @@ function attach(
     guestMaxPayloadBytes,
     { sabRequests: sabRequests === true },
   );
+  const fsEpochView = isFsEpochBuffer(fsEpoch) ? new BigUint64Array(fsEpoch) : undefined;
+  if (fsEpochView) {
+    Atomics.store(fsEpochView, 0, fsEpochCounter);
+  }
   processes.set(pid, {
     port,
     fds,
@@ -3586,6 +3618,7 @@ function attach(
     input,
     inputWriter: piped,
     ...(isFlowBuffer(flow) ? { flow: new Int32Array(flow) } : {}),
+    ...(fsEpochView ? { fsEpoch: fsEpochView } : {}),
     disposeTransport: () => responder.dispose(),
   });
   port.onmessage = (event: MessageEvent<unknown>) => {
@@ -4088,6 +4121,7 @@ self.onmessage = (event: MessageEvent<unknown>) => {
         request.terminal,
         request.flow,
         request.sabRequests,
+        request.fsEpoch,
       );
     else if (request.op === 'remove' && typeof request.pid === 'number') removeProcess(request.pid);
     else if (request.op === 'mount' && record(request.files)) executeAtomicMount(request.files);

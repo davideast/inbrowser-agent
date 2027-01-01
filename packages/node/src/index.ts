@@ -2347,6 +2347,7 @@ export class BrowserContainer {
       try {
         channel = new MessageChannel();
         const shared = new SharedArrayBuffer(HEADER_BYTES + CAPACITY);
+        const fsEpoch = new SharedArrayBuffer(8);
         const attached = await this.rpc(
           {
             op: 'attach',
@@ -2360,6 +2361,7 @@ export class BrowserContainer {
             stdio,
             flow: flowBuf,
             sabRequests: true,
+            fsEpoch,
           },
           [channel.port1],
         ).catch((error: unknown) => {
@@ -3070,6 +3072,7 @@ export class BrowserContainer {
               outputPipes,
               fileStdio,
               shared,
+              fsEpoch,
               flow: flowBuf,
               moduleBase: new URL(modulePrefix, location.origin).href,
               port: channel.port2,
