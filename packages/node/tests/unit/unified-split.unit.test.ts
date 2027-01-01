@@ -148,6 +148,16 @@ describe('unified ESM splitting and dead transitive dependency shims', () => {
         'vendor/node-v24.23.0/',
       ]);
 
+      const syncWaitSources = await sourcesFor('sync-wait-worker.js');
+      assertNoLeak('sync-wait-worker.js', syncWaitSources, [
+        'node_modules/memfs/',
+        'node_modules/acorn/',
+        'node_modules/esbuild-wasm/',
+        'node_modules/buffer/',
+        'node_modules/readable-stream/',
+        'vendor/node-v24.23.0/',
+      ]);
+
       const processSources = await sourcesFor('process.js');
       assertNoLeak('process.js', processSources, [
         'node_modules/memfs/',

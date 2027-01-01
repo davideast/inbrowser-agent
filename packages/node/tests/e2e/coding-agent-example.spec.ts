@@ -278,7 +278,11 @@ async function startThreeOriginServers(appDistDir: string, nodeDistDir: string) 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(html);
       return;
     }
-    if (pathname === '/kernel.js' || pathname === '/process.js') {
+    if (
+      pathname === '/kernel.js' ||
+      pathname === '/process.js' ||
+      pathname === '/sync-wait-worker.js'
+    ) {
       res.setHeader(
         'Content-Security-Policy',
         "worker-src 'self' blob:; object-src 'none'; base-uri 'none'",

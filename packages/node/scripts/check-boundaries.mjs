@@ -133,6 +133,7 @@ const guestInternal = (file) =>
   file === 'fs.ts' ||
   file === 'http.ts' ||
   file === 'child-process.ts' ||
+  file === 'sync-wait-worker.ts' ||
   file === 'worker-threads.ts' ||
   file === 'context-compiler.ts' ||
   file.startsWith('builtins/') ||
@@ -154,6 +155,33 @@ for (const entry of [
     if (seen.has(cur)) continue;
     seen.add(cur);
     if (guestInternal(cur)) failures.push(`${entry}: reachable guest-process internal ${cur}`);
+    for (const next of graph.get(cur) ?? []) stack.push(next);
+  }
+}
+
+// Keep the sync-wait helper Worker isolated from the full guest runtime so
+// pre-booting it stays lightweight.
+if (graph.has('sync-wait-worker.ts')) {
+  const forbiddenInSyncWait = (file) =>
+    file === 'process.ts' ||
+    file === 'loader.ts' ||
+    file === 'sync-esm.ts' ||
+    file === 'fs.ts' ||
+    file === 'http.ts' ||
+    file === 'child-process.ts' ||
+    file === 'worker-threads.ts' ||
+    file === 'context-compiler.ts' ||
+    file === 'context-compiler-worker.ts' ||
+    file.startsWith('builtins/') ||
+    file.startsWith('test-runner/');
+  const seen = new Set();
+  const stack = ['sync-wait-worker.ts'];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    if (forbiddenInSyncWait(cur))
+      failures.push(`sync-wait-worker.ts: reachable guest-process runtime ${cur}`);
     for (const next of graph.get(cur) ?? []) stack.push(next);
   }
 }
