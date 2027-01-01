@@ -134,7 +134,6 @@ const SPECS: PackSpec[] = [
       'package/dist/process.js',
       'package/dist/sw.js',
       'package/dist/service-worker.js',
-      'package/dist/context-compiler-worker.js',
       'package/dist/sync-wait-worker.js',
       'package/dist/sqlite.wasm',
       'package/dist/zlib-brotli.wasm',

@@ -26,37 +26,25 @@ function isObjectLike(value: unknown): value is Record<string, unknown> {
 const disposeSymbol: symbol =
   typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('Symbol.dispose');
 const asyncDisposeSymbol: symbol =
-  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-    ? typeof Symbol.asyncDispose === 'symbol'
-      ? Symbol.asyncDispose
-      : Symbol.for('Symbol.asyncDispose')
-    : disposeSymbol;
-const NativeSuppressedError =
-  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-    ? (
-        globalThis as {
-          SuppressedError?: new (error: unknown, suppressed: unknown, message?: string) => Error;
-        }
-      ).SuppressedError
-    : undefined;
-const asyncGenInstanceProto =
-  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-    ? (objectCreate(
-        objectGetPrototypeOf(objectGetPrototypeOf((async function* () {})())) as object,
-      ) as object)
-    : (null as unknown as object);
-const syncGenProto =
-  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-    ? (objectGetPrototypeOf(objectGetPrototypeOf((function* () {})())) as {
-        next: Callback;
-        throw: Callback;
-        return: Callback;
-      })
-    : (null as unknown as { next: Callback; throw: Callback; return: Callback });
-const syncGenMethods =
-  typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-    ? { next: syncGenProto.next, throw: syncGenProto.throw, return: syncGenProto.return }
-    : (null as unknown as { next: Callback; throw: Callback; return: Callback });
+  typeof Symbol.asyncDispose === 'symbol' ? Symbol.asyncDispose : Symbol.for('Symbol.asyncDispose');
+const NativeSuppressedError = (
+  globalThis as {
+    SuppressedError?: new (error: unknown, suppressed: unknown, message?: string) => Error;
+  }
+).SuppressedError;
+const asyncGenInstanceProto = objectCreate(
+  objectGetPrototypeOf(objectGetPrototypeOf((async function* () {})())) as object,
+) as object;
+const syncGenProto = objectGetPrototypeOf(objectGetPrototypeOf((function* () {})())) as {
+  next: Callback;
+  throw: Callback;
+  return: Callback;
+};
+const syncGenMethods = {
+  next: syncGenProto.next,
+  throw: syncGenProto.throw,
+  return: syncGenProto.return,
+};
 
 function invalidArgument(message: string): TypeError {
   return objectAssign(new NativeTypeError(message), { code: 'ERR_INVALID_ARG_TYPE' });
@@ -562,10 +550,7 @@ export function createAsyncContext() {
         unknown
       >;
       const wrapped: Record<string, Callback> = {};
-      const keys =
-        typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-          ? ['next', 'return', 'throw']
-          : ['next', 'return'];
+      const keys = ['next', 'return', 'throw'];
       for (const key of keys) {
         const method = iterator[key];
         if (typeof method !== 'function') continue;
@@ -578,10 +563,7 @@ export function createAsyncContext() {
             const done = step.done;
             resolvePromise(step.value).then(
               (value) => resolve({ value, done }),
-              typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' &&
-                __INBROWSER_NATIVE_AWAIT__ &&
-                key !== 'return' &&
-                !done
+              key !== 'return' && !done
                 ? (error) => {
                     try {
                       const ret = iterator.return;
@@ -597,10 +579,7 @@ export function createAsyncContext() {
       }
       return wrapped;
     },
-    nativeAwait: undefined as Record<string, unknown> | undefined,
-  };
-  if (typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__) {
-    modules.nativeAwait = (() => {
+    nativeAwait: (() => {
       type AsyncCtx = {
         owner: Resource;
         resolve: Callback;
@@ -800,7 +779,8 @@ export function createAsyncContext() {
           try {
             awaited = awaitOutcome(value, ctx.owner);
           } catch (err) {
-            if (typeof value === 'object' && value !== null) orphans[orphans.length] = value;
+            if (err instanceof NativeRangeError && typeof value === 'object' && value !== null)
+              orphans[orphans.length] = value;
             throw err;
           }
           const reaction = createResource('PROMISE', {}, awaited.owner.frame.id);
@@ -1101,8 +1081,8 @@ export function createAsyncContext() {
           if (box[0]) throw box[1];
         },
       };
-    })();
-  }
+    })() as Record<string, unknown>,
+  };
   /**
    * Node's MessagePort and BroadcastChannel are handles: their listeners run in
    * the context that created the channel, not the one that registered or posted.

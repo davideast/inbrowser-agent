@@ -18,7 +18,6 @@ const REQUIRED_DIST_FILES = [
   'process.js',
   'sw.js',
   'preview-socket.js',
-  'context-compiler-worker.js',
   'sync-wait-worker.js',
   'preview-origin/__inbrowser_preview_sw.js',
   'preview-origin/__inbrowser__/bridge.html',
@@ -31,19 +30,15 @@ const REQUIRED_DIST_FILES = [
 ];
 
 const CORE_WASM_SIDECARS = ['sqlite.wasm', 'zlib-brotli.wasm', 'zlib-zstd.wasm'];
-const OPTIONAL_WASM_SIDECARS = ['context-esbuild.wasm'];
 
 function parseArgs(argv) {
   const opts = {
     skipBuild: false,
     jsonOut: null,
-    requireContextWasm: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--skip-build') opts.skipBuild = true;
-    else if (arg === '--allow-missing-context-wasm') opts.requireContextWasm = false;
-    else if (arg === '--require-context-wasm') opts.requireContextWasm = true;
     else if (arg === '--json-out' && argv[i + 1]) opts.jsonOut = path.resolve(argv[++i]);
   }
   return opts;
@@ -160,11 +155,7 @@ async function main() {
     throw new Error('dist/ directory missing. Run bun run --cwd packages/node build first.');
   }
 
-  const required = [
-    ...REQUIRED_DIST_FILES,
-    ...CORE_WASM_SIDECARS,
-    ...(opts.requireContextWasm ? OPTIONAL_WASM_SIDECARS : []),
-  ];
+  const required = [...REQUIRED_DIST_FILES, ...CORE_WASM_SIDECARS];
   const missing = required.filter((rel) => !existsSync(path.join(distDir, rel)));
   if (missing.length > 0) {
     throw new Error(`Missing required dist artifacts: ${missing.join(', ')}`);
@@ -257,11 +248,9 @@ async function main() {
       'process.js': files['process.js'],
       'sw.js': files['sw.js'],
       'service-worker.js': files['service-worker.js'],
-      'context-compiler-worker.js': files['context-compiler-worker.js'],
       'sync-wait-worker.js': files['sync-wait-worker.js'],
       'preview-socket.js': files['preview-socket.js'],
       'preview-origin/__inbrowser_preview_sw.js': files['preview-origin/__inbrowser_preview_sw.js'],
-      'context-esbuild.wasm': files['context-esbuild.wasm'] ?? null,
       'zlib-brotli.wasm': files['zlib-brotli.wasm'],
       'sqlite.wasm': files['sqlite.wasm'],
       'zlib-zstd.wasm': files['zlib-zstd.wasm'],

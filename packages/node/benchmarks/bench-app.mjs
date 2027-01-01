@@ -792,7 +792,8 @@ function buildHostHtml(previewPort) {
 <meta charset="utf-8" />
 <title>@inbrowser/node app benchmark</title>
 <script type="module">
-  import { BrowserContainer } from '/engine/runtime.js';
+  import * as runtime from '/engine/runtime.js';
+  const { BrowserContainer } = runtime;
 
   const COUNTERS_GLOBAL = ${JSON.stringify(BENCH_COUNTERS_GLOBAL)};
   const PREVIEW_PORT = ${previewPort};
@@ -901,7 +902,9 @@ function buildHostHtml(previewPort) {
           embedderPolicy: 'require-corp',
         },
         asyncContext: 'experimental',
-        contextCompilerWasmURL: wasmURL,
+        ...(runtime.CONTEXT_ESBUILD_WASM_VERSION && wasmURL
+          ? { contextCompilerWasmURL: wasmURL }
+          : {}),
       });
       counters = globalThis[COUNTERS_GLOBAL] ?? null;
       if (counters) counters.setIdle();
@@ -1207,7 +1210,7 @@ function closeServer(server) {
 async function startBenchServers({ port, bundleBuffer, esbuildWasmPath, initialDistDir }) {
   const previewPort = port + 1;
   const hostHtml = Buffer.from(buildHostHtml(previewPort), 'utf8');
-  const esbuildWasm = fs.readFileSync(esbuildWasmPath);
+  const esbuildWasm = esbuildWasmPath ? fs.readFileSync(esbuildWasmPath) : null;
   let activeDistDir = path.resolve(initialDistDir);
 
   const sendFile = (res, filePath, status = 200) => {
@@ -1237,7 +1240,7 @@ async function startBenchServers({ port, bundleBuffer, esbuildWasmPath, initialD
       res.end(bundleBuffer);
       return;
     }
-    if (pathname === '/esbuild.wasm') {
+    if (pathname === '/esbuild.wasm' && esbuildWasm) {
       res.writeHead(200, { 'Content-Type': MIME['.wasm'] });
       res.end(esbuildWasm);
       return;
@@ -2192,7 +2195,6 @@ function printAbReport(opts, schedule, runs, analyses, loadReport) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const esbuildWasmPath = req.resolve('esbuild-wasm/esbuild.wasm');
   const runsCounts = opts.mode === 'counts' || opts.mode === 'all';
   const runsTiming = opts.mode === 'timing' || opts.mode === 'all';
   const runsAb = opts.mode === 'ab';
@@ -2208,6 +2210,21 @@ async function main() {
   if (runsCounts) {
     if (opts.skipBuild) assertInstrumentedDist(opts.instrumentedDistDir);
     else buildInstrumentedDist(opts.instrumentedDistDir);
+  }
+  const testedDistDirs = [
+    ...(runsTiming ? [opts.distDir] : []),
+    ...(runsAb ? [opts.baseDistDir, opts.headDistDir] : []),
+    ...(runsCounts ? [opts.instrumentedDistDir] : []),
+  ];
+  let esbuildWasmPath = null;
+  if (testedDistDirs.some((dir) => fs.existsSync(path.join(dir, 'context-compiler-worker.js')))) {
+    try {
+      esbuildWasmPath = req.resolve('esbuild-wasm/esbuild.wasm');
+    } catch (err) {
+      const wsPkg = path.join(repoRoot, 'packages/workspace/package.json');
+      if (!fs.existsSync(wsPkg)) throw err;
+      esbuildWasmPath = createRequire(wsPkg).resolve('esbuild-wasm/esbuild.wasm');
+    }
   }
   const nodeVersion = runsNode ? verifyOracleNode(opts.oracleBin) : null;
 

@@ -55,17 +55,10 @@ export function installContextPromise<Owner>(
   const nativeAllSettled = NativePromise.allSettled;
   const nativeRace = NativePromise.race;
   const nativeAny = NativePromise.any;
-  const nullOutcome =
-    typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-      ? nativeResolve(makeOutcome(true, null))
-      : undefined;
-  const undefOutcome =
-    typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__
-      ? nativeResolve(makeOutcome(true, undefined))
-      : undefined;
-  type Box = { value: unknown };
-  // The engine promise behind each guest promise only schedules reactions. Its
-  // species keeps the promises that scheduling derives out of the guest's sight.
+  const nullOutcome = nativeResolve(makeOutcome(true, null));
+  const undefOutcome = nativeResolve(makeOutcome(true, undefined));
+  // Sentinel engine promise allocated only for unhandled rejections. Its
+  // species keeps the promises that silencing derives out of the guest's sight.
   class SchedulingPromise<Value> extends NativePromise<Value> {
     static get [Symbol.species]() {
       return NativePromise;
@@ -111,7 +104,7 @@ export function installContextPromise<Owner>(
     }
   };
   class ContextPromise {
-    #native: Promise<Box> | undefined;
+    #native: Promise<unknown> | undefined;
     #owner: Owner;
     #outcome: PromiseOutcome | undefined;
     #waiters: Array<(outcome: PromiseOutcome) => void> | undefined;
@@ -206,8 +199,17 @@ export function installContextPromise<Owner>(
         } catch (error) {
           if (!resolved) {
             resolved = true;
-            reject(error);
-            committed = true;
+            try {
+              reject(error);
+              committed = true;
+            } catch (rejectErr) {
+              if (!this.#native) this.#handled = true;
+              else
+                try {
+                  this.#markHandled();
+                } catch {}
+              throw rejectErr;
+            }
           } else if (!committed) {
             // `adopt` or `reject` aborted (e.g. stack overflow) before
             // settling or queuing adoption; rethrow instead of returning a
@@ -221,51 +223,33 @@ export function installContextPromise<Owner>(
           }
         }
       };
-      if (typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__) {
-        const settle = (ok: boolean, value: unknown) => {
-          const outcome = makeOutcome(ok, value);
-          // Notify `promiseResolve` hooks before setting `#outcome` so any
-          // `p.then()` registered inside the hook queues after prior waiters.
-          try {
-            tracker.settled(owner);
-          } finally {
-            this.#outcome = outcome;
-            if (!ok && !this.#handled) {
-              pendingRejects[pendingRejects.length] = this;
-              if (!rejectsScheduled) {
-                try {
-                  scheduleRejects();
-                } catch {}
-              }
-            }
-            const waiters = this.#waiters;
-            if (waiters) {
-              this.#waiters = undefined;
-              for (let i = 0; i < waiters.length; i++) waiters[i](outcome);
+      const settle = (ok: boolean, value: unknown) => {
+        const outcome = makeOutcome(ok, value);
+        // Notify `promiseResolve` hooks before setting `#outcome` so any
+        // `p.then()` registered inside the hook queues after prior waiters.
+        try {
+          tracker.settled(owner);
+        } finally {
+          this.#outcome = outcome;
+          if (!ok && !this.#handled) {
+            pendingRejects[pendingRejects.length] = this;
+            if (!rejectsScheduled) {
+              try {
+                scheduleRejects();
+              } catch {}
             }
           }
-        };
-        runExecutor(
-          (value) => settle(true, value),
-          (error) => settle(false, error),
-        );
-      } else {
-        const native = new SchedulingPromise<Box>((settleFulfilled, settleRejected) => {
-          // Hooks observe settlement, not the call that started resolution.
-          runExecutor(
-            (value) => {
-              tracker.settled(owner);
-              settleFulfilled({ value });
-            },
-            (error) => {
-              tracker.settled(owner);
-              settleRejected(error);
-            },
-          );
-        });
-        this.#native = native;
-        reflectApply(weakMapSet, guests, [native, { promise: this, owner }]);
-      }
+          const waiters = this.#waiters;
+          if (waiters) {
+            this.#waiters = undefined;
+            for (let i = 0; i < waiters.length; i++) waiters[i](outcome);
+          }
+        }
+      };
+      runExecutor(
+        (value) => settle(true, value),
+        (error) => settle(false, error),
+      );
     }
     #markHandled() {
       if (this.#handled) return;
@@ -279,83 +263,81 @@ export function installContextPromise<Owner>(
       this.#handled = true;
     }
     static {
-      if (typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__) {
-        markHandledValue = (value: unknown) => {
-          if (typeof value === 'object' && value !== null && #native in value) {
-            (value as ContextPromise).#markHandled();
+      markHandledValue = (value: unknown) => {
+        if (typeof value === 'object' && value !== null && #native in value) {
+          (value as ContextPromise).#markHandled();
+        }
+      };
+      flushRejects = () => {
+        try {
+          tracker.drain?.();
+        } finally {
+          rejectsScheduled = false;
+        }
+        while (pendingRejects.length > 0) {
+          const list = pendingRejects;
+          pendingRejects = [];
+          for (let i = 0; i < list.length; i++) {
+            const p = list[i];
+            if (p.#handled || p.#native !== undefined) continue;
+            const outcome = p.#outcome;
+            if (!outcome || outcome.ok) continue;
+            let rejectNative!: (reason: unknown) => void;
+            const native = new SchedulingPromise<unknown>((_res, rej) => {
+              rejectNative = rej;
+            });
+            // Record ownership before rejecting so an overflow in WeakMap.set
+            // can never leave an unowned rejected sentinel promise.
+            reflectApply(weakMapSet, guests, [native, { promise: p, owner: p.#owner }]);
+            p.#native = native;
+            rejectNative(outcome.value);
           }
+        }
+      };
+      awaitOutcome = (value: unknown, asyncOwner?: Owner) => {
+        if (value === null || (typeof value !== 'object' && !callable(value))) {
+          const outcome =
+            value === null
+              ? nullOutcome
+              : value === undefined
+                ? undefOutcome
+                : nativeResolve(makeOutcome(true, value));
+          const owner = tracker.create({}, asyncOwner);
+          tracker.settled(owner);
+          return { outcome, owner };
+        }
+        let target: ContextPromise;
+        if (#native in value && value.constructor === ContextPromise) {
+          target = value as ContextPromise;
+        } else {
+          parent = asyncOwner;
+          target = new ContextPromise((resolve: Callback) => resolve(value));
+        }
+        target.#markHandled();
+        if (target.#outcome !== undefined) {
+          return { outcome: nativeResolve(target.#outcome), owner: target.#owner };
+        }
+        const outcome = new NativePromise<PromiseOutcome>((resolve) => {
+          if (!target.#waiters) target.#waiters = [resolve];
+          else target.#waiters[target.#waiters.length] = resolve;
+        });
+        return { outcome, owner: target.#owner };
+      };
+      createDeferred = () => {
+        let resolve!: Callback;
+        let reject!: Callback;
+        const promise = new ContextPromise((res: Callback, rej: Callback) => {
+          resolve = res;
+          reject = rej;
+        });
+        return {
+          promise,
+          resolve,
+          reject,
+          owner: promise.#owner,
+          markHandled: () => promise.#markHandled(),
         };
-        flushRejects = () => {
-          try {
-            tracker.drain?.();
-          } finally {
-            rejectsScheduled = false;
-          }
-          while (pendingRejects.length > 0) {
-            const list = pendingRejects;
-            pendingRejects = [];
-            for (let i = 0; i < list.length; i++) {
-              const p = list[i];
-              if (p.#handled || p.#native !== undefined) continue;
-              const outcome = p.#outcome;
-              if (!outcome || outcome.ok) continue;
-              let rejectNative!: (reason: unknown) => void;
-              const native = new SchedulingPromise<Box>((_res, rej) => {
-                rejectNative = rej;
-              });
-              // Record ownership before rejecting so an overflow in WeakMap.set
-              // can never leave an unowned rejected sentinel promise.
-              reflectApply(weakMapSet, guests, [native, { promise: p, owner: p.#owner }]);
-              p.#native = native;
-              rejectNative(outcome.value);
-            }
-          }
-        };
-        awaitOutcome = (value: unknown, asyncOwner?: Owner) => {
-          if (value === null || (typeof value !== 'object' && !callable(value))) {
-            const outcome =
-              value === null
-                ? nullOutcome!
-                : value === undefined
-                  ? undefOutcome!
-                  : nativeResolve(makeOutcome(true, value));
-            const owner = tracker.create({}, asyncOwner);
-            tracker.settled(owner);
-            return { outcome, owner };
-          }
-          let target: ContextPromise;
-          if (#native in value && value.constructor === ContextPromise) {
-            target = value as ContextPromise;
-          } else {
-            parent = asyncOwner;
-            target = new ContextPromise((resolve: Callback) => resolve(value));
-          }
-          target.#markHandled();
-          if (target.#outcome !== undefined) {
-            return { outcome: nativeResolve(target.#outcome), owner: target.#owner };
-          }
-          const outcome = new NativePromise<PromiseOutcome>((resolve) => {
-            if (!target.#waiters) target.#waiters = [resolve];
-            else target.#waiters[target.#waiters.length] = resolve;
-          });
-          return { outcome, owner: target.#owner };
-        };
-        createDeferred = () => {
-          let resolve!: Callback;
-          let reject!: Callback;
-          const promise = new ContextPromise((res: Callback, rej: Callback) => {
-            resolve = res;
-            reject = rej;
-          });
-          return {
-            promise,
-            resolve,
-            reject,
-            owner: promise.#owner,
-            markHandled: () => promise.#markHandled(),
-          };
-        };
-      }
+      };
     }
     // Engine promises reach guest code from host APIs and from the runtime's own
     // async functions. They pass this constructor's brand checks, and their
@@ -386,61 +368,29 @@ export function installContextPromise<Owner>(
       // only runs in a later job, after `derived` has been assigned.
       parent = this.#owner;
       const derived: ContextPromise = new ContextPromise((resolve: Callback, reject: Callback) => {
-        if (typeof __INBROWSER_NATIVE_AWAIT__ !== 'undefined' && __INBROWSER_NATIVE_AWAIT__) {
-          this.#markHandled();
-          const react = (outcome: PromiseOutcome) =>
-            tracker.run(
-              derived.#owner,
-              () => {
-                try {
-                  if (outcome.ok) resolve(onFulfilled ? onFulfilled(outcome.value) : outcome.value);
-                  else if (onRejected) resolve(onRejected(outcome.value));
-                  else reject(outcome.value);
-                } catch (caught) {
-                  reject(caught);
-                }
-              },
-              [],
-            );
-          const settled = this.#outcome;
-          if (settled !== undefined) {
-            enqueue(() => react(settled));
-          } else {
-            const waiter = (outcome: PromiseOutcome) => enqueue(() => react(outcome));
-            if (!this.#waiters) this.#waiters = [waiter];
-            else this.#waiters[this.#waiters.length] = waiter;
-          }
-          return;
+        this.#markHandled();
+        const react = (outcome: PromiseOutcome) =>
+          tracker.run(
+            derived.#owner,
+            () => {
+              try {
+                if (outcome.ok) resolve(onFulfilled ? onFulfilled(outcome.value) : outcome.value);
+                else if (onRejected) resolve(onRejected(outcome.value));
+                else reject(outcome.value);
+              } catch (caught) {
+                reject(caught);
+              }
+            },
+            [],
+          );
+        const settled = this.#outcome;
+        if (settled !== undefined) {
+          enqueue(() => react(settled));
+        } else {
+          const waiter = (outcome: PromiseOutcome) => enqueue(() => react(outcome));
+          if (!this.#waiters) this.#waiters = [waiter];
+          else this.#waiters[this.#waiters.length] = waiter;
         }
-        reflectApply(nativeThen, this.#native, [
-          (value: unknown) =>
-            tracker.run(
-              derived.#owner,
-              () => {
-                // The private native promise is fulfilled exclusively with Box values.
-                const box = value as Box;
-                try {
-                  resolve(onFulfilled ? onFulfilled(box.value) : box.value);
-                } catch (error) {
-                  reject(error);
-                }
-              },
-              [],
-            ),
-          (error: unknown) =>
-            tracker.run(
-              derived.#owner,
-              () => {
-                try {
-                  if (onRejected) resolve(onRejected(error));
-                  else reject(error);
-                } catch (caught) {
-                  reject(caught);
-                }
-              },
-              [],
-            ),
-        ]);
       });
       return derived;
     }

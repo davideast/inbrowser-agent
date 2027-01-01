@@ -314,7 +314,7 @@ describe('compileNativeAwait', () => {
     ].join('\n');
     const res = compileNativeAwait(src, H, { trackEdits: true });
     const maps = createScriptMaps(1 << 20);
-    maps.register('guest:/t.cjs', '', { lineOffset: 2, firstLineShift: 0, edits: res.edits });
+    maps.register('guest:/t.cjs', { lineOffset: 2, edits: res.edits });
 
     const posOf = (text: string, needle: string) => {
       const idx = text.indexOf(needle);
@@ -332,7 +332,7 @@ describe('compileNativeAwait', () => {
     const faSrc =
       'async function f() {\n  for await (const x of\n    BOOM()\n  ) {\n    OK();\n  }\n}';
     const faRes = compileNativeAwait(faSrc, H, { trackEdits: true });
-    maps.register('guest:/fa.cjs', '', { lineOffset: 0, firstLineShift: 0, edits: faRes.edits });
+    maps.register('guest:/fa.cjs', { lineOffset: 0, edits: faRes.edits });
     for (const marker of ['BOOM', 'OK']) {
       const g = posOf(faRes.source, marker);
       expect(maps.locate('guest:/fa.cjs', g.line, g.column), marker).toEqual(posOf(faSrc, marker));
@@ -342,7 +342,7 @@ describe('compileNativeAwait', () => {
     for (const sep of ['\r', '\r\n', '\u2028', '\u2029']) {
       const lbSrc = `async function f() {${sep}  const x = await 1; MARK();${sep}}`;
       const lbRes = compileNativeAwait(lbSrc, H, { trackEdits: true });
-      maps.register('guest:/lb.cjs', '', { lineOffset: 0, firstLineShift: 0, edits: lbRes.edits });
+      maps.register('guest:/lb.cjs', { lineOffset: 0, edits: lbRes.edits });
       const posLb = (t: string, needle: string) => {
         const ls = t.slice(0, t.indexOf(needle)).split(/\r\n|\r|\n|\u2028|\u2029/);
         return { line: ls.length, column: ls[ls.length - 1].length + 1 };

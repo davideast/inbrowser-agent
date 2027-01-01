@@ -37,16 +37,12 @@ function canonicalizePath(targetPath) {
 export function resolveBuildOptions(argv, env, pkgRoot, cwd = process.cwd()) {
   const defaultDistDir = path.join(pkgRoot, 'dist');
   let enableSourcemaps = env.INBROWSER_NODE_SOURCEMAPS === '1';
-  let includeContextWasm = env.INBROWSER_NODE_CONTEXT_WASM === '1';
-  let enableNativeAwait = env.INBROWSER_NODE_NATIVE_AWAIT === '1';
   let instrumentCounters = false;
   let outdirArg = null;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--sourcemap') enableSourcemaps = true;
-    else if (arg === '--include-context-wasm') includeContextWasm = true;
-    else if (arg === '--native-await') enableNativeAwait = true;
     else if (arg === '--instrument-counters') instrumentCounters = true;
     else if (arg === '--outdir') {
       const next = argv[++i];
@@ -83,8 +79,6 @@ export function resolveBuildOptions(argv, env, pkgRoot, cwd = process.cwd()) {
 
   return {
     enableSourcemaps,
-    includeContextWasm,
-    enableNativeAwait,
     instrumentCounters,
     outDir,
     isDefaultDist,
@@ -178,8 +172,6 @@ async function runBuild() {
   const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
   const {
     enableSourcemaps,
-    includeContextWasm,
-    enableNativeAwait,
     instrumentCounters,
     outDir: distDir,
     isDefaultDist,
@@ -194,7 +186,6 @@ async function runBuild() {
     'process.env.NODE_DEBUG': 'false',
     'process.env.NODE_ENV': '"production"',
     __INBROWSER_BENCH_COUNTERS__: instrumentCounters ? 'true' : 'false',
-    __INBROWSER_NATIVE_AWAIT__: enableNativeAwait ? 'true' : 'false',
   };
 
   const sharedBundleOptions = {
@@ -300,7 +291,7 @@ async function runBuild() {
     },
   };
 
-  // Bundle the 6 ESM entries together with chunk splitting so shared code
+  // Bundle the 5 ESM entries together with chunk splitting so shared code
   // (buffer, base64-js, ieee754, process/browser.js, protocol, errors,
   // resource-policy, snapshot, service-worker) is emitted once.
   const esmResult = await build({
@@ -310,7 +301,6 @@ async function runBuild() {
     entryPoints: {
       runtime: 'src/index.ts',
       kernel: 'src/kernel.ts',
-      'context-compiler-worker': 'src/context-compiler-worker.ts',
       'sync-wait-worker': 'src/sync-wait-worker.ts',
       'service-worker': 'src/service-worker.ts',
       process: 'src/process.ts',
@@ -337,12 +327,6 @@ async function runBuild() {
     await writeFile(destPath, stripWasmCustomSections(raw));
   };
 
-  if (includeContextWasm) {
-    await writeStrippedWasmFile(
-      req.resolve('esbuild-wasm/esbuild.wasm'),
-      path.join(distDir, 'context-esbuild.wasm'),
-    );
-  }
   await writeStrippedWasmFile(
     req.resolve('wasm-brotli/wasm_brotli_browser_bg.wasm'),
     path.join(distDir, 'zlib-brotli.wasm'),

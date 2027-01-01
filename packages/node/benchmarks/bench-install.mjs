@@ -269,7 +269,6 @@ async function measureDistBytes() {
     'preview-socket.js',
     'sw.js',
     'service-worker.js',
-    'context-esbuild.wasm',
     'zlib-brotli.wasm',
     'sqlite.wasm',
     'zlib-zstd.wasm',

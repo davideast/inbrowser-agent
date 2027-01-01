@@ -41,8 +41,7 @@ import { commitWorkspace, loadWorkspace } from './workspace-store';
 export type { StartupConfiguration, CheckpointReceipt } from './workspace-checkpoint';
 import { SEEK_CUR, SEEK_END, SEEK_SET, type StdioBindings, isStdioBindings } from './protocol';
 export { SEEK_CUR, SEEK_END, SEEK_SET };
-export { CONTEXT_ESBUILD_WASM_VERSION } from './context-esbuild-version';
-import { assetLocation, contextCompilerWasmLocation } from './asset-location';
+import { assetLocation } from './asset-location';
 import {
   BENCH_GUEST_PROCESSES_STARTED,
   BENCH_GUEST_THREADS_STARTED,
@@ -125,17 +124,8 @@ export type {
 } from './package-cache-store';
 
 export interface BootOptions {
-  /** Experimental browser compilation and async context propagation. */
+  /** Experimental in-process async context propagation and compilation. */
   asyncContext?: 'experimental';
-  /**
-   * Optional URL to `esbuild.wasm` used by `asyncContext: 'experimental'`.
-   * The binary must be from `esbuild-wasm` at exactly `CONTEXT_ESBUILD_WASM_VERSION`
-   * (also declared as an optional peer dependency); the bundled worker host enforces
-   * exact `--service` pairing and init runs a trivial probe transform to fail fast.
-   * Accepts an `https:` URL or a same-origin `http:` / relative URL.
-   * Defaults to `context-esbuild.wasm` adjacent to `context-compiler-worker.js`.
-   */
-  contextCompilerWasmURL?: string;
   assetBaseURL?: string;
   serviceWorker?: 'register' | 'existing';
   /**
@@ -656,7 +646,6 @@ export class BrowserContainer {
     private readonly assetBaseURL: URL,
     private readonly serviceWorkerMode: 'register' | 'existing',
     previewOrigin?: PreviewOriginOptions,
-    private readonly contextCompilerWasmURL?: string,
     private readonly packageCacheBackend: PackageCacheBackend = 'indexeddb',
     identity: { id: string; secret: string; query: string } = { id: '', secret: '', query: '' },
     private readonly claimOnUncontrolled = false,
@@ -741,7 +730,6 @@ export class BrowserContainer {
         (key) =>
           ![
             'asyncContext',
-            'contextCompilerWasmURL',
             'httpAgentMode',
             'httpOmitHeaders',
             'httpAllowedHosts',
@@ -771,10 +759,6 @@ export class BrowserContainer {
     // Like the policy below, the preview origin template and HTTP egress policy
     // are validated before any Worker or service-worker registration exists.
     const previewOrigin = parsePreviewOptions(options.preview, location.origin);
-    const contextCompilerWasmURL = contextCompilerWasmLocation(
-      options.contextCompilerWasmURL,
-      location.href,
-    );
     const egressPolicy = validateHttpEgressPolicy(
       options.httpEgress,
       options.httpAllowedHosts,
@@ -812,7 +796,6 @@ export class BrowserContainer {
       assetBase,
       options.serviceWorker ?? 'register',
       previewOrigin,
-      contextCompilerWasmURL,
       options.packageCacheBackend ?? 'indexeddb',
       identity,
       options.claimOnUncontrolled ?? options.serviceWorker !== 'existing',
@@ -3048,9 +3031,6 @@ export class BrowserContainer {
               httpOmitHeaders: this.httpOmitHeaders,
               resources: this.policy,
               asyncContext: this.asyncContext,
-              ...(this.contextCompilerWasmURL !== undefined
-                ? { contextCompilerWasmURL: this.contextCompilerWasmURL }
-                : {}),
               command,
               stdinPipe,
               pid,

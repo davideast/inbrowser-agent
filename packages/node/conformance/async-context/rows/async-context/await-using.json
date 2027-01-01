@@ -3,11 +3,11 @@
   "surface": "async-context",
   "title": "await using and using disposal order, SuppressedError, and ALS",
   "lane": "core-loader",
-  "status": "diverged",
+  "status": "conforms",
   "oracleTarget": "v24.23.0",
   "probe": "probes/await-using.cjs",
   "bootOptions": {
     "asyncContext": "experimental"
   },
-  "notes": "Diverged in Chromium against Node v24.23.0: lifo, earlyReturn, and suppressed match, but withScope leaves the store as \"scoped\" instead of restoring \"outer\" after block exit when paired with await using."
+  "notes": "Verified differentially against Node v24.23.0 with asyncContext: experimental: lifo, earlyReturn, SuppressedError, and withScope restoration paired with await using match."
 }

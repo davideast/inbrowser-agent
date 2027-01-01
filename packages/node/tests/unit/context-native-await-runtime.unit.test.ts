@@ -1,6 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createAsyncContext } from '../../src/async-context';
-import { createContextCompiler } from '../../src/context-compiler';
+import {
+  createContextCompiler,
+  describeBytes,
+  replyTooLarge,
+  sourceTooLarge,
+} from '../../src/context-compiler';
 import { LimitError } from '../../src/errors';
 import { createLifecycle } from '../../src/process-lifecycle';
 import {
@@ -35,7 +40,7 @@ function restoreGlobals() {
 
 describe('native-await runtime execution', () => {
   let ac: ReturnType<typeof createAsyncContext>;
-  let compile: Awaited<ReturnType<typeof createContextCompiler>>;
+  let compile: ReturnType<typeof createContextCompiler>;
   const unhandled: { reason: unknown; promise: object }[] = [];
   const onUnhandled = (reason: unknown, promise: Promise<unknown>) => {
     unhandled.push({ reason, promise });
@@ -47,10 +52,10 @@ describe('native-await runtime execution', () => {
     return new Function(...keys, compiled)(...keys.map((k) => env[k]));
   };
 
-  beforeAll(async () => {
+  beforeAll(() => {
     process.on('unhandledRejection', onUnhandled);
     ac = createAsyncContext();
-    compile = await createContextCompiler(ac.modules);
+    compile = createContextCompiler(ac.modules);
     ac.install();
   });
 
@@ -710,14 +715,37 @@ describe('native-await runtime execution', () => {
     expect(unhandled.length).toBe(uhBefore);
   });
 
-  it('enforces contextSourceBytes on generated import()-only code and contextOutputBytes', async () => {
+  it('enforces contextSourceBytes on generated import()-only code and contextOutputBytes', () => {
+    const MiB = 1024 * 1024;
+    expect(describeBytes(8 * MiB)).toBe('8 MiB');
+    expect(describeBytes(64 * 1024)).toBe('64 KiB');
+    expect(describeBytes(1000)).toBe('1000 bytes');
+    const sourceErr = sourceTooLarge(32 * MiB, 33 * MiB + 5);
+    expect(sourceErr).toBeInstanceOf(LimitError);
+    expect(sourceErr).toMatchObject({
+      code: 'E2BIG',
+      kind: 'limit',
+      message: 'Context compiler source exceeds 32 MiB',
+      limit: 32 * MiB,
+      actual: 33 * MiB + 5,
+    });
+    const replyErr = replyTooLarge(64 * 1024, 70000);
+    expect(replyErr).toBeInstanceOf(LimitError);
+    expect(replyErr).toMatchObject({
+      code: 'E2BIG',
+      kind: 'limit',
+      message: 'Compiled context source exceeds 64 KiB',
+      limit: 65536,
+      actual: 70000,
+    });
+
     installResourcePolicy(
       resolveResourcePolicy({
         modules: { contextSourceBytes: 64, contextOutputBytes: 128 },
       }),
     );
     try {
-      const tiny = await createContextCompiler(ac.modules);
+      const tiny = createContextCompiler(ac.modules);
       const bigImport = `// ${'x'.repeat(80)}\nreturn import('./a.mjs');`;
       expect(() => tiny(bigImport, 'eval', { generated: true })).toThrow(LimitError);
       // Non-generated import()-only code is not rewritten and skips the limit.

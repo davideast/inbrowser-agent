@@ -1,6 +1,6 @@
 # Resource policy
 
-Every configurable bounded value the runtime enforces - byte caps, counts and deadlines - is named in `src/resource-policy.ts` on `DEFAULT_RESOURCE_POLICY` (83 keys across 9 groups). `resources` is optional on boot and unset keys keep defaults. Structural pre-handshake bounds and wire-format shapes not overridable are listed under [Fixed and code-local limits](#fixed-and-code-local-limits).
+Every configurable bounded value the runtime enforces - byte caps, counts and deadlines - is named in `src/resource-policy.ts` on `DEFAULT_RESOURCE_POLICY` (82 keys across 9 groups). `resources` is optional on boot and unset keys keep defaults. Structural pre-handshake bounds and wire-format shapes not overridable are listed under [Fixed and code-local limits](#fixed-and-code-local-limits).
 
 ```ts
 import { BrowserContainer, UNBOUNDED } from '@inbrowser/node';
@@ -30,7 +30,7 @@ const container = await BrowserContainer.boot({
 - `*Bytes` and `snapshot.bytes`: `1 GiB`.
 - other counts: `16 MiB` (`16_777_216`).
 
-Specific overrides in `SPECIFIC_MAXIMA`: `filesystem.descriptorReadBytes` 64 MiB; `descriptorWriteBytes` and `fileReadBytes` 256 MiB (bound v5 `maxPayloadBytes` burst/reassembly); `maxTotalBytes` 4 GiB; `maxOpenDescriptors` 1 MiB; `modules.contextSourceBytes` 256 MiB and `contextOutputBytes` 1 GiB (growable SAB header is i32 and max reserves address space); `http.responseBytes` 64 MiB; `child.maxProcesses`, `ipcGraphDepth`, `threadGraphDepth` 4096.
+Specific overrides in `SPECIFIC_MAXIMA`: `filesystem.descriptorReadBytes` 64 MiB; `descriptorWriteBytes` and `fileReadBytes` 256 MiB (bound v5 `maxPayloadBytes` burst/reassembly); `maxTotalBytes` 4 GiB; `maxOpenDescriptors` 1 MiB; `modules.contextSourceBytes` 256 MiB and `contextOutputBytes` 1 GiB (bound in-process parse and rewritten-source memory); `http.responseBytes` 64 MiB; `child.maxProcesses`, `ipcGraphDepth`, `threadGraphDepth` 4096.
 
 `UNBOUNDED` is `Number.POSITIVE_INFINITY`. Only `preview.requestBodyBytes` and `preview.responseBytes` accept it: they are streamed totals where in-flight memory is separately bounded by `requestWindowBytes`/`responseWindowBytes`.
 
@@ -68,9 +68,9 @@ Enforced-in lists file and concept anchors (not volatile line numbers). Limit fa
 | `modules.sourceBytes` | `32 MiB` | `index.ts` `publish-modules` utf8 source and url.length and `spawn-child` thread payload checks; `vm-source.ts` script/compileFunction code; `worker-threads.ts` eval string and filename/url sizing. Large so unbundled framework chunks fit; not a preallocated buffer. |
 | `modules.graphBytes` | `128 MiB` | `index.ts` per-process `moduleBytes` (4x source default; reclaimed as SW fetches consume or `unpublish-modules` clears wrappers). |
 | `modules.countPerProcess` | `2048` | `index.ts` `process.modules.size + batch` including wrappers. |
-| `modules.contextSourceMapBytes` | `32 MiB` | `context-compiler.ts` retained map text for lowered-stack remapping; past bound falls back to compiled positions. |
-| `modules.contextSourceBytes` | `32 MiB` | `context-compiler.ts` / `context-compiler-buffer.ts` pre/post rewrite `compile` input gate. Max 256 MiB. |
-| `modules.contextOutputBytes` | `128 MiB` | Growable compiler reply SAB ceiling (+ 8-byte header); 4x source default since output carries inline map and transform overhead. Max 1 GiB. |
+| `modules.contextSourceMapBytes` | `32 MiB` | `context-compiler.ts` / `context-stack.ts` retained edit-span budget (64 bytes per span plus script name) for stack remapping; past bound falls back to compiled positions. |
+| `modules.contextSourceBytes` | `32 MiB` | `context-compiler.ts` UTF-8 input gate before in-process rewriting. Max 256 MiB. |
+| `modules.contextOutputBytes` | `128 MiB` | `context-compiler.ts` UTF-8 rewritten-source ceiling; 4x source default. Max 1 GiB. |
 
 ### http (outbound, plus shared header cap)
 
@@ -96,7 +96,7 @@ Enforced-in lists file and concept anchors (not volatile line numbers). Limit fa
 
 | Key | Default | Enforced in / notes |
 | --- | --- | --- |
-| `child.maxProcesses` | `64` | `index.ts` spawn admission and `kernel.ts` attach, counting threads and top-level/forked/sh-stage guests. Does NOT count unbridged `globalThis.Worker` blob subworkers or up to ~2 internal helpers per guest (sync-wait helper + async-context compiler). Max 4096. |
+| `child.maxProcesses` | `64` | `index.ts` spawn admission and `kernel.ts` attach, counting threads and top-level/forked/sh-stage guests. Does NOT count unbridged `globalThis.Worker` blob subworkers or the optional internal sync-wait helper Worker per guest. Max 4096. |
 | `child.outputBytes` | `32 MiB` | Buffered/retained piped child stdout+stderr and deadlock fallback in `child-process.ts` (also caps `exec`/`execSync`/`spawnSync` maxBuffer when smaller than user's); `worker-threads.ts` piped streams; feeds `outputWindow` (`output-pipe.ts` from `index.ts`/`process.ts`/`sandbox-host.ts`). Inherited and drained streaming output is unbounded over process lifetime thanks to `output-ack` flow control. |
 | `child.inputQueueBytes` | `32 MiB` | `index.ts` unacked bridge stdin bytes queued awaiting kernel drain; `child-process.ts` pending writes. |
 | `child.inputQueueDeliveries` | `1024` | Unacked bridge stdin write count (same sites). |
@@ -148,7 +148,6 @@ Enforced-in lists file and concept anchors (not volatile line numbers). Limit fa
 | `timers.interruptGraceMs` | `250 ms` | `index.ts` unacked SIGINT to busy/unresponsive process `finish(130)`. |
 | `timers.storeMs` | `7 s` | IDB open + tx in snapshot/workspace/package-cache stores and `raceWithDeadline` ops in OPFS backend. |
 | `timers.downloadMs` | `20 s` | `install.ts` head fetch; `package-archive.ts` pausable bounded body read and gunzip `packageFiles` deadline. |
-| `timers.contextCompilerMs` | `20 s` | `context-compiler.ts` init probe and per-compile sync wait. |
 | `timers.httpRequestMs` | `20 s` | `browser-http.ts` / `http-client.ts` outbound end-to-end. |
 | `timers.previewLookupMs` | `30 s` | `index.ts` `preview()` kernel listener poll + bridge `whenReady` deadline (raised for slow cold framework boots). |
 | `timers.previewHostRequestMs` | `120 s` | `preview-relay.ts` pre-head wait restarted by request `data`; `http.ts` ignored-upgrade guard until first socket write. |
@@ -177,6 +176,6 @@ See [threat-model.md](threat-model.md): per-Worker CPU and V8 heap (no browser p
 
 ## Tests
 
-- `tests/unit/resource-policy.unit.test.ts` - defaults/ratios/maxima/unknown/type/range/unbounded-only-on-preview-totals plus egress validation/matching/intersection. `preview-stream`, `context-compiler-buffer`, `module-limits`, `errors` unit suites cover framing/windows, growable buffer, graph limits and limit revival.
+- `tests/unit/resource-policy.unit.test.ts` - defaults/ratios/maxima/unknown/type/range/unbounded-only-on-preview-totals plus egress validation/matching/intersection. `preview-stream`, `context-native-await-runtime`, `module-limits`, `errors` unit suites cover framing/windows, compiler size limits, graph limits and limit revival.
 - Hardening unit suites (`kernel-vfs-wasi-hardening`, `install-archive-hardening`, `http-preview-hardening`, `lifecycle-io-hardening`, `sandbox-hardening`, `package-cache-opfs`) cover quota/EMFILE/preopen, tar bomb/rollback/cache tamper, header/cookie/injection caps, flow/ack/exit behavior, sandbox merge/protocol hardening and store backends in vitest mocked harnesses.
-- E2E: `sandbox-isolation.spec.ts` covers real 3-origin maxTotalBytes `ENOSPC` revival plus widening refusal, egress deny/allow across fetch+socket, EAGAIN/EBUSY/unauthorized; `http-preview-streaming.spec.ts` upload/SSE/WS windowed flows; `lifecycle-io-hardening.spec.ts` `> pipeBytes` streaming, large thread transfers, handshake/watch timeout cleanup; `install-cache.spec.ts` abort and backend bounds; `async-context.spec.ts` wasm pairing/init; `boundary-hardening.spec.ts` and `http-preview-hardening.spec.ts` relay and origin abuse cases; conformance http probes also cover SSE backpressure and outbound egress.
+- E2E: `sandbox-isolation.spec.ts` covers real 3-origin maxTotalBytes `ENOSPC` revival plus widening refusal, egress deny/allow across fetch+socket, EAGAIN/EBUSY/unauthorized; `http-preview-streaming.spec.ts` upload/SSE/WS windowed flows; `lifecycle-io-hardening.spec.ts` `> pipeBytes` streaming, large thread transfers, handshake/watch timeout cleanup; `install-cache.spec.ts` abort and backend bounds; `async-context.spec.ts` in-process init and stack-overflow handling; `boundary-hardening.spec.ts` and `http-preview-hardening.spec.ts` relay and origin abuse cases; conformance http probes also cover SSE backpressure and outbound egress.
