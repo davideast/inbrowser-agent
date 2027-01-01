@@ -1,0 +1,13 @@
+{
+  "id": "async-context#require-esm-async",
+  "surface": "async-context",
+  "title": "require() of ESM modules containing async functions and ALS",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/require-esm-async.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: require() of an ESM module with async functions, hoisted async default export name/constructor, and concurrent ALS isolation."
+}

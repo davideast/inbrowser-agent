@@ -99,6 +99,6 @@ bun run --cwd packages/node test:e2e
 bun run --cwd packages/node conformance:diff -- --strict
 ```
 
-`test:e2e` and differential conformance (`conformance/README.md`, requires `NODE_ORACLE_BIN` pointing at `v24.23.0` if system Node or `~/.local/node-v24.23.0/bin/node` differs) load from `dist/`, so build first. Both also run as strict CI gates. Use `bun run --cwd packages/node bench:size` for tarball/cold-boot footprint checks and `test:coverage` for Vitest v8 coverage.
+`test:e2e` and differential conformance (`conformance/README.md`, requires `NODE_ORACLE_BIN` pointing at `v24.23.0` if system Node or `~/.local/node-v24.23.0/bin/node` differs) load from `dist/`, so build first. Both also run as strict CI gates. Use `bun run --cwd packages/node bench:size` for tarball/cold-boot footprint checks, `bench:app` (`benchmarks/README.md`) for the Astro app-level work-count, timing, memory, and A/B benchmark, and `test:coverage` for Vitest v8 coverage.
 
 MIT licensed. Built `dist/` artifacts include `LICENSE` and `THIRD_PARTY_NOTICES.txt` covering bundled runtime shims and vendored Node.js pure-JS modules.

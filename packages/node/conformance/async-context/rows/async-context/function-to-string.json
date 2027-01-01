@@ -1,0 +1,13 @@
+{
+  "id": "async-context#function-to-string",
+  "surface": "async-context",
+  "title": "Function.prototype.toString on async functions, arrows, methods, and generators",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/function-to-string.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Diverged in Chromium against Node v24.23.0: plainSync matches, but Function.prototype.toString on async functions, arrows, generators, and methods returns lowered source instead of the original async syntax."
+}

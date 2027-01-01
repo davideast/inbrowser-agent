@@ -1,0 +1,13 @@
+{
+  "id": "async-context#eval-and-async-function",
+  "surface": "async-context",
+  "title": "eval, indirect eval, Function/AsyncFunction/AsyncGeneratorFunction, and vm",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/eval-and-async-function.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: direct eval, indirect eval, globalThis.eval, Function, AsyncFunction (with trailing inline sourceMappingURL), AsyncGeneratorFunction, GeneratorFunction, vm.runInThisContext, and vm.runInNewContext."
+}

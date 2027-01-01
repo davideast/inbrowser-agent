@@ -1,0 +1,13 @@
+{
+  "id": "async-context#esm-top-level-await",
+  "surface": "async-context",
+  "title": "ESM top-level await, for-await, and module graph ALS propagation",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/esm-top-level-await.mjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: top-level for-await, dynamic import of a top-level-await child module, anonymous default async export name/constructor, and ALS restoration. Uses .mjs entry (not runnable in Firefox where guest ESM entry fails)."
+}

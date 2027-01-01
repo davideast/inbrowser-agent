@@ -1,0 +1,13 @@
+{
+  "id": "async-context#unhandled-rejections",
+  "surface": "async-context",
+  "title": "unhandledRejection and rejectionHandled promise identity and settlement store",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/unhandled-rejections.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: unhandledRejection and rejectionHandled promise identity, no duplicate/caught events, and settlement-time ALS store for pre-await, post-await enterWith, forwarded, and deferred rejections."
+}

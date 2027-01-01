@@ -4,6 +4,7 @@ import path from 'path-browserify';
 import browserProcess from 'process/browser';
 import { createAsyncContext } from './async-context';
 import { AsyncLocalStorage, AsyncResource } from './async-local-storage';
+import { installBenchCounters, recordBenchSyscall } from './bench-counters';
 import { getGuestBuffer, installBufferOutputEncodings } from './buffer-encoding';
 import { GuestConsole, writeConsoleAssertion } from './console';
 import { createContextCompiler } from './context-compiler';
@@ -275,6 +276,12 @@ const hrtimeTuple = (nanoseconds: bigint): [number, number] => {
 const earlyThreadMessages: Array<Record<string, unknown>> = [];
 self.onmessage = async (event: MessageEvent<unknown>) => {
   const boot = event.data;
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    if (record(boot) && boot.type === 'bench-counters') {
+      installBenchCounters(boot.buffer);
+      return;
+    }
+  }
   if (record(boot) && boot.type === 'thread-message' && boot.version === VERSION) {
     earlyThreadMessages.push(boot);
     return;
@@ -411,6 +418,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   sys.call = (op: string, args: unknown[] = []) => {
     if (Atomics.load(flow, 1) !== 0) terminate(137);
     if (allowImmediateSignalExit) onBlocked(false);
+    if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+      recordBenchSyscall(op, args);
+    }
     try {
       return rawSysCall(op, args);
     } finally {
