@@ -6,6 +6,7 @@ import {
   normalizeSandboxPath,
   resolveSandboxPath,
 } from './path.js';
+import { decodeSnapshotContent, encodeSnapshotContent } from './snapshot-content.js';
 import { standardSandboxTools } from './tools.js';
 import type {
   RuntimeCapabilities,
@@ -547,7 +548,7 @@ export async function createNodeSandbox<TContainer extends NodeContainerLike>(
         if (parent !== '/') {
           await container.fs.mkdir(parent, { recursive: true });
         }
-        await container.fs.writeFile(entryPath, entry.content ?? '');
+        await container.fs.writeFile(entryPath, decodeSnapshotContent(entry));
       }
     },
   };
@@ -902,7 +903,7 @@ function toSandboxSnapshotEntries(
     if (entry.type === 'directory') {
       out.push({ path, type: 'directory' });
     } else if (entry.type === 'file') {
-      out.push({ path, type: 'file', content: textDecoder.decode(entry.data) });
+      out.push({ path, type: 'file', ...encodeSnapshotContent(entry.data) });
     }
   }
   return out.sort((a, b) => a.path.localeCompare(b.path));
@@ -958,12 +959,9 @@ async function walkSnapshotEntries(
         out.push({ path: child, type: 'directory' });
         await visit(child);
       } else if (info.type === 'file') {
-        const raw = await fs.readFile(child, 'utf8');
-        out.push({
-          path: child,
-          type: 'file',
-          content: typeof raw === 'string' ? raw : textDecoder.decode(raw),
-        });
+        const raw = await fs.readFile(child);
+        const bytes = typeof raw === 'string' ? textEncoder.encode(raw) : raw;
+        out.push({ path: child, type: 'file', ...encodeSnapshotContent(bytes) });
       }
     }
   }

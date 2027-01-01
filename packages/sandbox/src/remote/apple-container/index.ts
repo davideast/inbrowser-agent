@@ -1,3 +1,4 @@
+import { decodeSnapshotContent, encodeSnapshotContent } from '../../snapshot-content.js';
 import type { SandboxDirent, SandboxSnapshot, SandboxStats } from '../../types.js';
 import type {
   ContainerProviderFactory,
@@ -19,6 +20,8 @@ export interface AppleContainerProviderOptions {
 
 const DEFAULT_CONTAINER_PREFIX = 'inbrowser-';
 const DEFAULT_MAX_BUFFERED_OUTPUT_CHARS = 1_048_576;
+/** Keeps each base64 chunk under Linux's 128 KiB limit for one command argument. */
+const WRITE_CHUNK_BYTES = 72 * 1024;
 
 export function createAppleContainerProvider(
   options: AppleContainerProviderOptions,
@@ -155,25 +158,31 @@ class AppleContainerSession implements ContainerSession {
   async readFile(path: string): Promise<Uint8Array> {
     const result = await this.commandRunner.run(
       [this.containerBin, 'exec', this.name, 'sh', '-lc', `base64 < ${shellQuote(path)}`],
-      { rejectOnFailure: true },
+      // File contents must never be cut short, unlike command output.
+      { rejectOnFailure: true, maxBufferedOutputChars: Number.POSITIVE_INFINITY },
     );
     return base64ToBytes(result.stdout.replace(/\s/g, ''));
   }
 
   async writeFile(path: string, data: Uint8Array): Promise<void> {
-    const encoded = bytesToBase64(data);
     await this.run(`mkdir -p ${shellQuote(dirname(path))}`, { cwd: this.root });
-    await this.commandRunner.run(
-      [
-        this.containerBin,
-        'exec',
-        this.name,
-        'sh',
-        '-lc',
-        `printf %s ${shellQuote(encoded)} | base64 -d > ${shellQuote(path)}`,
-      ],
-      { rejectOnFailure: true },
-    );
+    let offset = 0;
+    do {
+      const encoded = bytesToBase64(data.subarray(offset, offset + WRITE_CHUNK_BYTES));
+      const redirect = offset === 0 ? '>' : '>>';
+      await this.commandRunner.run(
+        [
+          this.containerBin,
+          'exec',
+          this.name,
+          'sh',
+          '-lc',
+          `printf %s ${shellQuote(encoded)} | base64 -d ${redirect} ${shellQuote(path)}`,
+        ],
+        { rejectOnFailure: true },
+      );
+      offset += WRITE_CHUNK_BYTES;
+    } while (offset < data.length);
   }
 
   async mkdir(path: string, options?: { recursive?: boolean }): Promise<void> {
@@ -223,13 +232,23 @@ class AppleContainerSession implements ContainerSession {
   }
 
   async snapshot(root = this.root): Promise<SandboxSnapshot> {
-    const result = await this.run(`find ${shellQuote(root)} -type f -print`);
+    const result = await this.commandRunner.run(
+      [
+        this.containerBin,
+        'exec',
+        this.name,
+        'sh',
+        '-lc',
+        `find ${shellQuote(root)} -type f -print`,
+      ],
+      { rejectOnFailure: true, maxBufferedOutputChars: Number.POSITIVE_INFINITY },
+    );
     const files = result.stdout.trim() ? result.stdout.trim().split('\n') : [];
     const entries = await Promise.all(
       files.map(async (path) => ({
         path,
         type: 'file' as const,
-        content: new TextDecoder().decode(await this.readFile(path)),
+        ...encodeSnapshotContent(await this.readFile(path)),
       })),
     );
     return { root, entries, createdAt: Date.now() };
@@ -242,7 +261,7 @@ class AppleContainerSession implements ContainerSession {
       if (entry.type === 'directory') {
         await this.mkdir(entry.path, { recursive: true });
       } else {
-        await this.writeFile(entry.path, new TextEncoder().encode(entry.content ?? ''));
+        await this.writeFile(entry.path, decodeSnapshotContent(entry));
       }
     }
   }
