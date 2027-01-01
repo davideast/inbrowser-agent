@@ -1,0 +1,13 @@
+{
+  "id": "async-context#create-hook-basics",
+  "surface": "async-context",
+  "title": "createHook init/before/after/destroy/promiseResolve and executionAsyncId",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/create-hook-basics.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: AsyncResource lifecycle, PROMISE init/before/after/promiseResolve, executionAsyncId/triggerAsyncId across await and .then, zero-await async function, timer/immediate/nextTick/microtask types, balanced stack, and disable()."
+}

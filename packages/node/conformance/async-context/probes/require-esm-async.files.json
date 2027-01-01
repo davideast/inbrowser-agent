@@ -1,0 +1,5 @@
+{
+  "files": {
+    "/work/async-mod.mjs": "export const hoistedCtor = Object.getPrototypeOf(runNamed).constructor.name;\nexport let count = 0;\nexport async function runNamed(cur) {\n  await null;\n  count += 1;\n  return 'named:' + cur();\n}\nexport default async function (cur) {\n  const out = [];\n  for await (const x of [1, 2]) out.push(x + ':' + cur());\n  return out;\n}\n"
+  }
+}

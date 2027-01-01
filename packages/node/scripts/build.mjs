@@ -15,6 +15,79 @@ const utf8FatalDecoder = new TextDecoder('utf-8', { fatal: true });
 /** Non-semantic WebAssembly custom sections safe to strip from lazy sidecars. */
 export const STRIPPABLE_WASM_CUSTOM_SECTIONS = new Set(['name', 'producers']);
 
+/** Marker written only into --instrument-counters output directories (never dist/). */
+export const INSTRUMENTED_MARKER = '.inbrowser-instrumented.json';
+export const DEFAULT_INSTRUMENTED_OUTDIR = '.dist-instrumented';
+
+function canonicalizePath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const tail = [];
+  let cursor = resolved;
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) break;
+    tail.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  const base = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return tail.length > 0 ? path.join(base, ...tail) : base;
+}
+
+/** Parses build CLI flags and forbids writing instrumented builds into dist/. */
+export function resolveBuildOptions(argv, env, pkgRoot, cwd = process.cwd()) {
+  const defaultDistDir = path.join(pkgRoot, 'dist');
+  let enableSourcemaps = env.INBROWSER_NODE_SOURCEMAPS === '1';
+  let includeContextWasm = env.INBROWSER_NODE_CONTEXT_WASM === '1';
+  let instrumentCounters = false;
+  let outdirArg = null;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--sourcemap') enableSourcemaps = true;
+    else if (arg === '--include-context-wasm') includeContextWasm = true;
+    else if (arg === '--instrument-counters') instrumentCounters = true;
+    else if (arg === '--outdir') {
+      const next = argv[++i];
+      if (!next) throw new Error('--outdir requires a directory path');
+      outdirArg = next;
+    } else if (arg.startsWith('--outdir=')) {
+      const value = arg.slice('--outdir='.length);
+      if (!value) throw new Error('--outdir requires a directory path');
+      outdirArg = value;
+    } else {
+      throw new Error(`Unknown build argument: ${arg}`);
+    }
+  }
+
+  const outDir = outdirArg
+    ? path.resolve(cwd, outdirArg)
+    : instrumentCounters
+      ? path.join(pkgRoot, DEFAULT_INSTRUMENTED_OUTDIR)
+      : defaultDistDir;
+
+  const canonOut = canonicalizePath(outDir);
+  const canonDist = canonicalizePath(defaultDistDir);
+  const isDefaultDist = canonOut === canonDist;
+  if (
+    instrumentCounters &&
+    (isDefaultDist ||
+      canonOut.startsWith(canonDist + path.sep) ||
+      canonDist.startsWith(canonOut + path.sep))
+  ) {
+    throw new Error(
+      `Refusing to write an instrumented build to ${outDir}: instrumented builds must never target or overlap ${defaultDistDir}`,
+    );
+  }
+
+  return {
+    enableSourcemaps,
+    includeContextWasm,
+    instrumentCounters,
+    outDir,
+    isDefaultDist,
+  };
+}
+
 function readVarUint32(bytes, start, limit) {
   let result = 0;
   let shift = 0;
@@ -100,14 +173,15 @@ export function stripWasmCustomSections(bytes, allowedNames = STRIPPABLE_WASM_CU
 
 async function runBuild() {
   const pkgRoot = fileURLToPath(new URL('..', import.meta.url));
-  const distDir = path.join(pkgRoot, 'dist');
+  const {
+    enableSourcemaps,
+    includeContextWasm,
+    instrumentCounters,
+    outDir: distDir,
+    isDefaultDist,
+  } = resolveBuildOptions(process.argv.slice(2), process.env, pkgRoot);
   const req = createRequire(import.meta.url);
   const nodeInternalPlugin = createNodeInternalPlugin(pkgRoot);
-  const enableSourcemaps =
-    process.argv.includes('--sourcemap') || process.env.INBROWSER_NODE_SOURCEMAPS === '1';
-  const includeContextWasm =
-    process.argv.includes('--include-context-wasm') ||
-    process.env.INBROWSER_NODE_CONTEXT_WASM === '1';
 
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
@@ -115,13 +189,14 @@ async function runBuild() {
   const sharedDefine = {
     'process.env.NODE_DEBUG': 'false',
     'process.env.NODE_ENV': '"production"',
+    __INBROWSER_BENCH_COUNTERS__: instrumentCounters ? 'true' : 'false',
   };
 
   const sharedBundleOptions = {
     absWorkingDir: pkgRoot,
     metafile: true,
     inject: ['src/browser-globals.ts'],
-    outdir: 'dist',
+    outdir: isDefaultDist ? 'dist' : distDir,
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -211,10 +286,16 @@ async function runBuild() {
       pluginBuild.onResolve({ filter: /^safe-buffer$/ }, () => ({
         path: req.resolve('buffer/'),
       }));
+      if (!instrumentCounters) {
+        pluginBuild.onResolve({ filter: /^\.\/bench-counters$/ }, (args) => ({
+          path: path.resolve(args.resolveDir, 'bench-counters.ts'),
+          sideEffects: false,
+        }));
+      }
     },
   };
 
-  // Bundle the 5 ESM entries together with chunk splitting so shared code
+  // Bundle the 6 ESM entries together with chunk splitting so shared code
   // (buffer, base64-js, ieee754, process/browser.js, protocol, errors,
   // resource-policy, snapshot, service-worker) is emitted once.
   const esmResult = await build({
@@ -225,6 +306,7 @@ async function runBuild() {
       runtime: 'src/index.ts',
       kernel: 'src/kernel.ts',
       'context-compiler-worker': 'src/context-compiler-worker.ts',
+      'sync-wait-worker': 'src/sync-wait-worker.ts',
       'service-worker': 'src/service-worker.ts',
       process: 'src/process.ts',
     },
@@ -240,7 +322,7 @@ async function runBuild() {
     format: 'iife',
     splitting: false,
     entryPoints: ['src/sw.ts'],
-    outfile: 'dist/sw.js',
+    outfile: path.join(distDir, 'sw.js'),
     plugins: [memfsShimPlugin, deadDepShimsPlugin, nodeInternalPlugin],
     alias: PROCESS_BUNDLE_ALIAS,
   });
@@ -291,7 +373,7 @@ async function runBuild() {
   const preview = await build({
     ...sharedPreviewOptions,
     entryPoints: ['src/preview-socket.ts'],
-    outfile: 'dist/preview-socket.js',
+    outfile: path.join(distDir, 'preview-socket.js'),
   });
 
   // Per-origin preview: the files an embedder serves on every preview origin
@@ -305,7 +387,7 @@ async function runBuild() {
   const previewWorker = await build({
     ...sharedPreviewOptions,
     entryPoints: ['src/preview-origin-sw.ts'],
-    outfile: 'dist/preview-origin/__inbrowser_preview_sw.js',
+    outfile: path.join(distDir, 'preview-origin/__inbrowser_preview_sw.js'),
     define: {
       __PREVIEW_SOCKET_SOURCE__: JSON.stringify(originSocket.outputFiles[0].text),
     },
@@ -337,13 +419,24 @@ async function runBuild() {
   await writeNotices(noticeInputs, path.join(distDir, 'THIRD_PARTY_NOTICES.txt'));
   await copyFile(path.join(pkgRoot, 'LICENSE'), path.join(distDir, 'LICENSE'));
 
+  if (instrumentCounters) {
+    await writeFile(
+      path.join(distDir, INSTRUMENTED_MARKER),
+      `${JSON.stringify({ instrumented: true, countersVersion: 1, define: '__INBROWSER_BENCH_COUNTERS__' }, null, 2)}\n`,
+    );
+    return;
+  }
+
   await rm(path.join(distDir, 'types'), { recursive: true, force: true });
-  execFileSync(
-    process.execPath,
-    [req.resolve('typescript/bin/tsc'), '-p', path.join(pkgRoot, 'tsconfig.build.json')],
-    { cwd: pkgRoot, stdio: 'inherit' },
-  );
+  const tscArgs = [
+    req.resolve('typescript/bin/tsc'),
+    '-p',
+    path.join(pkgRoot, 'tsconfig.build.json'),
+    ...(isDefaultDist ? [] : ['--outDir', path.join(distDir, 'types')]),
+  ];
+  execFileSync(process.execPath, tscArgs, { cwd: pkgRoot, stdio: 'inherit' });
   await addJsExtensionsToDeclarations(path.join(distDir, 'types'));
+  await rm(path.join(distDir, 'types/bench-counters.d.ts'), { force: true });
   await rm(path.join(distDir, 'tsconfig.build.tsbuildinfo'), { force: true });
 }
 

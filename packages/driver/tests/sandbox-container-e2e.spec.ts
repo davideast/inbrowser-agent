@@ -200,7 +200,11 @@ async function startThreeOriginSandboxHarness(
       return;
     }
 
-    if (pathname === '/kernel.js' || pathname === '/process.js') {
+    if (
+      pathname === '/kernel.js' ||
+      pathname === '/process.js' ||
+      pathname === '/sync-wait-worker.js'
+    ) {
       res.setHeader('Content-Security-Policy', WORKER_CSP);
     }
 

@@ -1,0 +1,13 @@
+{
+  "id": "async-context#promise-identity",
+  "surface": "async-context",
+  "title": "Async function return Promise identity, constructor, prototype, and combinators",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/promise-identity.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Diverged in Chromium against Node v24.23.0: all Promise identity, constructor, prototype, resolve(), .then/.catch/.finally capture, combinator, and WebCrypto checks match, except util.types.isAsyncFunction returns false on sample(a, b = 1) because the lowered-function regex rejects = in parameter lists."
+}

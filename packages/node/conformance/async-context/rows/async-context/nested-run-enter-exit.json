@@ -1,0 +1,13 @@
+{
+  "id": "async-context#nested-run-enter-exit",
+  "surface": "async-context",
+  "title": "Nested run, enterWith, exit, disable, snapshot, and bind across await",
+  "lane": "core-loader",
+  "status": "conforms",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/nested-run-enter-exit.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Matches Node v24.23.0 in Chromium: enterWith before vs after first await, enterWith inside run(), NaN/-0 Object.is, exit() with defaultValue, disable(), interleaved microtask/timer/WebCrypto isolation, bind, snapshot, AsyncResource, and withScope."
+}

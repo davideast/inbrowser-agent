@@ -8,13 +8,22 @@ import { UPSTREAM_VERSION, ensureUpstream } from './fetch-upstream.mjs';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = process.env.INBROWSER_NODE_PKG || path.resolve(scriptDir, '../..');
 const require = createRequire(path.join(pkgRoot, 'package.json'));
-const { chromium } = require('@playwright/test');
+const { chromium, firefox } = require('@playwright/test');
+const distContextWasmPath = path.join(pkgRoot, 'dist/context-esbuild.wasm');
+const externalContextWasmPath = '/__conformance__/context-esbuild.wasm';
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
 function parseArgs(argv) {
   const opts = {
     port: Number(process.env.PORT) || 4690,
     workers: Number(process.env.UPSTREAM_WORKERS) || 4,
     timeoutMs: Number(process.env.UPSTREAM_TIMEOUT_MS) || 8_000,
+    timeoutExplicit: Boolean(process.env.UPSTREAM_TIMEOUT_MS),
+    browser: 'chromium',
+    bootOptions: null,
     filter: null,
     jsonOut: null,
     baseline: path.join(scriptDir, 'baseline-v1.json'),
@@ -28,8 +37,18 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--port' && argv[i + 1]) opts.port = Number(argv[++i]);
     else if (a === '--workers' && argv[i + 1]) opts.workers = Number(argv[++i]);
-    else if (a === '--timeout-ms' && argv[i + 1]) opts.timeoutMs = Number(argv[++i]);
-    else if (a === '--filter' && argv[i + 1]) opts.filter = new RegExp(argv[++i]);
+    else if (a === '--timeout-ms' && argv[i + 1]) {
+      opts.timeoutMs = Number(argv[++i]);
+      opts.timeoutExplicit = true;
+    } else if (a === '--browser' && argv[i + 1]) {
+      const b = argv[++i];
+      if (b !== 'chromium' && b !== 'firefox') throw new Error(`Unsupported --browser: ${b}`);
+      opts.browser = b;
+    } else if (a === '--boot-options' && argv[i + 1]) {
+      const parsed = JSON.parse(argv[++i]);
+      if (!isPlainObject(parsed)) throw new Error('--boot-options must be a JSON object');
+      opts.bootOptions = parsed;
+    } else if (a === '--filter' && argv[i + 1]) opts.filter = new RegExp(argv[++i]);
     else if (a === '--json-out' && argv[i + 1]) opts.jsonOut = path.resolve(argv[++i]);
     else if (a === '--baseline' && argv[i + 1]) opts.baseline = path.resolve(argv[++i]);
     else if (a === '--suite' && argv[i + 1]) opts.suite = path.resolve(argv[++i]);
@@ -39,6 +58,7 @@ function parseArgs(argv) {
     else if (a === '--help' || a === '-h') {
       console.log(
         'Usage: node run-upstream.mjs [--port N] [--workers N] [--timeout-ms N] ' +
+          '[--suite FILE] [--baseline FILE] [--boot-options JSON] [--browser chromium|firefox] ' +
           '[--filter RE] [--json-out FILE] [--update-baseline] [--strict-no-regress] [--verbose]',
       );
       process.exit(0);
@@ -47,6 +67,38 @@ function parseArgs(argv) {
     }
   }
   return opts;
+}
+
+const SUITE_ENTRY_RE = /^(?:(?:parallel|async-hooks)\/)?test-[\w.-]+\.js$/;
+
+function loadSuite(suitePath) {
+  const raw = JSON.parse(fs.readFileSync(suitePath, 'utf8'));
+  let names;
+  let bootOptions = {};
+  let timeoutMs = null;
+  if (Array.isArray(raw)) {
+    names = raw;
+  } else if (isPlainObject(raw) && Array.isArray(raw.tests)) {
+    names = raw.tests;
+    if (raw.bootOptions !== undefined) {
+      if (!isPlainObject(raw.bootOptions)) {
+        throw new Error(`Invalid bootOptions in suite file ${suitePath}`);
+      }
+      bootOptions = raw.bootOptions;
+    }
+    if (raw.timeoutMs !== undefined) {
+      if (!Number.isInteger(raw.timeoutMs) || raw.timeoutMs <= 0) {
+        throw new Error(`Invalid timeoutMs in suite file ${suitePath}`);
+      }
+      timeoutMs = raw.timeoutMs;
+    }
+  } else {
+    throw new Error(`Invalid suite file ${suitePath}`);
+  }
+  if (names.some((n) => typeof n !== 'string' || !SUITE_ENTRY_RE.test(n))) {
+    throw new Error(`Invalid suite file ${suitePath}`);
+  }
+  return { names, bootOptions, timeoutMs };
 }
 
 async function waitForServer(url, deadlineMs = 30_000) {
@@ -104,16 +156,28 @@ async function main() {
   if (!fs.existsSync(path.join(pkgRoot, 'dist/runtime.js'))) {
     throw new Error('dist/runtime.js missing. Run `bun run --cwd packages/node build` first.');
   }
-  const tree = await ensureUpstream();
+  const suite = loadSuite(opts.suite);
+  const suiteNames = suite.names;
+  if (!opts.timeoutExplicit && suite.timeoutMs !== null) {
+    opts.timeoutMs = suite.timeoutMs;
+  }
+  const configuredBootOptions = { ...suite.bootOptions, ...(opts.bootOptions ?? {}) };
+  const hasCustomBoot = Object.keys(configuredBootOptions).length > 0;
+  const needsAsyncHooks = suiteNames.some((n) => n.startsWith('async-hooks/'));
+  const needsExternalWasm =
+    configuredBootOptions.asyncContext === 'experimental' &&
+    !configuredBootOptions.contextCompilerWasmURL &&
+    !fs.existsSync(distContextWasmPath);
+  const contextWasmBytes = needsExternalWasm
+    ? fs.readFileSync(require.resolve('esbuild-wasm/esbuild.wasm'))
+    : null;
+  const runtimeBootOptions = needsExternalWasm
+    ? { ...configuredBootOptions, contextCompilerWasmURL: externalContextWasmPath }
+    : configuredBootOptions;
+
+  const tree = await ensureUpstream({ includeAsyncHooks: needsAsyncHooks });
   const base = path.join(tree, 'test');
 
-  const suiteNames = JSON.parse(fs.readFileSync(opts.suite, 'utf8'));
-  if (
-    !Array.isArray(suiteNames) ||
-    suiteNames.some((n) => typeof n !== 'string' || !/^test-[\w.-]+\.js$/.test(n))
-  ) {
-    throw new Error(`Invalid suite file ${opts.suite}`);
-  }
   const baseFiles = { '/tmp/.keep': '', '/dev/.keep': '' };
   for (const ent of fs.readdirSync(path.join(base, 'common'), { withFileTypes: true })) {
     if (ent.isFile() && /\.(m?js|json)$/.test(ent.name)) {
@@ -129,15 +193,27 @@ async function main() {
     path.join(base, 'sqlite', 'next-db.js'),
     'utf8',
   );
+  if (needsAsyncHooks) {
+    for (const ent of fs.readdirSync(path.join(base, 'async-hooks'), { withFileTypes: true })) {
+      if (ent.isFile() && !ent.name.startsWith('test-') && /\.(m?js|json)$/.test(ent.name)) {
+        baseFiles[`/work/test/async-hooks/${ent.name}`] = fs.readFileSync(
+          path.join(base, 'async-hooks', ent.name),
+          'utf8',
+        );
+      }
+    }
+  }
 
   const tests = [];
   for (const name of suiteNames) {
     if (opts.filter && !opts.filter.test(name)) continue;
-    tests.push([name, fs.readFileSync(path.join(base, 'parallel', name), 'utf8')]);
+    const rel = name.includes('/') ? name : `parallel/${name}`;
+    tests.push([name, rel, fs.readFileSync(path.join(base, rel), 'utf8')]);
   }
+  const bootTag = hasCustomBoot ? `, boot=${JSON.stringify(configuredBootOptions)}` : '';
   console.error(
-    `Running ${tests.length}/${suiteNames.length} upstream ${UPSTREAM_VERSION} parallel tests ` +
-      `(workers=${opts.workers}, timeout=${opts.timeoutMs}ms, port=${opts.port})`,
+    `Running ${tests.length}/${suiteNames.length} upstream ${UPSTREAM_VERSION} tests ` +
+      `(browser=${opts.browser}, workers=${opts.workers}, timeout=${opts.timeoutMs}ms, port=${opts.port}${bootTag})`,
   );
 
   const baseUrl = `http://127.0.0.1:${opts.port}`;
@@ -178,34 +254,49 @@ async function main() {
       if (browser) await browser.close().catch(() => {});
       crashed = false;
       crashReject = null;
-      browser = await chromium.launch({ headless: true });
+      const launcher = opts.browser === 'firefox' ? firefox : chromium;
+      browser = await launcher.launch({ headless: true });
       const ctx = await browser.newContext();
+      if (contextWasmBytes) {
+        await ctx.route(`**${externalContextWasmPath}`, async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/wasm',
+            headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
+            body: contextWasmBytes,
+          });
+        });
+      }
       page = await ctx.newPage();
       page.on('crash', () => {
         crashed = true;
         crashReject?.(new Error('page crashed'));
       });
       await page.goto(`${baseUrl}/`, { timeout: 15_000 });
-      await page.evaluate(async (bf) => {
-        window.__bf = bf;
-        window.__mod = await import('/runtime.js');
-      }, baseFiles);
+      await page.evaluate(
+        async ({ bf, boot }) => {
+          window.__bf = bf;
+          window.__boot = boot;
+          window.__mod = await import('/runtime.js');
+        },
+        { bf: baseFiles, boot: runtimeBootOptions },
+      );
       uses = 0;
     }
     await recycle();
     try {
       while (idx < tests.length) {
-        const [name, src] = tests[idx++];
+        const [name, rel, src] = tests[idx++];
         if (crashed || uses >= opts.recycleEvery) await recycle();
         let timer;
         let outcome;
         try {
           const rp = page.evaluate(
-            async ({ name, src, tms }) => {
-              const c = await window.__mod.BrowserContainer.boot({});
+            async ({ rel, src, tms }) => {
+              const c = await window.__mod.BrowserContainer.boot(window.__boot);
               try {
-                await c.mount({ ...window.__bf, [`/work/test/parallel/${name}`]: src });
-                const pr = await c.spawn('node', [`/work/test/parallel/${name}`], {
+                await c.mount({ ...window.__bf, [`/work/test/${rel}`]: src });
+                const pr = await c.spawn('node', [`/work/test/${rel}`], {
                   cwd: '/work',
                   env: {
                     HOME: '/work',
@@ -245,7 +336,7 @@ async function main() {
                 ]);
               }
             },
-            { name, src, tms: opts.timeoutMs },
+            { rel, src, tms: opts.timeoutMs },
           );
           rp.catch(() => {});
           const tp = new Promise((_, rej) => {
@@ -299,7 +390,10 @@ async function main() {
   const elapsedMs = Date.now() - t0;
   const perPrefix = Object.create(null);
   for (const [name] of tests) {
-    const pf = /^test-([a-z0-9]+)/.exec(name)?.[1] ?? 'other';
+    const slash = name.indexOf('/');
+    const baseName = slash >= 0 ? name.slice(slash + 1) : name;
+    const stem = /^test-([a-z0-9]+)/.exec(baseName)?.[1] ?? 'other';
+    const pf = slash >= 0 ? `${name.slice(0, slash)}/${stem}` : stem;
     (perPrefix[pf] ??= { ok: 0, skip: 0, fail: 0, timeout: 0, crash: 0, total: 0 })[
       results[name]
     ]++;
@@ -346,10 +440,25 @@ async function main() {
     if (fs.existsSync(opts.baseline)) {
       flaky = JSON.parse(fs.readFileSync(opts.baseline, 'utf8')).flaky || [];
     }
-    fs.writeFileSync(
-      opts.baseline,
-      `${JSON.stringify({ upstreamVersion: UPSTREAM_VERSION, total: tests.length, ok: counts.ok, flaky, passing }, null, 2)}\n`,
-    );
+    const baselinePayload = {
+      upstreamVersion: UPSTREAM_VERSION,
+      ...(hasCustomBoot ? { bootOptions: configuredBootOptions } : {}),
+      total: tests.length,
+      ok: counts.ok,
+      flaky,
+      passing,
+      ...(hasCustomBoot
+        ? {
+            failing: Object.fromEntries(
+              tests
+                .map(([n]) => n)
+                .filter((n) => results[n] !== 'ok')
+                .map((n) => [n, results[n]]),
+            ),
+          }
+        : {}),
+    };
+    fs.writeFileSync(opts.baseline, `${JSON.stringify(baselinePayload, null, 2)}\n`);
     console.error(`Wrote baseline ${opts.baseline}`);
   }
 

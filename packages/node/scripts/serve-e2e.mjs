@@ -65,7 +65,11 @@ const server = http.createServer(async (req, res) => {
       res.end(data);
       return;
     }
-    if (pathname === '/kernel.js' || pathname === '/process.js') {
+    if (
+      pathname === '/kernel.js' ||
+      pathname === '/process.js' ||
+      pathname === '/sync-wait-worker.js'
+    ) {
       res.setHeader('Content-Security-Policy', workerCsp);
     }
     const filename = path.resolve(root, `.${pathname}`);
@@ -175,7 +179,11 @@ const sandbox = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(hostHtml);
       return;
     }
-    if (pathname === '/kernel.js' || pathname === '/process.js') {
+    if (
+      pathname === '/kernel.js' ||
+      pathname === '/process.js' ||
+      pathname === '/sync-wait-worker.js'
+    ) {
       res.setHeader('Content-Security-Policy', workerCsp);
     }
     const filename = path.resolve(root, `.${pathname}`);

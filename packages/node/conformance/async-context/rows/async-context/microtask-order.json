@@ -1,0 +1,13 @@
+{
+  "id": "async-context#microtask-order",
+  "surface": "async-context",
+  "title": "Microtask ordering of async/await, Promise.then, and queueMicrotask",
+  "lane": "core-loader",
+  "status": "diverged",
+  "oracleTarget": "v24.23.0",
+  "probe": "probes/microtask-order.cjs",
+  "bootOptions": {
+    "asyncContext": "experimental"
+  },
+  "notes": "Diverged in Chromium against Node v24.23.0: awaitResolved, awaitAsyncFn, awaitThenable, returnPromise, and interleaved match, but in awaitNull process.nextTick (nt1) runs after a1/p1/q1 instead of before a1 because nextTick shares the host microtask queue."
+}

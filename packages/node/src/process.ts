@@ -4,6 +4,7 @@ import path from 'path-browserify';
 import browserProcess from 'process/browser';
 import { createAsyncContext } from './async-context';
 import { AsyncLocalStorage, AsyncResource } from './async-local-storage';
+import { installBenchCounters, recordBenchSyscall } from './bench-counters';
 import { getGuestBuffer, installBufferOutputEncodings } from './buffer-encoding';
 import { GuestConsole, writeConsoleAssertion } from './console';
 import { createContextCompiler } from './context-compiler';
@@ -53,7 +54,7 @@ import { createV8Builtin } from './builtins/v8';
 import { createWasiBuiltin } from './builtins/wasi';
 import { createWorkerThreadsBuiltin } from './builtins/worker-threads';
 import { createZlibBuiltin } from './builtins/zlib';
-import { type PrepareSyncChild, installSyncWaitHelper } from './child-process';
+import type { PrepareSyncChild } from './child-process';
 import { installSubtleCryptoKeyCapture } from './crypto-keys';
 import { parseEnv } from './env-file';
 import {
@@ -277,13 +278,14 @@ const hrtimeTuple = (nanoseconds: bigint): [number, number] => {
 const earlyThreadMessages: Array<Record<string, unknown>> = [];
 self.onmessage = async (event: MessageEvent<unknown>) => {
   const boot = event.data;
+  if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+    if (record(boot) && boot.type === 'bench-counters') {
+      installBenchCounters(boot.buffer);
+      return;
+    }
+  }
   if (record(boot) && boot.type === 'thread-message' && boot.version === VERSION) {
     earlyThreadMessages.push(boot);
-    return;
-  }
-  if (record(boot) && boot.type === 'sync-wait-helper' && boot.version === VERSION) {
-    installSyncWaitHelper();
-    hostPostMessage({ type: 'sync-wait-ready', version: VERSION });
     return;
   }
   if (record(boot) && boot.type === 'boot' && boot.version !== VERSION) {
@@ -430,6 +432,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   sys.call = (op: string, args: unknown[] = []) => {
     if (hostAtomicsLoad(flow, 1) !== 0) terminate(137);
     if (allowImmediateSignalExit) onBlocked(false);
+    if (typeof __INBROWSER_BENCH_COUNTERS__ !== 'undefined' && __INBROWSER_BENCH_COUNTERS__) {
+      recordBenchSyscall(op, args);
+    }
     try {
       return rawSysCall(op, args);
     } finally {
@@ -3388,10 +3393,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       idle();
       return;
     }
-    await syncHelperReady;
-    const compileContext = asyncContext
-      ? await createContextCompiler(asyncContext.modules, boot.contextCompilerWasmURL)
-      : undefined;
+    const [compileContext] = await Promise.all([
+      asyncContext
+        ? createContextCompiler(asyncContext.modules, boot.contextCompilerWasmURL)
+        : undefined,
+      syncHelperReady,
+    ]);
     asyncContext?.install();
     // Install perf_hooks eagerly so timerify/eventLoopUtilization/nodeTiming and
     // Node's global PerformanceObserver are present before entry/preloads run,

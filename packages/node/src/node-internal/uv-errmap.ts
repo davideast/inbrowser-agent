@@ -89,7 +89,9 @@ export const UV_ERRMAP_ENTRIES: ReadonlyArray<readonly [number, readonly [string
   [-8, ['ENOEXEC', 'exec format error']],
 ];
 
-const UV_ERRMAP: ReadonlyMap<number, readonly [string, string]> = new Map(UV_ERRMAP_ENTRIES);
+const UV_ERRMAP: ReadonlyMap<number, readonly [string, string]> = /* @__PURE__ */ new Map(
+  UV_ERRMAP_ENTRIES,
+);
 
 export function uvErrmapGet(errno: number): readonly [string, string] | undefined {
   return UV_ERRMAP.get(errno);

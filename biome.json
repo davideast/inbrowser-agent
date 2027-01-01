@@ -6,7 +6,14 @@
     "useIgnoreFile": true
   },
   "files": {
-    "ignore": ["dist", "node_modules", "*.tsbuildinfo", "packages/node/vendor"]
+    "ignore": [
+      "dist",
+      ".dist-instrumented",
+      "node_modules",
+      "*.tsbuildinfo",
+      "packages/node/vendor",
+      "packages/node/benchmarks/fixtures/*/package-lock.json"
+    ]
   },
   "formatter": {
     "enabled": true,

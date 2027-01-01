@@ -1,0 +1,6 @@
+{
+  "files": {
+    "/work/store.mjs": "import { AsyncLocalStorage } from 'node:async_hooks';\nexport const als = new AsyncLocalStorage();\nexport const cur = () => als.getStore() ?? null;\n",
+    "/work/tla-child.mjs": "import { cur } from './store.mjs';\nconst pre = cur();\nawait new Promise((r) => setTimeout(r, 5));\nconst post = cur();\nconst loop = [];\nfor await (const v of [1, 2]) loop.push(v + ':' + cur());\nexport const recorded = { pre, post, loop };\nexport default async function () {\n  await null;\n  return 'def:' + cur();\n}\n"
+  }
+}

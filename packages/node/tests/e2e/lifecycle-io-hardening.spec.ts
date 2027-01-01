@@ -1643,3 +1643,118 @@ test('IncomingMessage _addHeaderLines merge, duplexPair destroy, outOfRange sepa
   expect(res.stdout).toContain('{ ok: true }');
   expect(res.stderr).toContain('{ ok: true }');
 });
+
+test('missing or failing sync-wait-worker.js surfaces a fast EASSET naming the file', async ({
+  page,
+}) => {
+  await page.route('**/sync-wait-worker.js', (route) =>
+    route.fulfill({ status: 404, contentType: 'text/plain', body: 'Not found' }),
+  );
+  await page.goto('/');
+  const missing = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/sync-caller.cjs': "require('node:child_process').spawnSync('node', ['-e', '1']);\n",
+      });
+      const started = performance.now();
+      const proc = await container.spawn('node', ['/sync-caller.cjs']);
+      const exitCode = await proc.exit;
+      return {
+        exitCode,
+        elapsedMs: performance.now() - started,
+        stderr: proc.stderrText,
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(missing.exitCode).not.toBe(0);
+  expect(missing.elapsedMs).toBeLessThan(3000);
+  expect(missing.stderr).toContain('EASSET');
+  expect(missing.stderr).toContain('sync-wait-worker.js');
+
+  await page.unroute('**/sync-wait-worker.js');
+  await page.route('**/sync-wait-worker.js', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'text/javascript; charset=utf-8',
+      body: 'throw new Error("sync-helper-pre-handshake-boom");\n',
+    }),
+  );
+  const broken = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/sync-caller.cjs': "require('node:child_process').spawnSync('node', ['-e', '1']);\n",
+      });
+      const started = performance.now();
+      const proc = await container.spawn('node', ['/sync-caller.cjs']);
+      const exitCode = await proc.exit;
+      return {
+        exitCode,
+        elapsedMs: performance.now() - started,
+        stderr: proc.stderrText,
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(broken.exitCode).not.toBe(0);
+  expect(broken.elapsedMs).toBeLessThan(3000);
+  expect(broken.stderr).toContain('EASSET');
+  expect(broken.stderr).toContain('sync-wait-worker.js');
+
+  // An uncaught async error inside sync-wait-worker.js while the parent is
+  // blocked in Atomics.wait must still wake the parent with a fault error.
+  await page.unroute('**/sync-wait-worker.js');
+  await page.route('**/sync-wait-worker.js', async (route) => {
+    const resp = await route.fetch();
+    const body = await resp.text();
+    await route.fulfill({
+      response: resp,
+      body:
+        body +
+        "\nself.addEventListener('message', (ev) => { if (ev.data && ev.data.type === 'run') setTimeout(() => { throw new Error('helper-mid-run-boom'); }, 20); });\n",
+    });
+  });
+  const midRunCrash = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    try {
+      await container.mount({
+        '/sync-mid-crash.cjs': `
+          const { spawnSync } = require('node:child_process');
+          const r = spawnSync('node', ['-e', 'setTimeout(() => {}, 10000)']);
+          console.log(JSON.stringify({ status: r.status, code: r.error && r.error.code, msg: r.error && r.error.message }));
+        `,
+      });
+      const started = performance.now();
+      const proc = await container.spawn('node', ['/sync-mid-crash.cjs']);
+      const exitCode = await proc.exit;
+      return {
+        exitCode,
+        elapsedMs: performance.now() - started,
+        stdout: proc.stdoutText.trim(),
+        stderr: proc.stderrText.trim(),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+  expect(midRunCrash.exitCode).toBe(0);
+  expect(midRunCrash.elapsedMs).toBeLessThan(3000);
+  const parsedCrash = JSON.parse(midRunCrash.stdout) as {
+    status: number | null;
+    code: string;
+    msg: string;
+  };
+  expect(parsedCrash.status).toBeNull();
+  expect(parsedCrash.code).toBe('EIO');
+  expect(parsedCrash.msg).toContain('helper-mid-run-boom');
+});

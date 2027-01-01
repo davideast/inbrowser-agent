@@ -265,6 +265,7 @@ async function measureDistBytes() {
     'runtime.js',
     'kernel.js',
     'process.js',
+    'sync-wait-worker.js',
     'preview-socket.js',
     'sw.js',
     'service-worker.js',

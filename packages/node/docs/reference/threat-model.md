@@ -12,7 +12,7 @@ By default five principals share one browser origin; `assetLocation` (`src/asset
 | --- | --- | --- |
 | Host page | Window, cross-origin isolated | Embedder document owning `BrowserContainer`, all `new Worker(kernel/process)`, persisted origin storage, privileged kernel RPCs and installer `fetch`es. Guest code cannot become the host. |
 | Kernel Worker | Dedicated module Worker per container | `src/kernel.ts`; owns sole mutable `Volume`, fds, stdin pipes, watchers, listener map. |
-| Process Worker | Dedicated module Worker per guest proc/thread | `src/process.ts` + loader/builtins in guest realm with standard Worker globals. Extra uncounted nested `sync-wait-helper` and `context-compiler-worker` possible per guest. |
+| Process Worker | Dedicated module Worker per guest proc/thread | `src/process.ts` + loader/builtins in guest realm with standard Worker globals. Extra uncounted nested `sync-wait-worker` and `context-compiler-worker` possible per guest. |
 | Root Service Worker | One `/`-scoped SW per origin | `src/sw.ts` / `installRuntimeServiceWorker` `src/service-worker.ts`; routes `/__modules__/` and prefix `/__preview__/`. |
 | Preview document | iframe Window served by SW on host origin | `/__preview__/<cid>/<port>/`; guest-authored responses execute first-party. |
 
