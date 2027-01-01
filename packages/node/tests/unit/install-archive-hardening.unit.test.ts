@@ -241,10 +241,32 @@ describe('tar framing differential hardening', () => {
       /node_modules/,
     );
     await expectCode(
-      packageFiles(buildTar([{ name: 'package/sub/binding.gyp', body: '{}' }]), sig()),
+      packageFiles(buildTar([{ name: 'package/binding.gyp', body: '{}' }]), sig()),
       'ENOSYS',
-      /Native/,
+      /Native addons are not supported by the browser installer: binding\.gyp$/,
     );
+    await expectCode(
+      packageFiles(buildTar([{ name: 'package/sub/addon.node', body: 'bin' }]), sig(), {
+        packageName: 'node_modules/demo-addon',
+      }),
+      'ENOSYS',
+      /Native addons are not supported by the browser installer: node_modules\/demo-addon \(sub\/addon\.node\)$/,
+    );
+    // Nested binding.gyp does not trigger npm's implicit node-gyp rebuild and is inert.
+    const nestedGyp = await packageFiles(
+      buildTar([
+        { name: 'package/package.json', body: '{"name":"wrapper","version":"1.0.0"}' },
+        { name: 'package/src/binding.gyp', body: '{"targets":[]}' },
+        { name: 'package/sub/binding.gyp', body: '{}' },
+      ]),
+      sig(),
+    );
+    expect(Object.keys(nestedGyp).sort()).toEqual([
+      'package.json',
+      'src/binding.gyp',
+      'sub/binding.gyp',
+    ]);
+    expect(new TextDecoder().decode(nestedGyp['src/binding.gyp'])).toBe('{"targets":[]}');
   });
 
   it('always tightens returned file buffers off tar headers', async () => {
@@ -696,7 +718,299 @@ describe('bin placement and location / install graph hardening', () => {
         cacheStore: null,
       }),
       'ENOSYS',
-      /lifecycle/i,
+      /lifecycle.*node_modules\/scripted-wasm/i,
+    );
+  });
+
+  it('installs packages with nested binding.gyp and names refused packages in ENOSYS errors', async () => {
+    const wrapperTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({ name: 'sharp-like', version: '1.0.0' }),
+      },
+      { name: 'package/dist/index.js', body: 'module.exports = "wasm-wrapper";\n' },
+      { name: 'package/src/binding.gyp', body: '{"targets":[]}\n' },
+    ]);
+    const scriptedGypTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({
+          name: 'scripted-gyp',
+          version: '1.0.0',
+          scripts: { install: 'node-gyp -C src rebuild' },
+        }),
+      },
+      { name: 'package/src/binding.gyp', body: '{}' },
+    ]);
+    const nodeBinTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({ name: 'native-bin', version: '1.0.0' }),
+      },
+      { name: 'package/build/Release/addon.node', body: 'ELF' },
+    ]);
+    const rootGypTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({ name: '@scope/native-gyp', version: '1.0.0' }),
+      },
+      { name: 'package/binding.gyp', body: '{}' },
+    ]);
+    const bundledTreeTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({ name: 'bundled-tree', version: '1.0.0' }),
+      },
+      { name: 'package/node_modules/inner/index.js', body: 'x' },
+    ]);
+    const symlinkTgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({ name: 'symlink-pkg', version: '1.0.0' }),
+      },
+      { name: 'package/link', type: 50 },
+    ]);
+    const sparsePaxTgz = buildTar([
+      { name: 'PaxHeaders.0/s', type: 120, body: paxRec('GNU.sparse.major', '1') },
+      { name: 'package/package.json', body: '{"name":"sparse-pkg","version":"1.0.0"}' },
+    ]);
+    const binATgz = buildTar([
+      {
+        name: 'package/package.json',
+        body: JSON.stringify({ name: 'bin-a', version: '1.0.0', bin: { clash: 'cli.js' } }),
+      },
+      { name: 'package/cli.js', body: '#!/usr/bin/env node\n' },
+    ]);
+
+    const tarballs = new Map<string, Uint8Array>([
+      ['https://registry.npmjs.org/sharp-like/-/sharp-like-1.0.0.tgz', wrapperTgz],
+      ['https://registry.npmjs.org/scripted-gyp/-/scripted-gyp-1.0.0.tgz', scriptedGypTgz],
+      ['https://registry.npmjs.org/native-bin/-/native-bin-1.0.0.tgz', nodeBinTgz],
+      ['https://registry.npmjs.org/@scope/native-gyp/-/native-gyp-1.0.0.tgz', rootGypTgz],
+      ['https://registry.npmjs.org/bundled-tree/-/bundled-tree-1.0.0.tgz', bundledTreeTgz],
+      ['https://registry.npmjs.org/symlink-pkg/-/symlink-pkg-1.0.0.tgz', symlinkTgz],
+      ['https://registry.npmjs.org/sparse-pkg/-/sparse-pkg-1.0.0.tgz', sparsePaxTgz],
+      ['https://registry.npmjs.org/bin-a/-/bin-a-1.0.0.tgz', binATgz],
+    ]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const body = tarballs.get(String(input));
+        return body
+          ? new Response(body.slice(), { status: 200 })
+          : new Response('no', { status: 404 });
+      }),
+    );
+
+    const wrapperUrl = 'https://registry.npmjs.org/sharp-like/-/sharp-like-1.0.0.tgz';
+    const wrapperIntegrity = integrityOf(wrapperTgz);
+    // Installs cleanly both as an optional and as a required dependency.
+    const okCtx = makeFs(
+      {
+        dependencies: { 'req-wrapper': '1.0.0' },
+        optionalDependencies: { 'opt-wrapper': '1.0.0' },
+      },
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {
+            dependencies: { 'req-wrapper': '1.0.0' },
+            optionalDependencies: { 'opt-wrapper': '1.0.0' },
+          },
+          'node_modules/opt-wrapper': {
+            version: '1.0.0',
+            resolved: wrapperUrl,
+            integrity: wrapperIntegrity,
+            optional: true,
+          },
+          'node_modules/req-wrapper': {
+            version: '1.0.0',
+            resolved: wrapperUrl,
+            integrity: wrapperIntegrity,
+          },
+        },
+      },
+    );
+    const okRes = await installLocked(okCtx.fs, '/app', new AbortController().signal, false, {
+      cacheStore: null,
+    });
+    expect(okRes).toEqual({ omitted: [] });
+    expect(Object.keys(okCtx.mounted[0]!).sort()).toEqual([
+      '/app/node_modules/opt-wrapper/dist/index.js',
+      '/app/node_modules/opt-wrapper/package.json',
+      '/app/node_modules/opt-wrapper/src/binding.gyp',
+      '/app/node_modules/req-wrapper/dist/index.js',
+      '/app/node_modules/req-wrapper/package.json',
+      '/app/node_modules/req-wrapper/src/binding.gyp',
+    ]);
+
+    // Refused .node archive names the package + relative path, mounts nothing, and is not cached.
+    let cachedPuts = 0;
+    const noopStore: PackageCacheStore = {
+      async get() {
+        return undefined;
+      },
+      async put() {
+        cachedPuts++;
+      },
+      async delete() {},
+    };
+    const nodeUrl = 'https://registry.npmjs.org/native-bin/-/native-bin-1.0.0.tgz';
+    const nodeCtx = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {},
+          'node_modules/native-bin': {
+            version: '1.0.0',
+            resolved: nodeUrl,
+            integrity: integrityOf(nodeBinTgz),
+          },
+        },
+      },
+    );
+    await expectCode(
+      installLocked(nodeCtx.fs, '/app', new AbortController().signal, false, {
+        cacheStore: noopStore,
+      }),
+      'ENOSYS',
+      /node_modules\/native-bin \(build\/Release\/addon\.node\)/,
+    );
+    expect(nodeCtx.mounted).toHaveLength(0);
+    expect(cachedPuts).toBe(0);
+
+    // Archive-level and packed-manifest ENOSYS refusals all name the lockfile location.
+    const archiveCases: Array<[string, string, Uint8Array, RegExp]> = [
+      [
+        'node_modules/parent/node_modules/@scope/native-gyp',
+        'https://registry.npmjs.org/@scope/native-gyp/-/native-gyp-1.0.0.tgz',
+        rootGypTgz,
+        /node_modules\/parent\/node_modules\/@scope\/native-gyp \(binding\.gyp\)/,
+      ],
+      [
+        'node_modules/scripted-gyp',
+        'https://registry.npmjs.org/scripted-gyp/-/scripted-gyp-1.0.0.tgz',
+        scriptedGypTgz,
+        /lifecycle scripts.*node_modules\/scripted-gyp/,
+      ],
+      [
+        'node_modules/bundled-tree',
+        'https://registry.npmjs.org/bundled-tree/-/bundled-tree-1.0.0.tgz',
+        bundledTreeTgz,
+        /node_modules\/bundled-tree \(node_modules\/inner\/index\.js\)/,
+      ],
+      [
+        'node_modules/symlink-pkg',
+        'https://registry.npmjs.org/symlink-pkg/-/symlink-pkg-1.0.0.tgz',
+        symlinkTgz,
+        /node_modules\/symlink-pkg \(link\)/,
+      ],
+      [
+        'node_modules/sparse-pkg',
+        'https://registry.npmjs.org/sparse-pkg/-/sparse-pkg-1.0.0.tgz',
+        sparsePaxTgz,
+        /node_modules\/sparse-pkg \(GNU\.sparse\.major\)/,
+      ],
+    ];
+    for (const [loc, url, tgz, pattern] of archiveCases) {
+      const ctx = makeFs(
+        {},
+        {
+          lockfileVersion: 3,
+          packages: {
+            '': {},
+            [loc]: { version: '1.0.0', resolved: url, integrity: integrityOf(tgz) },
+          },
+        },
+      );
+      await expectCode(
+        installLocked(ctx.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+        'ENOSYS',
+        pattern,
+      );
+    }
+
+    // Lockfile-level ENOSYS refusals also name the refused package location.
+    const lockCases: Array<[string, Record<string, unknown>]> = [
+      ['node_modules/bad-bundle', { version: '1.0.0', inBundle: true }],
+      ['node_modules/bad-link', { version: '1.0.0', link: true }],
+      [
+        'node_modules/bad-os',
+        { version: '1.0.0', resolved: wrapperUrl, integrity: wrapperIntegrity, os: ['linux'] },
+      ],
+      [
+        'node_modules/bad-reg',
+        {
+          version: '1.0.0',
+          resolved: 'https://example.com/bad-reg-1.0.0.tgz',
+          integrity: wrapperIntegrity,
+        },
+      ],
+      [
+        'node_modules/bad-hash',
+        { version: '1.0.0', resolved: wrapperUrl, integrity: 'sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=' },
+      ],
+    ];
+    for (const [loc, entry] of lockCases) {
+      const ctx = makeFs({}, { lockfileVersion: 3, packages: { '': {}, [loc]: entry } });
+      await expectCode(
+        installLocked(ctx.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+        'ENOSYS',
+        new RegExp(loc.replace('/', '\\/')),
+      );
+    }
+
+    const binUrl = 'https://registry.npmjs.org/bin-a/-/bin-a-1.0.0.tgz';
+    const binIntegrity = integrityOf(binATgz);
+    const clashCtx = makeFs(
+      {},
+      {
+        lockfileVersion: 3,
+        packages: {
+          '': {},
+          'node_modules/bin-a': {
+            version: '1.0.0',
+            resolved: binUrl,
+            integrity: binIntegrity,
+            bin: { clash: 'cli.js' },
+          },
+          'node_modules/bin-b': {
+            version: '1.0.0',
+            resolved: binUrl,
+            integrity: binIntegrity,
+            bin: { clash: 'cli.js' },
+          },
+        },
+      },
+    );
+    await expectCode(
+      installLocked(clashCtx.fs, '/app', new AbortController().signal, false, { cacheStore: null }),
+      'ENOSYS',
+      /node_modules\/bin-b \(clash\)/,
+    );
+
+    // Control characters are sanitized and very long PAX paths are truncated in refusal errors.
+    const longCtrlPath = `package/${'a'.repeat(300)}\n\x1b[31m.node`;
+    const longCtrlTgz = buildTar([
+      { name: 'PaxHeaders.0/n', type: 120, body: paxRec('path', longCtrlPath) },
+      { name: 'package/safe.js', body: 'bin' },
+    ]);
+    const longErr = (await expectCode(
+      packageFiles(longCtrlTgz, new AbortController().signal, { packageName: 'node_modules/x' }),
+      'ENOSYS',
+      /node_modules\/x \(a{256}\.\.\.\)$/,
+    )) as Error;
+    expect(longErr.message).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+
+    const shortCtrlTgz = buildTar([
+      { name: 'PaxHeaders.0/n', type: 120, body: paxRec('path', 'package/bad\n\x1bname.node') },
+      { name: 'package/safe.js', body: 'bin' },
+    ]);
+    await expectCode(
+      packageFiles(shortCtrlTgz, new AbortController().signal),
+      'ENOSYS',
+      /: bad\?\?name\.node$/,
     );
   });
 });
