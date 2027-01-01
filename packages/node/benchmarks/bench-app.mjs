@@ -12,8 +12,11 @@ import {
   AB_MIN_EFFECTS,
   ASTRO_CLI_ENTRY,
   BENCH_COUNTERS_GLOBAL,
+  BENCH_COUNTERS_VERSION,
   CACHE_DIRS,
   COUNTS_REGRESSION_EXIT_CODE,
+  DEFAULT_COOLDOWN_POLL_MS,
+  DEFAULT_COOLDOWN_TIMEOUT_S,
   DEFAULT_MAX_CHECK_TRIALS,
   DIAGNOSTIC_ENV,
   EXPECTED_FIXTURE_VERSIONS,
@@ -21,6 +24,7 @@ import {
   FIXTURE_INSTALLED_MARKER,
   FIXTURE_INSTALL_ARGS,
   FIXTURE_NAME,
+  HOST_UNHEALTHY_EXIT_CODE,
   INITIAL_HEADING,
   INITIAL_INDEX_ASTRO,
   INSTRUMENTED_MARKER,
@@ -44,6 +48,7 @@ import {
   defaultMaxLoad,
   deriveCountsBaseline,
   detectInstrumentedDist,
+  evaluateCpuCalibration,
   evaluateLoadWarnings,
   formatCheckReport,
   formatCheckSummaryMarkdown,
@@ -54,12 +59,16 @@ import {
   normalizePosixRel,
   parseProcStatPpid,
   parseViteDepsLine,
+  resolveBenchExitCode,
   resolveCountsCheckExitCode,
   round,
+  runCpuCalibration,
   shouldRetryCountsCheck,
   shouldSkipFixtureDir,
   shouldSkipFixtureFile,
   stripAnsi,
+  summarizeLoadCooldown,
+  waitForLoadCooldown,
 } from './bench-app-lib.ts';
 import {
   abUnitSpec,
@@ -67,8 +76,10 @@ import {
   buildScenarioComparison,
   formatMetricValue,
   formatScenarioRunSummary,
+  printChurnCountsDelta,
   printEditCountsDelta,
   printScenarioTimingAndMemory,
+  runContainerChurnTabTrial,
   runEditSessionNodeTrial,
   runEditSessionTabTrial,
   runFastifyNodeTrial,
@@ -76,6 +87,10 @@ import {
   scenarioMetricDefs,
 } from './bench-app-scenarios.mjs';
 import {
+  CONTAINER_CHURN_AB_METRICS,
+  CONTAINER_CHURN_AB_MIN_EFFECTS,
+  CONTAINER_CHURN_SEMANTICS_SUMMARY,
+  DEFAULT_CONTAINER_CHURN_ROUNDS,
   DEFAULT_EDIT_SESSION_EDITS,
   EDIT_SESSION_AB_METRICS,
   EDIT_SESSION_AB_MIN_EFFECTS,
@@ -88,12 +103,16 @@ import {
   FASTIFY_INFORMATIONAL_COUNT_PHASES,
   FASTIFY_SEMANTICS_SUMMARY,
   FASTIFY_WORKAROUNDS,
+  MIN_CONTAINER_CHURN_ROUNDS,
   MIN_EDIT_SESSION_EDITS,
   SCENARIO_BASELINE_FILES,
   SCENARIO_NAMES,
+  buildContainerChurnCountPhases,
   buildEditSessionCountPhases,
+  computeChurnCountsDelta,
   computeEditCountsDelta,
   isScenarioName,
+  partitionContainerChurn,
   partitionEditSession,
 } from './bench-scenarios-lib.ts';
 
@@ -124,7 +143,7 @@ const VITE_CONNECT_TIMEOUT_MS = 10_000;
 const THREAD_WORKER_NAME = '__bench-thread-worker.cjs';
 const THREAD_RUNNER_NAME = '__bench-thread-runner.cjs';
 // Intentionally contains no async, await, or eval tokens so #245 can verify
-// that a thread needing no rewriting starts no esbuild Worker.
+// that a sync thread triggers no context-rewrite AST parse.
 const THREAD_WORKER_SOURCE =
   "'use strict';\nconst { parentPort } = require('node:worker_threads');\nparentPort.postMessage('ready');\n";
 const THREAD_RUNNER_SOURCE = `'use strict';
@@ -203,8 +222,9 @@ const USAGE = [
   'Usage: node benchmarks/bench-app.mjs [options]',
   '',
   'Scenarios:',
-  '  --scenario astro|fastify|edit-session   Default: astro',
+  '  --scenario astro|fastify|edit-session|container-churn   Default: astro',
   `  --edits N                     Sequential edits for edit-session (default: ${DEFAULT_EDIT_SESSION_EDITS}, min: ${MIN_EDIT_SESSION_EDITS})`,
+  `  --rounds N                    Sequential containers for container-churn (default: ${DEFAULT_CONTAINER_CHURN_ROUNDS}, min: ${MIN_CONTAINER_CHURN_ROUNDS})`,
   '',
   'Modes:',
   '  --mode counts|timing|all|ab   Default: all (or ab when --base-dist/--head-dist set)',
@@ -231,6 +251,12 @@ const USAGE = [
   '  --port N                      Base port (host=N, preview=N+1, node=N+2; default: 4696)',
   '  --memory-interval-ms N        /proc PSS sampling interval in ms (default: 500)',
   '  --max-load N                  1m load-average warning threshold (default: max(2, cpus*0.25))',
+  '  --max-cal-ms N                Warn when pre/post CPU calibration exceeds N ms (default: off)',
+  '  --cal-drift-pct N             Warn when |after - before| / before * 100 > N (default: off)',
+  '  --cooldown-load N             Wait until 1m load <= N before start and between trials/pairs',
+  `  --cooldown-timeout-s N        Max wait per cooldown in seconds (default: ${DEFAULT_COOLDOWN_TIMEOUT_S}; needs --cooldown-load)`,
+  `  --skip-if-slow                Exit ${HOST_UNHEALTHY_EXIT_CODE} on --max-cal-ms, --cal-drift-pct, or cooldown timeout`,
+  '                                (skips before browser launch on pre-run failure; keeps completed runs)',
   '  --json-out FILE               Write full JSON report',
   '  --verbose                     Print Astro stdout/stderr and browser console lines',
   '  -h, --help                    Show this help',
@@ -242,6 +268,8 @@ function parseArgs(argv) {
     scenario: 'astro',
     edits: DEFAULT_EDIT_SESSION_EDITS,
     editsExplicit: false,
+    rounds: DEFAULT_CONTAINER_CHURN_ROUNDS,
+    roundsExplicit: false,
     mode: null,
     distDir: defaultDistDir,
     instrumentedDistDir: defaultInstrumentedDir,
@@ -264,6 +292,12 @@ function parseArgs(argv) {
     port: Number(process.env.PORT) || 4696,
     memoryIntervalMs: 500,
     maxLoad: defaultMaxLoad(cpus),
+    maxCalMs: null,
+    calDriftPct: null,
+    cooldownLoad: null,
+    cooldownTimeoutS: DEFAULT_COOLDOWN_TIMEOUT_S,
+    cooldownTimeoutExplicit: false,
+    skipIfSlow: false,
     jsonOut: null,
     verbose: false,
   };
@@ -287,6 +321,9 @@ function parseArgs(argv) {
     else if (arg === '--edits') {
       opts.edits = Number(needValue(arg, argv[++i]));
       opts.editsExplicit = true;
+    } else if (arg === '--rounds') {
+      opts.rounds = Number(needValue(arg, argv[++i]));
+      opts.roundsExplicit = true;
     } else if (arg === '--mode') opts.mode = needValue(arg, argv[++i]);
     else if (arg === '--dist') opts.distDir = path.resolve(needValue(arg, argv[++i]));
     else if (arg === '--instrumented-dist')
@@ -322,6 +359,13 @@ function parseArgs(argv) {
     else if (arg === '--memory-interval-ms')
       opts.memoryIntervalMs = Number(needValue(arg, argv[++i]));
     else if (arg === '--max-load') opts.maxLoad = Number(needValue(arg, argv[++i]));
+    else if (arg === '--max-cal-ms') opts.maxCalMs = Number(needValue(arg, argv[++i]));
+    else if (arg === '--cal-drift-pct') opts.calDriftPct = Number(needValue(arg, argv[++i]));
+    else if (arg === '--cooldown-load') opts.cooldownLoad = Number(needValue(arg, argv[++i]));
+    else if (arg === '--cooldown-timeout-s') {
+      opts.cooldownTimeoutS = Number(needValue(arg, argv[++i]));
+      opts.cooldownTimeoutExplicit = true;
+    } else if (arg === '--skip-if-slow') opts.skipIfSlow = true;
     else if (arg === '--json-out') opts.jsonOut = path.resolve(needValue(arg, argv[++i]));
     else if (arg === '--verbose') opts.verbose = true;
     else if (arg === '--help' || arg === '-h') {
@@ -341,6 +385,14 @@ function parseArgs(argv) {
   if (!Number.isInteger(opts.edits) || opts.edits < MIN_EDIT_SESSION_EDITS) {
     throw new Error(
       `Invalid --edits: ${opts.edits} (expected integer >= ${MIN_EDIT_SESSION_EDITS})`,
+    );
+  }
+  if (opts.roundsExplicit && opts.scenario !== 'container-churn') {
+    throw new Error('--rounds is only valid with --scenario container-churn');
+  }
+  if (!Number.isInteger(opts.rounds) || opts.rounds < MIN_CONTAINER_CHURN_ROUNDS) {
+    throw new Error(
+      `Invalid --rounds: ${opts.rounds} (expected integer >= ${MIN_CONTAINER_CHURN_ROUNDS})`,
     );
   }
   const resolvedDefaultBaseline =
@@ -383,6 +435,34 @@ function parseArgs(argv) {
   }
   if (!Number.isFinite(opts.maxLoad) || opts.maxLoad <= 0) {
     throw new Error(`Invalid --max-load: ${opts.maxLoad}`);
+  }
+  if (opts.maxCalMs !== null && (!Number.isFinite(opts.maxCalMs) || opts.maxCalMs <= 0)) {
+    throw new Error(`Invalid --max-cal-ms: ${opts.maxCalMs}`);
+  }
+  if (opts.calDriftPct !== null && (!Number.isFinite(opts.calDriftPct) || opts.calDriftPct <= 0)) {
+    throw new Error(`Invalid --cal-drift-pct: ${opts.calDriftPct}`);
+  }
+  if (
+    opts.cooldownLoad !== null &&
+    (!Number.isFinite(opts.cooldownLoad) || opts.cooldownLoad <= 0)
+  ) {
+    throw new Error(`Invalid --cooldown-load: ${opts.cooldownLoad}`);
+  }
+  if (opts.cooldownTimeoutExplicit && opts.cooldownLoad === null) {
+    throw new Error('--cooldown-timeout-s requires --cooldown-load');
+  }
+  if (!Number.isFinite(opts.cooldownTimeoutS) || opts.cooldownTimeoutS < 0) {
+    throw new Error(`Invalid --cooldown-timeout-s: ${opts.cooldownTimeoutS}`);
+  }
+  if (
+    opts.skipIfSlow &&
+    opts.maxCalMs === null &&
+    opts.calDriftPct === null &&
+    opts.cooldownLoad === null
+  ) {
+    throw new Error(
+      '--skip-if-slow requires at least one of --max-cal-ms, --cal-drift-pct, or --cooldown-load',
+    );
   }
   if (!Number.isFinite(opts.toleranceMultiplier) || opts.toleranceMultiplier < 1) {
     throw new Error(`Invalid --tolerance-multiplier: ${opts.toleranceMultiplier}`);
@@ -494,6 +574,16 @@ function assertInstrumentedDist(dir) {
     throw new Error(
       `Refusing to collect work counts from uninstrumented build (${dir}); build with --instrument-counters`,
     );
+  }
+  const markerPath = path.join(dir, INSTRUMENTED_MARKER);
+  if (fs.existsSync(markerPath)) {
+    const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+    if (marker.countersVersion !== BENCH_COUNTERS_VERSION) {
+      throw new Error(
+        `Instrumented build countersVersion mismatch in ${dir}: expected ${BENCH_COUNTERS_VERSION}, ` +
+          `got ${String(marker.countersVersion)}; rebuild without --skip-build`,
+      );
+    }
   }
 }
 
@@ -616,10 +706,10 @@ async function syncFastifyFixtureSources(siteDir) {
 }
 
 async function ensureFixtureInstalled(opts) {
-  const isFastify = opts.scenario === 'fastify';
-  const name = isFastify ? FASTIFY_FIXTURE_NAME : FIXTURE_NAME;
-  const srcDir = isFastify ? fastifyFixtureSrcDir : fixtureSrcDir;
-  const verify = isFastify ? verifyInstalledFastifyFixture : verifyInstalledFixture;
+  const usesFastify = opts.scenario === 'fastify' || opts.scenario === 'container-churn';
+  const name = usesFastify ? FASTIFY_FIXTURE_NAME : FIXTURE_NAME;
+  const srcDir = usesFastify ? fastifyFixtureSrcDir : fixtureSrcDir;
+  const verify = usesFastify ? verifyInstalledFastifyFixture : verifyInstalledFixture;
   const pkgPath = path.join(srcDir, 'package.json');
   const lockPath = path.join(srcDir, 'package-lock.json');
   const pkgSha256 = sha256File(pkgPath);
@@ -670,7 +760,7 @@ async function ensureFixtureInstalled(opts) {
     );
   }
 
-  if (isFastify) {
+  if (usesFastify) {
     await syncFastifyFixtureSources(siteDir);
   } else {
     await syncFixtureSources(siteDir);
@@ -1025,8 +1115,18 @@ function buildHostHtml(previewPort) {
         asyncContext: 'experimental',
         ...(supportsContextWasm && wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
       });
+      const hadCounters = counters !== null;
       counters = globalThis[COUNTERS_GLOBAL] ?? null;
-      if (counters) counters.setIdle();
+      if (counters) {
+        if (activePhase) {
+          if (!hadCounters) {
+            const epoch = counters.advanceEpoch();
+            pushEpoch(activePhase, epoch);
+          }
+        } else {
+          counters.setIdle();
+        }
+      }
       const resp = await fetch('/files.bin');
       if (!resp.ok) throw new Error('Failed to fetch /files.bin: HTTP ' + resp.status);
       let bytes = new Uint8Array(await resp.arrayBuffer());
@@ -1235,11 +1335,11 @@ function buildHostHtml(previewPort) {
         if (verbose) console.log('[guest ' + stream + '] ' + clean);
         if (!state.ready && clean.trim() === readyLine) {
           state.ready = true;
-          endPhase();
+          if (readyPhase) endPhase();
           resolveReady(offsetMs);
         }
       };
-      beginPhase(readyPhase);
+      if (readyPhase) beginPhase(readyPhase);
       const child = await container.spawn('node', [scriptPath, ...args], {
         cwd: '/app',
         env,
@@ -1376,12 +1476,81 @@ function buildHostHtml(previewPort) {
       return { phases, meta: counters.readMeta() };
     },
 
-    async teardown() {
-      endPhase();
-      if (container) {
-        const cur = container;
-        container = null;
-        await cur.teardown();
+    mountPreviewFrame(url, name) {
+      for (const el of document.querySelectorAll('iframe[data-bench-preview="1"]')) {
+        el.remove();
+      }
+      const frame = document.createElement('iframe');
+      frame.setAttribute('data-bench-preview', '1');
+      frame.name = name;
+      frame.src = url;
+      frame.style.width = '320px';
+      frame.style.height = '240px';
+      document.body.append(frame);
+    },
+
+    removePreviewFrame() {
+      for (const el of document.querySelectorAll('iframe[data-bench-preview="1"]')) {
+        el.remove();
+      }
+    },
+
+    async readHostDomState() {
+      const hostIframes = document.querySelectorAll('iframe').length;
+      const previewIframes = document.querySelectorAll('iframe[data-bench-preview="1"]').length;
+      const regs = navigator.serviceWorker
+        ? await navigator.serviceWorker.getRegistrations()
+        : [];
+      return {
+        hostIframes,
+        previewIframes,
+        bridgeIframes: hostIframes - previewIframes,
+        hostSwRegistrations: regs.length,
+      };
+    },
+
+    async readResources() {
+      if (!container) {
+        return { ok: false, closed: true, code: null, error: 'No active container' };
+      }
+      try {
+        const value = await container.resources();
+        return { ok: true, closed: false, value };
+      } catch (err) {
+        return {
+          ok: false,
+          closed: true,
+          code: err && typeof err === 'object' && 'code' in err ? String(err.code) : null,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+
+    async teardown(options = {}) {
+      if (!options.preservePhase) endPhase();
+      scriptProc = null;
+      astro = null;
+      threadProc = null;
+      if (!container) return { teardownMs: 0, resourcesAfter: null };
+      const cur = container;
+      container = null;
+      const t0 = performance.now();
+      await cur.teardown();
+      const teardownMs = performance.now() - t0;
+      if (!options.readResourcesAfter) return { teardownMs, resourcesAfter: null };
+      try {
+        const value = await cur.resources();
+        return { teardownMs, resourcesAfter: { ok: true, closed: false, value } };
+      } catch (err) {
+        return {
+          teardownMs,
+          resourcesAfter: {
+            ok: false,
+            closed: true,
+            code: err && typeof err === 'object' && 'code' in err ? String(err.code) : null,
+            error: err instanceof Error ? err.message : String(err),
+          },
+        };
       }
     },
   };
@@ -2158,15 +2327,17 @@ async function runNodeTrial({ label, oracleBin, siteDir, nodePort, memoryInterva
 // Reporting
 // ---------------------------------------------------------------------------
 
-function printHeader(fixture, bundle, opts, editPartition) {
+function printHeader(fixture, bundle, opts, editPartition, churnPartition) {
   console.log('\n=== @inbrowser/node app benchmark (bench:app) ===');
   if (opts.scenario !== 'astro') {
     const extra = editPartition
       ? ` (edits=${editPartition.totalEdits}: warmup=${editPartition.warmupCount}, early=${editPartition.earlyCount}, late=${editPartition.lateCount})`
-      : '';
+      : churnPartition
+        ? ` (rounds=${churnPartition.totalRounds}: round_1=1, rounds_mid=${churnPartition.midCount}, round_last=1; tab-only)`
+        : '';
     console.log(`Scenario: ${opts.scenario}${extra}`);
   }
-  if (opts.scenario === 'fastify') {
+  if (opts.scenario === 'fastify' || opts.scenario === 'container-churn') {
     console.log(`Fixture: ${FASTIFY_FIXTURE_NAME} (fastify ${fixture.versions.fastify})`);
     console.log(`Lockfile sha256: ${fixture.lockSha256}`);
     console.log(`Install cache: ${fixture.siteDir} (npm ${FIXTURE_INSTALL_ARGS.join(' ')})`);
@@ -2181,8 +2352,12 @@ function printHeader(fixture, bundle, opts, editPartition) {
     for (const w of FASTIFY_WORKAROUNDS) {
       console.log(`  - [${w.id}] (${w.appliesTo}): ${w.action} Reason: ${w.reason}`);
     }
+    const semantics =
+      opts.scenario === 'container-churn'
+        ? CONTAINER_CHURN_SEMANTICS_SUMMARY
+        : FASTIFY_SEMANTICS_SUMMARY;
     console.log('\nScenario semantics:');
-    for (const line of FASTIFY_SEMANTICS_SUMMARY) {
+    for (const line of semantics) {
       console.log(`  - ${line}`);
     }
     return;
@@ -2229,14 +2404,11 @@ function printCountsSummary(countsByPhase, trialCount, distDir, phaseDefs = PHAS
     if (!c) continue;
     const tag = def.overlapping ? ' [overlapping sub-phase, not additive]' : '';
     console.log(`\n[${def.id}] ${def.label}${tag}`);
+    const skipped = c.scalars.context_rewrite_sources - c.scalars.context_rewrite_parsed;
     console.log(
-      `  esbuild: sources=${c.scalars.esbuild_sources}, bytes_in=${c.scalars.esbuild_bytes_in}, ` +
-        `bytes_out=${c.scalars.esbuild_bytes_out}, workers_started=${c.scalars.esbuild_workers_started}`,
-    );
-    console.log(
-      `  rewrite: prepareModuleSource=${c.scalars.prepare_module_source_calls}, ` +
-        `prepareContextSource=${c.scalars.prepare_context_source_calls}, ` +
-        `markLowered=${c.scalars.mark_lowered_calls}`,
+      `  context_rewrite: sources=${c.scalars.context_rewrite_sources}, skipped=${skipped}, ` +
+        `parsed=${c.scalars.context_rewrite_parsed}, rewritten=${c.scalars.context_rewrite_rewritten}, ` +
+        `bytes_in=${c.scalars.context_rewrite_bytes_in}, bytes_out=${c.scalars.context_rewrite_bytes_out}`,
     );
     console.log(
       `  runtime: guest_processes=${c.scalars.guest_processes_started}, ` +
@@ -2391,7 +2563,13 @@ function printAbReport(
       ? '\nPaired differences (head - base; lower is better unless marked [higher=better]; 95% paired-t CI on mean diff, Holm-adjusted p):'
       : '\nPaired differences (head - base; lower is better; 95% paired-t CI on mean diff, Holm-adjusted p):',
   );
-  const nameWidth = defById ? 26 : 20;
+  const nameWidth = defById
+    ? Math.max(
+        26,
+        ...analyses.map((a) => a.metric.length),
+        ...(additionalMetrics ?? []).map((item) => item.metric.length),
+      )
+    : 20;
   for (const a of analyses) {
     const def = defById?.get(a.metric);
     const spec = def
@@ -2410,7 +2588,10 @@ function printAbReport(
     let minStr = 'none';
     if (a.minEffect) {
       const scaledAbs = scale(a.minEffect.abs);
-      const absStr = Number.isInteger(scaledAbs) ? scaledAbs.toFixed(0) : scaledAbs.toFixed(1);
+      const absDigits = def?.unit === 'bytes_per_round' ? 2 : 1;
+      const absStr = Number.isInteger(scaledAbs)
+        ? scaledAbs.toFixed(0)
+        : scaledAbs.toFixed(absDigits);
       minStr =
         a.signed || a.minEffect.pct === 0
           ? `${absStr} ${unit}`
@@ -2440,8 +2621,8 @@ function printAbReport(
     console.log('\nAdditional non-gated metrics (medians, excluded from Holm family):');
     for (const item of additionalMetrics) {
       console.log(
-        `  ${item.metric.padEnd(nameWidth)} base=${formatMetricValue(item.baseMedian, item.unit)}  ` +
-          `head=${formatMetricValue(item.headMedian, item.unit)}`,
+        `  ${item.metric.padEnd(nameWidth)} base=${formatMetricValue(item.baseMedian, item.unit, item.signed)}  ` +
+          `head=${formatMetricValue(item.headMedian, item.unit, item.signed)}`,
       );
     }
   }
@@ -2460,16 +2641,21 @@ async function main() {
   const isAstro = opts.scenario === 'astro';
   const isFastify = opts.scenario === 'fastify';
   const isEditSession = opts.scenario === 'edit-session';
+  const isContainerChurn = opts.scenario === 'container-churn';
+  const usesFastifyFixture = isFastify || isContainerChurn;
   const editPartition = isEditSession ? partitionEditSession(opts.edits) : null;
+  const churnPartition = isContainerChurn ? partitionContainerChurn(opts.rounds) : null;
   const countPhaseDefs = isFastify
     ? FASTIFY_COUNT_PHASES
     : isEditSession
       ? buildEditSessionCountPhases(editPartition)
-      : PHASE_DEFINITIONS;
+      : isContainerChurn
+        ? buildContainerChurnCountPhases(churnPartition)
+        : PHASE_DEFINITIONS;
   const runsCounts = opts.mode === 'counts' || opts.mode === 'all';
   const runsTiming = opts.mode === 'timing' || opts.mode === 'all';
   const runsAb = opts.mode === 'ab';
-  const runsNode = runsTiming && !opts.skipNode;
+  const runsNode = runsTiming && !opts.skipNode && !isContainerChurn;
 
   // Validate/build everything BEFORE launching any browser so no build ever
   // runs concurrently with a browser or modifies a served output directory.
@@ -2495,8 +2681,8 @@ async function main() {
   const nodeVersion = runsNode ? verifyOracleNode(opts.oracleBin) : null;
 
   const fixture = await ensureFixtureInstalled(opts);
-  const bundle = bundleFixture(fixture.siteDir, { requireAstroTemplateDts: !isFastify });
-  printHeader(fixture, bundle, opts, editPartition);
+  const bundle = bundleFixture(fixture.siteDir, { requireAstroTemplateDts: !usesFastifyFixture });
+  printHeader(fixture, bundle, opts, editPartition, churnPartition);
 
   const scenarioHarness = {
     ASTRO_GUEST_PORT,
@@ -2523,6 +2709,9 @@ async function main() {
     if (isEditSession) {
       return runEditSessionTabTrial(scenarioHarness, { ...params, partition: editPartition });
     }
+    if (isContainerChurn) {
+      return runContainerChurnTabTrial(scenarioHarness, { ...params, partition: churnPartition });
+    }
     return runTabTrial(params);
   };
   const dispatchNodeTrial = (params) => {
@@ -2538,17 +2727,12 @@ async function main() {
     : runsAb
       ? opts.baseDistDir
       : opts.distDir;
-  const servers = await startBenchServers({
-    port: opts.port,
-    bundleBuffer: bundle.buffer,
-    esbuildWasmPath,
-    initialDistDir: initialDist,
-  });
 
   const report = {
     schemaVersion: 1,
     scenario: opts.scenario,
     ...(editPartition ? { editPartition } : {}),
+    ...(churnPartition ? { churnPartition } : {}),
     timestamp: new Date().toISOString(),
     mode: opts.mode,
     environment: {
@@ -2557,6 +2741,8 @@ async function main() {
       runnerNode: process.version,
       oracleNode: nodeVersion,
       maxLoad: opts.maxLoad,
+      countersVersion: BENCH_COUNTERS_VERSION,
+      skipIfSlow: opts.skipIfSlow,
       commit: gitShortCommit(),
     },
     fixture: {
@@ -2569,15 +2755,20 @@ async function main() {
       templateDts: bundle.templateDts,
       skippedDirCount: bundle.skippedDirCount,
     },
-    workarounds: isFastify ? FASTIFY_WORKAROUNDS : WORKAROUNDS,
-    diagnosticEnv: isFastify ? {} : DIAGNOSTIC_ENV,
-    cacheDirs: isFastify ? [] : [...CACHE_DIRS],
+    workarounds: usesFastifyFixture ? FASTIFY_WORKAROUNDS : WORKAROUNDS,
+    diagnosticEnv: usesFastifyFixture ? {} : DIAGNOSTIC_ENV,
+    cacheDirs: usesFastifyFixture ? [] : [...CACHE_DIRS],
     startSemantics: isFastify
       ? [...FASTIFY_SEMANTICS_SUMMARY]
       : isEditSession
         ? [...EDIT_SESSION_SEMANTICS_SUMMARY]
-        : [...START_SEMANTICS_SUMMARY],
+        : isContainerChurn
+          ? [...CONTAINER_CHURN_SEMANTICS_SUMMARY]
+          : [...START_SEMANTICS_SUMMARY],
     memoryAccounting: MEMORY_ACCOUNTING_SUMMARY,
+    cpu_calibration: null,
+    load_cooldown: null,
+    skipped: null,
     counts: null,
     check: null,
     timing: null,
@@ -2585,388 +2776,585 @@ async function main() {
     loadWarnings: null,
   };
 
-  let exitCode = 0;
+  let hasHarnessFailure = false;
+  let hasCountsRegression = false;
+  let cooldownAborted = false;
+  let skippedReason = null;
+  let ranAnyTrial = false;
+  let servers = null;
   const allLoadRecords = [];
+  const cooldownEntries = [];
+
+  const runCooldown = async (label) => {
+    if (opts.cooldownLoad === null) return null;
+    const entry = await waitForLoadCooldown(
+      {
+        label,
+        targetLoad: opts.cooldownLoad,
+        timeoutMs: opts.cooldownTimeoutS * 1000,
+        pollIntervalMs: DEFAULT_COOLDOWN_POLL_MS,
+        onWait: ({ load1, targetLoad, remainingMs, poll }) => {
+          if (poll === 1 || opts.verbose) {
+            console.log(
+              `\n[cooldown:${label}] 1m load ${load1.toFixed(2)} > ${targetLoad.toFixed(2)}; ` +
+                `waiting (up to ${(remainingMs / 1000).toFixed(0)}s remaining)...`,
+            );
+          }
+        },
+      },
+      {
+        readLoad1: () => os.loadavg()[0],
+        now: () => performance.now(),
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      },
+    );
+    cooldownEntries.push(entry);
+    if (entry.timedOut) {
+      const msg =
+        `Load cooldown (${label}) timed out after ${(entry.waitedMs / 1000).toFixed(1)}s ` +
+        `(1m load ${entry.initialLoad1.toFixed(2)} -> ${entry.finalLoad1.toFixed(2)}, target <= ${entry.targetLoad.toFixed(2)}).`;
+      console.log(`WARNING: ${msg}`);
+      if (opts.skipIfSlow) {
+        cooldownAborted = true;
+        skippedReason = skippedReason ? `${skippedReason} ${msg}` : msg;
+      }
+    } else if (entry.polls > 1) {
+      console.log(
+        `[cooldown:${label}] settled after ${(entry.waitedMs / 1000).toFixed(1)}s ` +
+          `(1m load ${entry.initialLoad1.toFixed(2)} -> ${entry.finalLoad1.toFixed(2)}).`,
+      );
+    }
+    return entry;
+  };
 
   try {
-    if (runsCounts) {
-      const runs = [];
-      let hasCountsHarnessFailure = false;
-      const runOneCountsTrial = async (denom, isRetry) => {
-        const label = `counts-${runs.length + 1}`;
-        const tag = isRetry ? 'instrumented, retry' : 'instrumented';
-        console.log(`\nRunning ${label}/${denom} (${tag})...`);
-        const res = await dispatchTabTrial({
-          label,
-          distDir: opts.instrumentedDistDir,
-          servers,
-          port: opts.port,
-          kind: 'counts',
-          memoryIntervalMs: opts.memoryIntervalMs,
-          verbose: opts.verbose,
-        });
-        runs.push(res);
-        allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
-        if (!res.ok) {
-          console.error(`  ${label} FAILED: ${res.error}`);
-          hasCountsHarnessFailure = true;
-          exitCode = 1;
-        } else {
-          const p2 = res.countsMeta.page2
-            ? `, page2=${res.countsMeta.page2.pathTableUsed}/${res.countsMeta.page2.pathTableSlots}`
-            : '';
-          console.log(
-            `  ${label} OK (load ${res.loadBefore[0]} -> ${res.loadAfter[0]}, ` +
-              `path table page1=${res.countsMeta.page1.pathTableUsed}/${res.countsMeta.page1.pathTableSlots}${p2})`,
-          );
-        }
-        return res;
-      };
+    // Pre-run cooldown and pure-CPU calibration run before launching any browser.
+    await runCooldown('pre-run');
+    const calBefore = runCpuCalibration();
+    const preSlowSkip = opts.skipIfSlow && opts.maxCalMs !== null && calBefore.ms > opts.maxCalMs;
+    const preCal = evaluateCpuCalibration({
+      before: calBefore,
+      after: null,
+      maxCalMs: opts.maxCalMs,
+      maxDriftPct: opts.calDriftPct,
+      skipped: preSlowSkip || cooldownAborted,
+    });
+    report.cpu_calibration = preCal;
+    const preTag = preCal.before_slow ? ` [SLOW > ${opts.maxCalMs} ms]` : '';
+    console.log(
+      `\nCPU calibration (before): ${calBefore.ms.toFixed(2)} ms ` +
+        `(iterations=${calBefore.iterations}, sink=${calBefore.sink})${preTag}`,
+    );
+    for (const w of preCal.warnings) console.log(`  WARNING: ${w}`);
 
-      for (let i = 0; i < opts.trials; i++) {
-        await runOneCountsTrial(opts.trials, false);
-      }
-
-      const initialOkRuns = runs.filter((r) => r.ok && r.counts);
-      if (opts.writeBaselinePath) {
-        if (initialOkRuns.length !== runs.length) {
-          throw new Error(
-            `Refusing to write baseline because ${runs.length - initialOkRuns.length} of ${runs.length} counts trial(s) failed`,
-          );
-        }
-        const baselineFixture = isFastify
-          ? {
-              name: FASTIFY_FIXTURE_NAME,
-              lockSha256: fixture.lockSha256,
-              scenario: 'fastify',
-              fastify: fixture.versions.fastify,
-            }
-          : isEditSession
-            ? {
-                name: FIXTURE_NAME,
-                lockSha256: fixture.lockSha256,
-                scenario: 'edit-session',
-                edits: opts.edits,
-                astro: fixture.versions.astro,
-                vite: fixture.versions.vite,
-                rolldown: fixture.versions.rolldown,
-              }
-            : {
-                name: FIXTURE_NAME,
-                lockSha256: fixture.lockSha256,
-                astro: fixture.versions.astro,
-                vite: fixture.versions.vite,
-                rolldown: fixture.versions.rolldown,
-              };
-        const informationalPhases = isFastify
-          ? FASTIFY_INFORMATIONAL_COUNT_PHASES
-          : isEditSession
-            ? []
-            : ['dep_bundling'];
-        const baseline = deriveCountsBaseline(
-          initialOkRuns.map((r) => r.counts),
-          baselineFixture,
-          {
-            commit: gitShortCommit(),
-            date: new Date().toISOString().slice(0, 10),
-            chromium: initialOkRuns[0].chromiumVersion,
-            node: process.version,
-            platform: `${process.platform}-${process.arch}`,
-            cpus: os.availableParallelism(),
-          },
-          {
-            toleranceMultiplier: opts.toleranceMultiplier,
-            informationalPhases,
-          },
-        );
-        await writeFile(opts.writeBaselinePath, `${JSON.stringify(baseline, null, 2)}\n`, 'utf8');
-        console.log(`\nWrote baseline to ${opts.writeBaselinePath}`);
-      }
-
-      let check = null;
-      if (opts.checkPath) {
-        const baseline = JSON.parse(await readFile(opts.checkPath, 'utf8'));
-        const evaluate = () => {
-          const completed = runs.filter((r) => r.ok && r.counts);
-          if (completed.length === 0) return null;
-          const tightenCommand = isAstro
-            ? undefined
-            : `bun run --cwd packages/node bench:app -- --scenario ${opts.scenario}` +
-              (isEditSession && opts.edits !== DEFAULT_EDIT_SESSION_EDITS
-                ? ` --edits ${opts.edits}`
-                : '') +
-              ' --mode counts --trials 3 --write-baseline';
-          return checkCountsTrialsAgainstBaseline(
-            completed.map((r) => ({ label: r.label, counts: r.counts })),
-            baseline,
-            {
-              actualLockSha256: fixture.lockSha256,
-              actualScenario: opts.scenario,
-              ...(isEditSession ? { actualEdits: opts.edits } : {}),
-              tightenCommand,
-              maxTrials: opts.maxCheckTrials,
-              initialTrials: opts.trials,
-            },
-          );
-        };
-        check = evaluate();
-        while (
-          shouldRetryCountsCheck({
-            hasHarnessFailure: hasCountsHarnessFailure,
-            check,
-            trialsRun: runs.length,
-            maxTrials: opts.maxCheckTrials,
-          })
-        ) {
-          const phases = [...new Set(check.regressions.map((r) => r.phase))].join(', ');
-          console.log(
-            `\nRetrying counts check (trial ${runs.length + 1}/${opts.maxCheckTrials}) ` +
-              `after ${check.regressions.length} regression(s) in ${phases}...`,
-          );
-          await runOneCountsTrial(opts.maxCheckTrials, true);
-          check = evaluate();
-        }
-        report.check = check;
-      }
-
-      const okRuns = runs.filter((r) => r.ok && r.counts);
-      const medianCounts =
-        okRuns.length > 0 ? aggregateMedianCounts(okRuns.map((r) => r.counts)) : null;
-      const editDelta =
-        isEditSession && medianCounts?.edits_early && medianCounts?.edits_late
-          ? computeEditCountsDelta(
-              medianCounts.edits_early,
-              medianCounts.edits_late,
-              editPartition.earlyCount,
-              editPartition.lateCount,
-            )
-          : null;
-      report.counts = {
-        distDir: opts.instrumentedDistDir,
-        runs,
-        median: medianCounts,
-        ...(editDelta ? { editDelta } : {}),
-      };
-      if (medianCounts) {
-        printCountsSummary(medianCounts, okRuns.length, opts.instrumentedDistDir, countPhaseDefs);
-        if (editDelta) printEditCountsDelta(editDelta);
-      }
-
-      if (opts.checkPath) {
-        if (!check) {
-          console.error('Baseline check: FAIL (no completed counts run)');
-        } else {
-          console.log(`\n${formatCheckReport(check)}`);
-        }
-        const checkExit = resolveCountsCheckExitCode({
-          hasHarnessFailure: hasCountsHarnessFailure,
-          check,
-        });
-        if (checkExit === 1) exitCode = 1;
-        else if (checkExit === COUNTS_REGRESSION_EXIT_CODE && exitCode === 0) {
-          exitCode = COUNTS_REGRESSION_EXIT_CODE;
-        }
-      }
+    if (preSlowSkip) {
+      const msg =
+        `Pre-run CPU calibration ${calBefore.ms.toFixed(2)} ms exceeded ` +
+        `--max-cal-ms ${opts.maxCalMs.toFixed(2)} ms.`;
+      skippedReason = skippedReason ? `${skippedReason} ${msg}` : msg;
     }
 
-    if (runsTiming) {
-      const timingSchedule = buildInterleavedTimingSchedule(
-        opts.trials,
-        runsNode ? opts.nodeTrials : 0,
+    if (opts.skipIfSlow && (preCal.before_slow || cooldownAborted)) {
+      report.skipped = { phase: 'pre-run', reason: skippedReason };
+      console.log(
+        `\nSKIPPED before launching browser (exit ${HOST_UNHEALTHY_EXIT_CODE}): ${skippedReason}`,
       );
-      const tabRuns = [];
-      const nodeRuns = runsNode ? [] : null;
-      const orderedRuns = [];
-      console.log(`\nTiming order (interleaved): ${timingSchedule.map((s) => s.label).join(', ')}`);
-      for (const slot of timingSchedule) {
-        const { label } = slot;
-        const step = `[${slot.runIndex + 1}/${timingSchedule.length}]`;
-        let res;
-        if (slot.kind === 'tab') {
-          console.log(`\nRunning ${step} ${label}/${opts.trials} (production)...`);
-          res = await dispatchTabTrial({
+    } else {
+      servers = await startBenchServers({
+        port: opts.port,
+        bundleBuffer: bundle.buffer,
+        esbuildWasmPath,
+        initialDistDir: initialDist,
+      });
+
+      if (runsCounts) {
+        const runs = [];
+        let hasCountsHarnessFailure = false;
+        const runOneCountsTrial = async (denom, isRetry) => {
+          const label = `counts-${runs.length + 1}`;
+          if (ranAnyTrial) {
+            await runCooldown(`before-${label}`);
+            if (cooldownAborted) return null;
+          }
+          ranAnyTrial = true;
+          const tag = isRetry ? 'instrumented, retry' : 'instrumented';
+          console.log(`\nRunning ${label}/${denom} (${tag})...`);
+          const res = await dispatchTabTrial({
             label,
+            distDir: opts.instrumentedDistDir,
+            servers,
+            port: opts.port,
+            kind: 'counts',
+            memoryIntervalMs: opts.memoryIntervalMs,
+            verbose: opts.verbose,
+          });
+          runs.push(res);
+          allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
+          if (!res.ok) {
+            console.error(`  ${label} FAILED: ${res.error}`);
+            hasCountsHarnessFailure = true;
+            hasHarnessFailure = true;
+          } else {
+            const p2 = res.countsMeta.page2
+              ? `, page2=${res.countsMeta.page2.pathTableUsed}/${res.countsMeta.page2.pathTableSlots}`
+              : '';
+            console.log(
+              `  ${label} OK (load ${res.loadBefore[0]} -> ${res.loadAfter[0]}, ` +
+                `path table page1=${res.countsMeta.page1.pathTableUsed}/${res.countsMeta.page1.pathTableSlots}${p2})`,
+            );
+          }
+          return res;
+        };
+
+        for (let i = 0; i < opts.trials; i++) {
+          const ran = await runOneCountsTrial(opts.trials, false);
+          if (!ran) break;
+        }
+
+        const initialOkRuns = runs.filter((r) => r.ok && r.counts);
+        if (opts.writeBaselinePath) {
+          if (cooldownAborted) {
+            console.log(
+              `\nSkipping --write-baseline (${opts.writeBaselinePath}): stopped early after load cooldown timeout.`,
+            );
+          } else {
+            if (initialOkRuns.length !== runs.length) {
+              throw new Error(
+                `Refusing to write baseline because ${runs.length - initialOkRuns.length} of ${runs.length} counts trial(s) failed`,
+              );
+            }
+            const baselineFixture = isFastify
+              ? {
+                  name: FASTIFY_FIXTURE_NAME,
+                  lockSha256: fixture.lockSha256,
+                  scenario: 'fastify',
+                  fastify: fixture.versions.fastify,
+                }
+              : isContainerChurn
+                ? {
+                    name: FASTIFY_FIXTURE_NAME,
+                    lockSha256: fixture.lockSha256,
+                    scenario: 'container-churn',
+                    rounds: opts.rounds,
+                    fastify: fixture.versions.fastify,
+                  }
+                : isEditSession
+                  ? {
+                      name: FIXTURE_NAME,
+                      lockSha256: fixture.lockSha256,
+                      scenario: 'edit-session',
+                      edits: opts.edits,
+                      astro: fixture.versions.astro,
+                      vite: fixture.versions.vite,
+                      rolldown: fixture.versions.rolldown,
+                    }
+                  : {
+                      name: FIXTURE_NAME,
+                      lockSha256: fixture.lockSha256,
+                      astro: fixture.versions.astro,
+                      vite: fixture.versions.vite,
+                      rolldown: fixture.versions.rolldown,
+                    };
+            const informationalPhases = isFastify
+              ? FASTIFY_INFORMATIONAL_COUNT_PHASES
+              : isEditSession || isContainerChurn
+                ? []
+                : ['dep_bundling'];
+            const baseline = deriveCountsBaseline(
+              initialOkRuns.map((r) => r.counts),
+              baselineFixture,
+              {
+                commit: gitShortCommit(),
+                date: new Date().toISOString().slice(0, 10),
+                chromium: initialOkRuns[0].chromiumVersion,
+                node: process.version,
+                platform: `${process.platform}-${process.arch}`,
+                cpus: os.availableParallelism(),
+              },
+              {
+                toleranceMultiplier: opts.toleranceMultiplier,
+                informationalPhases,
+              },
+            );
+            await writeFile(
+              opts.writeBaselinePath,
+              `${JSON.stringify(baseline, null, 2)}\n`,
+              'utf8',
+            );
+            console.log(`\nWrote baseline to ${opts.writeBaselinePath}`);
+          }
+        }
+
+        let check = null;
+        if (opts.checkPath) {
+          const baseline = JSON.parse(await readFile(opts.checkPath, 'utf8'));
+          const evaluate = () => {
+            const completed = runs.filter((r) => r.ok && r.counts);
+            if (completed.length === 0) return null;
+            const tightenCommand = isAstro
+              ? undefined
+              : `bun run --cwd packages/node bench:app -- --scenario ${opts.scenario}` +
+                (isEditSession && opts.edits !== DEFAULT_EDIT_SESSION_EDITS
+                  ? ` --edits ${opts.edits}`
+                  : '') +
+                (isContainerChurn && opts.rounds !== DEFAULT_CONTAINER_CHURN_ROUNDS
+                  ? ` --rounds ${opts.rounds}`
+                  : '') +
+                ' --mode counts --trials 3 --write-baseline';
+            return checkCountsTrialsAgainstBaseline(
+              completed.map((r) => ({ label: r.label, counts: r.counts })),
+              baseline,
+              {
+                actualLockSha256: fixture.lockSha256,
+                actualScenario: opts.scenario,
+                ...(isEditSession ? { actualEdits: opts.edits } : {}),
+                ...(isContainerChurn ? { actualRounds: opts.rounds } : {}),
+                tightenCommand,
+                maxTrials: opts.maxCheckTrials,
+                initialTrials: opts.trials,
+              },
+            );
+          };
+          check = evaluate();
+          while (
+            !cooldownAborted &&
+            shouldRetryCountsCheck({
+              hasHarnessFailure: hasCountsHarnessFailure,
+              check,
+              trialsRun: runs.length,
+              maxTrials: opts.maxCheckTrials,
+            })
+          ) {
+            const phases = [...new Set(check.regressions.map((r) => r.phase))].join(', ');
+            console.log(
+              `\nRetrying counts check (trial ${runs.length + 1}/${opts.maxCheckTrials}) ` +
+                `after ${check.regressions.length} regression(s) in ${phases}...`,
+            );
+            const ran = await runOneCountsTrial(opts.maxCheckTrials, true);
+            if (!ran) break;
+            check = evaluate();
+          }
+          report.check = check;
+        }
+
+        const okRuns = runs.filter((r) => r.ok && r.counts);
+        const medianCounts =
+          okRuns.length > 0 ? aggregateMedianCounts(okRuns.map((r) => r.counts)) : null;
+        const editDelta =
+          isEditSession && medianCounts?.edits_early && medianCounts?.edits_late
+            ? computeEditCountsDelta(
+                medianCounts.edits_early,
+                medianCounts.edits_late,
+                editPartition.earlyCount,
+                editPartition.lateCount,
+              )
+            : null;
+        const roundDelta =
+          isContainerChurn &&
+          medianCounts?.round_1 &&
+          medianCounts?.rounds_mid &&
+          medianCounts?.round_last
+            ? computeChurnCountsDelta(
+                medianCounts.round_1,
+                medianCounts.rounds_mid,
+                medianCounts.round_last,
+                churnPartition.midCount,
+              )
+            : null;
+        report.counts = {
+          distDir: opts.instrumentedDistDir,
+          runs,
+          median: medianCounts,
+          ...(editDelta ? { editDelta } : {}),
+          ...(roundDelta ? { roundDelta } : {}),
+        };
+        if (medianCounts) {
+          printCountsSummary(medianCounts, okRuns.length, opts.instrumentedDistDir, countPhaseDefs);
+          if (editDelta) printEditCountsDelta(editDelta);
+          if (roundDelta) printChurnCountsDelta(roundDelta);
+        }
+
+        if (opts.checkPath) {
+          if (!check) {
+            if (!cooldownAborted) {
+              console.error('Baseline check: FAIL (no completed counts run)');
+              hasHarnessFailure = true;
+            }
+          } else {
+            console.log(`\n${formatCheckReport(check)}`);
+            const checkExit = resolveCountsCheckExitCode({
+              hasHarnessFailure: hasCountsHarnessFailure,
+              check,
+            });
+            if (checkExit === 1) hasHarnessFailure = true;
+            else if (checkExit === COUNTS_REGRESSION_EXIT_CODE && !cooldownAborted) {
+              hasCountsRegression = true;
+            }
+          }
+        }
+      }
+
+      if (runsTiming && !cooldownAborted) {
+        const timingSchedule = buildInterleavedTimingSchedule(
+          opts.trials,
+          runsNode ? opts.nodeTrials : 0,
+        );
+        const tabRuns = [];
+        const nodeRuns = runsNode ? [] : null;
+        const orderedRuns = [];
+        console.log(
+          `\nTiming order (${runsNode ? 'interleaved' : 'tab-only'}): ${timingSchedule.map((s) => s.label).join(', ')}`,
+        );
+        for (const slot of timingSchedule) {
+          const { label } = slot;
+          if (ranAnyTrial) {
+            await runCooldown(`before-${label}`);
+            if (cooldownAborted) break;
+          }
+          ranAnyTrial = true;
+          const step = `[${slot.runIndex + 1}/${timingSchedule.length}]`;
+          let res;
+          if (slot.kind === 'tab') {
+            console.log(`\nRunning ${step} ${label}/${opts.trials} (production)...`);
+            res = await dispatchTabTrial({
+              label,
+              distDir: opts.distDir,
+              servers,
+              port: opts.port,
+              kind: 'timing',
+              memoryIntervalMs: opts.memoryIntervalMs,
+              verbose: opts.verbose,
+            });
+            tabRuns.push(res);
+          } else {
+            console.log(
+              `\nRunning ${step} ${label}/${opts.nodeTrials} (Node ${nodeVersion} reference)...`,
+            );
+            res = await dispatchNodeTrial({
+              label,
+              oracleBin: opts.oracleBin,
+              siteDir: fixture.siteDir,
+              nodePort: opts.port + 2,
+              memoryIntervalMs: opts.memoryIntervalMs,
+              verbose: opts.verbose,
+            });
+            nodeRuns.push(res);
+          }
+          orderedRuns.push(res);
+          allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
+          if (!res.ok) {
+            console.error(`  ${label} FAILED: ${res.error}`);
+            hasHarnessFailure = true;
+          } else if (isAstro) {
+            console.log(
+              `  ${label} OK: ready=${formatShortMs(res.timingsMs.server_ready)}, ` +
+                `page=${formatShortMs(res.timingsMs.first_page)}, ` +
+                `dep=${formatShortMs(res.timingsMs.dep_bundling)}, ` +
+                `edit=${formatShortMs(res.timingsMs.edit_to_visible)}, ` +
+                `peakPSS=${formatMiB(res.memory?.peakPssBytes)}, ` +
+                `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}`,
+            );
+          } else {
+            console.log(
+              `  ${label} OK: ${formatScenarioRunSummary(opts.scenario, res)}, ` +
+                `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}`,
+            );
+          }
+        }
+
+        const comparison = isAstro
+          ? buildTimingComparison(tabRuns, nodeRuns)
+          : buildScenarioComparison(scenarioMetricDefs(opts.scenario), tabRuns, nodeRuns);
+        report.timing = {
+          distDir: opts.distDir,
+          order: timingSchedule.map((s) => s.label),
+          tabRuns,
+          nodeRuns,
+          comparison,
+        };
+        if (isAstro) {
+          printTimingAndMemory(
+            tabRuns,
+            nodeRuns,
+            comparison,
+            opts.distDir,
+            nodeVersion,
+            orderedRuns,
+          );
+        } else {
+          printScenarioTimingAndMemory({
+            scenario: opts.scenario,
+            tabRuns,
+            nodeRuns,
+            comparison,
             distDir: opts.distDir,
+            nodeVersion,
+            orderedRuns,
+          });
+        }
+      }
+
+      if (runsAb && !cooldownAborted) {
+        const schedule = buildAbbaSchedule(opts.pairs);
+        const runs = [];
+        for (const slot of schedule) {
+          // Cool down between pairs (not mid-pair) so each A/B pair stays contiguous.
+          if (ranAnyTrial && slot.runIndex % 2 === 0) {
+            await runCooldown(`before-pair-${slot.pairIndex + 1}`);
+            if (cooldownAborted) break;
+          }
+          ranAnyTrial = true;
+          const label = `ab-${slot.runIndex + 1}-p${slot.pairIndex + 1}-${slot.code}`;
+          const distDir = slot.arm === 'base' ? opts.baseDistDir : opts.headDistDir;
+          console.log(`\nRunning ${label}/${schedule.length} (${slot.arm}: ${distDir})...`);
+          const res = await dispatchTabTrial({
+            label,
+            distDir,
             servers,
             port: opts.port,
             kind: 'timing',
             memoryIntervalMs: opts.memoryIntervalMs,
             verbose: opts.verbose,
           });
-          tabRuns.push(res);
-        } else {
-          console.log(
-            `\nRunning ${step} ${label}/${opts.nodeTrials} (Node ${nodeVersion} reference)...`,
-          );
-          res = await dispatchNodeTrial({
-            label,
-            oracleBin: opts.oracleBin,
-            siteDir: fixture.siteDir,
-            nodePort: opts.port + 2,
-            memoryIntervalMs: opts.memoryIntervalMs,
-            verbose: opts.verbose,
-          });
-          nodeRuns.push(res);
+          const highLoad = Math.max(res.loadBefore[0], res.loadAfter[0]) > opts.maxLoad;
+          runs.push({ ...slot, ...res, highLoad });
+          allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
+          if (!res.ok) {
+            console.error(`  ${label} FAILED: ${res.error}`);
+            hasHarnessFailure = true;
+          } else if (isAstro) {
+            console.log(
+              `  ${label} OK: ready=${formatShortMs(res.timingsMs.server_ready)}, ` +
+                `page=${formatShortMs(res.timingsMs.first_page)}, ` +
+                `peakPSS=${formatMiB(res.memory?.peakPssBytes)}, ` +
+                `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}${highLoad ? ' [HIGH LOAD]' : ''}`,
+            );
+          } else {
+            console.log(
+              `  ${label} OK: ${formatScenarioRunSummary(opts.scenario, res)}, ` +
+                `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}${highLoad ? ' [HIGH LOAD]' : ''}`,
+            );
+          }
         }
-        orderedRuns.push(res);
-        allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
-        if (!res.ok) {
-          console.error(`  ${label} FAILED: ${res.error}`);
-          exitCode = 1;
-        } else if (isAstro) {
-          console.log(
-            `  ${label} OK: ready=${formatShortMs(res.timingsMs.server_ready)}, ` +
-              `page=${formatShortMs(res.timingsMs.first_page)}, ` +
-              `dep=${formatShortMs(res.timingsMs.dep_bundling)}, ` +
-              `edit=${formatShortMs(res.timingsMs.edit_to_visible)}, ` +
-              `peakPSS=${formatMiB(res.memory?.peakPssBytes)}, ` +
-              `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}`,
-          );
-        } else {
-          console.log(
-            `  ${label} OK: ${formatScenarioRunSummary(opts.scenario, res)}, ` +
-              `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}`,
-          );
-        }
-      }
-
-      const comparison = isAstro
-        ? buildTimingComparison(tabRuns, nodeRuns)
-        : buildScenarioComparison(scenarioMetricDefs(opts.scenario), tabRuns, nodeRuns);
-      report.timing = {
-        distDir: opts.distDir,
-        order: timingSchedule.map((s) => s.label),
-        tabRuns,
-        nodeRuns,
-        comparison,
-      };
-      if (isAstro) {
-        printTimingAndMemory(tabRuns, nodeRuns, comparison, opts.distDir, nodeVersion, orderedRuns);
+        const abMetricDefs = isFastify
+          ? FASTIFY_AB_METRICS
+          : isEditSession
+            ? EDIT_SESSION_AB_METRICS
+            : isContainerChurn
+              ? CONTAINER_CHURN_AB_METRICS
+              : null;
+        const minEffects = isFastify
+          ? FASTIFY_AB_MIN_EFFECTS
+          : isEditSession
+            ? EDIT_SESSION_AB_MIN_EFFECTS
+            : isContainerChurn
+              ? CONTAINER_CHURN_AB_MIN_EFFECTS
+              : AB_MIN_EFFECTS;
+        const suiteEntries = abMetricDefs
+          ? abMetricDefs.map((def) => ({
+              metric: def.id,
+              direction: def.direction,
+              signed: def.signed,
+              runs: runs.map((r) => ({
+                runIndex: r.runIndex,
+                pairIndex: r.pairIndex,
+                arm: r.arm,
+                pairOrder: r.pairOrder,
+                ok: r.ok,
+                error: r.error,
+                value: r.metrics?.[def.id] ?? null,
+                highLoad: r.highLoad,
+              })),
+            }))
+          : [...PHASE_DEFINITIONS.map((d) => d.id), 'peak_pss_bytes'].map((metric) => ({
+              metric,
+              runs: runs.map((r) => ({
+                runIndex: r.runIndex,
+                pairIndex: r.pairIndex,
+                arm: r.arm,
+                pairOrder: r.pairOrder,
+                ok: r.ok,
+                error: r.error,
+                value:
+                  metric === 'peak_pss_bytes'
+                    ? (r.memory?.peakPssBytes ?? null)
+                    : (r.timingsMs?.[metric] ?? null),
+                highLoad: r.highLoad,
+              })),
+            }));
+        const analyses = analyzePairedAbSuite(suiteEntries, {
+          minPairs: MIN_AB_PAIRS_FOR_VERDICT,
+          minEffects,
+        });
+        const additionalMetrics = isAstro ? null : buildAdditionalAbMetrics(opts.scenario, runs);
+        const loadReport = evaluateLoadWarnings(allLoadRecords, opts.maxLoad);
+        report.ab = {
+          baseDistDir: opts.baseDistDir,
+          headDistDir: opts.headDistDir,
+          pairs: opts.pairs,
+          order: schedule.map((s) => s.code).join(''),
+          minPairsForVerdict: MIN_AB_PAIRS_FOR_VERDICT,
+          correction: 'holm',
+          alpha: 0.05,
+          minEffects,
+          runs,
+          analyses,
+          ...(additionalMetrics ? { additionalMetrics } : {}),
+        };
+        report.loadWarnings = loadReport;
+        printAbReport(opts, schedule, runs, analyses, loadReport, {
+          metricDefs: abMetricDefs,
+          additionalMetrics,
+        });
       } else {
-        printScenarioTimingAndMemory({
-          scenario: opts.scenario,
-          tabRuns,
-          nodeRuns,
-          comparison,
-          distDir: opts.distDir,
-          nodeVersion,
-          orderedRuns,
-        });
-      }
-    }
-
-    if (runsAb) {
-      const schedule = buildAbbaSchedule(opts.pairs);
-      const runs = [];
-      for (const slot of schedule) {
-        const label = `ab-${slot.runIndex + 1}-p${slot.pairIndex + 1}-${slot.code}`;
-        const distDir = slot.arm === 'base' ? opts.baseDistDir : opts.headDistDir;
-        console.log(`\nRunning ${label}/${schedule.length} (${slot.arm}: ${distDir})...`);
-        const res = await dispatchTabTrial({
-          label,
-          distDir,
-          servers,
-          port: opts.port,
-          kind: 'timing',
-          memoryIntervalMs: opts.memoryIntervalMs,
-          verbose: opts.verbose,
-        });
-        const highLoad = Math.max(res.loadBefore[0], res.loadAfter[0]) > opts.maxLoad;
-        runs.push({ ...slot, ...res, highLoad });
-        allLoadRecords.push({ label, loadBefore: res.loadBefore, loadAfter: res.loadAfter });
-        if (!res.ok) {
-          console.error(`  ${label} FAILED: ${res.error}`);
-          exitCode = 1;
-        } else if (isAstro) {
-          console.log(
-            `  ${label} OK: ready=${formatShortMs(res.timingsMs.server_ready)}, ` +
-              `page=${formatShortMs(res.timingsMs.first_page)}, ` +
-              `peakPSS=${formatMiB(res.memory?.peakPssBytes)}, ` +
-              `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}${highLoad ? ' [HIGH LOAD]' : ''}`,
-          );
-        } else {
-          console.log(
-            `  ${label} OK: ${formatScenarioRunSummary(opts.scenario, res)}, ` +
-              `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}${highLoad ? ' [HIGH LOAD]' : ''}`,
-          );
+        const loadReport = evaluateLoadWarnings(allLoadRecords, opts.maxLoad);
+        report.loadWarnings = loadReport;
+        if (loadReport.warnings.length > 0) {
+          console.log('\nLoad warnings:');
+          for (const w of loadReport.warnings) console.log(`  WARNING: ${w}`);
         }
       }
-      const abMetricDefs = isFastify
-        ? FASTIFY_AB_METRICS
-        : isEditSession
-          ? EDIT_SESSION_AB_METRICS
-          : null;
-      const minEffects = isFastify
-        ? FASTIFY_AB_MIN_EFFECTS
-        : isEditSession
-          ? EDIT_SESSION_AB_MIN_EFFECTS
-          : AB_MIN_EFFECTS;
-      const suiteEntries = abMetricDefs
-        ? abMetricDefs.map((def) => ({
-            metric: def.id,
-            direction: def.direction,
-            signed: def.signed,
-            runs: runs.map((r) => ({
-              runIndex: r.runIndex,
-              pairIndex: r.pairIndex,
-              arm: r.arm,
-              pairOrder: r.pairOrder,
-              ok: r.ok,
-              error: r.error,
-              value: r.metrics?.[def.id] ?? null,
-              highLoad: r.highLoad,
-            })),
-          }))
-        : [...PHASE_DEFINITIONS.map((d) => d.id), 'peak_pss_bytes'].map((metric) => ({
-            metric,
-            runs: runs.map((r) => ({
-              runIndex: r.runIndex,
-              pairIndex: r.pairIndex,
-              arm: r.arm,
-              pairOrder: r.pairOrder,
-              ok: r.ok,
-              error: r.error,
-              value:
-                metric === 'peak_pss_bytes'
-                  ? (r.memory?.peakPssBytes ?? null)
-                  : (r.timingsMs?.[metric] ?? null),
-              highLoad: r.highLoad,
-            })),
-          }));
-      const analyses = analyzePairedAbSuite(suiteEntries, {
-        minPairs: MIN_AB_PAIRS_FOR_VERDICT,
-        minEffects,
+
+      if (cooldownAborted && !report.skipped) {
+        report.skipped = { phase: 'mid-run', reason: skippedReason };
+        console.log(
+          `\nSTOPPED remaining trials/pairs (exit ${HOST_UNHEALTHY_EXIT_CODE}, completed runs kept): ${skippedReason}`,
+        );
+      }
+
+      // Post-run pure-CPU calibration probe (all completed runs are always kept).
+      const calAfter = runCpuCalibration();
+      const postCal = evaluateCpuCalibration({
+        before: calBefore,
+        after: calAfter,
+        maxCalMs: opts.maxCalMs,
+        maxDriftPct: opts.calDriftPct,
+        skipped: false,
       });
-      const additionalMetrics = isAstro ? null : buildAdditionalAbMetrics(opts.scenario, runs);
-      const loadReport = evaluateLoadWarnings(allLoadRecords, opts.maxLoad);
-      report.ab = {
-        baseDistDir: opts.baseDistDir,
-        headDistDir: opts.headDistDir,
-        pairs: opts.pairs,
-        order: schedule.map((s) => s.code).join(''),
-        minPairsForVerdict: MIN_AB_PAIRS_FOR_VERDICT,
-        correction: 'holm',
-        alpha: 0.05,
-        minEffects,
-        runs,
-        analyses,
-        ...(additionalMetrics ? { additionalMetrics } : {}),
-      };
-      report.loadWarnings = loadReport;
-      printAbReport(opts, schedule, runs, analyses, loadReport, {
-        metricDefs: abMetricDefs,
-        additionalMetrics,
-      });
-    } else {
-      const loadReport = evaluateLoadWarnings(allLoadRecords, opts.maxLoad);
-      report.loadWarnings = loadReport;
-      if (loadReport.warnings.length > 0) {
-        console.log('\nLoad warnings:');
-        for (const w of loadReport.warnings) console.log(`  WARNING: ${w}`);
+      report.cpu_calibration = postCal;
+      const driftSign = postCal.drift_pct !== null && postCal.drift_pct > 0 ? '+' : '';
+      const driftStr =
+        postCal.drift_pct !== null
+          ? `${driftSign}${postCal.drift_pct.toFixed(2)}%, |drift|=${postCal.abs_drift_pct.toFixed(2)}%`
+          : 'n/a';
+      console.log(
+        `\nCPU calibration (after): ${calAfter.ms.toFixed(2)} ms ` +
+          `(before=${calBefore.ms.toFixed(2)} ms, drift=${driftStr}, sink=${calAfter.sink})`,
+      );
+      for (const w of postCal.warnings) {
+        if (!preCal.warnings.includes(w)) console.log(`  WARNING: ${w}`);
       }
     }
   } finally {
-    await servers.close().catch(() => {});
+    if (servers) await servers.close().catch(() => {});
+    if (opts.cooldownLoad !== null) {
+      report.load_cooldown = summarizeLoadCooldown(
+        opts.cooldownLoad,
+        opts.cooldownTimeoutS,
+        DEFAULT_COOLDOWN_POLL_MS,
+        cooldownEntries,
+      );
+    }
     if (opts.jsonOut) {
       await mkdir(path.dirname(opts.jsonOut), { recursive: true });
       await writeFile(opts.jsonOut, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
@@ -2976,13 +3364,28 @@ async function main() {
       const failedTrials = (report.counts?.runs ?? [])
         .filter((r) => !r.ok)
         .map((r) => ({ label: r.label, error: r.error ?? 'unknown error' }));
-      const summary = formatCheckSummaryMarkdown(report.check, { failedTrials });
+      const summary = formatCheckSummaryMarkdown(report.check, {
+        scenario: opts.scenario,
+        skippedReason: report.skipped?.reason ?? null,
+        failedTrials,
+      });
       await mkdir(path.dirname(opts.summaryOut), { recursive: true });
-      await appendFile(opts.summaryOut, summary, 'utf8');
+      const needsGap = fs.existsSync(opts.summaryOut) && fs.statSync(opts.summaryOut).size > 0;
+      await appendFile(opts.summaryOut, needsGap ? `\n${summary}` : summary, 'utf8');
       console.log(`Appended Markdown summary to ${opts.summaryOut}`);
     }
   }
 
+  const cal = report.cpu_calibration;
+  const hostUnhealthy =
+    Boolean(cal?.before_slow || cal?.after_slow || cal?.drift_exceeded) ||
+    cooldownEntries.some((e) => e.timedOut);
+  const exitCode = resolveBenchExitCode({
+    hasHarnessFailure,
+    hasCountsRegression,
+    hostUnhealthy,
+    skipIfSlow: opts.skipIfSlow,
+  });
   process.exit(exitCode);
 }
 

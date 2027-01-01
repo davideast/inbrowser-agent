@@ -8,10 +8,10 @@
     "rolldown": "1.2.19"
   },
   "measured": {
-    "commit": "0b6c8d2",
+    "commit": "827ff54",
     "date": "2027-01-01",
     "chromium": "145.0.7632.6",
-    "node": "v24.16.0",
+    "node": "v24.23.0",
     "platform": "linux-x64",
     "cpus": 24,
     "trials": 5,
@@ -21,47 +21,35 @@
   "informationalPhases": ["dep_bundling"],
   "phases": {
     "server_ready": {
-      "esbuild_sources": {
-        "value": 0,
+      "context_rewrite_sources": {
+        "value": 1215,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 1215,
+        "max": 1215
       },
-      "esbuild_bytes_in": {
-        "value": 0,
+      "context_rewrite_parsed": {
+        "value": 216,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 216,
+        "max": 216
       },
-      "esbuild_bytes_out": {
-        "value": 0,
+      "context_rewrite_rewritten": {
+        "value": 215,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 215,
+        "max": 215
       },
-      "prepare_module_source_calls": {
-        "value": 0,
+      "context_rewrite_bytes_in": {
+        "value": 3795000,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 3795000,
+        "max": 3795000
       },
-      "prepare_context_source_calls": {
-        "value": 0,
+      "context_rewrite_bytes_out": {
+        "value": 5181597,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 5181597,
+        "max": 5181597
       },
       "guest_processes_started": {
         "value": 1,
@@ -275,47 +263,35 @@
       }
     },
     "first_page": {
-      "esbuild_sources": {
-        "value": 0,
+      "context_rewrite_sources": {
+        "value": 2234,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 2234,
+        "max": 2234
       },
-      "esbuild_bytes_in": {
-        "value": 0,
+      "context_rewrite_parsed": {
+        "value": 359,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 359,
+        "max": 359
       },
-      "esbuild_bytes_out": {
-        "value": 0,
+      "context_rewrite_rewritten": {
+        "value": 359,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 359,
+        "max": 359
       },
-      "prepare_module_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_in": {
+        "value": 6303639,
+        "tolerance": 56,
+        "min": 6303627,
+        "max": 6303667
       },
-      "prepare_context_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_out": {
+        "value": 7213646,
+        "tolerance": 56,
+        "min": 7213634,
+        "max": 7213674
       },
       "guest_processes_started": {
         "value": 0,
@@ -336,9 +312,9 @@
         "max": 130
       },
       "syscalls.total": {
-        "value": 7171,
-        "tolerance": 18,
-        "min": 7163,
+        "value": 7177,
+        "tolerance": 20,
+        "min": 7167,
         "max": 7180
       },
       "syscalls.fs.closeSync": {
@@ -366,9 +342,9 @@
         "max": 346
       },
       "syscalls.fs.lstatSync": {
-        "value": 2904,
-        "tolerance": 18,
-        "min": 2896,
+        "value": 2910,
+        "tolerance": 20,
+        "min": 2900,
         "max": 2913
       },
       "syscalls.fs.mkdirSync": {
@@ -481,47 +457,35 @@
       }
     },
     "dep_bundling": {
-      "esbuild_sources": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_sources": {
+        "value": 768,
+        "tolerance": 38,
+        "min": 761,
+        "max": 787
       },
-      "esbuild_bytes_in": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_parsed": {
+        "value": 19,
+        "tolerance": 6,
+        "min": 17,
+        "max": 22
       },
-      "esbuild_bytes_out": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_rewritten": {
+        "value": 19,
+        "tolerance": 6,
+        "min": 17,
+        "max": 22
       },
-      "prepare_module_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_in": {
+        "value": 394063,
+        "tolerance": 188188,
+        "min": 376626,
+        "max": 488157
       },
-      "prepare_context_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_out": {
+        "value": 513880,
+        "tolerance": 256788,
+        "min": 494359,
+        "max": 642274
       },
       "guest_processes_started": {
         "value": 0,
@@ -531,30 +495,30 @@
       },
       "guest_threads_started": {
         "value": 4,
-        "tolerance": 0,
+        "tolerance": 2,
         "min": 4,
-        "max": 4
+        "max": 5
       },
       "modules_served": {
-        "value": 32,
+        "value": 24,
         "tolerance": 16,
         "min": 24,
         "max": 32
       },
       "syscalls.total": {
-        "value": 4472,
-        "tolerance": 288,
-        "min": 4328,
+        "value": 4362,
+        "tolerance": 238,
+        "min": 4350,
         "max": 4481
       },
       "syscalls.fs.closeSync": {
-        "value": 355,
+        "value": 354,
         "tolerance": 2,
         "min": 354,
         "max": 355
       },
       "syscalls.fs.constants": {
-        "value": 4,
+        "value": 3,
         "tolerance": 2,
         "min": 3,
         "max": 4
@@ -566,38 +530,38 @@
         "max": 19
       },
       "syscalls.fs.fstatSync": {
-        "value": 336,
+        "value": 333,
         "tolerance": 6,
         "min": 333,
         "max": 336
       },
       "syscalls.fs.lstatSync": {
-        "value": 2148,
-        "tolerance": 48,
+        "value": 2156,
+        "tolerance": 54,
         "min": 2148,
-        "max": 2172
+        "max": 2183
       },
       "syscalls.fs.openSync": {
-        "value": 355,
+        "value": 354,
         "tolerance": 2,
         "min": 354,
         "max": 355
       },
       "syscalls.fs.readFileSync": {
-        "value": 135,
-        "tolerance": 60,
-        "min": 105,
+        "value": 109,
+        "tolerance": 54,
+        "min": 104,
         "max": 136
       },
       "syscalls.fs.readSync": {
-        "value": 652,
+        "value": 651,
         "tolerance": 2,
         "min": 651,
         "max": 652
       },
       "syscalls.fs.realpathSync": {
-        "value": 108,
-        "tolerance": 54,
+        "value": 83,
+        "tolerance": 50,
         "min": 81,
         "max": 108
       },
@@ -608,8 +572,8 @@
         "max": 1
       },
       "syscalls.fs.statSync": {
-        "value": 337,
-        "tolerance": 160,
+        "value": 264,
+        "tolerance": 146,
         "min": 257,
         "max": 337
       },
@@ -632,10 +596,10 @@
         "max": 19
       },
       "distinct_paths.fs.lstatSync": {
-        "value": 1568,
-        "tolerance": 28,
+        "value": 1571,
+        "tolerance": 48,
         "min": 1567,
-        "max": 1582
+        "max": 1595
       },
       "distinct_paths.fs.openSync": {
         "value": 346,
@@ -675,47 +639,35 @@
       }
     },
     "edit_to_visible": {
-      "esbuild_sources": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_sources": {
+        "value": 63,
+        "tolerance": 4,
+        "min": 61,
+        "max": 63
       },
-      "esbuild_bytes_in": {
-        "value": 0,
+      "context_rewrite_parsed": {
+        "value": 28,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 28,
+        "max": 28
       },
-      "esbuild_bytes_out": {
-        "value": 0,
+      "context_rewrite_rewritten": {
+        "value": 28,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 28,
+        "max": 28
       },
-      "prepare_module_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_in": {
+        "value": 716837,
+        "tolerance": 56,
+        "min": 716825,
+        "max": 716865
       },
-      "prepare_context_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_out": {
+        "value": 816610,
+        "tolerance": 56,
+        "min": 816598,
+        "max": 816638
       },
       "guest_processes_started": {
         "value": 0,
@@ -821,47 +773,35 @@
       }
     },
     "second_start_ready": {
-      "esbuild_sources": {
-        "value": 0,
+      "context_rewrite_sources": {
+        "value": 1206,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 1206,
+        "max": 1206
       },
-      "esbuild_bytes_in": {
-        "value": 0,
+      "context_rewrite_parsed": {
+        "value": 216,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 216,
+        "max": 216
       },
-      "esbuild_bytes_out": {
-        "value": 0,
+      "context_rewrite_rewritten": {
+        "value": 215,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 215,
+        "max": 215
       },
-      "prepare_module_source_calls": {
-        "value": 0,
+      "context_rewrite_bytes_in": {
+        "value": 3795000,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 3795000,
+        "max": 3795000
       },
-      "prepare_context_source_calls": {
-        "value": 0,
+      "context_rewrite_bytes_out": {
+        "value": 5181597,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 5181597,
+        "max": 5181597
       },
       "guest_processes_started": {
         "value": 1,
@@ -1051,47 +991,35 @@
       }
     },
     "second_start_page": {
-      "esbuild_sources": {
-        "value": 0,
+      "context_rewrite_sources": {
+        "value": 1530,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 1530,
+        "max": 1530
       },
-      "esbuild_bytes_in": {
-        "value": 0,
+      "context_rewrite_parsed": {
+        "value": 354,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 354,
+        "max": 354
       },
-      "esbuild_bytes_out": {
-        "value": 0,
+      "context_rewrite_rewritten": {
+        "value": 354,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 354,
+        "max": 354
       },
-      "prepare_module_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_in": {
+        "value": 6191983,
+        "tolerance": 24,
+        "min": 6191979,
+        "max": 6191995
       },
-      "prepare_context_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_out": {
+        "value": 7065606,
+        "tolerance": 24,
+        "min": 7065602,
+        "max": 7065618
       },
       "guest_processes_started": {
         "value": 0,
@@ -1112,10 +1040,10 @@
         "max": 122
       },
       "syscalls.total": {
-        "value": 3208,
-        "tolerance": 30,
-        "min": 3193,
-        "max": 3216
+        "value": 3213,
+        "tolerance": 12,
+        "min": 3207,
+        "max": 3214
       },
       "syscalls.fs.closeSync": {
         "value": 10,
@@ -1142,10 +1070,10 @@
         "max": 20
       },
       "syscalls.fs.lstatSync": {
-        "value": 799,
-        "tolerance": 30,
-        "min": 784,
-        "max": 807
+        "value": 804,
+        "tolerance": 12,
+        "min": 798,
+        "max": 805
       },
       "syscalls.fs.openSync": {
         "value": 10,
@@ -1227,47 +1155,35 @@
       }
     },
     "reload_start_ready": {
-      "esbuild_sources": {
-        "value": 0,
+      "context_rewrite_sources": {
+        "value": 1215,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 1215,
+        "max": 1215
       },
-      "esbuild_bytes_in": {
-        "value": 0,
+      "context_rewrite_parsed": {
+        "value": 216,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 216,
+        "max": 216
       },
-      "esbuild_bytes_out": {
-        "value": 0,
+      "context_rewrite_rewritten": {
+        "value": 215,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 215,
+        "max": 215
       },
-      "prepare_module_source_calls": {
-        "value": 0,
+      "context_rewrite_bytes_in": {
+        "value": 3795000,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 3795000,
+        "max": 3795000
       },
-      "prepare_context_source_calls": {
-        "value": 0,
+      "context_rewrite_bytes_out": {
+        "value": 5181597,
         "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+        "min": 5181597,
+        "max": 5181597
       },
       "guest_processes_started": {
         "value": 1,
@@ -1481,47 +1397,35 @@
       }
     },
     "reload_start_page": {
-      "esbuild_sources": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_sources": {
+        "value": 2234,
+        "tolerance": 50,
+        "min": 2234,
+        "max": 2259
       },
-      "esbuild_bytes_in": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_parsed": {
+        "value": 359,
+        "tolerance": 10,
+        "min": 359,
+        "max": 364
       },
-      "esbuild_bytes_out": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_rewritten": {
+        "value": 359,
+        "tolerance": 10,
+        "min": 359,
+        "max": 364
       },
-      "prepare_module_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_in": {
+        "value": 6303639,
+        "tolerance": 223030,
+        "min": 6303627,
+        "max": 6415154
       },
-      "prepare_context_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
+      "context_rewrite_bytes_out": {
+        "value": 7213646,
+        "tolerance": 295798,
+        "min": 7213634,
+        "max": 7361545
       },
       "guest_processes_started": {
         "value": 0,
@@ -1531,33 +1435,33 @@
       },
       "guest_threads_started": {
         "value": 6,
-        "tolerance": 0,
+        "tolerance": 2,
         "min": 6,
-        "max": 6
+        "max": 7
       },
       "modules_served": {
         "value": 130,
-        "tolerance": 0,
+        "tolerance": 16,
         "min": 130,
-        "max": 130
+        "max": 138
       },
       "syscalls.total": {
-        "value": 7173,
-        "tolerance": 16,
-        "min": 7171,
-        "max": 7181
+        "value": 7177,
+        "tolerance": 302,
+        "min": 7173,
+        "max": 7328
       },
       "syscalls.fs.closeSync": {
         "value": 361,
-        "tolerance": 0,
+        "tolerance": 2,
         "min": 361,
-        "max": 361
+        "max": 362
       },
       "syscalls.fs.constants": {
         "value": 6,
-        "tolerance": 0,
+        "tolerance": 2,
         "min": 6,
-        "max": 6
+        "max": 7
       },
       "syscalls.fs.existsSync": {
         "value": 552,
@@ -1567,15 +1471,15 @@
       },
       "syscalls.fs.fstatSync": {
         "value": 346,
-        "tolerance": 0,
+        "tolerance": 6,
         "min": 346,
-        "max": 346
+        "max": 349
       },
       "syscalls.fs.lstatSync": {
-        "value": 2906,
-        "tolerance": 16,
-        "min": 2904,
-        "max": 2914
+        "value": 2910,
+        "tolerance": 10,
+        "min": 2906,
+        "max": 2915
       },
       "syscalls.fs.mkdirSync": {
         "value": 1,
@@ -1585,27 +1489,27 @@
       },
       "syscalls.fs.openSync": {
         "value": 361,
-        "tolerance": 0,
+        "tolerance": 2,
         "min": 361,
-        "max": 361
+        "max": 362
       },
       "syscalls.fs.readFileSync": {
         "value": 701,
-        "tolerance": 0,
+        "tolerance": 64,
         "min": 701,
-        "max": 701
+        "max": 733
       },
       "syscalls.fs.readSync": {
         "value": 662,
-        "tolerance": 0,
+        "tolerance": 2,
         "min": 662,
-        "max": 662
+        "max": 663
       },
       "syscalls.fs.realpathSync": {
         "value": 313,
-        "tolerance": 0,
+        "tolerance": 54,
         "min": 313,
-        "max": 313
+        "max": 340
       },
       "syscalls.fs.renameSync": {
         "value": 1,
@@ -1615,9 +1519,9 @@
       },
       "syscalls.fs.statSync": {
         "value": 934,
-        "tolerance": 0,
+        "tolerance": 160,
         "min": 934,
-        "max": 934
+        "max": 1014
       },
       "syscalls.fs.writeFileSync": {
         "value": 2,
@@ -1687,43 +1591,31 @@
       }
     },
     "thread_start_1": {
-      "esbuild_sources": {
+      "context_rewrite_sources": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "context_rewrite_parsed": {
         "value": 0,
         "tolerance": 0,
         "min": 0,
         "max": 0
       },
-      "esbuild_bytes_in": {
+      "context_rewrite_rewritten": {
         "value": 0,
         "tolerance": 0,
         "min": 0,
         "max": 0
       },
-      "esbuild_bytes_out": {
+      "context_rewrite_bytes_in": {
         "value": 0,
         "tolerance": 0,
         "min": 0,
         "max": 0
       },
-      "prepare_module_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "prepare_context_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
+      "context_rewrite_bytes_out": {
         "value": 0,
         "tolerance": 0,
         "min": 0,
@@ -1827,43 +1719,31 @@
       }
     },
     "thread_start_8": {
-      "esbuild_sources": {
+      "context_rewrite_sources": {
+        "value": 8,
+        "tolerance": 0,
+        "min": 8,
+        "max": 8
+      },
+      "context_rewrite_parsed": {
         "value": 0,
         "tolerance": 0,
         "min": 0,
         "max": 0
       },
-      "esbuild_bytes_in": {
+      "context_rewrite_rewritten": {
         "value": 0,
         "tolerance": 0,
         "min": 0,
         "max": 0
       },
-      "esbuild_bytes_out": {
+      "context_rewrite_bytes_in": {
         "value": 0,
         "tolerance": 0,
         "min": 0,
         "max": 0
       },
-      "prepare_module_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "prepare_context_source_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "mark_lowered_calls": {
-        "value": 0,
-        "tolerance": 0,
-        "min": 0,
-        "max": 0
-      },
-      "esbuild_workers_started": {
+      "context_rewrite_bytes_out": {
         "value": 0,
         "tolerance": 0,
         "min": 0,

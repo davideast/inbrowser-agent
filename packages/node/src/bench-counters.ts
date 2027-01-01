@@ -2,30 +2,26 @@
 // Keep this module strictly free of imports and top-level side effects so
 // esbuild drops it completely when __INBROWSER_BENCH_COUNTERS__ is false.
 
-export const BENCH_COUNTERS_VERSION = 1;
+export const BENCH_COUNTERS_VERSION = 2;
 export const BENCH_COUNTERS_GLOBAL = '__inbrowserBenchCounters';
 
-export const BENCH_ESBUILD_SOURCES = 0;
-export const BENCH_ESBUILD_BYTES_IN = 1;
-export const BENCH_ESBUILD_BYTES_OUT = 2;
-export const BENCH_PREPARE_MODULE_SOURCE = 3;
-export const BENCH_PREPARE_CONTEXT_SOURCE = 4;
-export const BENCH_MARK_LOWERED = 5;
-export const BENCH_ESBUILD_WORKERS_STARTED = 6;
-export const BENCH_GUEST_PROCESSES_STARTED = 7;
-export const BENCH_GUEST_THREADS_STARTED = 8;
-export const BENCH_MODULES_SERVED = 9;
-const BENCH_PATH_TABLE_OVERFLOW = 10;
-const SCALAR_SLOT_COUNT = 11;
+export const BENCH_CONTEXT_REWRITE_SOURCES = 0;
+export const BENCH_CONTEXT_REWRITE_PARSED = 1;
+export const BENCH_CONTEXT_REWRITE_REWRITTEN = 2;
+export const BENCH_CONTEXT_REWRITE_BYTES_IN = 3;
+export const BENCH_CONTEXT_REWRITE_BYTES_OUT = 4;
+export const BENCH_GUEST_PROCESSES_STARTED = 5;
+export const BENCH_GUEST_THREADS_STARTED = 6;
+export const BENCH_MODULES_SERVED = 7;
+const BENCH_PATH_TABLE_OVERFLOW = 8;
+const SCALAR_SLOT_COUNT = 9;
 
 export const BENCH_SCALAR_NAMES = [
-  'esbuild_sources',
-  'esbuild_bytes_in',
-  'esbuild_bytes_out',
-  'prepare_module_source_calls',
-  'prepare_context_source_calls',
-  'mark_lowered_calls',
-  'esbuild_workers_started',
+  'context_rewrite_sources',
+  'context_rewrite_parsed',
+  'context_rewrite_rewritten',
+  'context_rewrite_bytes_in',
+  'context_rewrite_bytes_out',
   'guest_processes_started',
   'guest_threads_started',
   'modules_served',
@@ -148,6 +144,7 @@ interface InstalledState {
 
 let active: InstalledState | null = null;
 let cachedOpIndex: Map<string, number> | null = null;
+let cachedEncoder: TextEncoder | null = null;
 
 function getOpIndex(): Map<string, number> {
   if (cachedOpIndex !== null) return cachedOpIndex;
@@ -170,6 +167,7 @@ export function createBenchCountersBuffer(
     throw new RangeError(`pathTableSlots must be a power of two >= 4 (got ${pathTableSlots})`);
   }
   if (
+    BENCH_SCALAR_NAMES.length + 1 !== SCALAR_SLOT_COUNT ||
     BENCH_SYSCALL_OPS.length !== OTHER_OP_INDEX + 1 ||
     SCALAR_SLOT_COUNT + BENCH_SYSCALL_OPS.length > EPOCH_STRIDE
   ) {
@@ -260,6 +258,16 @@ export function recordBenchCounter(slot: number, delta = 1): void {
   if (state === null || delta <= 0) return;
   const epoch = Number(state.load(state.view, META_EPOCH));
   state.add(state.view, META_SLOTS + epoch * EPOCH_STRIDE + slot, BigInt(delta));
+}
+
+export function recordBenchUtf8Bytes(slot: number, text: string): void {
+  const state = active;
+  if (state === null || text.length === 0) return;
+  if (cachedEncoder === null) cachedEncoder = new TextEncoder();
+  const bytes = cachedEncoder.encode(text).length;
+  if (bytes <= 0) return;
+  const epoch = Number(state.load(state.view, META_EPOCH));
+  state.add(state.view, META_SLOTS + epoch * EPOCH_STRIDE + slot, BigInt(bytes));
 }
 
 export function recordBenchSyscall(op: string, args?: readonly unknown[]): void {

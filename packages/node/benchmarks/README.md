@@ -6,8 +6,9 @@
 development server in Chromium with `asyncContext: 'experimental'`, compares it
 against ordinary Node v24.23.0 on the same installed `wasm32` packages, and
 records deterministic work counts for CI (targeting issues #243, #244, and
-#245). Pass `--scenario astro|fastify|edit-session` (default `astro`) to select
-the additional HTTP-load and long-editing-session scenarios documented under
+#245). Pass `--scenario astro|fastify|edit-session|container-churn` (default
+`astro`) to select the additional HTTP-load, long-editing-session, and
+sequential-container-churn scenarios documented under
 [Additional scenarios](#additional-scenarios) below.
 
 ### How to run
@@ -99,9 +100,11 @@ Counters in `src/bench-counters.ts` are gated by the esbuild `define`
 `__INBROWSER_BENCH_COUNTERS__` (`false` in production `dist/`, `true` only when
 `scripts/build.mjs --instrument-counters` writes to a separate directory;
 `scripts/build.mjs` refuses to target or overlap `dist/`). `bench:app` checks
-both the `.inbrowser-instrumented.json` marker and built JS chunks (plus a
-runtime check) so timings/memory never come from an instrumented build and
-counts never come from a production build.
+both the `.inbrowser-instrumented.json` marker (including `countersVersion`,
+currently `2` matching `BENCH_COUNTERS_VERSION`) and built JS chunks (plus a
+runtime check) so timings/memory never come from an instrumented build, counts
+never come from a production build, and stale `.dist-instrumented` outputs from
+an older counter layout are rejected under `--skip-build`.
 
 All counters live in a host-owned `SharedArrayBuffer` (`BigUint64Array`)
 updated with `Atomics` before blocking or returning, so increments survive
@@ -117,12 +120,26 @@ Each phase owns one or more 6-bit epochs (1..63; 0 is idle).
   `(epoch, op, 52-bit hash)`. Multi-epoch phases (such as `first_page` spanning
   `dep_bundling`) take the exact union of hashes. Any probe overflow or epoch
   overflow increments an overflow counter and fails `--check`.
-- `esbuild_sources`, `esbuild_bytes_in`, `esbuild_bytes_out`: sources sent to
-  the `context-compiler-worker`, UTF-8 bytes sent in, and UTF-8 bytes returned
-  on `REPLY_OK` (including inline source maps).
-- `prepare_module_source_calls`, `prepare_context_source_calls`,
-  `mark_lowered_calls`: calls to each `asyncContext` rewrite stage.
-- `esbuild_workers_started`: `context-compiler-worker.js` Workers created.
+- `context_rewrite_sources`: total sources entering `compileNativeAwait`
+  (`src/context-native-await.ts`, called by `src/context-compiler.ts` for CJS,
+  ESM, sync-ESM, `vm`, `eval`, and `Function` under
+  `asyncContext: 'experimental'`).
+- `context_rewrite_parsed`: sources that were not fast-skipped by
+  `mayNeedContextRewrite` and were sent to `acorn.parse`. Fast-skipped sources
+  equal `context_rewrite_sources - context_rewrite_parsed` (printed in the CLI
+  summary as `skipped=`, intentionally derived rather than stored as a gated
+  counter so improvements to the fast-skip scanner never look like a
+  higher-count regression under `--check`).
+- `context_rewrite_rewritten`: parsed sources that actually emitted AST rewrite
+  edits or top-level await (`edits.length > 0 || rootFrame.hasAwait`; excludes
+  ESM modules that only receive the `helper.m(id);` prologue). Thus
+  `context_rewrite_parsed - context_rewrite_rewritten` counts fast-scanner
+  false positives.
+- `context_rewrite_bytes_in`, `context_rewrite_bytes_out`: UTF-8 byte lengths
+  of input `source` sent to `acorn.parse` and output `source` returned for
+  those parsed (non-skipped) sources, including any inline source maps and ESM
+  module prologue/epilogue (matching `contextSourceBytes` and
+  `contextOutputBytes`).
 - `guest_processes_started`, `guest_threads_started`: `process.js` Workers
   created for guest processes vs `worker_threads` (excluding the internal
   `sync-wait-helper` Worker, which runs no guest code).
@@ -149,9 +166,9 @@ baseline.
 #### Retries and `best-whole-phase` selection
 
 Rolldown's WASI thread pool occasionally spawns one extra timing-dependent
-`wasi-worker.mjs` thread in a page phase (adding +1 thread, +1 esbuild Worker,
-+10 esbuild sources, and +196 syscalls). Instead of widening tolerances to
-absorb an extra thread, `--check` retries on gated regressions up to
+`wasi-worker.mjs` thread in a page phase (adding +1 thread, extra
+`context_rewrite_*` work, and extra syscalls). Instead of widening tolerances
+to absorb an extra thread, `--check` retries on gated regressions up to
 `--max-check-trials` total trials (default `3`; pass `--max-check-trials 1` to
 disable retries), stopping early as soon as the check passes. Harness failures
 and integrity errors (schema/lockfile mismatch, missing phase or metric,
@@ -185,16 +202,71 @@ using **best whole phase** rather than a per-metric minimum:
   counter integrity error.
 - `2` (`COUNTS_REGRESSION_EXIT_CODE`): all trials succeeded with no integrity
   errors, but gated regressions remained after exhausting `--max-check-trials`.
+- `3` (`HOST_UNHEALTHY_EXIT_CODE`): `--skip-if-slow` was set and a host-health
+  gate triggered (pre-run or post-run CPU calibration above `--max-cal-ms`,
+  calibration drift above `--cal-drift-pct`, or a `--cooldown-load` timeout).
+  Exit-code precedence is `1 > 2 > 3 > 0`, so harness failures and completed
+  `--check` regressions are never masked.
 
 Pass `--summary-out FILE` to append a Markdown summary of the check (used with
-`$GITHUB_STEP_SUMMARY` in CI). In `.github/workflows/ci.yml`,
-`bench-app-counts` does not use job-level `continue-on-error` (which still
-leaves a failed check mark on PRs). Instead, while
-`BENCH_APP_COUNTS_BLOCKING: 'false'`, exit code `2` (verified against the JSON
-report) emits a `::warning` annotation plus the job summary and exits `0`,
-while harness and integrity errors still fail the job (and `PASS (on retry)`
-emits a `::notice`). Flipping `BENCH_APP_COUNTS_BLOCKING` to `'true'` is the
-single-line change to make regressions blocking.
+`$GITHUB_STEP_SUMMARY` in CI; includes the scenario name in the heading and
+inserts a blank line when appending to a non-empty file). In
+`.github/workflows/ci.yml`, `bench-app-counts` runs `astro` (building
+`.dist-instrumented`) and then `fastify` (reusing `.dist-instrumented` via
+`--skip-build`), uploading both `bench-app-counts.json` and
+`bench-fastify-counts.json` as the `node-bench-app-counts` artifact. It does
+not use job-level `continue-on-error` (which still leaves a failed check mark
+on PRs). Instead, while the job-level `BENCH_APP_COUNTS_BLOCKING: 'false'` is
+set, exit code `2` (verified against each JSON report) emits a `::warning`
+annotation plus the job summary and exits `0`, while harness and integrity
+errors still fail the job (and `PASS (on retry)` emits a `::notice`). Flipping
+`BENCH_APP_COUNTS_BLOCKING` to `'true'` is the single-line change to make
+regressions blocking for both scenarios.
+
+### CPU calibration probe and load cooldown
+
+Every `bench:app` invocation runs a deterministic pure-CPU LCG probe
+(`200,000,000` iterations of `x = (x * 1664525 + 1013904223) | 0` from `x = 1`,
+asserting `sink === -1393913343` so V8 cannot eliminate it) once before
+launching any browser and once after all trials finish. This detects silent host
+CPU throttling or VM slowdowns that do not show up in `os.loadavg()`. Results
+are printed to stdout and stored in `report.cpu_calibration` (`iterations`,
+`before: { ms, sink, iterations }`, `after`, signed `drift_pct`,
+`abs_drift_pct`, thresholds, flags, and `warnings`).
+
+All gating and cooldown flags are optional and off by default so existing
+callers and CI stay non-breaking, and **no completed run is ever silently
+dropped**:
+
+- `--max-cal-ms N`: emit a warning when pre-run or post-run calibration exceeds
+  `N` ms.
+- `--cal-drift-pct N`: emit a warning when
+  `|after - before| / before * 100 > N`.
+- `--cooldown-load N`: poll `os.loadavg()[0]` every 5 s (matching Linux's
+  load-average update cadence) until `load1 <= N` or the timeout expires. Runs
+  once before pre-run calibration (`pre-run`), between trials in `counts` and
+  `timing` modes (and between `counts` and `timing` in `all` mode), and between
+  **pairs** in `ab` mode (not between the A and B arms of the same pair, so
+  each pair stays contiguous). Wait times, poll counts, and timeouts are saved
+  in `report.load_cooldown`.
+- `--cooldown-timeout-s N`: maximum wait per cooldown in seconds (default `120`,
+  `0` checks once without sleeping; requires `--cooldown-load`).
+- `--skip-if-slow`: turn the thresholds above into a deterministic exit code
+  `3` (`HOST_UNHEALTHY_EXIT_CODE`) for scheduled runners (requires at least one
+  of `--max-cal-ms`, `--cal-drift-pct`, or `--cooldown-load`):
+  - **Pre-run:** if `pre-run` cooldown times out or pre-run calibration exceeds
+    `--max-cal-ms`, `bench:app` skips **before** starting servers or launching
+    any browser, writes `report.skipped` (and `--json-out` / `--summary-out` if
+    requested), and exits `3`.
+  - **Mid-run:** if a between-trial or between-pair cooldown times out,
+    `bench:app` stops launching remaining trials/pairs, keeps all already
+    completed runs in the report, skips `--write-baseline`, runs the post-run
+    calibration probe, records `report.skipped`, and exits `3` (unless a
+    completed trial already had a harness/integrity error, which exits `1`).
+  - **Post-run:** if post-run calibration exceeds `--max-cal-ms` or
+    `|drift_pct|` exceeds `--cal-drift-pct`, all completed runs stay in the
+    report and `bench:app` exits `3` (unless exit code `1` or `2` already
+    applies).
 
 ### Peak memory (production build only)
 
@@ -208,8 +280,8 @@ of mapping processes, avoiding double-counting.
 Every process in the tree is included in total PSS and grouped by `--type=`:
 
 - `browser`: root Chromium process (no `--type=`).
-- `renderer`: `--type=renderer` (host tab including kernel, guest process,
-  guest thread, and esbuild Workers; preview-origin tab; Service Worker
+- `renderer`: `--type=renderer` (host tab including kernel, guest process, and
+  guest thread Workers; preview-origin tab or iframe; Service Worker
   renderers).
 - `gpu`: `--type=gpu-process`.
 - `utility`: `--type=utility` (for example network and storage services).
@@ -299,15 +371,18 @@ esbuild context compiler can be run and A/B-compared directly.
 
 `--scenario` selects the workload and its default counts baseline (override with
 `--baseline FILE`, or pass `[FILE]` directly to `--check` / `--write-baseline`).
-Baselines record `fixture.scenario` (and `fixture.edits` for `edit-session`) so
-`--check` rejects cross-scenario or mismatched-edit-count comparisons. Neither
-`fastify` nor `edit-session` is wired into `.github/workflows/ci.yml` yet.
+Baselines record `fixture.scenario` (plus `fixture.edits` for `edit-session`
+and `fixture.rounds` for `container-churn`) so `--check` rejects
+cross-scenario, mismatched-edit-count, or mismatched-round-count comparisons.
+`astro` and `fastify` run in `.github/workflows/ci.yml` (`bench-app-counts`);
+`edit-session` and `container-churn` are not wired into CI yet.
 
 | Scenario | Fixture | Default baseline | A/B family size |
 | --- | --- | --- | ---: |
 | `astro` (default) | `fixtures/astro-one-page/` | `bench-app-baseline.json` | 11 |
 | `fastify` | `fixtures/fastify-http/` | `bench-fastify-baseline.json` | 18 |
 | `edit-session` | `fixtures/astro-one-page/` | `bench-edit-session-baseline.json` | 13 |
+| `container-churn` | `fixtures/fastify-http/` | `bench-container-churn-baseline.json` | 12 |
 
 ```bash
 # Fastify HTTP server under load
@@ -320,6 +395,12 @@ bun run --cwd packages/node bench:app -- --scenario edit-session --mode counts -
 bun run --cwd packages/node bench:app -- --scenario edit-session --mode timing --trials 3 --json-out /tmp/bench-edit.json
 bun run --cwd packages/node bench:app -- --scenario edit-session --edits 12 --mode timing --trials 1
 bun run --cwd packages/node bench:app -- --scenario edit-session --base-dist /path/to/base/dist --head-dist /path/to/head/dist --pairs 4
+
+# Sequential BrowserContainer churn in one host page (default --rounds 12, minimum 4, tab-only)
+bun run --cwd packages/node bench:app -- --scenario container-churn --mode counts --check
+bun run --cwd packages/node bench:app -- --scenario container-churn --mode timing --trials 3 --json-out /tmp/bench-churn.json
+bun run --cwd packages/node bench:app -- --scenario container-churn --rounds 6 --mode timing --trials 1
+bun run --cwd packages/node bench:app -- --scenario container-churn --base-dist /path/to/base/dist --head-dist /path/to/head/dist --pairs 4
 ```
 
 ### A/B directionality and signed metrics
@@ -452,8 +533,7 @@ sets `server_ready` `minEffect.abs` to `101 ms` (vs `median(|diff|) = 8.2 ms`).
   `--mode counts` prints an early-vs-late per-edit delta check (saved in
   `report.counts.editDelta`) so `O(N)` syscall, module, or rewrite growth
   stands out; `distinct_paths` are set unions and are compared as raw window
-  totals. (On `0b6c8d2` after `#252` removed the `esbuild-wasm` compiler, all
-  `esbuild_*` counters are `0` and all per-edit deltas are `0`.)
+  totals.
 - **Metrics:** the A/B Holm family (`m = 13`) gates post-warmup edit latency
   (`edit_p50_ms`, `edit_p95_ms`, `edit_p99_ms`, `edit_early_median_ms`,
   `edit_late_median_ms`, signed `edit_drift_ms = late - early`, and
@@ -478,7 +558,7 @@ sets `server_ready` `minEffect.abs` to `101 ms` (vs `median(|diff|) = 8.2 ms`).
     `HeapProfiler.collectGarbage` via Playwright's `newCDPSession` on the host
     and preview **page targets only** (followed by a 200 ms pause and an
     unrecorded PSS snapshot). It does **not** trigger GC in dedicated
-    kernel/guest/esbuild Workers or Service Workers.
+    kernel/guest Workers or Service Workers.
 
 #### Measured `edit-session` A/A noise floor
 
@@ -506,3 +586,112 @@ reported `no conclusion (95% CI includes zero)` (raw `p >= 0.3576`,
 | `pss_settled_bytes` | 1389.4 MiB | 25.4 MiB | 19.0 MiB | 51.6 MiB | 80.2 MiB | 58.7 MiB | 52 MiB & 3.8% |
 | `pss_growth_bytes` | 194.2 MiB | 22.2 MiB | 11.9 MiB | 53.4 MiB | 64.1 MiB | 55.9 MiB | 54 MiB (abs only) |
 | `pss_slope_bytes_per_edit` | 7606.4 KiB/edit | 860.6 KiB/edit | 240.6 KiB/edit | 1845.6 KiB/edit | 2680.1 KiB/edit | 2143.0 KiB/edit | 1846 KiB/edit (abs only) |
+
+### Sequential container churn (`--scenario container-churn`)
+
+- **Fixture choice (`fastify-http` over `astro-one-page`):** reuses
+  `fixtures/fastify-http/` (Fastify `5.12.9`, 2,134 files / 8.4 MiB mounted,
+  ~16 MiB on disk, zero workarounds, `asyncContext: 'experimental'`, same
+  install cache as `fastify`). Each round exercises `BrowserContainer.boot`
+  (kernel Worker + root SW), `container.mount`, `container.spawn` (guest
+  `process.js` Worker, ESM/CJS loader, in-process native-await rewriting),
+  `container.preview(3000)` (per-origin bridge `<iframe>` +
+  `__inbrowser_preview_sw.js`), serving `GET /` and `GET /json` (verifying
+  `AsyncLocalStorage` `reqId` across `await`) through an in-page preview
+  `<iframe>`, and `container.teardown()` in ~1.05 s per round (~16 s per
+  12-round trial) with deterministic work counts (0 tolerance across 3 trials). By contrast, `astro-one-page`
+  (~127 MiB installed, ~15-20 s per cold start + first page) would take ~3-4
+  minutes per 12-round trial and carries timing-dependent Rolldown WASI thread
+  counts. Trade-off: `fastify-http` does not spawn `worker_threads` or compile
+  WASI modules.
+- **Single-page loop (tab-only):** runs `N` sequential `BrowserContainer`
+  instances (default `12`, `--rounds N`, min `4`) inside **one** host page
+  without reloading it (asserted via a random `window.__benchPageToken` set
+  before round 1). There is no ordinary Node reference for `BrowserContainer`
+  churn, so `--mode timing` runs tab trials directly.
+- **Per-round lifecycle observations (outside round latency timers):**
+  - Active handles before and after teardown: `page.workers().length` (both
+    immediate and after a bounded 1,000 ms / 20 ms-poll drain so async CDP
+    worker-close notifications are not misread as leaks),
+    `context.serviceWorkers()` split into `rootServiceWorkers` and
+    `previewServiceWorkers`, host-page `<iframe>` counts (total, bridge, and
+    preview), `navigator.serviceWorker.getRegistrations().length`, and CDP
+    `Target.getTargets` counts (workers, shared workers, service workers,
+    iframes, pages).
+  - `container.resources()` before teardown (while Fastify is live) and
+    immediately after `container.teardown()` (recorded as
+    `{ ok: false, closed: true, code: 'EPIPE', error: 'Container closed' }`
+    because `teardown()` closes the kernel RPC channel and terminates the
+    kernel Worker).
+  - Note that `container.teardown()` is called directly after removing the
+    preview `<iframe>` (with the guest Fastify server still running) so full
+    live-process teardown is exercised; the harness clears its own process and
+    container references on every round.
+- **Counter phases (3 epochs, well below the 63-epoch cap for any `N`):**
+  `round_1` (round 1), `rounds_mid` (rounds `2..N-1`), and `round_last` (round
+  `N`), all sharing the single host page's `SharedArrayBuffer` counter buffer.
+  `--mode counts` prints a `round_1` vs `rounds_mid / (N - 2)` vs `round_last`
+  delta table (saved in `report.counts.roundDelta`) and writes
+  `fixture.rounds` into `bench-container-churn-baseline.json`.
+- **PSS curve and metrics:** checkpoints are sampled outside round timers on
+  the production build: `baseline` (before round 1), `after_round_1` through
+  `after_round_N`, `settled` (after a 2,000 ms idle wait), and an unrecorded
+  `post_gc` snapshot after stopping the periodic sampler (CDP
+  `HeapProfiler.collectGarbage` on the host **page target only**, matching
+  `edit-session`; does not GC dedicated Workers or Service Workers). The A/B
+  Holm family (`m = 12`) gates `round_p50_ms`, `round_p95_ms`, signed
+  `round_drift_ms` (`late - early` of rounds `2..N`), `round_total_ms`,
+  `teardown_p50_ms`, `peak_pss_bytes`, `pss_after_round_1_bytes`,
+  `pss_after_round_n_bytes`, `pss_settled_bytes`, signed
+  `pss_round_growth_bytes` (`round_N - round_1`), signed `pss_growth_bytes`
+  (`settled - round_1`), and signed `pss_slope_bytes_per_round` (OLS slope over
+  post-warmup rounds `2..N`, printed as `MiB/round`). `round_1_ms`,
+  `pss_baseline_bytes`, `pss_slope_full_bytes_per_round` (rounds `1..N`),
+  `pss_post_gc_bytes`, `pss_post_gc_growth_bytes` (`post_gc - round_1`), and
+  settled retained handle counts (`retained_page_workers`,
+  `retained_preview_sws`, `retained_host_iframes`) are reported outside the
+  Holm family (and `post_gc - settled`, `post_gc - baseline`, and renderer-only
+  growth/slopes are stored in `timingMeta.memorySummary`).
+- **Caveats and observed preview-SW retention:** in the 4-pair A/A below (and
+  the standalone timing run on `827ff54`), every round drained `page.workers()`
+  from `3` to `0`, host `<iframe>`s from `2` to `0`, and
+  `container.resources()` from `{ processes: 1, descriptors: 0, listeners: 1 }`
+  to `EPIPE` (`Container closed`), with `hostSwRegistrations = 1`. However,
+  `retained_preview_sws` reached `12` on all 8 runs (`+1` per round;
+  `cdpTargets.serviceWorkers = 13` including the 1 root SW), `renderer`
+  processes grew from `1` to `13`, and total PSS grew linearly at ~`+20.2
+  MiB/round` (rounds `2..12`; `post_gc - round_1` median `+219.4 MiB`). Note
+  that `preview-bridge-frame.ts` awaits `registration.unregister()` during
+  teardown (~3 ms), while the entire 12-round trial plus 2,000 ms settle
+  finishes in ~16 s (shorter than Chromium's ~30 s idle Service Worker timeout)
+  under Playwright CDP attachment; the 2 s settle does not by itself separate
+  lingering unregistered ephemeral-origin SW renderers from permanent
+  retention.
+
+#### Measured `container-churn` A/A noise floor
+
+`CONTAINER_CHURN_AB_MIN_EFFECTS` in `bench-scenarios-lib.ts` is derived via
+`deriveAbNoiseFloor` (default 12 rounds; `CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS`
+rounds `teardown_p50_ms` up to `0.1 ms`, `*_bytes` rounded up to whole MiB,
+`*_bytes_per_round` rounded up to whole KiB, signed metrics given `pct: 0`)
+from a 4-pair (8-run, `ABBAABBA`) same-`dist` A/A run on 2027-01-01 (commit
+`827ff54`, Chromium `145.0.7632.6`, runner Node `v24.23.0`, `linux-x64`, 24
+CPUs, 1m load `1.56` to `2.32`, 0 load warnings, CPU calibration `1414.25` ->
+`1415.13 ms` / `+0.06%`, 8/8 runs OK). All 12 metrics reported
+`no conclusion (CI includes zero)` (raw `p >= 0.1111`, `p_holm = 1.0000`)
+before applying the minimum-effect gate.
+
+| Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `round_p50_ms` | 1044.1 ms | 2.4 ms | 2.3 ms | 4.0 ms | 7.9 ms | 5.0 ms | 5 ms & 0.4% |
+| `round_p95_ms` | 1086.7 ms | 20.0 ms | 12.8 ms | 20.8 ms | 32.5 ms | 23.4 ms | 21 ms & 2.0% |
+| `round_drift_ms` | 11.3 ms | 6.4 ms | 0.7 ms | 13.6 ms | 30.7 ms | 21.9 ms | 14 ms (abs only) |
+| `round_total_ms` | 11543.8 ms | 62.2 ms | 68.2 ms | 63.3 ms | 173.3 ms | 87.3 ms | 69 ms & 0.6% |
+| `teardown_p50_ms` | 3.07 ms | 0.21 ms | 0.15 ms | 0.21 ms | 0.22 ms | 0.13 ms | 0.3 ms & 6.9% |
+| `peak_pss_bytes` | 563.0 MiB | 3.2 MiB | 3.6 MiB | 5.9 MiB | 13.8 MiB | 8.3 MiB | 6 MiB & 1.1% |
+| `pss_after_round_1_bytes` | 295.2 MiB | 0.3 MiB | 1.3 MiB | 0.8 MiB | 5.2 MiB | 2.7 MiB | 2 MiB & 0.3% |
+| `pss_after_round_n_bytes` | 524.2 MiB | 5.2 MiB | 4.4 MiB | 6.5 MiB | 10.3 MiB | 6.7 MiB | 7 MiB & 1.3% |
+| `pss_settled_bytes` | 524.3 MiB | 5.2 MiB | 4.4 MiB | 6.5 MiB | 10.3 MiB | 6.7 MiB | 7 MiB & 1.3% |
+| `pss_round_growth_bytes` | 228.6 MiB | 4.7 MiB | 5.7 MiB | 5.8 MiB | 15.5 MiB | 8.3 MiB | 6 MiB (abs only) |
+| `pss_growth_bytes` | 228.6 MiB | 4.7 MiB | 5.7 MiB | 5.9 MiB | 15.5 MiB | 8.3 MiB | 6 MiB (abs only) |
+| `pss_slope_bytes_per_round` | 20.23 MiB/round | 0.08 MiB/round | 0.07 MiB/round | 0.42 MiB/round | 0.90 MiB/round | 0.63 MiB/round | 429 KiB/round (0.42 MiB/round, abs only) |

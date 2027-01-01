@@ -1,10 +1,11 @@
-// Pure, isomorphic helpers and scenario definitions for the `fastify` and
-// `edit-session` scenarios in packages/node/benchmarks/bench-app.mjs.
+// Pure, isomorphic helpers and scenario definitions for the `fastify`,
+// `edit-session`, and `container-churn` scenarios in
+// packages/node/benchmarks/bench-app.mjs.
 // Intentionally import-free and restricted to erasable TypeScript syntax so it
 // runs directly in Node 24, Bun, Vitest, browsers, and `tsc --noEmit` without
 // requiring allowImportingTsExtensions.
 
-export const SCENARIO_NAMES = ['astro', 'fastify', 'edit-session'] as const;
+export const SCENARIO_NAMES = ['astro', 'fastify', 'edit-session', 'container-churn'] as const;
 export type ScenarioName = (typeof SCENARIO_NAMES)[number];
 
 export function isScenarioName(value: string): value is ScenarioName {
@@ -15,6 +16,7 @@ export const SCENARIO_BASELINE_FILES: Readonly<Record<ScenarioName, string>> = {
   astro: 'bench-app-baseline.json',
   fastify: 'bench-fastify-baseline.json',
   'edit-session': 'bench-edit-session-baseline.json',
+  'container-churn': 'bench-container-churn-baseline.json',
 };
 
 export interface ScenarioPhaseDefinition {
@@ -33,7 +35,7 @@ export interface ScenarioWorkaround {
   readonly reason: string;
 }
 
-export type MetricUnit = 'ms' | 'rps' | 'bytes' | 'bytes_per_edit';
+export type MetricUnit = 'ms' | 'rps' | 'bytes' | 'bytes_per_edit' | 'bytes_per_round' | 'count';
 export type MetricDirection = 'lower' | 'higher';
 
 export interface ScenarioMetricDefinition {
@@ -1008,4 +1010,658 @@ export function computeEditCountsDelta(
   });
 
   return { earlyCount, lateCount, perEdit, distinctPaths };
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: Sequential BrowserContainer churn (`container-churn`)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_CONTAINER_CHURN_ROUNDS = 12;
+export const MIN_CONTAINER_CHURN_ROUNDS = 4;
+export const CONTAINER_CHURN_SETTLE_MS = 2000;
+export const CONTAINER_CHURN_WORKER_DRAIN_TIMEOUT_MS = 1000;
+export const CONTAINER_CHURN_WORKER_DRAIN_POLL_MS = 20;
+
+export type ChurnWindowPhase = 'round_1' | 'rounds_mid' | 'round_last';
+
+export interface ContainerChurnPartition {
+  totalRounds: number;
+  midStart: number;
+  midEnd: number;
+  midCount: number;
+  /** Post-warmup rounds (2..totalRounds). */
+  postWarmupCount: number;
+  /** First half of post-warmup rounds (2..earlyEnd). */
+  earlyCount: number;
+  /** Second half of post-warmup rounds (earlyEnd+1..totalRounds). */
+  lateCount: number;
+  earlyEnd: number;
+}
+
+export function partitionContainerChurn(totalRounds: number): ContainerChurnPartition {
+  if (!Number.isInteger(totalRounds) || totalRounds < MIN_CONTAINER_CHURN_ROUNDS) {
+    throw new RangeError(
+      `totalRounds must be an integer >= ${MIN_CONTAINER_CHURN_ROUNDS} (got ${totalRounds})`,
+    );
+  }
+  const midStart = 2;
+  const midEnd = totalRounds - 1;
+  const midCount = totalRounds - 2;
+  const postWarmupCount = totalRounds - 1;
+  const earlyCount = Math.floor(postWarmupCount / 2);
+  const lateCount = postWarmupCount - earlyCount;
+  const earlyEnd = 1 + earlyCount;
+  return {
+    totalRounds,
+    midStart,
+    midEnd,
+    midCount,
+    postWarmupCount,
+    earlyCount,
+    lateCount,
+    earlyEnd,
+  };
+}
+
+export function churnPhaseForRound(
+  roundIndex: number,
+  partition: ContainerChurnPartition,
+): ChurnWindowPhase {
+  if (!Number.isInteger(roundIndex) || roundIndex < 1 || roundIndex > partition.totalRounds) {
+    throw new RangeError(`roundIndex must be in [1, ${partition.totalRounds}] (got ${roundIndex})`);
+  }
+  if (roundIndex === 1) return 'round_1';
+  if (roundIndex === partition.totalRounds) return 'round_last';
+  return 'rounds_mid';
+}
+
+export function buildContainerChurnCountPhases(
+  partition: ContainerChurnPartition,
+): ScenarioPhaseDefinition[] {
+  return [
+    {
+      id: 'round_1',
+      label: 'Round 1 (first container in host page)',
+      overlapping: false,
+      nodePhase: null,
+      description:
+        'Boot, mount fastify-http, start server.mjs, serve GET / and GET /json via preview iframe/SW/bridge, and tear down the first BrowserContainer.',
+    },
+    {
+      id: 'rounds_mid',
+      label: `Middle rounds (${partition.midCount} rounds, #${partition.midStart}-#${partition.midEnd})`,
+      overlapping: false,
+      nodePhase: null,
+      description:
+        'Sequential BrowserContainer boot/mount/start/serve/teardown rounds 2..N-1 in the same host page (grouped in one counter epoch).',
+    },
+    {
+      id: 'round_last',
+      label: `Round ${partition.totalRounds} (final container in host page)`,
+      overlapping: false,
+      nodePhase: null,
+      description:
+        'Final sequential BrowserContainer round in the same host page, directly comparable to round_1.',
+    },
+  ];
+}
+
+export const CONTAINER_CHURN_SEMANTICS_SUMMARY = [
+  'Reuses fixtures/fastify-http/ (Fastify 5.12.9, zero workarounds, asyncContext: experimental) to exercise kernel Worker, VFS mount, guest process, native-await rewrite, per-origin preview bridge iframe, preview Service Worker, and teardown quickly and deterministically.',
+  'Runs N sequential BrowserContainer instances (default 12, --rounds N, min 4) inside ONE single host page without reloading it (verified via a per-page token). Tab-only scenario; no ordinary Node reference applies.',
+  'Each round boots, mounts, starts /app/server.mjs, opens container.preview(3000), loads GET / in an in-page preview <iframe>, runs same-origin fetch(/json) verifying AsyncLocalStorage reqId across await, removes the preview <iframe>, and calls container.teardown() while the guest server is live.',
+  'Records per-round active workers (page.workers, context.serviceWorkers split into root vs preview, host iframes, and CDP Target.getTargets counts) and container.resources() before and after teardown (post-teardown expects EPIPE Container closed).',
+  'Work counts use 3 epochs (round_1, rounds_mid, round_last) sharing the host page counter buffer, staying well below the 63-epoch cap for any --rounds N. PSS checkpoints run outside round timers: baseline (before round 1), after each round 1..N, after a 2,000 ms idle settle, and an unrecorded page-target-only CDP post_gc snapshot.',
+] as const;
+
+export const CONTAINER_CHURN_METRICS: readonly ScenarioMetricDefinition[] = [
+  {
+    id: 'round_1_ms',
+    label: 'Round 1 duration (cold)',
+    unit: 'ms',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'context only (first round in page)',
+  },
+  {
+    id: 'round_p50_ms',
+    label: 'Round duration p50',
+    unit: 'ms',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+    note: 'rounds 2..N',
+  },
+  {
+    id: 'round_p95_ms',
+    label: 'Round duration p95',
+    unit: 'ms',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+    note: 'rounds 2..N',
+  },
+  {
+    id: 'round_drift_ms',
+    label: 'Round drift (late - early)',
+    unit: 'ms',
+    direction: 'lower',
+    signed: true,
+    abGated: true,
+    compareRatio: false,
+    note: 'signed, rounds 2..N',
+  },
+  {
+    id: 'round_total_ms',
+    label: 'Round total (post-warmup)',
+    unit: 'ms',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+    note: 'sum of rounds 2..N',
+  },
+  {
+    id: 'teardown_p50_ms',
+    label: 'Teardown latency p50',
+    unit: 'ms',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+    note: 'rounds 2..N',
+  },
+  {
+    id: 'peak_pss_bytes',
+    label: 'Peak PSS',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+    note: 'full Chromium tree',
+  },
+  {
+    id: 'pss_baseline_bytes',
+    label: 'PSS baseline (pre-round 1)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'context only',
+  },
+  {
+    id: 'pss_after_round_1_bytes',
+    label: 'PSS after round 1',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+  },
+  {
+    id: 'pss_after_round_n_bytes',
+    label: 'PSS after round N',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+  },
+  {
+    id: 'pss_settled_bytes',
+    label: 'PSS after 2s settle',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: true,
+    compareRatio: false,
+  },
+  {
+    id: 'pss_round_growth_bytes',
+    label: 'PSS growth (round N - 1)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: true,
+    abGated: true,
+    compareRatio: false,
+    note: 'signed (round_N - round_1)',
+  },
+  {
+    id: 'pss_growth_bytes',
+    label: 'PSS growth (settled - 1)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: true,
+    abGated: true,
+    compareRatio: false,
+    note: 'signed (settled - round_1)',
+  },
+  {
+    id: 'pss_slope_bytes_per_round',
+    label: 'PSS OLS slope (2..N)',
+    unit: 'bytes_per_round',
+    direction: 'lower',
+    signed: true,
+    abGated: true,
+    compareRatio: false,
+    note: 'signed, rounds 2..N',
+  },
+  {
+    id: 'pss_slope_full_bytes_per_round',
+    label: 'PSS OLS slope (1..N)',
+    unit: 'bytes_per_round',
+    direction: 'lower',
+    signed: true,
+    abGated: false,
+    compareRatio: false,
+    note: 'signed, all rounds 1..N (not gated)',
+  },
+  {
+    id: 'pss_post_gc_bytes',
+    label: 'PSS post-GC (host page)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'page target only (not gated)',
+  },
+  {
+    id: 'pss_post_gc_growth_bytes',
+    label: 'PSS growth (post_gc - 1)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: true,
+    abGated: false,
+    compareRatio: false,
+    note: 'signed (post_gc - round_1, not gated)',
+  },
+  {
+    id: 'retained_page_workers',
+    label: 'Retained page workers',
+    unit: 'count',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'after final settle (not gated)',
+  },
+  {
+    id: 'retained_preview_sws',
+    label: 'Retained preview SWs',
+    unit: 'count',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'after final settle (not gated)',
+  },
+  {
+    id: 'retained_host_iframes',
+    label: 'Retained host iframes',
+    unit: 'count',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'after final settle (not gated)',
+  },
+];
+
+export const CONTAINER_CHURN_AB_METRICS: readonly ScenarioMetricDefinition[] =
+  CONTAINER_CHURN_METRICS.filter((m) => m.abGated);
+
+/** Rounding step for `deriveAbNoiseFloor` on sub-10ms container-churn teardown latency. */
+export const CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS: Readonly<Record<string, number>> = {
+  teardown_p50_ms: 0.1,
+};
+
+/**
+ * Per-metric minimum effect thresholds for `--scenario container-churn`
+ * (default 12 rounds), derived via `deriveAbNoiseFloor` (with
+ * `CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS`) from a 4-pair (8-run, ABBAABBA)
+ * same-dist A/A run on 2027-01-01 (commit 827ff54, Chromium 145.0.7632.6,
+ * runner Node v24.23.0, linux-x64, 24 CPUs, 1m load 1.56-2.32, 0 load
+ * warnings, CPU calibration 1414.25 -> 1415.13 ms (+0.06%), 12/12
+ * "no conclusion"). Signed metrics use `pct: 0` (absolute-only gate).
+ */
+export const CONTAINER_CHURN_AB_MIN_EFFECTS: Readonly<Record<string, ScenarioMinEffect>> = {
+  round_p50_ms: { abs: 5, pct: 0.4 },
+  round_p95_ms: { abs: 21, pct: 2 },
+  round_drift_ms: { abs: 14, pct: 0 },
+  round_total_ms: { abs: 69, pct: 0.6 },
+  teardown_p50_ms: { abs: 0.3, pct: 6.9 },
+  peak_pss_bytes: { abs: 6 * 1024 * 1024, pct: 1.1 },
+  pss_after_round_1_bytes: { abs: 2 * 1024 * 1024, pct: 0.3 },
+  pss_after_round_n_bytes: { abs: 7 * 1024 * 1024, pct: 1.3 },
+  pss_settled_bytes: { abs: 7 * 1024 * 1024, pct: 1.3 },
+  pss_round_growth_bytes: { abs: 6 * 1024 * 1024, pct: 0 },
+  pss_growth_bytes: { abs: 6 * 1024 * 1024, pct: 0 },
+  pss_slope_bytes_per_round: { abs: 429 * 1024, pct: 0 },
+};
+
+export interface ChurnRoundTimingRecord {
+  roundIndex: number;
+  phase: ChurnWindowPhase;
+  bootMountMs: number;
+  serverReadyMs: number;
+  requestMs: number;
+  teardownMs: number;
+  roundMs: number;
+}
+
+export interface ChurnLatencySummary {
+  round1Ms: number;
+  roundP50Ms: number;
+  roundP95Ms: number;
+  roundMinMs: number;
+  roundMaxMs: number;
+  roundEarlyMedianMs: number;
+  roundLateMedianMs: number;
+  roundDriftMs: number;
+  roundTotalMs: number;
+  allRoundsTotalMs: number;
+  bootMountP50Ms: number;
+  serverReadyP50Ms: number;
+  requestP50Ms: number;
+  teardownP50Ms: number;
+}
+
+export function summarizeContainerChurnLatencies(
+  rounds: readonly ChurnRoundTimingRecord[],
+  partition: ContainerChurnPartition,
+): ChurnLatencySummary {
+  if (rounds.length !== partition.totalRounds) {
+    throw new Error(`Expected ${partition.totalRounds} round records, got ${rounds.length}`);
+  }
+  let round1Ms: number | null = null;
+  const early: number[] = [];
+  const late: number[] = [];
+  const bootMounts: number[] = [];
+  const serverReadies: number[] = [];
+  const requests: number[] = [];
+  const teardowns: number[] = [];
+  let allTotal = 0;
+
+  for (const rec of rounds) {
+    if (!Number.isFinite(rec.roundMs) || rec.roundMs < 0) {
+      throw new RangeError(`Invalid roundMs for round ${rec.roundIndex}: ${rec.roundMs}`);
+    }
+    allTotal += rec.roundMs;
+    if (rec.roundIndex === 1) {
+      round1Ms = rec.roundMs;
+      continue;
+    }
+    if (rec.roundIndex <= partition.earlyEnd) early.push(rec.roundMs);
+    else late.push(rec.roundMs);
+    bootMounts.push(rec.bootMountMs);
+    serverReadies.push(rec.serverReadyMs);
+    requests.push(rec.requestMs);
+    teardowns.push(rec.teardownMs);
+  }
+
+  if (
+    round1Ms === null ||
+    early.length !== partition.earlyCount ||
+    late.length !== partition.lateCount
+  ) {
+    throw new Error(
+      `Round counts (r1=${round1Ms !== null ? 1 : 0}/${early.length}/${late.length}) do not match partition ` +
+        `(1/${partition.earlyCount}/${partition.lateCount})`,
+    );
+  }
+  const postWarmup = [...early, ...late];
+  const earlyMed = percentile(early, 50);
+  const lateMed = percentile(late, 50);
+  const postWarmupTotal = postWarmup.reduce((sum, v) => sum + v, 0);
+  return {
+    round1Ms: roundTo(round1Ms, 2),
+    roundP50Ms: roundTo(percentile(postWarmup, 50), 2),
+    roundP95Ms: roundTo(percentile(postWarmup, 95), 2),
+    roundMinMs: roundTo(percentile(postWarmup, 0), 2),
+    roundMaxMs: roundTo(percentile(postWarmup, 100), 2),
+    roundEarlyMedianMs: roundTo(earlyMed, 2),
+    roundLateMedianMs: roundTo(lateMed, 2),
+    roundDriftMs: roundTo(lateMed - earlyMed, 2),
+    roundTotalMs: roundTo(postWarmupTotal, 2),
+    allRoundsTotalMs: roundTo(allTotal, 2),
+    bootMountP50Ms: roundTo(percentile(bootMounts, 50), 2),
+    serverReadyP50Ms: roundTo(percentile(serverReadies, 50), 2),
+    requestP50Ms: roundTo(percentile(requests, 50), 2),
+    teardownP50Ms: roundTo(percentile(teardowns, 50), 2),
+  };
+}
+
+export interface ChurnPssCheckpoint {
+  label: string;
+  roundIndex: number;
+  isRoundCheckpoint: boolean;
+  totalPssBytes: number;
+  rendererPssBytes: number | null;
+  rendererProcesses: number | null;
+  swapPssBytes: number;
+  rssBytes: number;
+  processCount: number;
+  elapsedMs: number;
+}
+
+export interface ChurnMemoryCurveSummary {
+  pssBaselineBytes: number | null;
+  pssAfterRound1Bytes: number | null;
+  pssAfterRoundNBytes: number | null;
+  pssSettledBytes: number | null;
+  pssPostGcBytes: number | null;
+  /** round_N - round_1 */
+  pssRoundGrowthBytes: number | null;
+  /** settled - round_1 */
+  pssGrowthBytes: number | null;
+  /** settled - baseline */
+  pssSettledVsBaselineBytes: number | null;
+  /** post_gc - round_1 */
+  pssPostGcGrowthBytes: number | null;
+  /** post_gc - baseline */
+  pssPostGcVsBaselineBytes: number | null;
+  /** post_gc - settled */
+  pssPostGcDeltaBytes: number | null;
+  /** OLS slope across rounds 1..N (bytes/round). */
+  pssSlopeFullBytesPerRound: number | null;
+  /** OLS slope across post-warmup rounds 2..N (bytes/round). */
+  pssSlopeBytesPerRound: number | null;
+  /** OLS slope across rounds 1..N (MiB/round). */
+  pssSlopeFullMibPerRound: number | null;
+  /** OLS slope across post-warmup rounds 2..N (MiB/round). */
+  pssSlopeMibPerRound: number | null;
+  rendererRoundGrowthBytes: number | null;
+  rendererGrowthBytes: number | null;
+  rendererPostGcGrowthBytes: number | null;
+  rendererSlopeFullBytesPerRound: number | null;
+  rendererSlopeBytesPerRound: number | null;
+  fullSlopePoints: number;
+  postWarmupSlopePoints: number;
+}
+
+export function summarizeContainerChurnMemoryCurve(
+  checkpoints: readonly ChurnPssCheckpoint[],
+  totalRounds: number,
+  postGcCheckpoint: ChurnPssCheckpoint | null = null,
+): ChurnMemoryCurveSummary {
+  const mib = 1024 * 1024;
+  const byLabel = new Map<string, ChurnPssCheckpoint>();
+  for (const cp of checkpoints) byLabel.set(cp.label, cp);
+  const baseline = byLabel.get('baseline') ?? null;
+  const round1 = byLabel.get('after_round_1') ?? null;
+  const roundN = byLabel.get(`after_round_${totalRounds}`) ?? null;
+  const settled = byLabel.get('settled') ?? null;
+  const postGc = postGcCheckpoint ?? byLabel.get('post_gc') ?? null;
+
+  const fullCps = checkpoints.filter((cp) => cp.isRoundCheckpoint && cp.roundIndex >= 1);
+  const postWarmupCps = fullCps.filter((cp) => cp.roundIndex >= 2);
+
+  const calcSlope = (cps: readonly ChurnPssCheckpoint[], useRenderer: boolean): number | null => {
+    const pts = useRenderer
+      ? cps
+          .filter((cp): cp is ChurnPssCheckpoint & { rendererPssBytes: number } => {
+            return cp.rendererPssBytes !== null;
+          })
+          .map((cp) => ({ x: cp.roundIndex, y: cp.rendererPssBytes }))
+      : cps.map((cp) => ({ x: cp.roundIndex, y: cp.totalPssBytes }));
+    if (pts.length < 2) return null;
+    return roundTo(olsSlope(pts), 2);
+  };
+
+  const diffTotal = (a: ChurnPssCheckpoint | null, b: ChurnPssCheckpoint | null): number | null =>
+    a && b ? a.totalPssBytes - b.totalPssBytes : null;
+  const diffRenderer = (
+    a: ChurnPssCheckpoint | null,
+    b: ChurnPssCheckpoint | null,
+  ): number | null =>
+    a && b && a.rendererPssBytes !== null && b.rendererPssBytes !== null
+      ? a.rendererPssBytes - b.rendererPssBytes
+      : null;
+
+  const pssSlopeFullBytesPerRound = calcSlope(fullCps, false);
+  const pssSlopeBytesPerRound = calcSlope(postWarmupCps, false);
+
+  return {
+    pssBaselineBytes: baseline ? baseline.totalPssBytes : null,
+    pssAfterRound1Bytes: round1 ? round1.totalPssBytes : null,
+    pssAfterRoundNBytes: roundN ? roundN.totalPssBytes : null,
+    pssSettledBytes: settled ? settled.totalPssBytes : null,
+    pssPostGcBytes: postGc ? postGc.totalPssBytes : null,
+    pssRoundGrowthBytes: diffTotal(roundN, round1),
+    pssGrowthBytes: diffTotal(settled, round1),
+    pssSettledVsBaselineBytes: diffTotal(settled, baseline),
+    pssPostGcGrowthBytes: diffTotal(postGc, round1),
+    pssPostGcVsBaselineBytes: diffTotal(postGc, baseline),
+    pssPostGcDeltaBytes: diffTotal(postGc, settled),
+    pssSlopeFullBytesPerRound,
+    pssSlopeBytesPerRound,
+    pssSlopeFullMibPerRound:
+      pssSlopeFullBytesPerRound !== null ? roundTo(pssSlopeFullBytesPerRound / mib, 3) : null,
+    pssSlopeMibPerRound:
+      pssSlopeBytesPerRound !== null ? roundTo(pssSlopeBytesPerRound / mib, 3) : null,
+    rendererRoundGrowthBytes: diffRenderer(roundN, round1),
+    rendererGrowthBytes: diffRenderer(settled, round1),
+    rendererPostGcGrowthBytes: diffRenderer(postGc, round1),
+    rendererSlopeFullBytesPerRound: calcSlope(fullCps, true),
+    rendererSlopeBytesPerRound: calcSlope(postWarmupCps, true),
+    fullSlopePoints: fullCps.length,
+    postWarmupSlopePoints: postWarmupCps.length,
+  };
+}
+
+export interface ChurnCountDeltaRow {
+  metric: string;
+  round1: number;
+  midTotal: number;
+  midPerRound: number;
+  roundLast: number;
+  deltaMidVsFirst: number;
+  deltaLastVsFirst: number;
+  ratioLastVsFirst: number | null;
+}
+
+export interface ChurnDistinctPathDeltaRow {
+  op: string;
+  round1Distinct: number;
+  midDistinct: number;
+  roundLastDistinct: number;
+  deltaLastVsFirst: number;
+}
+
+export interface ChurnCountsDeltaReport {
+  midCount: number;
+  perRound: ChurnCountDeltaRow[];
+  distinctPaths: ChurnDistinctPathDeltaRow[];
+}
+
+/**
+ * Compares `round_1`, `rounds_mid` (normalized per round), and `round_last`
+ * work counts so per-round drift or O(N) growth across sequential containers
+ * in one host page stands out. Distinct-path counts are set unions per phase.
+ */
+export function computeChurnCountsDelta(
+  round1: ScenarioPhaseCounts,
+  roundsMid: ScenarioPhaseCounts,
+  roundLast: ScenarioPhaseCounts,
+  midCount: number,
+): ChurnCountsDeltaReport {
+  if (!Number.isInteger(midCount) || midCount < 1) {
+    throw new RangeError(`midCount must be an integer >= 1 (got ${midCount})`);
+  }
+  const perRound: ChurnCountDeltaRow[] = [];
+  const pushRow = (metric: string, r1: number, midTotal: number, rLast: number) => {
+    if (r1 === 0 && midTotal === 0 && rLast === 0) return;
+    const midPerRound = midTotal / midCount;
+    perRound.push({
+      metric,
+      round1: r1,
+      midTotal,
+      midPerRound: roundTo(midPerRound, 3),
+      roundLast: rLast,
+      deltaMidVsFirst: roundTo(midPerRound - r1, 3),
+      deltaLastVsFirst: rLast - r1,
+      ratioLastVsFirst: r1 > 0 ? roundTo(rLast / r1, 3) : null,
+    });
+  };
+
+  const scalarKeys = [
+    ...new Set([
+      ...Object.keys(round1.scalars),
+      ...Object.keys(roundsMid.scalars),
+      ...Object.keys(roundLast.scalars),
+    ]),
+  ];
+  for (const key of scalarKeys) {
+    pushRow(
+      key,
+      round1.scalars[key] ?? 0,
+      roundsMid.scalars[key] ?? 0,
+      roundLast.scalars[key] ?? 0,
+    );
+  }
+  pushRow('syscalls.total', round1.syscallsTotal, roundsMid.syscallsTotal, roundLast.syscallsTotal);
+  const syscallOps = [
+    ...new Set([
+      ...Object.keys(round1.syscalls),
+      ...Object.keys(roundsMid.syscalls),
+      ...Object.keys(roundLast.syscalls),
+    ]),
+  ].sort();
+  for (const op of syscallOps) {
+    pushRow(
+      `syscalls.${op}`,
+      round1.syscalls[op] ?? 0,
+      roundsMid.syscalls[op] ?? 0,
+      roundLast.syscalls[op] ?? 0,
+    );
+  }
+
+  const distinctOps = [
+    ...new Set([
+      ...Object.keys(round1.distinctPaths),
+      ...Object.keys(roundsMid.distinctPaths),
+      ...Object.keys(roundLast.distinctPaths),
+    ]),
+  ].sort();
+  const distinctPaths: ChurnDistinctPathDeltaRow[] = distinctOps.map((op) => {
+    const round1Distinct = round1.distinctPaths[op] ?? 0;
+    const midDistinct = roundsMid.distinctPaths[op] ?? 0;
+    const roundLastDistinct = roundLast.distinctPaths[op] ?? 0;
+    return {
+      op,
+      round1Distinct,
+      midDistinct,
+      roundLastDistinct,
+      deltaLastVsFirst: roundLastDistinct - round1Distinct,
+    };
+  });
+
+  return { midCount, perRound, distinctPaths };
 }
