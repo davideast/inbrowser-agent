@@ -104,3 +104,63 @@ test('boots BrowserContainer, mounts VFS entries, runs CJS + ESM + sh, snapshots
     listeners: 0,
   });
 });
+
+test('provides a writable default os.tmpdir() on boot and after restoring a snapshot without /tmp', async ({
+  page,
+}) => {
+  await page.goto('/');
+  const result = await page.evaluate(async () => {
+    const runtimeUrl = '/runtime.js';
+    const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
+    const container = await BrowserContainer.boot();
+    const probe = `
+      const fs = require('node:fs');
+      const os = require('node:os');
+      const path = require('node:path');
+      const tmp = os.tmpdir();
+      const exists = fs.existsSync(tmp);
+      const file = path.join(tmp, 'probe.txt');
+      const hadPrior = fs.existsSync(file);
+      fs.writeFileSync(file, 'ok');
+      const dir = fs.mkdtempSync(path.join(tmp, 'x-'));
+      console.log(JSON.stringify({
+        tmp,
+        exists,
+        hadPrior,
+        read: fs.readFileSync(file, 'utf8'),
+        mkdtempOk: dir.startsWith(path.join(tmp, 'x-')) && fs.statSync(dir).isDirectory(),
+      }));
+    `;
+    try {
+      const first = await container.spawn('node', ['-e', probe]);
+      const firstExit = await first.exit;
+
+      await container.restore({
+        version: 1,
+        entries: [{ path: '/', type: 'directory', mode: 0o777 }],
+      });
+
+      const second = await container.spawn('node', ['-e', probe]);
+      const secondExit = await second.exit;
+
+      return {
+        firstExit,
+        firstErr: first.stderrText,
+        firstOut: JSON.parse(first.stdoutText.trim()),
+        secondExit,
+        secondErr: second.stderrText,
+        secondOut: JSON.parse(second.stdoutText.trim()),
+      };
+    } finally {
+      await container.teardown().catch(() => {});
+    }
+  });
+
+  const expected = { tmp: '/tmp', exists: true, hadPrior: false, read: 'ok', mkdtempOk: true };
+  expect(result.firstErr).toBe('');
+  expect(result.firstExit).toBe(0);
+  expect(result.firstOut).toEqual(expected);
+  expect(result.secondErr).toBe('');
+  expect(result.secondExit).toBe(0);
+  expect(result.secondOut).toEqual(expected);
+});

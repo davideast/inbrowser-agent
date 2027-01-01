@@ -700,6 +700,14 @@ function createTrackedVolume(): KVol {
   return created;
 }
 
+function ensureDefaultTmpDir(vol: KVol): void {
+  if (vol.root.children.has('tmp')) return;
+  const usage = getVolumeUsage(vol);
+  const maxInodes = resourceLimits().filesystem.maxInodes;
+  if (usage.inodes >= maxInodes || usage.links >= maxInodes) return;
+  vol.root.createChild('tmp', vol.createNode(S_IFDIR | 0o777));
+}
+
 let volume = createTrackedVolume();
 
 function linkDepth(link: KLink): number {
@@ -1303,6 +1311,7 @@ function restore(value: unknown) {
       parent.createChild(nm, nd);
     }
   }
+  ensureDefaultTmpDir(candidate);
   volume = candidate;
   bumpFsEpoch();
 }
@@ -4072,6 +4081,7 @@ self.onmessage = (event: MessageEvent<unknown>) => {
     let value: unknown;
     if (request.op === 'ready') {
       installResourcePolicy(requireResourcePolicy(request.resources));
+      ensureDefaultTmpDir(volume);
       if (request.pidCounter instanceof SharedArrayBuffer && request.pidCounter.byteLength === 4) {
         pidCounter = new Int32Array(request.pidCounter);
       }

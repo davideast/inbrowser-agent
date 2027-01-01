@@ -109,6 +109,9 @@ beforeAll(async () => {
   await import('../../src/kernel');
   expect(typeof fakeSelf.onmessage).toBe('function');
   expect(rpc({ op: 'ready', resources: DEFAULT_RESOURCE_POLICY })).toBe(VERSION);
+  const initialTmp = kfs('statSync', '/tmp') as { mode: number };
+  expect(initialTmp.mode & 0o170000).toBe(0o040000);
+  expect(initialTmp.mode & 0o7777).toBe(0o777);
 });
 
 beforeEach(() => {
@@ -164,7 +167,7 @@ describe('kernel VFS root/symlink/type and quota invariants', () => {
     // Snapshot and realpath remain acyclic and bounded.
     expect(kfs('realpathSync', '/')).toBe('/');
     const snap = rpc({ op: 'snapshot' }) as { entries: unknown[] };
-    expect(snap.entries.length).toBe(2);
+    expect(snap.entries.length).toBe(3);
   });
 
   it('bounds symlink cycles with ELOOP across resolving and u8 rm/exists paths', () => {
@@ -299,7 +302,7 @@ describe('kernel VFS root/symlink/type and quota invariants', () => {
     expect(codeOf(() => kfs('symlinkSync', 't', '/'))).toBe('EEXIST');
     expect(codeOf(() => kfs('symlinkSync', '', '/es'))).toBe('ENOENT');
     expect(codeOf(() => kfs('symlinkSync', 'a\0b', '/es'))).toBe('ERR_INVALID_ARG_VALUE');
-    expect(kfs('readdirSync', '/')).toEqual(['a']);
+    expect(kfs('readdirSync', '/')).toEqual(['a', 'tmp']);
 
     // High bits masked and ignored; file type is regular, mode becomes 777.
     kfs('writeFileSync', '/sock', 'x', { mode: 0o140777 });
@@ -316,6 +319,103 @@ describe('kernel VFS root/symlink/type and quota invariants', () => {
       'EINVAL',
     );
     expect((rpc({ op: 'snapshot' }) as { entries: unknown[] }).entries.length).toBeGreaterThan(1);
+  });
+
+  it('creates default /tmp on restore when absent without clobbering existing entries or quota', () => {
+    // Snapshot without /tmp receives a writable /tmp directory.
+    rpc({
+      op: 'restore',
+      snapshot: { version: 1, entries: [{ path: '/', type: 'directory', mode: 0o777 }] },
+    });
+    const st = kfs('statSync', '/tmp') as { mode: number };
+    expect(st.mode & 0o170000).toBe(0o040000);
+    expect(st.mode & 0o7777).toBe(0o777);
+    kfs('writeFileSync', '/tmp/file.txt', 'ok');
+    expect(kfs('readFileSync', '/tmp/file.txt', 'utf8')).toBe('ok');
+    const tmpProc = attachProc();
+    const dir = tmpProc.fs.mkdtempSync('/tmp/x-') as string;
+    expect(dir.startsWith('/tmp/x-')).toBe(true);
+    expect((kfs('statSync', dir) as { mode: number }).mode & 0o170000).toBe(0o040000);
+    rpc({ op: 'remove', pid: tmpProc.pid });
+    activePids.splice(activePids.indexOf(tmpProc.pid), 1);
+
+    // Snapshot with an existing /tmp directory keeps its mode and contents.
+    rpc({
+      op: 'restore',
+      snapshot: {
+        version: 1,
+        entries: [
+          { path: '/', type: 'directory', mode: 0o777 },
+          { path: '/tmp', type: 'directory', mode: 0o700 },
+          {
+            path: '/tmp/keep.txt',
+            type: 'file',
+            mode: 0o600,
+            data: new TextEncoder().encode('keep'),
+          },
+        ],
+      },
+    });
+    expect((kfs('statSync', '/tmp') as { mode: number }).mode & 0o7777).toBe(0o700);
+    expect(kfs('readFileSync', '/tmp/keep.txt', 'utf8')).toBe('keep');
+
+    // Snapshot with /tmp as a regular file or symlink is left untouched.
+    rpc({
+      op: 'restore',
+      snapshot: {
+        version: 1,
+        entries: [
+          { path: '/', type: 'directory', mode: 0o777 },
+          { path: '/tmp', type: 'file', mode: 0o644, data: new TextEncoder().encode('plain') },
+        ],
+      },
+    });
+    expect((kfs('lstatSync', '/tmp') as { mode: number }).mode & 0o170000).toBe(0o100000);
+    expect(kfs('readFileSync', '/tmp', 'utf8')).toBe('plain');
+
+    rpc({
+      op: 'restore',
+      snapshot: {
+        version: 1,
+        entries: [
+          { path: '/', type: 'directory', mode: 0o777 },
+          { path: '/scratch', type: 'directory', mode: 0o755 },
+          { path: '/tmp', type: 'symlink', target: '/scratch' },
+        ],
+      },
+    });
+    expect((kfs('lstatSync', '/tmp') as { mode: number }).mode & 0o170000).toBe(0o120000);
+    expect(kfs('readlinkSync', '/tmp')).toBe('/scratch');
+
+    // Restoring a snapshot at exact maxInodes without /tmp does not fail or exceed quota.
+    installResourcePolicy(policyWith({ filesystem: { maxInodes: 2 } }));
+    rpc({
+      op: 'restore',
+      snapshot: {
+        version: 1,
+        entries: [
+          { path: '/', type: 'directory', mode: 0o777 },
+          { path: '/a', type: 'file', mode: 0o644, data: new Uint8Array(0) },
+        ],
+      },
+    });
+    expect(kfs('existsSync', '/tmp')).toBe(false);
+    expect((rpc({ op: 'snapshot' }) as { entries: unknown[] }).entries.length).toBe(2);
+
+    // One free inode is enough to create /tmp on restore.
+    installResourcePolicy(policyWith({ filesystem: { maxInodes: 3 } }));
+    rpc({
+      op: 'restore',
+      snapshot: {
+        version: 1,
+        entries: [
+          { path: '/', type: 'directory', mode: 0o777 },
+          { path: '/a', type: 'file', mode: 0o644, data: new Uint8Array(0) },
+        ],
+      },
+    });
+    expect(kfs('existsSync', '/tmp')).toBe(true);
+    expect(codeOf(() => kfs('writeFileSync', '/b', 'x'))).toBe('ENOSPC');
   });
 
   it('compacts/releases on shrink and caps host readFile and growth delta', () => {
@@ -760,6 +860,7 @@ describe('v0.7.1 fs/watch/wasi regression fixes', () => {
       ['sub', '.'],
       ['inner', 'sub'],
       ['f', 'sub/inner'],
+      ['tmp', '.'],
     ]);
     expect(run('./sub')).toEqual([
       ['inner', './sub'],
