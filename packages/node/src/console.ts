@@ -9,6 +9,7 @@ import {
 } from './node-errors';
 import { previewEntries } from './node-internal/internal-binding';
 import { isMapIterator, isSetIterator } from './node-internal/util/types';
+import { formatErrorStack } from './process-lifecycle';
 import { record } from './protocol';
 import { formatWithOptions } from './util-format';
 import { inspect } from './util-inspect';
@@ -536,9 +537,10 @@ const consoleMethods = {
       Error.captureStackTrace(holder, caller);
     } else {
       const fallback = new Error(formatted).stack ?? '';
-      holder.stack = fallback ? fallback.replace(/^Error/, 'Trace') : `Trace: ${formatted}`;
+      holder.stack = fallback ? fallback.replace(/^Error(?=:|\r?\n|$)/, 'Trace') : '';
     }
-    this.error(holder.stack);
+    if (typeof holder.stack !== 'string') holder.stack = '';
+    this.error(formatErrorStack(holder));
   },
   assert(this: ConsoleInstance, expression?: unknown, ...args: unknown[]) {
     writeConsoleAssertion(expression, args, (...values) => {

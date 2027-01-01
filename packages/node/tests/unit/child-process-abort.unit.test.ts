@@ -63,7 +63,7 @@ describe('child-process AbortSignal and option validation', () => {
     expect(cp.pid).toBeUndefined();
     expect(cp.kill()).toBe(false);
     const disposeSym =
-      typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('nodejs.dispose');
+      typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('Symbol.dispose');
     const disposeMethod = Reflect.get(cp, disposeSym) as (() => void) | undefined;
     expect(typeof disposeMethod).toBe('function');
     disposeMethod?.call(cp);

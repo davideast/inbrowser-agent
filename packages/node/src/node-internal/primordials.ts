@@ -1,6 +1,7 @@
 // Browser-safe port of Node.js v22.18.0 lib/internal/per_context/primordials.js.
 // Retained/adapted under the Node.js MIT license (vendor/node-v22.18.0/LICENSE).
 
+import '../dispose-symbols';
 import { markReparented } from '../brand-tracking';
 import { onGuestProcessChange } from './process-ref';
 
@@ -242,6 +243,23 @@ for (const name of intrinsicNames) {
   if (isObjectLike(proto)) {
     copyPrototype(proto, primordialsRecord, `${name}Prototype`);
   }
+}
+
+// Keep dispose primordials populated even if a realm froze `Symbol` before
+// `dispose-symbols.ts` could define `Symbol.dispose` / `Symbol.asyncDispose`.
+if (typeof primordialsRecord.SymbolDispose !== 'symbol') {
+  ReflectDefineProperty(
+    primordialsRecord,
+    'SymbolDispose',
+    nullProtoDescriptor({ value: Symbol.for('Symbol.dispose') }),
+  );
+}
+if (typeof primordialsRecord.SymbolAsyncDispose !== 'symbol') {
+  ReflectDefineProperty(
+    primordialsRecord,
+    'SymbolAsyncDispose',
+    nullProtoDescriptor({ value: Symbol.for('Symbol.asyncDispose') }),
+  );
 }
 
 const nativePromiseWithResolvers: unknown = ReflectGet(Promise, 'withResolvers');

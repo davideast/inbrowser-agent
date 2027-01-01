@@ -1,3 +1,4 @@
+import './dispose-symbols';
 import { OS_SIGNALS } from './node-internal/uv-errmap';
 import { VERSION, fault, record } from './protocol';
 import {

@@ -123,7 +123,7 @@ function validateChildProcessSpawnOptions(options: unknown): {
 }
 
 const DISPOSE_SYMBOL: symbol =
-  typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('nodejs.dispose');
+  typeof Symbol.dispose === 'symbol' ? Symbol.dispose : Symbol.for('Symbol.dispose');
 
 export class ChildProcess extends EventEmitter {
   stdin: Writable | null | undefined = undefined;
