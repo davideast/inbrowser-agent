@@ -44,13 +44,6 @@ export interface Workaround {
  */
 export const WORKAROUNDS: readonly Workaround[] = [
   {
-    id: 'process-set-source-maps-enabled',
-    appliesTo: 'tab',
-    action:
-      'Run /app/__boot-astro.mjs, which executes `delete process.setSourceMapsEnabled` before importing ./node_modules/astro/bin/astro.mjs.',
-    reason: 'process.setSourceMapsEnabled(true) throws ENOSYS in @inbrowser/node.',
-  },
-  {
     id: 'astro-telemetry-disabled',
     appliesTo: 'tab and node',
     action: 'Set ASTRO_TELEMETRY_DISABLED=1 in the spawned Astro process environment.',
@@ -63,9 +56,7 @@ export const DIAGNOSTIC_ENV = {
   DEBUG: 'vite:deps',
 } as const;
 
-export const TAB_BOOT_WRAPPER_PATH = '/app/__boot-astro.mjs';
-export const TAB_BOOT_WRAPPER =
-  "delete process.setSourceMapsEnabled;\nawait import('./node_modules/astro/bin/astro.mjs');\n";
+export const ASTRO_CLI_ENTRY = './node_modules/astro/bin/astro.mjs';
 
 export function astroDevArgs(port: number): string[] {
   return ['dev', '--host', '127.0.0.1', '--port', String(port), '--ignore-lock'];
@@ -998,22 +989,22 @@ export interface AbMinEffect {
 
 /**
  * Per-metric minimum effect thresholds derived via `deriveAbNoiseFloor` from a
- * 6-pair (12-run, ABBAABBAABBA) same-dist A/A run on 2026-12-30 (commit
- * 2a6ebc3, Chromium 145.0.7632.6, Node v24.23.0, linux-x64, 24 CPUs, 1m load
- * 2.00-5.20, 0 load warnings, 11/11 "no conclusion").
+ * 6-pair (12-run, ABBAABBAABBA) same-dist A/A run on 2027-01-01 (commit
+ * 0b6c8d2, Chromium 145.0.7632.6, runner Node v24.16.0, linux-x64, 24 CPUs, 1m
+ * load 2.16-4.48, 0 load warnings, 11/11 "no conclusion").
  */
 export const AB_MIN_EFFECTS: Readonly<Record<string, AbMinEffect>> = {
-  server_ready: { abs: 625, pct: 1.7 },
-  first_page: { abs: 1248, pct: 6.8 },
-  dep_bundling: { abs: 274, pct: 6.5 },
-  edit_to_visible: { abs: 57, pct: 5.5 },
-  second_start_ready: { abs: 338, pct: 1.9 },
-  second_start_page: { abs: 385, pct: 2.3 },
-  reload_start_ready: { abs: 892, pct: 4.8 },
-  reload_start_page: { abs: 2026, pct: 10.9 },
-  thread_start_1: { abs: 29, pct: 6.1 },
-  thread_start_8: { abs: 52, pct: 1.8 },
-  peak_pss_bytes: { abs: 72 * 1024 * 1024, pct: 3.2 },
+  server_ready: { abs: 84, pct: 1.4 },
+  first_page: { abs: 316, pct: 3.2 },
+  dep_bundling: { abs: 218, pct: 3.2 },
+  edit_to_visible: { abs: 7, pct: 1.4 },
+  second_start_ready: { abs: 73, pct: 1.3 },
+  second_start_page: { abs: 364, pct: 4.7 },
+  reload_start_ready: { abs: 354, pct: 0.8 },
+  reload_start_page: { abs: 132, pct: 1.6 },
+  thread_start_1: { abs: 12, pct: 4.7 },
+  thread_start_8: { abs: 21, pct: 4.8 },
+  peak_pss_bytes: { abs: 14 * 1024 * 1024, pct: 1.3 },
 };
 
 export type AbDirection = 'lower' | 'higher';

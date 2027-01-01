@@ -10,10 +10,10 @@
     "rolldown": "1.2.19"
   },
   "measured": {
-    "commit": "a8f061e",
+    "commit": "0b6c8d2",
     "date": "2027-01-01",
     "chromium": "145.0.7632.6",
-    "node": "v24.23.0",
+    "node": "v24.16.0",
     "platform": "linux-x64",
     "cpus": 24,
     "trials": 3,
@@ -24,46 +24,46 @@
   "phases": {
     "server_ready": {
       "esbuild_sources": {
-        "value": 264,
+        "value": 0,
         "tolerance": 0,
-        "min": 264,
-        "max": 264
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_in": {
-        "value": 6407281,
+        "value": 0,
         "tolerance": 0,
-        "min": 6407281,
-        "max": 6407281
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_out": {
-        "value": 19794565,
+        "value": 0,
         "tolerance": 0,
-        "min": 19794565,
-        "max": 19794565
+        "min": 0,
+        "max": 0
       },
       "prepare_module_source_calls": {
-        "value": 914,
+        "value": 0,
         "tolerance": 0,
-        "min": 914,
-        "max": 914
+        "min": 0,
+        "max": 0
       },
       "prepare_context_source_calls": {
-        "value": 265,
+        "value": 0,
         "tolerance": 0,
-        "min": 265,
-        "max": 265
+        "min": 0,
+        "max": 0
       },
       "mark_lowered_calls": {
-        "value": 264,
+        "value": 0,
         "tolerance": 0,
-        "min": 264,
-        "max": 264
+        "min": 0,
+        "max": 0
       },
       "esbuild_workers_started": {
-        "value": 3,
+        "value": 0,
         "tolerance": 0,
-        "min": 3,
-        "max": 3
+        "min": 0,
+        "max": 0
       },
       "guest_processes_started": {
         "value": 1,
@@ -78,16 +78,16 @@
         "max": 2
       },
       "modules_served": {
-        "value": 990,
+        "value": 987,
         "tolerance": 0,
-        "min": 990,
-        "max": 990
+        "min": 987,
+        "max": 987
       },
       "syscalls.total": {
-        "value": 4849,
+        "value": 4840,
         "tolerance": 0,
-        "min": 4849,
-        "max": 4849
+        "min": 4840,
+        "max": 4840
       },
       "syscalls.fs.accessSync": {
         "value": 19,
@@ -120,10 +120,10 @@
         "max": 23
       },
       "syscalls.fs.lstatSync": {
-        "value": 164,
+        "value": 163,
         "tolerance": 0,
-        "min": 164,
-        "max": 164
+        "min": 163,
+        "max": 163
       },
       "syscalls.fs.mkdirSync": {
         "value": 4,
@@ -138,10 +138,10 @@
         "max": 11
       },
       "syscalls.fs.readFileSync": {
-        "value": 1272,
+        "value": 1270,
         "tolerance": 0,
-        "min": 1272,
-        "max": 1272
+        "min": 1270,
+        "max": 1270
       },
       "syscalls.fs.readSync": {
         "value": 19,
@@ -156,10 +156,10 @@
         "max": 6
       },
       "syscalls.fs.realpathSync": {
-        "value": 1134,
+        "value": 1132,
         "tolerance": 0,
-        "min": 1134,
-        "max": 1134
+        "min": 1132,
+        "max": 1132
       },
       "syscalls.fs.rmSync": {
         "value": 1,
@@ -168,10 +168,10 @@
         "max": 1
       },
       "syscalls.fs.statSync": {
-        "value": 2033,
+        "value": 2030,
         "tolerance": 0,
-        "min": 2033,
-        "max": 2033
+        "min": 2030,
+        "max": 2030
       },
       "syscalls.fs.writeFileSync": {
         "value": 2,
@@ -198,10 +198,10 @@
         "max": 1
       },
       "syscalls.watch": {
-        "value": 11,
+        "value": 10,
         "tolerance": 0,
-        "min": 11,
-        "max": 11
+        "min": 10,
+        "max": 10
       },
       "distinct_paths.fs.accessSync": {
         "value": 17,
@@ -216,10 +216,10 @@
         "max": 45
       },
       "distinct_paths.fs.lstatSync": {
-        "value": 67,
+        "value": 66,
         "tolerance": 0,
-        "min": 67,
-        "max": 67
+        "min": 66,
+        "max": 66
       },
       "distinct_paths.fs.mkdirSync": {
         "value": 2,
@@ -234,10 +234,10 @@
         "max": 7
       },
       "distinct_paths.fs.readFileSync": {
-        "value": 1178,
+        "value": 1177,
         "tolerance": 0,
-        "min": 1178,
-        "max": 1178
+        "min": 1177,
+        "max": 1177
       },
       "distinct_paths.fs.readdirSync": {
         "value": 5,
@@ -246,10 +246,10 @@
         "max": 5
       },
       "distinct_paths.fs.realpathSync": {
-        "value": 1064,
+        "value": 1063,
         "tolerance": 0,
-        "min": 1064,
-        "max": 1064
+        "min": 1063,
+        "max": 1063
       },
       "distinct_paths.fs.rmSync": {
         "value": 1,
@@ -258,10 +258,10 @@
         "max": 1
       },
       "distinct_paths.fs.statSync": {
-        "value": 1800,
+        "value": 1799,
         "tolerance": 0,
-        "min": 1800,
-        "max": 1800
+        "min": 1799,
+        "max": 1799
       },
       "distinct_paths.fs.writeFileSync": {
         "value": 2,
@@ -270,54 +270,54 @@
         "max": 2
       },
       "distinct_paths.watch": {
-        "value": 11,
+        "value": 10,
         "tolerance": 0,
-        "min": 11,
-        "max": 11
+        "min": 10,
+        "max": 10
       }
     },
     "first_page": {
       "esbuild_sources": {
-        "value": 389,
+        "value": 0,
         "tolerance": 0,
-        "min": 389,
-        "max": 389
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_in": {
-        "value": 9164635,
-        "tolerance": 56,
-        "min": 9164635,
-        "max": 9164663
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_out": {
-        "value": 14267260,
+        "value": 0,
         "tolerance": 0,
-        "min": 14267260,
-        "max": 14267260
+        "min": 0,
+        "max": 0
       },
       "prepare_module_source_calls": {
-        "value": 6,
+        "value": 0,
         "tolerance": 0,
-        "min": 6,
-        "max": 6
+        "min": 0,
+        "max": 0
       },
       "prepare_context_source_calls": {
-        "value": 389,
+        "value": 0,
         "tolerance": 0,
-        "min": 389,
-        "max": 389
+        "min": 0,
+        "max": 0
       },
       "mark_lowered_calls": {
-        "value": 389,
+        "value": 0,
         "tolerance": 0,
-        "min": 389,
-        "max": 389
+        "min": 0,
+        "max": 0
       },
       "esbuild_workers_started": {
-        "value": 6,
+        "value": 0,
         "tolerance": 0,
-        "min": 6,
-        "max": 6
+        "min": 0,
+        "max": 0
       },
       "guest_processes_started": {
         "value": 0,
@@ -338,10 +338,10 @@
         "max": 130
       },
       "syscalls.total": {
-        "value": 7208,
-        "tolerance": 72,
-        "min": 7172,
-        "max": 7224
+        "value": 7173,
+        "tolerance": 32,
+        "min": 7165,
+        "max": 7189
       },
       "syscalls.fs.closeSync": {
         "value": 361,
@@ -368,10 +368,10 @@
         "max": 346
       },
       "syscalls.fs.lstatSync": {
-        "value": 2905,
-        "tolerance": 4,
-        "min": 2905,
-        "max": 2907
+        "value": 2906,
+        "tolerance": 32,
+        "min": 2898,
+        "max": 2922
       },
       "syscalls.fs.mkdirSync": {
         "value": 1,
@@ -386,10 +386,10 @@
         "max": 361
       },
       "syscalls.fs.readFileSync": {
-        "value": 705,
-        "tolerance": 8,
+        "value": 701,
+        "tolerance": 0,
         "min": 701,
-        "max": 705
+        "max": 701
       },
       "syscalls.fs.readSync": {
         "value": 662,
@@ -398,10 +398,10 @@
         "max": 662
       },
       "syscalls.fs.realpathSync": {
-        "value": 319,
-        "tolerance": 12,
+        "value": 313,
+        "tolerance": 0,
         "min": 313,
-        "max": 323
+        "max": 313
       },
       "syscalls.fs.renameSync": {
         "value": 1,
@@ -410,10 +410,10 @@
         "max": 1
       },
       "syscalls.fs.statSync": {
-        "value": 960,
-        "tolerance": 52,
+        "value": 934,
+        "tolerance": 0,
         "min": 934,
-        "max": 970
+        "max": 934
       },
       "syscalls.fs.writeFileSync": {
         "value": 2,
@@ -484,22 +484,22 @@
     },
     "edits_warmup": {
       "esbuild_sources": {
-        "value": 140,
+        "value": 0,
         "tolerance": 0,
-        "min": 140,
-        "max": 140
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_in": {
-        "value": 3587900,
-        "tolerance": 280,
-        "min": 3587900,
-        "max": 3588040
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_out": {
-        "value": 2406775,
+        "value": 0,
         "tolerance": 0,
-        "min": 2406775,
-        "max": 2406775
+        "min": 0,
+        "max": 0
       },
       "prepare_module_source_calls": {
         "value": 0,
@@ -508,16 +508,16 @@
         "max": 0
       },
       "prepare_context_source_calls": {
-        "value": 140,
+        "value": 0,
         "tolerance": 0,
-        "min": 140,
-        "max": 140
+        "min": 0,
+        "max": 0
       },
       "mark_lowered_calls": {
-        "value": 140,
+        "value": 0,
         "tolerance": 0,
-        "min": 140,
-        "max": 140
+        "min": 0,
+        "max": 0
       },
       "esbuild_workers_started": {
         "value": 0,
@@ -630,22 +630,22 @@
     },
     "edits_early": {
       "esbuild_sources": {
-        "value": 336,
+        "value": 0,
         "tolerance": 0,
-        "min": 336,
-        "max": 336
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_in": {
-        "value": 8611008,
-        "tolerance": 672,
-        "min": 8611008,
-        "max": 8611344
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_out": {
-        "value": 5776308,
+        "value": 0,
         "tolerance": 0,
-        "min": 5776308,
-        "max": 5776308
+        "min": 0,
+        "max": 0
       },
       "prepare_module_source_calls": {
         "value": 0,
@@ -654,16 +654,16 @@
         "max": 0
       },
       "prepare_context_source_calls": {
-        "value": 336,
+        "value": 0,
         "tolerance": 0,
-        "min": 336,
-        "max": 336
+        "min": 0,
+        "max": 0
       },
       "mark_lowered_calls": {
-        "value": 336,
+        "value": 0,
         "tolerance": 0,
-        "min": 336,
-        "max": 336
+        "min": 0,
+        "max": 0
       },
       "esbuild_workers_started": {
         "value": 0,
@@ -776,22 +776,22 @@
     },
     "edits_late": {
       "esbuild_sources": {
-        "value": 364,
+        "value": 0,
         "tolerance": 0,
-        "min": 364,
-        "max": 364
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_in": {
-        "value": 9328618,
-        "tolerance": 728,
-        "min": 9328618,
-        "max": 9328982
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
       },
       "esbuild_bytes_out": {
-        "value": 6257693,
+        "value": 0,
         "tolerance": 0,
-        "min": 6257693,
-        "max": 6257693
+        "min": 0,
+        "max": 0
       },
       "prepare_module_source_calls": {
         "value": 0,
@@ -800,16 +800,16 @@
         "max": 0
       },
       "prepare_context_source_calls": {
-        "value": 364,
+        "value": 0,
         "tolerance": 0,
-        "min": 364,
-        "max": 364
+        "min": 0,
+        "max": 0
       },
       "mark_lowered_calls": {
-        "value": 364,
+        "value": 0,
         "tolerance": 0,
-        "min": 364,
-        "max": 364
+        "min": 0,
+        "max": 0
       },
       "esbuild_workers_started": {
         "value": 0,

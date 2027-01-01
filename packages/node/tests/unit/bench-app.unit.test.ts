@@ -1298,11 +1298,8 @@ describe('bench-app /proc PSS sampler, fixture filter, and log parsers', () => {
     expect(sampleProcessTreePss(100, fastReader).totalPssBytes).toBe(940 * 1024);
   });
 
-  it('keeps astro/templates/**/*.d.ts, skips caches/.bin, and lists the two workarounds', () => {
-    expect(WORKAROUNDS.map((w) => w.id)).toEqual([
-      'process-set-source-maps-enabled',
-      'astro-telemetry-disabled',
-    ]);
+  it('keeps astro/templates/**/*.d.ts, skips caches/.bin, and lists the remaining workaround', () => {
+    expect(WORKAROUNDS.map((w) => w.id)).toEqual(['astro-telemetry-disabled']);
     expect(shouldSkipFixtureDir('.astro', '.astro')).toBe(true);
     expect(shouldSkipFixtureDir('node_modules/.vite', '.vite')).toBe(true);
     expect(shouldSkipFixtureDir('node_modules/.bin', '.bin')).toBe(true);

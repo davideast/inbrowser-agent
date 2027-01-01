@@ -56,11 +56,13 @@ node packages/node/scripts/build.mjs --outdir /tmp/node-dist-head
   folders, `.git`, `.env*`, the install marker, and cache folders (`.astro`,
   `node_modules/.vite`) are omitted. The bundler asserts every
   `node_modules/astro/templates/**/*.d.ts` file is mounted.
-- Two workarounds remain (defined once in `WORKAROUNDS` in `bench-app-lib.ts`
+- One workaround remains (defined once in `WORKAROUNDS` in `bench-app-lib.ts`
   and printed in every report):
-  1. `delete process.setSourceMapsEnabled` in `/app/__boot-astro.mjs` (tab
-     only), because `process.setSourceMapsEnabled(true)` throws `ENOSYS`.
-  2. `ASTRO_TELEMETRY_DISABLED=1` (tab and Node).
+  1. `ASTRO_TELEMETRY_DISABLED=1` (tab and Node).
+  (The previous tab-only `/app/__boot-astro.mjs` wrapper that deleted
+  `process.setSourceMapsEnabled` was removed after `#255` made
+  `process.setSourceMapsEnabled(true)` a no-op; both tab and Node now spawn
+  `./node_modules/astro/bin/astro.mjs` directly.)
 - Both tab and Node also run with `--ignore-lock` and `DEBUG=vite:deps` (to
   emit Vite's dependency-optimizer phase markers on stderr).
 
@@ -251,10 +253,10 @@ A metric is reported as `improved` (`ci.high < 0`) or `regressed`
 #### Measured A/A noise floor and minimum effects
 
 `AB_MIN_EFFECTS` in `bench-app-lib.ts` is derived via `deriveAbNoiseFloor` from
-a 6-pair (12-run, `ABBAABBAABBA`) same-`dist` A/A run on 2026-12-30 (commit
-`2a6ebc3`, Chromium `145.0.7632.6`, Node `v24.23.0`, `linux-x64`, 24 CPUs,
-1m load `2.00` to `5.20`, 0 load warnings, 12/12 runs OK). Every metric had
-`verdict = no conclusion (CI includes zero)` (raw `p >= 0.1667`,
+a 6-pair (12-run, `ABBAABBAABBA`) same-`dist` A/A run on 2027-01-01 (commit
+`0b6c8d2`, Chromium `145.0.7632.6`, runner Node `v24.16.0`, `linux-x64`, 24
+CPUs, 1m load `2.16` to `4.48`, 0 load warnings, 12/12 runs OK). Every metric
+had `verdict = no conclusion (95% CI includes zero)` (raw `p >= 0.2682`,
 `p_holm = 1.0000`) even before applying the minimum-effect gate:
 
 ```text
@@ -264,17 +266,17 @@ pct = ceil(max(|medianPct|, median(|pct|)) * 10) / 10
 
 | Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `server_ready` | 19281.8 ms | 50.6 ms | 624.7 ms | 314.5 ms | 2988.7 ms | 1297.3 ms | 625 ms & 1.7% |
-| `first_page` | 18694.5 ms | 794.7 ms | 721.3 ms | 1247.3 ms | 3152.2 ms | 1623.1 ms | 1248 ms & 6.8% |
-| `dep_bundling` | 3195.0 ms | 193.4 ms | 273.9 ms | 204.1 ms | 1082.0 ms | 454.0 ms | 274 ms & 6.5% |
-| `edit_to_visible` | 1025.4 ms | 26.6 ms | 17.9 ms | 56.0 ms | 135.3 ms | 88.8 ms | 57 ms & 5.5% |
-| `second_start_ready` | 18230.9 ms | 196.0 ms | 1.3 ms | 337.7 ms | 1056.6 ms | 612.7 ms | 338 ms & 1.9% |
-| `second_start_page` | 16763.2 ms | 355.7 ms | 319.5 ms | 384.2 ms | 995.9 ms | 483.9 ms | 385 ms & 2.3% |
-| `reload_start_ready` | 18229.1 ms | 406.9 ms | 132.9 ms | 891.4 ms | 1320.2 ms | 1035.3 ms | 892 ms & 4.8% |
-| `reload_start_page` | 19017.1 ms | 1116.8 ms | 637.8 ms | 2025.6 ms | 2809.2 ms | 2036.9 ms | 2026 ms & 10.9% |
-| `thread_start_1` | 457.7 ms | 7.2 ms | 6.9 ms | 28.5 ms | 85.9 ms | 49.4 ms | 29 ms & 6.1% |
-| `thread_start_8` | 819.3 ms | 13.8 ms | 51.8 ms | 13.8 ms | 250.8 ms | 98.1 ms | 52 ms & 1.8% |
-| `peak_pss_bytes` | 2292.8 MiB | 49.7 MiB | 39.4 MiB | 71.2 MiB | 120.0 MiB | 69.9 MiB | 72 MiB & 3.2% |
+| `server_ready` | 6152.1 ms | 11.1 ms | 32.7 ms | 83.5 ms | 1370.1 ms | 791.4 ms | 84 ms & 1.4% |
+| `first_page` | 8731.1 ms | 50.9 ms | 315.7 ms | 291.2 ms | 1728.6 ms | 816.4 ms | 316 ms & 3.2% |
+| `dep_bundling` | 1358.6 ms | 10.1 ms | 217.3 ms | 43.0 ms | 1020.2 ms | 427.5 ms | 218 ms & 3.2% |
+| `edit_to_visible` | 474.8 ms | 4.3 ms | 1.9 ms | 6.1 ms | 16.8 ms | 9.7 ms | 7 ms & 1.4% |
+| `second_start_ready` | 5966.4 ms | 15.3 ms | 27.4 ms | 72.2 ms | 198.8 ms | 105.2 ms | 73 ms & 1.3% |
+| `second_start_page` | 7890.8 ms | 19.4 ms | 132.1 ms | 363.6 ms | 791.2 ms | 519.2 ms | 364 ms & 4.7% |
+| `reload_start_ready` | 6073.4 ms | 10.6 ms | 353.6 ms | 48.4 ms | 2120.4 ms | 866.8 ms | 354 ms & 0.8% |
+| `reload_start_page` | 8692.2 ms | 104.2 ms | 92.8 ms | 131.1 ms | 372.2 ms | 193.8 ms | 132 ms & 1.6% |
+| `thread_start_1` | 251.5 ms | 2.9 ms | 0.6 ms | 11.9 ms | 17.0 ms | 13.5 ms | 12 ms & 4.7% |
+| `thread_start_8` | 426.6 ms | 12.7 ms | 11.2 ms | 20.5 ms | 51.4 ms | 26.5 ms | 21 ms & 4.8% |
+| `peak_pss_bytes` | 1142.5 MiB | 1.8 MiB | 12.7 MiB | 13.5 MiB | 56.5 MiB | 30.3 MiB | 14 MiB & 1.3% |
 
 Note that `AB_MIN_EFFECTS` reflects a quiet run on the machine above; after
 large speedups or when running on noticeably different hardware, re-measure
@@ -398,34 +400,36 @@ unchanged):
 `FASTIFY_AB_MIN_EFFECTS` in `bench-scenarios-lib.ts` is derived via
 `deriveAbNoiseFloor` (with `FASTIFY_NOISE_FLOOR_ABS_STEPS`, rounding
 `*_p{50,95,99}_ms` up to `0.1 ms` instead of `1 ms`) from a 6-pair (12-run,
-`ABBAABBAABBA`) same-`dist` A/A run on 2027-01-01 (commit `a8f061e`, Chromium
-`145.0.7632.6`, Node `v24.23.0`, `linux-x64`, 24 CPUs, 1m load `3.98` to `5.88`,
-0 load warnings, 12/12 runs OK). All 18 metrics reported
-`no conclusion (CI includes zero)` (raw `p >= 0.0546`, `p_holm >= 0.9834`)
-before applying the minimum-effect gate. Run #10 (pair 5 head, load
-`4.96 -> 5.66`) dipped on `get_json_c6` (507.9 req/s) and `post_echo_c6`
-(567.4 req/s) and was kept in the calculation.
+`ABBAABBAABBA`) same-`dist` A/A run on 2027-01-01 (commit `0b6c8d2`, Chromium
+`145.0.7632.6`, runner Node `v24.16.0`, `linux-x64`, 24 CPUs, 1m load `1.81` to
+`5.20`, 0 load warnings, 12/12 runs OK). All 18 metrics reported
+`no conclusion` before applying the minimum-effect gate (16 with 95% CI
+including zero; `post_echo_c6_p50_ms` raw `p = 0.0369`, `p_holm = 0.6274`, and
+`post_echo_c6_p99_ms` raw `p = 0.0196`, `p_holm = 0.3534`). Run #11 (pair 6
+head, load `4.50 -> 4.98`) spiked on `server_ready` (`1412.4 ms` vs
+`743.1-778.2 ms` on the other 11 runs) and was kept in the calculation, which
+sets `server_ready` `minEffect.abs` to `101 ms` (vs `median(|diff|) = 8.2 ms`).
 
 | Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `server_ready` | 2298.7 ms | 12.1 ms | 42.2 ms | 18.1 ms | 194.7 ms | 78.3 ms | 43 ms & 0.8% |
-| `get_json_c1_rps` | 303.9 req/s | 11.0 req/s | 11.2 req/s | 11.0 req/s | 23.8 req/s | 11.5 req/s | 12 req/s & 3.6% |
-| `get_json_c1_p50_ms` | 3.20 ms | 0.15 ms | 0.13 ms | 0.15 ms | 0.40 ms | 0.21 ms | 0.2 ms & 4.8% |
-| `get_json_c1_p95_ms` | 3.80 ms | 0.15 ms | 0.21 ms | 0.15 ms | 0.50 ms | 0.24 ms | 0.3 ms & 3.9% |
-| `get_json_c1_p99_ms` | 5.41 ms | 0.46 ms | 0.38 ms | 0.46 ms | 0.80 ms | 0.38 ms | 0.5 ms & 7.7% |
-| `get_json_c6_rps` | 838.5 req/s | 3.4 req/s | 49.6 req/s | 48.3 req/s | 320.2 req/s | 139.4 req/s | 50 req/s & 5.9% |
-| `get_json_c6_p50_ms` | 6.65 ms | 0.00 ms | 0.51 ms | 0.45 ms | 3.30 ms | 1.43 ms | 0.6 ms & 6.7% |
-| `get_json_c6_p95_ms` | 10.35 ms | 0.20 ms | 2.03 ms | 0.40 ms | 12.61 ms | 5.21 ms | 2.1 ms & 3.9% |
-| `get_json_c6_p99_ms` | 21.76 ms | 0.75 ms | 0.26 ms | 2.55 ms | 5.30 ms | 3.30 ms | 2.6 ms & 11.8% |
-| `post_echo_c6_rps` | 748.8 req/s | 21.6 req/s | 35.8 req/s | 21.6 req/s | 138.0 req/s | 54.1 req/s | 36 req/s & 2.9% |
-| `post_echo_c6_p50_ms` | 7.40 ms | 0.05 ms | 0.18 ms | 0.10 ms | 0.70 ms | 0.31 ms | 0.2 ms & 1.4% |
-| `post_echo_c6_p95_ms` | 11.61 ms | 0.35 ms | 0.80 ms | 0.54 ms | 5.81 ms | 2.61 ms | 0.8 ms & 5.2% |
-| `post_echo_c6_p99_ms` | 20.45 ms | 0.25 ms | 1.86 ms | 2.03 ms | 9.81 ms | 4.91 ms | 2.1 ms & 8.1% |
-| `get_payload_c6_rps` | 728.0 req/s | 1.2 req/s | 3.6 req/s | 27.9 req/s | 51.9 req/s | 34.3 req/s | 28 req/s & 3.9% |
-| `get_payload_c6_p50_ms` | 7.40 ms | 0.00 ms | 0.02 ms | 0.50 ms | 0.60 ms | 0.49 ms | 0.5 ms & 6.7% |
-| `get_payload_c6_p95_ms` | 14.16 ms | 0.12 ms | 0.37 ms | 0.70 ms | 2.70 ms | 1.27 ms | 0.7 ms & 4.9% |
-| `get_payload_c6_p99_ms` | 24.75 ms | 0.22 ms | 0.53 ms | 0.29 ms | 2.18 ms | 0.87 ms | 0.6 ms & 1.3% |
-| `peak_pss_bytes` | 738.4 MiB | 0.8 MiB | 0.2 MiB | 5.4 MiB | 12.9 MiB | 8.0 MiB | 6 MiB & 0.8% |
+| `server_ready` | 768.0 ms | 2.2 ms | 100.5 ms | 8.2 ms | 639.5 ms | 264.4 ms | 101 ms & 1.1% |
+| `get_json_c1_rps` | 287.6 req/s | 5.7 req/s | 11.2 req/s | 10.9 req/s | 48.7 req/s | 21.3 req/s | 12 req/s & 3.8% |
+| `get_json_c1_p50_ms` | 3.35 ms | 0.05 ms | 0.07 ms | 0.10 ms | 0.30 ms | 0.16 ms | 0.1 ms & 3.0% |
+| `get_json_c1_p95_ms` | 4.15 ms | 0.16 ms | 0.58 ms | 0.41 ms | 3.20 ms | 1.34 ms | 0.6 ms & 9.6% |
+| `get_json_c1_p99_ms` | 6.00 ms | 0.41 ms | 0.32 ms | 0.85 ms | 1.70 ms | 1.15 ms | 0.9 ms & 14.8% |
+| `get_json_c6_rps` | 818.0 req/s | 12.4 req/s | 1.8 req/s | 44.4 req/s | 90.0 req/s | 59.4 req/s | 45 req/s & 5.3% |
+| `get_json_c6_p50_ms` | 6.80 ms | 0.10 ms | 0.02 ms | 0.40 ms | 0.80 ms | 0.55 ms | 0.4 ms & 6.3% |
+| `get_json_c6_p95_ms` | 10.35 ms | 0.00 ms | 0.38 ms | 0.60 ms | 2.70 ms | 1.25 ms | 0.6 ms & 5.7% |
+| `get_json_c6_p99_ms` | 21.45 ms | 0.34 ms | 0.25 ms | 0.74 ms | 2.00 ms | 1.16 ms | 0.8 ms & 3.6% |
+| `post_echo_c6_rps` | 713.3 req/s | 20.0 req/s | 14.4 req/s | 22.1 req/s | 34.1 req/s | 21.4 req/s | 23 req/s & 3.1% |
+| `post_echo_c6_p50_ms` | 7.60 ms | 0.30 ms | 0.25 ms | 0.30 ms | 0.50 ms | 0.22 ms | 0.3 ms & 4.0% |
+| `post_echo_c6_p95_ms` | 13.06 ms | 0.56 ms | 0.03 ms | 1.70 ms | 3.10 ms | 2.00 ms | 1.7 ms & 12.8% |
+| `post_echo_c6_p99_ms` | 27.40 ms | 1.39 ms | 1.70 ms | 1.39 ms | 3.99 ms | 1.23 ms | 1.7 ms & 5.2% |
+| `get_payload_c6_rps` | 717.1 req/s | 27.6 req/s | 19.3 req/s | 46.5 req/s | 127.5 req/s | 75.3 req/s | 47 req/s & 6.6% |
+| `get_payload_c6_p50_ms` | 7.65 ms | 0.35 ms | 0.10 ms | 0.45 ms | 0.80 ms | 0.61 ms | 0.5 ms & 5.9% |
+| `get_payload_c6_p95_ms` | 12.71 ms | 0.35 ms | 0.59 ms | 0.65 ms | 5.61 ms | 2.83 ms | 0.7 ms & 5.0% |
+| `get_payload_c6_p99_ms` | 19.00 ms | 0.56 ms | 1.72 ms | 1.85 ms | 12.49 ms | 5.62 ms | 1.9 ms & 9.8% |
+| `peak_pss_bytes` | 633.2 MiB | 8.5 MiB | 7.2 MiB | 17.5 MiB | 26.6 MiB | 18.2 MiB | 18 MiB & 2.8% |
 
 ### Long editing session (`--scenario edit-session`)
 
@@ -448,9 +452,8 @@ before applying the minimum-effect gate. Run #10 (pair 5 head, load
   `--mode counts` prints an early-vs-late per-edit delta check (saved in
   `report.counts.editDelta`) so `O(N)` syscall, module, or rewrite growth
   stands out; `distinct_paths` are set unions and are compared as raw window
-  totals. (At `N = 30`, 1-digit edits #6-#9 vs 2-digit edits #18-#30 produce a
-  deterministic `+2.00` bytes/edit difference in `esbuild_bytes_in` and
-  `esbuild_bytes_out`.)
+  totals. (On `0b6c8d2` after `#252` removed the `esbuild-wasm` compiler, all
+  `esbuild_*` counters are `0` and all per-edit deltas are `0`.)
 - **Metrics:** the A/B Holm family (`m = 13`) gates post-warmup edit latency
   (`edit_p50_ms`, `edit_p95_ms`, `edit_p99_ms`, `edit_early_median_ms`,
   `edit_late_median_ms`, signed `edit_drift_ms = late - early`, and
@@ -483,23 +486,23 @@ before applying the minimum-effect gate. Run #10 (pair 5 head, load
 `deriveAbNoiseFloor` (default 30 edits; `*_bytes` rounded up to whole MiB,
 `*_bytes_per_edit` rounded up to whole KiB, signed metrics given `pct: 0`) from
 a 4-pair (8-run, `ABBAABBA`) same-`dist` A/A run on 2027-01-01 (commit
-`a8f061e`, Chromium `145.0.7632.6`, Node `v24.23.0`, `linux-x64`, 24 CPUs, 1m
-load `2.55` to `5.50`, 0 load warnings, 8/8 runs OK). All 13 metrics reported
-`no conclusion (CI includes zero)` (raw `p >= 0.0612`, `p_holm >= 0.7956`)
-before applying the minimum-effect gate.
+`0b6c8d2`, Chromium `145.0.7632.6`, runner Node `v24.16.0`, `linux-x64`, 24
+CPUs, 1m load `1.98` to `2.66`, 0 load warnings, 8/8 runs OK). All 13 metrics
+reported `no conclusion (95% CI includes zero)` (raw `p >= 0.3576`,
+`p_holm = 1.0000`) before applying the minimum-effect gate.
 
 | Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `edit_p50_ms` | 671.7 ms | 20.5 ms | 21.1 ms | 20.5 ms | 52.4 ms | 25.4 ms | 22 ms & 3.1% |
-| `edit_p95_ms` | 759.6 ms | 24.1 ms | 26.3 ms | 63.2 ms | 228.3 ms | 138.6 ms | 64 ms & 8.0% |
-| `edit_p99_ms` | 978.9 ms | 102.5 ms | 221.2 ms | 151.9 ms | 1280.8 ms | 707.7 ms | 222 ms & 15.7% |
-| `edit_early_median_ms` | 673.4 ms | 25.3 ms | 26.2 ms | 25.3 ms | 48.9 ms | 17.9 ms | 27 ms & 3.8% |
-| `edit_late_median_ms` | 677.0 ms | 15.4 ms | 14.1 ms | 20.3 ms | 46.3 ms | 27.7 ms | 21 ms & 3.1% |
-| `edit_drift_ms` | 8.5 ms | 9.9 ms | 12.1 ms | 9.9 ms | 26.1 ms | 10.1 ms | 13 ms (abs only) |
-| `edit_total_ms` | 17152.6 ms | 494.1 ms | 72.5 ms | 937.9 ms | 1647.8 ms | 1219.0 ms | 938 ms & 5.4% |
-| `peak_pss_bytes` | 2337.0 MiB | 15.9 MiB | 2.1 MiB | 32.1 MiB | 62.6 MiB | 45.2 MiB | 33 MiB & 1.4% |
-| `pss_after_warmup_bytes` | 2216.0 MiB | 5.7 MiB | 9.8 MiB | 5.7 MiB | 32.6 MiB | 16.0 MiB | 10 MiB & 0.3% |
-| `pss_after_edits_bytes` | 2290.2 MiB | 29.5 MiB | 24.4 MiB | 34.7 MiB | 61.1 MiB | 37.4 MiB | 35 MiB & 1.6% |
-| `pss_settled_bytes` | 2287.8 MiB | 30.3 MiB | 25.1 MiB | 32.2 MiB | 61.1 MiB | 35.7 MiB | 33 MiB & 1.4% |
-| `pss_growth_bytes` | 63.3 MiB | 49.2 MiB | 34.9 MiB | 49.2 MiB | 67.3 MiB | 41.5 MiB | 50 MiB (abs only) |
-| `pss_slope_bytes_per_edit` | 4486.8 KiB/edit | 476.0 KiB/edit | 60.8 KiB/edit | 718.4 KiB/edit | 1953.8 KiB/edit | 1279.7 KiB/edit | 719 KiB/edit (abs only) |
+| `edit_p50_ms` | 226.0 ms | 9.5 ms | 7.9 ms | 16.4 ms | 29.5 ms | 19.8 ms | 17 ms & 7.6% |
+| `edit_p95_ms` | 274.8 ms | 3.1 ms | 51.8 ms | 9.2 ms | 209.3 ms | 105.3 ms | 52 ms & 3.4% |
+| `edit_p99_ms` | 286.1 ms | 18.2 ms | 101.2 ms | 19.7 ms | 380.2 ms | 186.7 ms | 102 ms & 7.1% |
+| `edit_early_median_ms` | 225.5 ms | 4.7 ms | 7.2 ms | 26.1 ms | 51.8 ms | 36.6 ms | 27 ms & 11.4% |
+| `edit_late_median_ms` | 212.9 ms | 3.8 ms | 3.0 ms | 12.7 ms | 34.2 ms | 22.2 ms | 13 ms & 6.3% |
+| `edit_drift_ms` | -5.8 ms | 0.8 ms | 10.2 ms | 25.1 ms | 86.0 ms | 54.6 ms | 26 ms (abs only) |
+| `edit_total_ms` | 5875.6 ms | 31.6 ms | 163.2 ms | 284.9 ms | 875.4 ms | 538.8 ms | 285 ms & 5.1% |
+| `peak_pss_bytes` | 1389.4 MiB | 10.5 MiB | 13.0 MiB | 33.8 MiB | 80.2 MiB | 53.3 MiB | 34 MiB & 2.5% |
+| `pss_after_warmup_bytes` | 1181.9 MiB | 5.0 MiB | 7.2 MiB | 10.9 MiB | 34.5 MiB | 20.7 MiB | 11 MiB & 1.0% |
+| `pss_after_edits_bytes` | 1389.2 MiB | 10.4 MiB | 13.0 MiB | 33.6 MiB | 80.3 MiB | 53.2 MiB | 34 MiB & 2.5% |
+| `pss_settled_bytes` | 1389.4 MiB | 25.4 MiB | 19.0 MiB | 51.6 MiB | 80.2 MiB | 58.7 MiB | 52 MiB & 3.8% |
+| `pss_growth_bytes` | 194.2 MiB | 22.2 MiB | 11.9 MiB | 53.4 MiB | 64.1 MiB | 55.9 MiB | 54 MiB (abs only) |
+| `pss_slope_bytes_per_edit` | 7606.4 KiB/edit | 860.6 KiB/edit | 240.6 KiB/edit | 1845.6 KiB/edit | 2680.1 KiB/edit | 2143.0 KiB/edit | 1846 KiB/edit (abs only) |
