@@ -974,18 +974,17 @@ function pushSegsReversed(work: string[], p: string): number {
  * Bounded single-pass path walk used for every syscall, including unfollowing
  * dentry operations, so intermediate loops, missing `..` targets and non-dir
  * components are all diagnosed deterministically without host infinite hangs or
- * preflight-vs-fallthrough lexical disagreement.
+ * preflight-vs-fallthrough lexical disagreement. Returns an errno code string
+ * on failure so callers that suppress misses avoid constructing an Error.
  */
-function lookupPath(
+function tryLookupPath(
   absPath: string,
   followFinal: boolean,
   slashForcesFollow: boolean,
   enforceTrailingDir: boolean,
   allowMissing: boolean,
   creatTrailingEisdir: boolean,
-  syscall: string,
-  errPath: string,
-): PathResult {
+): PathResult | string {
   const root = volume.root;
   let trailingSlash = absPath.endsWith('/') && absPath !== '/';
   const effFollow = followFinal || (slashForcesFollow && trailingSlash);
@@ -996,9 +995,9 @@ function lookupPath(
   let links = 0;
   let ops = 0;
   while (work.length > 0) {
-    if (++ops > 200000) throw makeFsError('ELOOP', syscall, errPath);
+    if (++ops > 200000) return 'ELOOP';
     const seg = work.pop()!;
-    if (!curr.getNode().canExecute()) throw makeFsError('EACCES', syscall, errPath);
+    if (!curr.getNode().canExecute()) return 'EACCES';
     const last = work.length === 0;
     if (seg === '.') {
       if (last) return { link: curr, parent: curr, name: '', isDot: '.', trailingSlash: true };
@@ -1010,19 +1009,19 @@ function lookupPath(
       curr = up;
       continue;
     }
-    if (last && trailingSlash && creatTrailingEisdir) throw makeFsError('EISDIR', syscall, errPath);
+    if (last && trailingSlash && creatTrailingEisdir) return 'EISDIR';
     const child = curr.children.get(seg);
     if (!child) {
       if (last && allowMissing)
         return { link: undefined, parent: curr, name: seg, isDot: '', trailingSlash };
-      throw makeFsError('ENOENT', syscall, errPath);
+      return 'ENOENT';
     }
     const cnode = child.getNode();
     if (cnode.isSymlink() && (!last || effFollow)) {
-      if (++links > MAX_SYMLINK_HOPS) throw makeFsError('ELOOP', syscall, errPath);
+      if (++links > MAX_SYMLINK_HOPS) return 'ELOOP';
       const target = cnode.symlink;
       if (typeof target !== 'string' || target.length === 0 || target.includes('\0'))
-        throw makeFsError('ENOENT', syscall, errPath);
+        return 'ENOENT';
       if (last && target.endsWith('/')) trailingSlash = true;
       const pushed = pushSegsReversed(work, target);
       if (target.startsWith('/')) curr = root;
@@ -1031,14 +1030,35 @@ function lookupPath(
       continue;
     }
     if (last) {
-      if (trailingSlash && enforceTrailingDir && !cnode.isDirectory())
-        throw makeFsError('ENOTDIR', syscall, errPath);
+      if (trailingSlash && enforceTrailingDir && !cnode.isDirectory()) return 'ENOTDIR';
       return { link: child, parent: curr, name: seg, isDot: '', trailingSlash };
     }
-    if (!cnode.isDirectory()) throw makeFsError('ENOTDIR', syscall, errPath);
+    if (!cnode.isDirectory()) return 'ENOTDIR';
     curr = child;
   }
   return { link: curr, parent: curr, name: '', isDot: '/', trailingSlash: true };
+}
+
+function lookupPath(
+  absPath: string,
+  followFinal: boolean,
+  slashForcesFollow: boolean,
+  enforceTrailingDir: boolean,
+  allowMissing: boolean,
+  creatTrailingEisdir: boolean,
+  syscall: string,
+  errPath: string,
+): PathResult {
+  const res = tryLookupPath(
+    absPath,
+    followFinal,
+    slashForcesFollow,
+    enforceTrailingDir,
+    allowMissing,
+    creatTrailingEisdir,
+  );
+  if (typeof res === 'string') throw makeFsError(res, syscall, errPath);
+  return res;
 }
 
 function startKernelWatch(
@@ -2217,10 +2237,10 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     return;
   }
   if (op === 'existsSync') {
+    if (args[0] === '' || (args[0] instanceof Uint8Array && args[0].byteLength === 0)) return false;
     try {
       const abs = normalizePathArg(args[0], 'stat');
-      lookupPath(abs, true, true, true, false, false, 'stat', abs);
-      return true;
+      return typeof tryLookupPath(abs, true, true, true, false, false) !== 'string';
     } catch {
       // Missing, ELOOP and bad/NUL/empty paths are all false for existsSync.
       return false;
@@ -2230,16 +2250,24 @@ function filesystem(pid: number, op: string, args: unknown[]): unknown {
     const syscall = op === 'statSync' ? 'stat' : 'lstat';
     const bigint = record(args[1]) && args[1].bigint === true;
     const noEntry = record(args[1]) && args[1].throwIfNoEntry === false;
+    if (noEntry && (args[0] === '' || (args[0] instanceof Uint8Array && args[0].byteLength === 0)))
+      return undefined;
+    let abs: string;
     try {
-      const abs = normalizePathArg(args[0], syscall);
-      const res = lookupPath(abs, op === 'statSync', true, true, false, false, syscall, abs);
-      return buildStat(res.link!.getNode(), bigint);
+      abs = normalizePathArg(args[0], syscall);
     } catch (error) {
       const code = record(error) ? error.code : undefined;
       if (noEntry && (code === 'ENOENT' || (code === 'ENOTDIR' && op === 'statSync')))
         return undefined;
       throw error;
     }
+    const res = tryLookupPath(abs, op === 'statSync', true, true, false, false);
+    if (typeof res === 'string') {
+      if (noEntry && (res === 'ENOENT' || (res === 'ENOTDIR' && op === 'statSync')))
+        return undefined;
+      throw makeFsError(res, syscall, abs);
+    }
+    return buildStat(res.link!.getNode(), bigint);
   }
   if (op === 'statfsSync') {
     const bigint = record(args[1]) && args[1].bigint === true;

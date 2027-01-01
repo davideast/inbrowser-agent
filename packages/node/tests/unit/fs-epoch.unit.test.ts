@@ -1055,3 +1055,789 @@ describe('WASI validateDir epoch caching and security invariants', () => {
     expect(imp.path_filestat_get!(3, 0, 64, secSwapLen, 512)).toBe(76);
   });
 });
+
+function countErrorsConstructed<T>(fn: () => T): { result: T; count: number } {
+  const OrigError = globalThis.Error;
+  const OrigTypeError = globalThis.TypeError;
+  let count = 0;
+  const wrap = <C extends ErrorConstructor | TypeErrorConstructor>(orig: C): C =>
+    new Proxy(orig, {
+      construct(target, args, newTarget) {
+        count++;
+        return Reflect.construct(
+          target,
+          args,
+          newTarget === proxyMap.get(orig) ? target : newTarget,
+        );
+      },
+      apply(target, thisArg, args) {
+        count++;
+        return Reflect.apply(target, thisArg, args);
+      },
+    });
+  const proxyMap = new Map<object, object>();
+  const SpyError = wrap(OrigError);
+  const SpyTypeError = wrap(OrigTypeError);
+  proxyMap.set(OrigError, SpyError);
+  proxyMap.set(OrigTypeError, SpyTypeError);
+  globalThis.Error = SpyError;
+  globalThis.TypeError = SpyTypeError;
+  try {
+    return { result: fn(), count };
+  } finally {
+    globalThis.Error = OrigError;
+    globalThis.TypeError = OrigTypeError;
+  }
+}
+
+function catchError(fn: () => unknown): unknown {
+  try {
+    fn();
+  } catch (error) {
+    return error;
+  }
+  throw new Error('Expected function to throw');
+}
+
+describe('ENOENT fast path (kernel, loader, WASI)', () => {
+  it('matches Node 24 statSync/lstatSync/existsSync parity and constructs no Error on suppressed misses', async () => {
+    const proc = attachProc(true);
+    const fs = createFs(proc.sys, () => '/');
+    const noEntry = { throwIfNoEntry: false };
+
+    kfs('writeFileSync', '/file', 'hello');
+    kfs('symlinkSync', '/file', '/symToFile');
+    kfs('symlinkSync', '/does-not-exist', '/dangling');
+    kfs('symlinkSync', '/loop', '/loop');
+    kfs('mkdirSync', '/locked', { recursive: true });
+    kfs('writeFileSync', '/locked/child', 'secret');
+    kfs('chmodSync', '/locked', 0o000);
+
+    // Positive control: verify the spy observes kernel-side Error construction directly.
+    const rawKernelMiss = countErrorsConstructed(() => {
+      const id = nextRpc++;
+      replies.length = 0;
+      fakeSelf.onmessage!({ data: { id, op: 'fs', method: 'statSync', args: ['/missing'] } });
+      return replies[0] as Record<string, unknown>;
+    });
+    expect(rawKernelMiss.result.ok).toBe(false);
+    expect(rawKernelMiss.count).toBe(1);
+
+    const rawLstatEnotdir = countErrorsConstructed(() => {
+      const id = nextRpc++;
+      replies.length = 0;
+      fakeSelf.onmessage!({
+        data: { id, op: 'fs', method: 'lstatSync', args: ['/file/child', noEntry] },
+      });
+      return replies[0] as Record<string, unknown>;
+    });
+    expect(rawLstatEnotdir.result.ok).toBe(false);
+    expect(rawLstatEnotdir.count).toBe(1);
+
+    const expectNoError = <T>(fn: () => T, expected: T) => {
+      const { result, count } = countErrorsConstructed(fn);
+      expect(result).toBe(expected);
+      expect(count).toBe(0);
+    };
+
+    // Missing leaf, missing intermediate, empty string, and empty Uint8Array.
+    for (const p of [
+      '/missing',
+      '/no/such/leaf',
+      '/dangling/',
+      '/dangling/child',
+      '',
+      new Uint8Array(0),
+    ]) {
+      expectNoError(() => kfs('statSync', p, noEntry), undefined);
+      expectNoError(() => kfs('lstatSync', p, noEntry), undefined);
+      expectNoError(() => kfs('existsSync', p), false);
+      expectNoError(() => fs.statSync(p, noEntry), undefined);
+      expectNoError(() => fs.lstatSync(p, noEntry), undefined);
+      expectNoError(() => fs.existsSync(p), false);
+    }
+
+    // Dangling symlink itself: statSync -> undefined, lstatSync -> symlink stat, existsSync -> false.
+    expectNoError(() => kfs('statSync', '/dangling', noEntry), undefined);
+    expectNoError(() => fs.statSync('/dangling', noEntry), undefined);
+    expectNoError(() => kfs('existsSync', '/dangling'), false);
+    expectNoError(() => fs.existsSync('/dangling'), false);
+    const danglingStat = countErrorsConstructed(
+      () => kfs('lstatSync', '/dangling', noEntry) as { mode: number },
+    );
+    expect(danglingStat.count).toBe(0);
+    expect(danglingStat.result.mode & 0o170000).toBe(0o120000);
+
+    // ENOTDIR: statSync suppresses (no Error), lstatSync MUST still throw ENOTDIR, existsSync -> false.
+    for (const p of ['/file/child', '/file/', '/symToFile/', '/symToFile/child']) {
+      expectNoError(() => kfs('statSync', p, noEntry), undefined);
+      expectNoError(() => fs.statSync(p, noEntry), undefined);
+      expectNoError(() => kfs('existsSync', p), false);
+      expectNoError(() => fs.existsSync(p), false);
+      expect(catchError(() => kfs('lstatSync', p, noEntry))).toMatchObject({
+        code: 'ENOTDIR',
+        errno: -20,
+        syscall: 'lstat',
+        path: p,
+      });
+      expect(catchError(() => fs.lstatSync(p, noEntry))).toMatchObject({
+        code: 'ENOTDIR',
+        errno: -20,
+        syscall: 'lstat',
+        path: p,
+      });
+    }
+
+    // Symlink loop: statSync throws ELOOP; lstatSync returns symlink stat on /loop, throws on /loop/ and /loop/child.
+    expect(catchError(() => kfs('statSync', '/loop', noEntry))).toMatchObject({
+      code: 'ELOOP',
+      errno: -40,
+      syscall: 'stat',
+      path: '/loop',
+    });
+    const loopStat = kfs('lstatSync', '/loop', noEntry) as { mode: number };
+    expect(loopStat.mode & 0o170000).toBe(0o120000);
+    expectNoError(() => kfs('existsSync', '/loop'), false);
+    for (const p of ['/loop/', '/loop/child']) {
+      expect(catchError(() => kfs('statSync', p, noEntry))).toMatchObject({
+        code: 'ELOOP',
+        syscall: 'stat',
+        path: p,
+      });
+      expect(catchError(() => kfs('lstatSync', p, noEntry))).toMatchObject({
+        code: 'ELOOP',
+        syscall: 'lstat',
+        path: p,
+      });
+      expectNoError(() => kfs('existsSync', p), false);
+    }
+
+    // 0o000 directory child: both throw EACCES; existsSync returns false with no Error.
+    expect(catchError(() => kfs('statSync', '/locked/child', noEntry))).toMatchObject({
+      code: 'EACCES',
+      errno: -13,
+      syscall: 'stat',
+      path: '/locked/child',
+    });
+    expect(catchError(() => kfs('lstatSync', '/locked/child', noEntry))).toMatchObject({
+      code: 'EACCES',
+      errno: -13,
+      syscall: 'lstat',
+      path: '/locked/child',
+    });
+    expectNoError(() => kfs('existsSync', '/locked/child'), false);
+
+    // Path > MAX_PATH_BYTES (4096): both throw ENAMETOOLONG; existsSync returns false.
+    const tooLong = '/' + 'a'.repeat(4096);
+    const tooLongBytes = new Uint8Array(4097).fill(0x61);
+    for (const p of [tooLong, tooLongBytes]) {
+      expect(catchError(() => kfs('statSync', p, noEntry))).toMatchObject({
+        code: 'ENAMETOOLONG',
+        syscall: 'stat',
+      });
+      expect(catchError(() => kfs('lstatSync', p, noEntry))).toMatchObject({
+        code: 'ENAMETOOLONG',
+        syscall: 'lstat',
+      });
+      expect(kfs('existsSync', p)).toBe(false);
+    }
+
+    // Embedded NUL: both throw ERR_INVALID_ARG_VALUE (TypeError); existsSync returns false.
+    for (const p of ['/a\0b', new Uint8Array([0x2f, 0x61, 0, 0x62])]) {
+      for (const method of ['statSync', 'lstatSync']) {
+        const err = catchError(() => kfs(method, p, noEntry));
+        expect(err).toBeInstanceOf(TypeError);
+        expect(err).toMatchObject({ code: 'ERR_INVALID_ARG_VALUE' });
+      }
+      expect(kfs('existsSync', p)).toBe(false);
+    }
+
+    // Non-string / non-Uint8Array: both throw TypeError ERR_INVALID_ARG_TYPE; existsSync returns false.
+    for (const bad of [123, null, undefined, {}]) {
+      for (const method of ['statSync', 'lstatSync']) {
+        const err = catchError(() => kfs(method, bad, noEntry));
+        expect(err).toBeInstanceOf(TypeError);
+        expect(err).toMatchObject({ code: 'ERR_INVALID_ARG_TYPE' });
+      }
+      expect(kfs('existsSync', bad)).toBe(false);
+    }
+
+    // Hits and bigint option parity, plus throwing defaults when throwIfNoEntry is omitted/true.
+    expectNoError(() => kfs('existsSync', '/file'), true);
+    expectNoError(() => kfs('existsSync', '/symToFile'), true);
+    expect(
+      (kfs('statSync', '/file', { bigint: true, throwIfNoEntry: false }) as { size: bigint }).size,
+    ).toBe(5n);
+    expectNoError(
+      () => kfs('statSync', '/missing', { bigint: true, throwIfNoEntry: false }),
+      undefined,
+    );
+    expect(catchError(() => kfs('statSync', '/missing'))).toMatchObject({
+      code: 'ENOENT',
+      errno: -2,
+      syscall: 'stat',
+      path: '/missing',
+      message: "ENOENT: no such file or directory, stat '/missing'",
+    });
+    expect(catchError(() => kfs('statSync', '', { throwIfNoEntry: true }))).toMatchObject({
+      code: 'ENOENT',
+      syscall: 'stat',
+      path: '',
+    });
+    expect(catchError(() => kfs('lstatSync', new Uint8Array(0)))).toMatchObject({
+      code: 'ENOENT',
+      syscall: 'lstat',
+      path: '',
+    });
+
+    // Empty and NUL symlink targets are rejected at ingress; also exercise the
+    // defensive tryLookupPath branch directly if an in-memory node carries one.
+    expect(catchError(() => kfs('symlinkSync', '', '/bad-empty'))).toMatchObject({
+      code: 'ENOENT',
+    });
+    expect(catchError(() => kfs('symlinkSync', 'a\0b', '/bad-nul'))).toMatchObject({
+      code: 'ERR_INVALID_ARG_VALUE',
+    });
+    const { Volume } = await import('memfs');
+    const volProto = Volume.prototype as unknown as {
+      createNode: (mode?: number) => { symlink?: string };
+    };
+    const origCreateNode = volProto.createNode;
+    const captured: Array<{ symlink?: string }> = [];
+    volProto.createNode = function (this: unknown, mode?: number) {
+      const node = origCreateNode.call(this, mode);
+      captured.push(node);
+      return node;
+    };
+    try {
+      kfs('symlinkSync', 'placeholder', '/empty-sym');
+      kfs('symlinkSync', 'placeholder', '/nul-sym');
+    } finally {
+      volProto.createNode = origCreateNode;
+    }
+    expect(captured.length).toBe(2);
+    captured[0]!.symlink = '';
+    captured[1]!.symlink = 'a\0b';
+    for (const p of ['/empty-sym', '/nul-sym']) {
+      expectNoError(() => kfs('statSync', p, noEntry), undefined);
+      expectNoError(() => kfs('lstatSync', `${p}/`, noEntry), undefined);
+      expectNoError(() => kfs('lstatSync', `${p}/child`, noEntry), undefined);
+      expectNoError(() => kfs('existsSync', p), false);
+      expect((kfs('lstatSync', p, noEntry) as { mode: number }).mode & 0o170000).toBe(0o120000);
+      expect(catchError(() => kfs('statSync', p))).toMatchObject({
+        code: 'ENOENT',
+        errno: -2,
+        syscall: 'stat',
+        path: p,
+      });
+    }
+  });
+
+  it('loader statKind treats undefined as missing with epoch guards, rethrows EACCES/ELOOP, and keeps Module._stat errno', async () => {
+    let epoch = 1n;
+    let raceMissing = true;
+    let raceCreated = false;
+    let missingCreated = false;
+    const seenCalls: Array<{ path: string; opts: unknown }> = [];
+    const errors: Record<string, string> = {
+      '/app/denied.js': 'EACCES',
+      '/app/loop.js': 'ELOOP',
+    };
+
+    const fakeFs = {
+      statSync: (p: string, opts?: unknown) => {
+        seenCalls.push({ path: p, opts });
+        if (Object.hasOwn(errors, p)) {
+          const code = errors[p]!;
+          throw Object.assign(new Error(code), { code });
+        }
+        if (p === '/' || p === '/app') return { isFile: () => false, isDirectory: () => true };
+        if (p === '/app/entry.mjs') return { isFile: () => true, isDirectory: () => false };
+        if (p === '/app/missing' && missingCreated)
+          return { isFile: () => true, isDirectory: () => false };
+        if (p === '/app/race.cjs') {
+          if (raceMissing) {
+            raceMissing = false;
+            raceCreated = true;
+            epoch++;
+            return undefined;
+          }
+          if (raceCreated) return { isFile: () => true, isDirectory: () => false };
+        }
+        return undefined;
+      },
+      realpathSync: (p: string) => p,
+      readFileSync: () => 'export const ok = 1;',
+    } as unknown as ReturnType<typeof createFs>;
+
+    const builtins: Record<string, unknown> = { fs: fakeFs };
+    const loader = createLoader(
+      fakeFs,
+      builtins,
+      {},
+      {
+        base: 'https://example.test/__modules__/',
+        cwd: () => '/app',
+        getFsVersion: () => epoch,
+        publish: async () => {},
+        retain: () => () => {},
+      },
+      parseExecArgv([]),
+    );
+    const mod = builtins.module as {
+      _resolveFilename: (id: string, parent?: { filename?: string }) => string;
+      _stat: (filename: string) => number;
+    };
+
+    // undefined -> 'missing' (NOT 'dir' or 'other'): bare lookup must skip missing
+    // node_modules directories without probing inside them, and ESM import must
+    // report ERR_MODULE_NOT_FOUND rather than ERR_UNSUPPORTED_DIR_IMPORT.
+    expect(
+      catchError(() => mod._resolveFilename('no-such-pkg', { filename: '/app/entry.mjs' })),
+    ).toMatchObject({ code: 'MODULE_NOT_FOUND' });
+    expect(seenCalls.some((c) => c.path.includes('/node_modules/no-such-pkg'))).toBe(false);
+    expect(catchError(() => mod._resolveFilename('/app/missing'))).toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
+    expect(seenCalls.length).toBeGreaterThan(0);
+    for (const c of seenCalls) expect(c.opts).toEqual({ throwIfNoEntry: false });
+    await expect(loader.import('/app/entry.mjs', './missing')).rejects.toMatchObject({
+      code: 'ERR_MODULE_NOT_FOUND',
+    });
+
+    // Cached on stable epoch: repeat lookup issues zero statSync calls.
+    const callsAfterFirst = seenCalls.length;
+    expect(catchError(() => mod._resolveFilename('/app/missing'))).toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
+    expect(seenCalls.length).toBe(callsAfterFirst);
+
+    // Epoch bump invalidates the cached 'missing' entry.
+    missingCreated = true;
+    epoch++;
+    expect(mod._resolveFilename('/app/missing')).toBe('/app/missing');
+
+    // Mid-call epoch bump while statSync returns undefined must NOT cache 'missing'.
+    expect(catchError(() => mod._resolveFilename('/app/race.cjs'))).toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
+    expect(mod._resolveFilename('/app/race.cjs')).toBe('/app/race.cjs');
+
+    // EACCES and ELOOP still rethrow and are not cached.
+    expect(catchError(() => mod._resolveFilename('/app/denied.js'))).toMatchObject({
+      code: 'EACCES',
+    });
+    expect(catchError(() => mod._resolveFilename('/app/loop.js'))).toMatchObject({
+      code: 'ELOOP',
+    });
+    delete errors['/app/denied.js'];
+    delete errors['/app/loop.js'];
+    expect(catchError(() => mod._resolveFilename('/app/denied.js'))).toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
+    expect(catchError(() => mod._resolveFilename('/app/loop.js'))).toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
+
+    // Uninitialized 0n epoch must NOT cache undefined -> 'missing'.
+    let zeroCreated = false;
+    const zeroFs = {
+      statSync: (p: string) => {
+        if (p === '/' || p === '/app') return { isFile: () => false, isDirectory: () => true };
+        if (p === '/app/late.cjs' && zeroCreated)
+          return { isFile: () => true, isDirectory: () => false };
+        return undefined;
+      },
+      realpathSync: (p: string) => p,
+      readFileSync: () => 'module.exports = 1;',
+    } as unknown as ReturnType<typeof createFs>;
+    const zeroBuiltins: Record<string, unknown> = { fs: zeroFs };
+    createLoader(
+      zeroFs,
+      zeroBuiltins,
+      {},
+      {
+        base: 'https://example.test/__modules__/',
+        cwd: () => '/app',
+        getFsVersion: () => 0n,
+        publish: async () => {},
+        retain: () => () => {},
+      },
+      parseExecArgv([]),
+    );
+    const zeroMod = zeroBuiltins.module as { _resolveFilename: (id: string) => string };
+    expect(catchError(() => zeroMod._resolveFilename('/app/late.cjs'))).toMatchObject({
+      code: 'MODULE_NOT_FOUND',
+    });
+    zeroCreated = true;
+    expect(zeroMod._resolveFilename('/app/late.cjs')).toBe('/app/late.cjs');
+
+    // Real kernel: Module._stat distinguishes ENOENT (-2) vs ENOTDIR (-20), and
+    // resolving an extensionless specifier across ENOENT probes constructs zero Errors.
+    const proc = attachProc(true);
+    kfs('mkdirSync', '/app/dir', { recursive: true });
+    kfs('writeFileSync', '/app/mod.js', 'module.exports = 42;');
+    const realFs = createFs(proc.sys, () => '/app');
+    const realBuiltins: Record<string, unknown> = { fs: realFs };
+    createLoader(
+      realFs,
+      realBuiltins,
+      {},
+      {
+        base: 'https://example.test/__modules__/',
+        cwd: () => '/app',
+        getFsVersion: proc.readEpoch,
+        publish: async () => {},
+        retain: () => () => {},
+      },
+      parseExecArgv([]),
+    );
+    const realMod = realBuiltins.module as {
+      _resolveFilename: (id: string, parent?: { filename?: string }) => string;
+      _stat: (filename: string) => number;
+    };
+    expect(realMod._stat('/app/mod.js')).toBe(0);
+    expect(realMod._stat('/app/dir')).toBe(1);
+    expect(realMod._stat('/app/nope')).toBe(-2);
+    expect(realMod._stat('/app/mod.js/child')).toBe(-20);
+
+    const resolved = countErrorsConstructed(() =>
+      realMod._resolveFilename('./mod', { filename: '/app/entry.js' }),
+    );
+    expect(resolved.result).toBe('/app/mod.js');
+    expect(resolved.count).toBe(0);
+  });
+
+  it('WASI handles non-throwing lstatSync misses across path_filestat_get, path_open, dotLast, and validateDir', () => {
+    const proc = attachProc(true);
+    kfs('mkdirSync', '/sb/sub', { recursive: true });
+    kfs('mkdirSync', '/sb/sub2', { recursive: true });
+    kfs('mkdirSync', '/sb/dotsub', { recursive: true });
+    kfs('mkdirSync', '/sb/dotfile', { recursive: true });
+    kfs('mkdirSync', '/sb/noexec', { recursive: true });
+    kfs('writeFileSync', '/sb/noexec/child', 'x');
+    kfs('chmodSync', '/sb/noexec', 0o000);
+    kfs('writeFileSync', '/sb/file', 'hello');
+    kfs('symlinkSync', 'nope', '/sb/dangling');
+    kfs('symlinkSync', 'loop', '/sb/loop');
+
+    let epochOverride: bigint | undefined;
+    let lstatCalls = 0;
+    let afterLstat: ((p: string) => void) | undefined;
+    const rawFs = createFs(proc.sys, () => '/');
+    const wrappedFs = {
+      ...rawFs,
+      lstatSync: ((p: unknown, ...rest: unknown[]) => {
+        lstatCalls++;
+        const res = Reflect.apply(rawFs.lstatSync, rawFs, [p, ...rest]);
+        if (typeof p === 'string' && afterLstat) afterLstat(p);
+        return res;
+      }) as typeof rawFs.lstatSync,
+    };
+
+    const WASI = createWasiClass({
+      fs: wrappedFs,
+      sys: proc.sys,
+      cwd: () => '/',
+      hrtimeNs: () => 0n,
+      exit: ((code: number) => {
+        throw new Error(`exit ${code}`);
+      }) as (code: number) => never,
+      getFsEpoch: () => epochOverride ?? proc.readEpoch(),
+    });
+    const wasi = new WASI({
+      version: 'preview1',
+      preopens: { '/sb': '/sb' },
+      returnOnExit: true,
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    wasi.initialize({ exports: { memory } } as unknown as WebAssembly.Instance);
+    const imp = wasi.wasiImport;
+    const bytes = new Uint8Array(memory.buffer);
+    const dv = new DataView(memory.buffer);
+    const put = (s: string) => {
+      const enc = new TextEncoder().encode(s);
+      bytes.set(enc, 64);
+      return enc.byteLength;
+    };
+    const rwRights = 0x00000042n; // RIGHT_FD_READ | RIGHT_FD_WRITE
+
+    // path_filestat_get on missing leaf/intermediate/dangling: ENOENT (44) with zero Errors.
+    for (const [p, flags] of [
+      ['missing', 0],
+      ['no/such/leaf', 0],
+      ['missing/.', 0],
+      ['dangling', 1],
+    ] as const) {
+      const len = put(p);
+      const res = countErrorsConstructed(() => imp.path_filestat_get(3, flags, 64, len, 512));
+      expect(res.result).toBe(44);
+      expect(res.count).toBe(0);
+    }
+    // Dangling symlink without follow succeeds.
+    expect(imp.path_filestat_get(3, 0, 64, put('dangling'), 512)).toBe(0);
+
+    // ENOTDIR (54), EACCES (2), ELOOP (32) preserved.
+    for (const p of ['file/child', 'file/', 'file/.']) {
+      expect(imp.path_filestat_get(3, 0, 64, put(p), 512)).toBe(54);
+    }
+    expect(imp.path_filestat_get(3, 0, 64, put('noexec/child'), 512)).toBe(2);
+    expect(imp.path_filestat_get(3, 1, 64, put('loop'), 512)).toBe(32);
+    expect(imp.path_filestat_get(3, 0, 64, put('loop/child'), 512)).toBe(32);
+
+    // path_open without O_CREAT on missing leaf and missing intermediate -> ENOENT (44), no Error.
+    for (const p of ['missing-open', 'no/such/open']) {
+      const len = put(p);
+      const res = countErrorsConstructed(() => imp.path_open(3, 0, 64, len, 0, 2n, 0n, 0, 256));
+      expect(res.result).toBe(44);
+      expect(res.count).toBe(0);
+    }
+
+    // path_open with O_CREAT (1) and O_CREAT | O_EXCL (5) on missing leaf succeeds (not EEXIST).
+    expect(imp.path_open(3, 0, 64, put('created1'), 1, rwRights, 0n, 0, 256)).toBe(0);
+    expect(imp.fd_close(dv.getUint32(256, true))).toBe(0);
+    expect(imp.path_open(3, 0, 64, put('created2'), 1 | 4, rwRights, 0n, 0, 256)).toBe(0);
+    expect(imp.fd_close(dv.getUint32(256, true))).toBe(0);
+    expect(kfs('existsSync', '/sb/created1')).toBe(true);
+    expect(kfs('existsSync', '/sb/created2')).toBe(true);
+    // path_open with O_CREAT on missing intermediate -> ENOENT (44); trailing slash -> EISDIR (31).
+    expect(imp.path_open(3, 0, 64, put('no/such/created'), 1, rwRights, 0n, 0, 256)).toBe(44);
+    expect(imp.path_open(3, 0, 64, put('newdir/'), 1, rwRights, 0n, 0, 256)).toBe(31);
+
+    // dotLast directly: remove /sb/dotsub after intermediate check -> ENOENT (44), NOT ENOTDIR (54).
+    let removedDot = false;
+    afterLstat = (p) => {
+      if (!removedDot && p === '/sb/dotsub') {
+        removedDot = true;
+        kfs('rmdirSync', '/sb/dotsub');
+      }
+    };
+    expect(imp.path_filestat_get(3, 0, 64, put('dotsub/.'), 512)).toBe(44);
+    expect(removedDot).toBe(true);
+
+    // dotLast directly: replace /sb/dotfile with a regular file after intermediate check -> ENOTDIR (54).
+    let swappedDot = false;
+    afterLstat = (p) => {
+      if (!swappedDot && p === '/sb/dotfile') {
+        swappedDot = true;
+        kfs('rmdirSync', '/sb/dotfile');
+        kfs('writeFileSync', '/sb/dotfile', 'not-a-dir');
+      }
+    };
+    expect(imp.path_filestat_get(3, 0, 64, put('dotfile/.'), 512)).toBe(54);
+    expect(swappedDot).toBe(true);
+    afterLstat = undefined;
+
+    // validateDir: removed subdir returns ENOENT (44, NOT ENOTCAPABLE 76) and resets validatedEpoch.
+    expect(imp.path_open(3, 0, 64, put('sub'), 2, 1n << 21n, 0n, 0, 256)).toBe(0);
+    const subFd = dv.getUint32(256, true);
+    expect(imp.path_open(3, 0, 64, put('sub2'), 2, 1n << 21n, 0n, 0, 256)).toBe(0);
+    const sub2Fd = dv.getUint32(256, true);
+
+    const validatedAt = proc.readEpoch();
+    expect(imp.fd_filestat_get(subFd, 512)).toBe(0);
+    expect(imp.fd_filestat_get(sub2Fd, 512)).toBe(0);
+
+    kfs('rmdirSync', '/sb/sub');
+    const removedRes = countErrorsConstructed(() => imp.fd_filestat_get(subFd, 512));
+    expect(removedRes.result).toBe(44);
+    expect(removedRes.count).toBe(0);
+
+    // Rewind observed epoch back to validatedAt: if validatedEpoch was reset to 0n,
+    // validateDir MUST re-walk /, /sb, /sb/sub (3 lstats) instead of skipping to 1 lstat.
+    epochOverride = validatedAt;
+    lstatCalls = 0;
+    expect(imp.fd_filestat_get(subFd, 512)).toBe(44);
+    expect(lstatCalls).toBe(3);
+    epochOverride = undefined;
+
+    // validateDir: subdir replaced with a regular file returns ENOTCAPABLE (76).
+    kfs('rmdirSync', '/sb/sub2');
+    kfs('writeFileSync', '/sb/sub2', 'file-now');
+    expect(imp.fd_filestat_get(sub2Fd, 512)).toBe(76);
+    epochOverride = validatedAt;
+    lstatCalls = 0;
+    expect(imp.fd_filestat_get(sub2Fd, 512)).toBe(76);
+    expect(lstatCalls).toBe(3);
+    epochOverride = undefined;
+  });
+
+  it('WASI distinguishes absent lstatSync from undefined return and supports throwing and non-throwing mocks', () => {
+    const dirStat = (ino: number) => ({
+      ino,
+      mode: 0o040755,
+      size: 0,
+      isDirectory: () => true,
+      isFile: () => false,
+      isSymbolicLink: () => false,
+    });
+    const fileStat = (ino: number) => ({
+      ino,
+      mode: 0o100644,
+      size: 3,
+      isDirectory: () => false,
+      isFile: () => true,
+      isSymbolicLink: () => false,
+    });
+    const makeExit = ((code: number) => {
+      throw new Error(`exit ${code}`);
+    }) as (code: number) => never;
+
+    // 1. Minimal fs: {} compatibility (and preopen with statSync only, no lstatSync).
+    const EmptyWASI = createWasiClass({
+      fs: {} as ReturnType<typeof createFs>,
+      sys: {} as Syscalls,
+      cwd: () => '/',
+      hrtimeNs: () => 0n,
+      exit: makeExit,
+    });
+    const emptyWasi = new EmptyWASI({ version: 'preview1' });
+    emptyWasi.finalizeBindings({ exports: { memory: new WebAssembly.Memory({ initial: 1 }) } });
+
+    const NoLstatWASI = createWasiClass({
+      fs: { statSync: () => dirStat(1) } as unknown as ReturnType<typeof createFs>,
+      sys: {} as Syscalls,
+      cwd: () => '/',
+      hrtimeNs: () => 0n,
+      exit: makeExit,
+    });
+    expect(
+      catchError(() => new NoLstatWASI({ version: 'preview1', preopens: { '/sb': '/sb' } })),
+    ).toMatchObject({ code: 'UVWASI_ENOENT' });
+
+    // 2. Absent lstatSync vs returned undefined at validateDir and dotLast.
+    let epoch = 1n;
+    const mutableFs: Record<string, unknown> = {
+      statSync: () => dirStat(2),
+      realpathSync: (p: string) => p,
+      lstatSync: (p: string) => {
+        if (p === '/') return dirStat(1);
+        if (p === '/sb') return dirStat(2);
+        if (p === '/sb/sub') return dirStat(3);
+        return undefined;
+      },
+    };
+    const MutableWASI = createWasiClass({
+      fs: mutableFs as unknown as ReturnType<typeof createFs>,
+      sys: {} as Syscalls,
+      cwd: () => '/',
+      hrtimeNs: () => 0n,
+      exit: makeExit,
+      getFsEpoch: () => epoch,
+    });
+    const mw = new MutableWASI({ version: 'preview1', preopens: { '/sb': '/sb' } });
+    const mmem = new WebAssembly.Memory({ initial: 1 });
+    mw.initialize({ exports: { memory: mmem } } as unknown as WebAssembly.Instance);
+    const mbytes = new Uint8Array(mmem.buffer);
+    const mdv = new DataView(mmem.buffer);
+    const mput = (s: string) => {
+      const enc = new TextEncoder().encode(s);
+      mbytes.set(enc, 64);
+      return enc.byteLength;
+    };
+    // Open /sb/sub and populate validatedEpoch on fd 3 (epoch = 1n).
+    expect(mw.wasiImport.path_open(3, 0, 64, mput('sub'), 2, 1n << 21n, 0n, 0, 256)).toBe(0);
+    const mSubFd = mdv.getUint32(256, true);
+    // Delete lstatSync while fd 3 stays cached at epoch 1n: dotLast sees absent method -> ENOTDIR (54), not ENOENT (44).
+    const savedLstat = mutableFs.lstatSync;
+    delete mutableFs.lstatSync;
+    expect(mw.wasiImport.path_filestat_get(3, 0, 64, mput('.'), 512)).toBe(54);
+    // Restore lstatSync only for / and /sb, then delete it before subSegs check in validateDir -> ENOTCAPABLE (76), not ENOENT (44).
+    epoch = 2n;
+    mutableFs.lstatSync = (p: string) => {
+      if (p === '/') return dirStat(1);
+      if (p === '/sb') {
+        delete mutableFs.lstatSync;
+        return dirStat(2);
+      }
+      return (savedLstat as (x: string) => unknown)(p);
+    };
+    expect(mw.wasiImport.fd_filestat_get(mSubFd, 512)).toBe(76);
+
+    // 3. Throwing mock AND non-throwing undefined-returning mock parity (plus `this` binding
+    // and verifying missing intermediates are not cached in pathComponentCache).
+    for (const mode of ['throwing', 'undefined'] as const) {
+      let mockEpoch = 1n;
+      let subExists = true;
+      let lateDirExists = false;
+      let dropDot = false;
+      let thisMatched = true;
+      const seenOpts: unknown[] = [];
+      let nextHostFd = 10;
+      const mockFs = {
+        tag: 'mock-fs',
+        statSync: () => dirStat(2),
+        realpathSync: (p: string) => p,
+        openSync: () => nextHostFd++,
+        fstatSync: () => fileStat(99),
+        closeSync: () => {},
+        lstatSync(this: { tag?: string }, p: string, opts?: unknown) {
+          if (this?.tag !== 'mock-fs') thisMatched = false;
+          seenOpts.push(opts);
+          if (p === '/') return dirStat(1);
+          if (p === '/sb') return dirStat(2);
+          if (p === '/sb/sub' && subExists) {
+            if (dropDot) subExists = false;
+            return dirStat(3);
+          }
+          if (p === '/sb/file') return fileStat(4);
+          if (p === '/sb/late' && lateDirExists) return dirStat(5);
+          if (p === '/sb/late/ok' && lateDirExists) return fileStat(6);
+          if (p === '/sb/err-notdir')
+            throw Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' });
+          if (p === '/sb/err-acces') throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+          if (p === '/sb/err-loop') throw Object.assign(new Error('ELOOP'), { code: 'ELOOP' });
+          if (mode === 'throwing') throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+          return undefined;
+        },
+      };
+      const MockWASI = createWasiClass({
+        fs: mockFs as unknown as ReturnType<typeof createFs>,
+        sys: {} as Syscalls,
+        cwd: () => '/',
+        hrtimeNs: () => 0n,
+        exit: makeExit,
+        getFsEpoch: () => mockEpoch,
+      });
+      const w = new MockWASI({ version: 'preview1', preopens: { '/sb': '/sb' } });
+      const mem = new WebAssembly.Memory({ initial: 1 });
+      w.initialize({ exports: { memory: mem } } as unknown as WebAssembly.Instance);
+      const u8 = new Uint8Array(mem.buffer);
+      const view = new DataView(mem.buffer);
+      const put = (s: string) => {
+        const enc = new TextEncoder().encode(s);
+        u8.set(enc, 64);
+        return enc.byteLength;
+      };
+      const wi = w.wasiImport;
+
+      expect(wi.path_filestat_get(3, 0, 64, put('missing'), 512)).toBe(44);
+      expect(wi.path_filestat_get(3, 0, 64, put('late/ok'), 512)).toBe(44);
+      // Missing intermediate was not cached as valid (or stale) even at the same epoch.
+      lateDirExists = true;
+      expect(wi.path_filestat_get(3, 0, 64, put('late/ok'), 512)).toBe(0);
+
+      expect(wi.path_filestat_get(3, 0, 64, put('err-notdir'), 512)).toBe(54);
+      expect(wi.path_filestat_get(3, 0, 64, put('err-acces'), 512)).toBe(2);
+      expect(wi.path_filestat_get(3, 0, 64, put('err-loop'), 512)).toBe(32);
+
+      expect(wi.path_open(3, 0, 64, put('newfile'), 0, 2n, 0n, 0, 256)).toBe(44);
+      expect(wi.path_open(3, 0, 64, put('newfile'), 1 | 4, 2n, 0n, 0, 256)).toBe(0);
+      expect(wi.fd_close(view.getUint32(256, true))).toBe(0);
+
+      expect(wi.path_open(3, 0, 64, put('sub'), 2, 1n << 21n, 0n, 0, 256)).toBe(0);
+      const sfd = view.getUint32(256, true);
+      // dotLast sees missing /sb/sub -> ENOENT (44).
+      dropDot = true;
+      expect(wi.path_filestat_get(3, 0, 64, put('sub/.'), 512)).toBe(44);
+      dropDot = false;
+      // validateDir sees missing /sb/sub after epoch bump -> ENOENT (44).
+      mockEpoch = 2n;
+      expect(wi.fd_filestat_get(sfd, 512)).toBe(44);
+
+      expect(thisMatched).toBe(true);
+      expect(seenOpts.length).toBeGreaterThan(0);
+      for (const o of seenOpts) expect(o).toEqual({ throwIfNoEntry: false });
+    }
+  });
+});
