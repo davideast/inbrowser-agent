@@ -439,13 +439,19 @@ export function installRuntimeServiceWorker(options: RuntimeServiceWorkerOptions
       event.respondWith(errResponse(400, 'Bad request'));
       return;
     }
+    const isModuleImportRequest =
+      request.destination === 'script' ||
+      // Dedicated module workers (e.g. Firefox) fetch static descendant module
+      // imports with destination 'worker' and mode 'cors', whereas top-level
+      // `new Worker()` fetches use mode 'same-origin' and `fetch()` uses ''.
+      (request.destination === 'worker' && request.mode === 'cors');
     if (
       route === 'modules' &&
       (request.method !== 'GET' ||
         url.search !== '' ||
         request.mode === 'navigate' ||
         (request.mode as string) === 'nested-navigate' ||
-        request.destination !== 'script')
+        !isModuleImportRequest)
     ) {
       // Module serves are consume-on-fetch; reject non-import fetches early.
       event.respondWith(errResponse(400, 'Bad request'));

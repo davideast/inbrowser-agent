@@ -271,7 +271,15 @@ async function runBrowser(name, baseUrl, fixture) {
           return 'booted';
         });
         if (!container) {
-          for (const step of ['fs', 'spawn', 'install_idb', 'install_auto', 'preview']) {
+          for (const step of [
+            'fs',
+            'spawn',
+            'readline_dispose',
+            'uncaught_error',
+            'install_idb',
+            'install_auto',
+            'preview',
+          ]) {
             out.checks[step] = { ok: false, ms: 0, error: 'skipped (boot failed)' };
           }
           return out;
@@ -305,6 +313,136 @@ async function runBrowser(name, baseUrl, fixture) {
               throw new Error(`unexpected stdout=${proc.stdoutText}`);
             }
             return proc.stdoutText.trim();
+          });
+
+          await runCheck('readline_dispose', async () => {
+            await container.mount({
+              '/app/readline-worker.mjs': [
+                'import { PassThrough } from "node:stream";',
+                'import { parentPort } from "node:worker_threads";',
+                'const rl = await import("node:readline");',
+                'const rlp = await import("node:readline/promises");',
+                'const iface = rl.createInterface({ input: new PassThrough() });',
+                'let closed = false;',
+                'iface.once("close", () => { closed = true; });',
+                'iface[Symbol.dispose]();',
+                'parentPort.postMessage({',
+                '  dispose: typeof Symbol.dispose,',
+                '  asyncDispose: typeof Symbol.asyncDispose,',
+                '  disposeDesc: Symbol.dispose?.description,',
+                '  asyncDisposeDesc: Symbol.asyncDispose?.description,',
+                '  rlDispose: typeof rl.Interface.prototype[Symbol.dispose],',
+                '  rlpDispose: typeof rlp.Interface.prototype[Symbol.dispose],',
+                '  closed,',
+                '});',
+                '',
+              ].join('\n'),
+              '/app/readline-child.mjs': [
+                'const rl = await import("node:readline");',
+                'const rlp = await import("node:readline/promises");',
+                'console.log(JSON.stringify({',
+                '  dispose: typeof Symbol.dispose,',
+                '  asyncDispose: typeof Symbol.asyncDispose,',
+                '  rlDispose: typeof rl.Interface.prototype[Symbol.dispose],',
+                '  rlpDispose: typeof rlp.Interface.prototype[Symbol.dispose],',
+                '}));',
+                '',
+              ].join('\n'),
+              '/app/readline-dispose.mjs': [
+                'import { spawn } from "node:child_process";',
+                'import { PassThrough, Writable } from "node:stream";',
+                'import { Worker } from "node:worker_threads";',
+                'const check = (cond, msg) => { if (!cond) throw new Error(msg); };',
+                'for (const [key, expected] of [["dispose", "Symbol.dispose"], ["asyncDispose", "Symbol.asyncDispose"]]) {',
+                '  check(typeof Symbol[key] === "symbol", `Symbol.${key} missing`);',
+                '  check(Symbol[key].description === expected, `Symbol.${key} description=${Symbol[key].description}`);',
+                '  const desc = Object.getOwnPropertyDescriptor(Symbol, key);',
+                '  check(desc && !desc.writable && !desc.enumerable && !desc.configurable, `Symbol.${key} descriptor mismatch`);',
+                '}',
+                'check(typeof Writable.prototype[Symbol.asyncDispose] === "function", "Writable asyncDispose missing");',
+                'const rl = await import("node:readline");',
+                'const rlp = await import("node:readline/promises");',
+                'check(typeof rl.createInterface === "function", "readline.createInterface missing");',
+                'check(typeof rlp.createInterface === "function", "readline/promises.createInterface missing");',
+                'check(typeof rl.Interface.prototype[Symbol.dispose] === "function", "readline dispose missing");',
+                'check(rl.Interface.prototype[Symbol.dispose].name === "[Symbol.dispose]", "readline dispose name mismatch");',
+                'check(typeof rlp.Interface.prototype[Symbol.dispose] === "function", "readline/promises dispose missing");',
+                'check(rlp.Interface.prototype[Symbol.dispose].name === "[Symbol.dispose]", "readline/promises dispose name mismatch");',
+                'for (const mod of [rl, rlp]) {',
+                '  const iface = mod.createInterface({ input: new PassThrough() });',
+                '  let closed = false;',
+                '  iface.once("close", () => { closed = true; });',
+                '  iface[Symbol.dispose]();',
+                '  check(closed, "readline interface did not close on dispose");',
+                '}',
+                'const workerRes = await new Promise((resolve, reject) => {',
+                '  const w = new Worker("/app/readline-worker.mjs");',
+                '  let msg = null;',
+                '  w.once("message", (v) => { msg = v; });',
+                '  w.once("error", reject);',
+                '  w.once("exit", (code) => code === 0 ? resolve(msg) : reject(new Error(`worker exit=${code}`)));',
+                '});',
+                'check(workerRes && workerRes.dispose === "symbol" && workerRes.asyncDispose === "symbol", `worker symbols=${JSON.stringify(workerRes)}`);',
+                'check(workerRes.disposeDesc === "Symbol.dispose" && workerRes.asyncDisposeDesc === "Symbol.asyncDispose", `worker desc=${JSON.stringify(workerRes)}`);',
+                'check(workerRes.rlDispose === "function" && workerRes.rlpDispose === "function" && workerRes.closed === true, `worker rl=${JSON.stringify(workerRes)}`);',
+                'const childRes = await new Promise((resolve, reject) => {',
+                '  const cp = spawn(process.execPath, ["/app/readline-child.mjs"]);',
+                '  let stdout = "";',
+                '  let stderr = "";',
+                '  cp.stdout.on("data", (c) => { stdout += String(c); });',
+                '  cp.stderr.on("data", (c) => { stderr += String(c); });',
+                '  cp.once("error", reject);',
+                '  cp.once("close", (code) => code === 0 ? resolve(JSON.parse(stdout.trim())) : reject(new Error(`child exit=${code} stderr=${stderr}`)));',
+                '});',
+                'check(childRes.dispose === "symbol" && childRes.asyncDispose === "symbol", `child symbols=${JSON.stringify(childRes)}`);',
+                'check(childRes.rlDispose === "function" && childRes.rlpDispose === "function", `child rl=${JSON.stringify(childRes)}`);',
+                'console.log("READLINE_DISPOSE_OK");',
+                '',
+              ].join('\n'),
+            });
+            const proc = await withTimeout(
+              container.spawn('node', ['/app/readline-dispose.mjs']),
+              10_000,
+              'readline_dispose',
+            );
+            const code = await withTimeout(proc.exit, 15_000, 'readline_dispose.exit');
+            if (code !== 0 || !proc.stdoutText.includes('READLINE_DISPOSE_OK')) {
+              throw new Error(`exit=${code} out=${proc.stdoutText} err=${proc.stderrText}`);
+            }
+            return 'main+worker+child ok';
+          });
+
+          await runCheck('uncaught_error', async () => {
+            await container.mount({
+              '/app/uncaught.cjs': 'throw new Error("x");\n',
+              '/app/unhandled.cjs': 'Promise.reject(new Error("reject-x"));\n',
+            });
+            const assertSingleHeader = async (file, header) => {
+              const proc = await withTimeout(
+                container.spawn('node', [file]),
+                10_000,
+                `uncaught_error(${file})`,
+              );
+              const code = await withTimeout(proc.exit, 10_000, `uncaught_error(${file}).exit`);
+              const stderr = proc.stderrText;
+              if (code !== 1) {
+                throw new Error(`${file}: expected exit=1, got ${code} stderr=${stderr}`);
+              }
+              if (stderr !== header && !stderr.startsWith(`${header}\n`)) {
+                throw new Error(
+                  `${file}: missing leading "${header}" in stderr=${JSON.stringify(stderr)}`,
+                );
+              }
+              const count = stderr.split(header).length - 1;
+              if (count !== 1) {
+                throw new Error(
+                  `${file}: expected 1 "${header}", got ${count} in stderr=${JSON.stringify(stderr)}`,
+                );
+              }
+            };
+            await assertSingleHeader('/app/uncaught.cjs', 'Error: x');
+            await assertSingleHeader('/app/unhandled.cjs', 'Error: reject-x');
+            return 'uncaught+unhandled header ok';
           });
 
           await runCheck('install_idb', async () => {

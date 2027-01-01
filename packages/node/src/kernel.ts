@@ -1,3 +1,4 @@
+import './dispose-symbols';
 import { Buffer } from 'buffer';
 import { Volume } from 'memfs';
 import { copyFileMode } from './copy-file-mode';

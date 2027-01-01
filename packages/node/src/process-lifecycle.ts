@@ -128,9 +128,123 @@ Object.defineProperty(UnhandledPromiseRejection.prototype, 'name', {
   value: 'UnhandledPromiseRejection',
 });
 
-/** Node's `isErrorLike`: an object with its own `stack`. */
+const nativeErrorIsError = (Error as { isError?: (value: unknown) => boolean }).isError;
+const errorProtoHasStack = Object.getOwnPropertyDescriptor(Error.prototype, 'stack') !== undefined;
+const VM_CARET_PREFIX_RE = /^[^\n]+:\d+\r?\n[^\n]*\r?\n *\^\r?\n\r?\n/;
+
+function isErrorInstance(value: object): boolean {
+  try {
+    if (value instanceof Error) return true;
+  } catch {
+    return false;
+  }
+  if (typeof nativeErrorIsError === 'function') {
+    try {
+      if (nativeErrorIsError(value)) return true;
+    } catch {
+      // Fall through to the builtin tag check.
+    }
+  }
+  try {
+    const tag = Object.prototype.toString.call(value);
+    return tag === '[object Error]' || tag === '[object DOMException]';
+  } catch {
+    return false;
+  }
+}
+
+function safeRead(target: object, key: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: Reflect.get(target, key) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function safeString(value: unknown, fallback: string): string {
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function startsWithLine(text: string, header: string): boolean {
+  if (!text.startsWith(header)) return false;
+  if (text.length === header.length) return true;
+  const next = text.charCodeAt(header.length);
+  return (
+    next === 10 /* \n */ || (next === 13 /* \r */ && text.charCodeAt(header.length + 1) === 10)
+  );
+}
+
+/**
+ * Formats an Error (or error-like object with a string `stack`) for printing.
+ * WebKit and Firefox omit the leading `Name: message` line from `error.stack`,
+ * so prepend it when absent without duplicating V8 or coded Node error headers.
+ * Non-error values fall back to `printable(value)`. Never throws.
+ */
+export function formatErrorStack(value: unknown): string {
+  if (typeof value !== 'object' || value === null) return printable(value);
+  const isErr = isErrorInstance(value);
+  const stackRead = safeRead(value, 'stack');
+  const stack = stackRead.ok && typeof stackRead.value === 'string' ? stackRead.value : undefined;
+  if (!isErr && stack === undefined) return printable(value);
+
+  const nameRead = safeRead(value, 'name');
+  const messageRead = safeRead(value, 'message');
+  const hasName = nameRead.ok && nameRead.value !== undefined;
+  const hasMessage = messageRead.ok && messageRead.value !== undefined;
+
+  if (!isErr && !hasName && !hasMessage) {
+    return stack && stack.length > 0 ? stack : printable(value);
+  }
+
+  const name = hasName ? safeString(nameRead.value, 'Error') : 'Error';
+  const message = hasMessage ? safeString(messageRead.value, '') : '';
+  const header = name === '' ? message : message === '' ? name : `${name}: ${message}`;
+
+  if (stack === undefined || stack.length === 0) return header;
+  if (header === '') return stack;
+
+  const codeRead = safeRead(value, 'code');
+  const code =
+    codeRead.ok && typeof codeRead.value === 'string' && codeRead.value.length > 0
+      ? codeRead.value
+      : undefined;
+  const codedHeader =
+    code !== undefined && name !== ''
+      ? message === ''
+        ? `${name} [${code}]`
+        : `${name} [${code}]: ${message}`
+      : undefined;
+
+  const hasHeader = (text: string): boolean =>
+    startsWithLine(text, header) ||
+    (codedHeader !== undefined && startsWithLine(text, codedHeader));
+
+  if (hasHeader(stack)) return stack;
+
+  const caretMatch = VM_CARET_PREFIX_RE.exec(stack);
+  if (caretMatch) {
+    const prefix = caretMatch[0];
+    const body = stack.slice(prefix.length);
+    if (hasHeader(body)) return stack;
+    return body.length > 0 ? `${prefix}${header}\n${body}` : `${prefix}${header}`;
+  }
+  return `${header}\n${stack}`;
+}
+
+/**
+ * Node's `isErrorLike`: an object with its own `stack`. SpiderMonkey exposes
+ * `stack` as an accessor on `Error.prototype` instead of an own property on
+ * each instance, so accept Error instances when `Error.prototype` defines
+ * `stack` (preserving V8's `delete err.stack` behavior).
+ */
 function errorLike(value: unknown): value is { stack: unknown } {
-  return typeof value === 'object' && value !== null && Object.hasOwn(value, 'stack');
+  if (typeof value !== 'object' || value === null) return false;
+  if (Object.hasOwn(value, 'stack')) return true;
+  return errorProtoHasStack && isErrorInstance(value) && 'stack' in value;
 }
 
 function received(value: unknown): string {
@@ -256,11 +370,7 @@ export function createLifecycle(host: LifecycleHost) {
       typeof Reflect.get(process, '_fatalException') !== 'function'
     ) {
       try {
-        const text =
-          error instanceof Error && typeof error.stack === 'string' && error.stack
-            ? error.stack
-            : printable(error);
-        host.diagnostic(`${text}\n`);
+        host.diagnostic(`${formatErrorStack(error)}\n`);
       } finally {
         host.terminate(6);
       }
@@ -419,9 +529,11 @@ export function createLifecycle(host: LifecycleHost) {
   }
 
   function warnUnhandled(id: number, reason: unknown) {
+    const stackRead = errorLike(reason) ? safeRead(reason, 'stack') : undefined;
+    const hasStringStack = stackRead?.ok === true && typeof stackRead.value === 'string';
     emitWarning(
       'UnhandledPromiseRejectionWarning',
-      errorLike(reason) && typeof reason.stack === 'string' ? reason.stack : describe(reason),
+      hasStringStack ? formatErrorStack(reason) : describe(reason),
     );
     emitWarning(
       'UnhandledPromiseRejectionWarning',

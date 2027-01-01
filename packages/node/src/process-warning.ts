@@ -3,6 +3,8 @@
 // so it prints every warning the process emits: the guest's own and the
 // lifecycle's rejection warnings.
 
+import { formatErrorStack } from './process-lifecycle';
+
 /** The part of the guest `process` object the warning machinery reads. */
 export interface WarningProcess {
   pid: number;
@@ -80,7 +82,15 @@ export function createWarnings(host: WarningHost) {
     );
     let text = `(node:${process.pid}) `;
     if (code) text += `[${String(code)}] `;
-    if (trace && warning.stack) text += warning.stack;
+    let hasStack = false;
+    if (trace) {
+      try {
+        hasStack = typeof warning.stack === 'string' && warning.stack.length > 0;
+      } catch {
+        hasStack = false;
+      }
+    }
+    if (hasStack) text += formatErrorStack(warning);
     else
       text +=
         typeof warning.toString === 'function'

@@ -1,3 +1,4 @@
+import './dispose-symbols';
 import { Buffer } from 'buffer';
 import { EventEmitter } from 'events';
 import path from 'path-browserify';
@@ -98,7 +99,12 @@ import { type PosixBuiltinName, isPosixBuiltinName, runPosixBuiltin } from './po
 import { createFinalization } from './process-finalization';
 import { requestProcessKill } from './process-kill';
 import { parseKillPid, parseKillSignal } from './process-kill-args';
-import { type ExceptionOrigin, createLifecycle, printable } from './process-lifecycle';
+import {
+  type ExceptionOrigin,
+  createLifecycle,
+  formatErrorStack,
+  printable,
+} from './process-lifecycle';
 import { allowedFlags, buildConfig, installIdentity, release } from './process-metadata';
 import { createReport } from './process-report';
 import { createWarnings, invalidArgType } from './process-warning';
@@ -677,15 +683,17 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     } else {
       fatalOutput = true;
       try {
-        let text: string;
+        let text = formatErrorStack(error);
         if (error instanceof Error) {
-          text = typeof error.stack === 'string' && error.stack ? error.stack : printable(error);
-          const code = Reflect.get(error, 'code');
+          let code: unknown;
+          try {
+            code = Reflect.get(error, 'code');
+          } catch {
+            // Ignore throwing `code` accessors while reporting a fatal error.
+          }
           if (typeof code === 'string' && !text.includes(code)) {
             text += ` {\n  code: '${code.replace(/'/g, "\\'")}'\n}`;
           }
-        } else {
-          text = printable(error);
         }
         output('stderr', text);
       } catch (writeError) {
@@ -2469,7 +2477,7 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
   if (asyncContext) {
     // A throwing hook is fatal in Node: its stack is printed and the process exits 1.
     asyncContext.setFatal((error) => {
-      diagnostic((error instanceof Error ? error.stack : String(error)) + '\n');
+      diagnostic(`${formatErrorStack(error)}\n`);
       // No guest frame may run again, not even a catch block around the code
       // that created the resource. The host terminates this Worker on exit.
       terminate(1);

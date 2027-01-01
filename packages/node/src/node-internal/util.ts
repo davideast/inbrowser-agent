@@ -29,11 +29,11 @@ export { kCustomPromisifiedSymbol, getSystemErrorMap, getSystemErrorMessage, get
 
 const nativeDispose: unknown = Reflect.get(Symbol, 'dispose');
 export const SymbolDispose: symbol =
-  typeof nativeDispose === 'symbol' ? nativeDispose : Symbol.for('nodejs.dispose');
+  typeof nativeDispose === 'symbol' ? nativeDispose : Symbol.for('Symbol.dispose');
 
 const nativeAsyncDispose: unknown = Reflect.get(Symbol, 'asyncDispose');
 export const SymbolAsyncDispose: symbol =
-  typeof nativeAsyncDispose === 'symbol' ? nativeAsyncDispose : Symbol.for('nodejs.asyncDispose');
+  typeof nativeAsyncDispose === 'symbol' ? nativeAsyncDispose : Symbol.for('Symbol.asyncDispose');
 
 // Invariant: `Object.create(null)` frozen immediately has zero own or inherited properties.
 export const kEmptyObject: Readonly<Record<string, never>> = Object.freeze(
