@@ -1231,14 +1231,18 @@ test('process env cloning, active resources/requests, kill(0) startup, sourceMap
 
           // 4. process.sourceMapsEnabled and process.setSourceMapsEnabled validation
           assert.strictEqual(process.sourceMapsEnabled, false);
-          process.setSourceMapsEnabled(false);
-          for (const bad of [undefined, null, 1, {}, () => {}]) {
+          assert.strictEqual(process.setSourceMapsEnabled(false), undefined);
+          for (const bad of [undefined, null, 1, 'true', {}, () => {}]) {
             assert.throws(() => process.setSourceMapsEnabled(bad), {
               name: 'TypeError',
               code: 'ERR_INVALID_ARG_TYPE',
             });
           }
-          assert.throws(() => process.setSourceMapsEnabled(true), { code: 'ENOSYS' });
+          // Accepted as a no-op without rewriting stack traces; stays false.
+          assert.strictEqual(process.setSourceMapsEnabled(true), undefined);
+          assert.strictEqual(process.sourceMapsEnabled, false);
+          assert.strictEqual(process.setSourceMapsEnabled(false), undefined);
+          assert.strictEqual(process.sourceMapsEnabled, false);
 
           // 5. process.threadCpuUsage validation and monotonic readings
           const first = process.threadCpuUsage();

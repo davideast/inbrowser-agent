@@ -1476,9 +1476,9 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       if (typeof enabled !== 'boolean') {
         throw nodeInvalidArgType('enabled', 'boolean', enabled);
       }
-      if (enabled) {
-        throw fault('ENOSYS', 'Source maps are not supported in this runtime');
-      }
+      // Accepted without rewriting stack traces so callers that gate on the
+      // method's presence (such as Vite's module runner) can start;
+      // sourceMapsEnabled stays false because no source-map pipeline is active.
     },
     // No Node internal binding or builtin module source is loaded in this runtime.
     moduleLoadList: [],
