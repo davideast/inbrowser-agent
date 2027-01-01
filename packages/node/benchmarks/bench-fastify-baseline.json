@@ -1,0 +1,503 @@
+{
+  "schemaVersion": 1,
+  "fixture": {
+    "name": "fastify-http",
+    "lockSha256": "4aa4bd84173fcc55293eb77301b0800ab0a27b3bfc7173a420a9dde1a411f17d",
+    "scenario": "fastify",
+    "fastify": "5.12.9"
+  },
+  "measured": {
+    "commit": "a8f061e",
+    "date": "2027-01-01",
+    "chromium": "145.0.7632.6",
+    "node": "v24.23.0",
+    "platform": "linux-x64",
+    "cpus": 24,
+    "trials": 3,
+    "toleranceMultiplier": 2,
+    "toleranceRule": "ceil(max(max - value, value - min) * 2) where value = round(median); 0 when all trials match"
+  },
+  "informationalPhases": ["warmup"],
+  "phases": {
+    "server_ready": {
+      "esbuild_sources": {
+        "value": 23,
+        "tolerance": 0,
+        "min": 23,
+        "max": 23
+      },
+      "esbuild_bytes_in": {
+        "value": 296706,
+        "tolerance": 0,
+        "min": 296706,
+        "max": 296706
+      },
+      "esbuild_bytes_out": {
+        "value": 890310,
+        "tolerance": 0,
+        "min": 890310,
+        "max": 890310
+      },
+      "prepare_module_source_calls": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "prepare_context_source_calls": {
+        "value": 23,
+        "tolerance": 0,
+        "min": 23,
+        "max": 23
+      },
+      "mark_lowered_calls": {
+        "value": 23,
+        "tolerance": 0,
+        "min": 23,
+        "max": 23
+      },
+      "esbuild_workers_started": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "guest_processes_started": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "guest_threads_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "modules_served": {
+        "value": 6,
+        "tolerance": 0,
+        "min": 6,
+        "max": 6
+      },
+      "syscalls.total": {
+        "value": 1255,
+        "tolerance": 0,
+        "min": 1255,
+        "max": 1255
+      },
+      "syscalls.fs.closeSync": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "syscalls.fs.constants": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "syscalls.fs.openSync": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "syscalls.fs.readFileSync": {
+        "value": 283,
+        "tolerance": 0,
+        "min": 283,
+        "max": 283
+      },
+      "syscalls.fs.readSync": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "syscalls.fs.realpathSync": {
+        "value": 251,
+        "tolerance": 0,
+        "min": 251,
+        "max": 251
+      },
+      "syscalls.fs.statSync": {
+        "value": 716,
+        "tolerance": 0,
+        "min": 716,
+        "max": 716
+      },
+      "syscalls.listen": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "distinct_paths.fs.openSync": {
+        "value": 1,
+        "tolerance": 0,
+        "min": 1,
+        "max": 1
+      },
+      "distinct_paths.fs.readFileSync": {
+        "value": 281,
+        "tolerance": 0,
+        "min": 281,
+        "max": 281
+      },
+      "distinct_paths.fs.realpathSync": {
+        "value": 250,
+        "tolerance": 0,
+        "min": 250,
+        "max": 250
+      },
+      "distinct_paths.fs.statSync": {
+        "value": 715,
+        "tolerance": 0,
+        "min": 715,
+        "max": 715
+      }
+    },
+    "warmup": {
+      "esbuild_sources": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_in": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_out": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_module_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_context_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "mark_lowered_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_workers_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_processes_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_threads_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "modules_served": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "syscalls.total": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "get_json_c1": {
+      "esbuild_sources": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_in": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_out": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_module_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_context_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "mark_lowered_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_workers_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_processes_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_threads_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "modules_served": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "syscalls.total": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "get_json_c6": {
+      "esbuild_sources": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_in": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_out": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_module_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_context_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "mark_lowered_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_workers_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_processes_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_threads_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "modules_served": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "syscalls.total": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "post_echo_c6": {
+      "esbuild_sources": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_in": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_out": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_module_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_context_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "mark_lowered_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_workers_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_processes_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_threads_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "modules_served": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "syscalls.total": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "get_payload_c6": {
+      "esbuild_sources": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_in": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_bytes_out": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_module_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "prepare_context_source_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "mark_lowered_calls": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "esbuild_workers_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_processes_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "guest_threads_started": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "modules_served": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      },
+      "syscalls.total": {
+        "value": 0,
+        "tolerance": 0,
+        "min": 0,
+        "max": 0
+      }
+    }
+  }
+}

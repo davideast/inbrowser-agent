@@ -62,12 +62,47 @@ import {
   shouldSkipFixtureFile,
   stripAnsi,
 } from './bench-app-lib.ts';
+import {
+  abUnitSpec,
+  buildAdditionalAbMetrics,
+  buildScenarioComparison,
+  formatMetricValue,
+  formatScenarioRunSummary,
+  printEditCountsDelta,
+  printScenarioTimingAndMemory,
+  runEditSessionNodeTrial,
+  runEditSessionTabTrial,
+  runFastifyNodeTrial,
+  runFastifyTabTrial,
+  scenarioMetricDefs,
+} from './bench-app-scenarios.mjs';
+import {
+  DEFAULT_EDIT_SESSION_EDITS,
+  EDIT_SESSION_AB_METRICS,
+  EDIT_SESSION_AB_MIN_EFFECTS,
+  EDIT_SESSION_SEMANTICS_SUMMARY,
+  EXPECTED_FASTIFY_VERSIONS,
+  FASTIFY_AB_METRICS,
+  FASTIFY_AB_MIN_EFFECTS,
+  FASTIFY_COUNT_PHASES,
+  FASTIFY_FIXTURE_NAME,
+  FASTIFY_INFORMATIONAL_COUNT_PHASES,
+  FASTIFY_SEMANTICS_SUMMARY,
+  FASTIFY_WORKAROUNDS,
+  MIN_EDIT_SESSION_EDITS,
+  SCENARIO_BASELINE_FILES,
+  SCENARIO_NAMES,
+  buildEditSessionCountPhases,
+  computeEditCountsDelta,
+  isScenarioName,
+  partitionEditSession,
+} from './bench-scenarios-lib.ts';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(scriptDir, '..');
 const repoRoot = path.resolve(pkgRoot, '../..');
 const fixtureSrcDir = path.join(scriptDir, 'fixtures', FIXTURE_NAME);
-const defaultBaselinePath = path.join(scriptDir, 'bench-app-baseline.json');
+const fastifyFixtureSrcDir = path.join(scriptDir, 'fixtures', FASTIFY_FIXTURE_NAME);
 const defaultDistDir = path.join(pkgRoot, 'dist');
 const defaultInstrumentedDir = path.join(pkgRoot, '.dist-instrumented');
 const defaultCacheRoot =
@@ -168,6 +203,10 @@ const ISOLATED_HEADERS = {
 const USAGE = [
   'Usage: node benchmarks/bench-app.mjs [options]',
   '',
+  'Scenarios:',
+  '  --scenario astro|fastify|edit-session   Default: astro',
+  `  --edits N                     Sequential edits for edit-session (default: ${DEFAULT_EDIT_SESSION_EDITS}, min: ${MIN_EDIT_SESSION_EDITS})`,
+  '',
   'Modes:',
   '  --mode counts|timing|all|ab   Default: all (or ab when --base-dist/--head-dist set)',
   '  --base-dist DIR               Base production dist for ABBA A/B comparison',
@@ -180,6 +219,7 @@ const USAGE = [
   '  --trials N                    Trials for counts/timing (default: 1; >= 2 for --write-baseline)',
   '  --node-trials N               Trials for Node v24.23.0 reference (default: --trials)',
   '  --pairs N                     Pairs for ABBA A/B mode (default: 4; >= 4 required for a verdict)',
+  '  --baseline FILE               Default baseline JSON for --check/--write-baseline (per-scenario default)',
   '  --check [FILE]                Check work counts against baseline JSON (exit 2 on regression only)',
   '  --max-check-trials N          Max total trials when --check retries regressions (default: 3)',
   '  --summary-out FILE            Append Markdown --check summary (e.g. $GITHUB_STEP_SUMMARY)',
@@ -200,6 +240,9 @@ const USAGE = [
 function parseArgs(argv) {
   const cpus = os.availableParallelism();
   const opts = {
+    scenario: 'astro',
+    edits: DEFAULT_EDIT_SESSION_EDITS,
+    editsExplicit: false,
     mode: null,
     distDir: defaultDistDir,
     instrumentedDistDir: defaultInstrumentedDir,
@@ -209,6 +252,7 @@ function parseArgs(argv) {
     trials: 1,
     nodeTrials: null,
     pairs: 4,
+    baselinePath: null,
     checkPath: null,
     maxCheckTrials: null,
     summaryOut: null,
@@ -235,9 +279,16 @@ function parseArgs(argv) {
     return { path: fallback, consumed: false };
   };
 
+  let checkRequested = false;
+  let writeBaselineRequested = false;
+
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--mode') opts.mode = needValue(arg, argv[++i]);
+    if (arg === '--scenario') opts.scenario = needValue(arg, argv[++i]);
+    else if (arg === '--edits') {
+      opts.edits = Number(needValue(arg, argv[++i]));
+      opts.editsExplicit = true;
+    } else if (arg === '--mode') opts.mode = needValue(arg, argv[++i]);
     else if (arg === '--dist') opts.distDir = path.resolve(needValue(arg, argv[++i]));
     else if (arg === '--instrumented-dist')
       opts.instrumentedDistDir = path.resolve(needValue(arg, argv[++i]));
@@ -247,8 +298,10 @@ function parseArgs(argv) {
     else if (arg === '--trials') opts.trials = Number(needValue(arg, argv[++i]));
     else if (arg === '--node-trials') opts.nodeTrials = Number(needValue(arg, argv[++i]));
     else if (arg === '--pairs') opts.pairs = Number(needValue(arg, argv[++i]));
+    else if (arg === '--baseline') opts.baselinePath = path.resolve(needValue(arg, argv[++i]));
     else if (arg === '--check') {
-      const picked = optionalPath(argv[i + 1], defaultBaselinePath);
+      checkRequested = true;
+      const picked = optionalPath(argv[i + 1], null);
       opts.checkPath = picked.path;
       if (picked.consumed) i++;
     } else if (arg === '--max-check-trials') {
@@ -256,7 +309,8 @@ function parseArgs(argv) {
     } else if (arg === '--summary-out') {
       opts.summaryOut = path.resolve(needValue(arg, argv[++i]));
     } else if (arg === '--write-baseline') {
-      const picked = optionalPath(argv[i + 1], defaultBaselinePath);
+      writeBaselineRequested = true;
+      const picked = optionalPath(argv[i + 1], null);
       opts.writeBaselinePath = picked.path;
       if (picked.consumed) i++;
     } else if (arg === '--tolerance-multiplier')
@@ -277,6 +331,24 @@ function parseArgs(argv) {
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+
+  if (!isScenarioName(opts.scenario)) {
+    throw new Error(`Invalid --scenario: ${opts.scenario} (expected ${SCENARIO_NAMES.join(', ')})`);
+  }
+  if (opts.editsExplicit && opts.scenario !== 'edit-session') {
+    throw new Error('--edits is only valid with --scenario edit-session');
+  }
+  if (!Number.isInteger(opts.edits) || opts.edits < MIN_EDIT_SESSION_EDITS) {
+    throw new Error(
+      `Invalid --edits: ${opts.edits} (expected integer >= ${MIN_EDIT_SESSION_EDITS})`,
+    );
+  }
+  const resolvedDefaultBaseline =
+    opts.baselinePath ?? path.join(scriptDir, SCENARIO_BASELINE_FILES[opts.scenario]);
+  if (checkRequested && opts.checkPath === null) opts.checkPath = resolvedDefaultBaseline;
+  if (writeBaselineRequested && opts.writeBaselinePath === null) {
+    opts.writeBaselinePath = resolvedDefaultBaseline;
   }
 
   if (Boolean(opts.baseDistDir) !== Boolean(opts.headDistDir)) {
@@ -368,10 +440,10 @@ function formatMiB(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
-function formatSigned(value, unit) {
+function formatSigned(value, unit, digits = 1) {
   if (value === null || value === undefined || !Number.isFinite(value)) return 'n/a';
   const sign = value > 0 ? '+' : '';
-  return `${sign}${value.toFixed(1)} ${unit}`;
+  return `${sign}${value.toFixed(digits)} ${unit}`;
 }
 
 function gitShortCommit() {
@@ -423,6 +495,22 @@ function assertInstrumentedDist(dir) {
     throw new Error(
       `Refusing to collect work counts from uninstrumented build (${dir}); build with --instrument-counters`,
     );
+  }
+}
+
+function resolveEsbuildWasmPath() {
+  try {
+    return req.resolve('esbuild-wasm/esbuild.wasm');
+  } catch (primaryErr) {
+    const workspacePkg = path.join(repoRoot, 'packages/workspace/package.json');
+    if (fs.existsSync(workspacePkg)) {
+      try {
+        return createRequire(workspacePkg).resolve('esbuild-wasm/esbuild.wasm');
+      } catch {
+        // Fall through to rethrow the primary resolution error.
+      }
+    }
+    throw primaryErr;
   }
 }
 
@@ -512,9 +600,29 @@ async function syncFixtureSources(siteDir) {
   await rm(path.join(siteDir, '__boot-astro.mjs'), { force: true });
 }
 
+function verifyInstalledFastifyFixture(siteDir) {
+  const p = path.join(siteDir, 'node_modules', 'fastify', 'package.json');
+  if (!fs.existsSync(p)) throw new Error(`Missing installed package fastify in ${siteDir}`);
+  const actual = { fastify: JSON.parse(fs.readFileSync(p, 'utf8')).version };
+  if (actual.fastify !== EXPECTED_FASTIFY_VERSIONS.fastify) {
+    throw new Error(
+      `Fixture version mismatch for fastify: expected ${EXPECTED_FASTIFY_VERSIONS.fastify}, got ${actual.fastify}`,
+    );
+  }
+  return actual;
+}
+
+async function syncFastifyFixtureSources(siteDir) {
+  await copyFile(path.join(fastifyFixtureSrcDir, 'server.mjs'), path.join(siteDir, 'server.mjs'));
+}
+
 async function ensureFixtureInstalled(opts) {
-  const pkgPath = path.join(fixtureSrcDir, 'package.json');
-  const lockPath = path.join(fixtureSrcDir, 'package-lock.json');
+  const isFastify = opts.scenario === 'fastify';
+  const name = isFastify ? FASTIFY_FIXTURE_NAME : FIXTURE_NAME;
+  const srcDir = isFastify ? fastifyFixtureSrcDir : fixtureSrcDir;
+  const verify = isFastify ? verifyInstalledFastifyFixture : verifyInstalledFixture;
+  const pkgPath = path.join(srcDir, 'package.json');
+  const lockPath = path.join(srcDir, 'package-lock.json');
   const pkgSha256 = sha256File(pkgPath);
   const lockSha256 = sha256File(lockPath);
   const resolvedCacheRoot = path.resolve(opts.cacheRoot);
@@ -523,7 +631,7 @@ async function ensureFixtureInstalled(opts) {
       `Fixture cache directory must be outside the repository (got ${resolvedCacheRoot})`,
     );
   }
-  const siteDir = path.join(resolvedCacheRoot, `${FIXTURE_NAME}-${lockSha256.slice(0, 16)}`);
+  const siteDir = path.join(resolvedCacheRoot, `${name}-${lockSha256.slice(0, 16)}`);
   const markerPath = path.join(siteDir, FIXTURE_INSTALLED_MARKER);
   const expectedArgs = FIXTURE_INSTALL_ARGS.join(' ');
   let needsInstall = opts.reinstall || !fs.existsSync(markerPath);
@@ -537,7 +645,7 @@ async function ensureFixtureInstalled(opts) {
       ) {
         needsInstall = true;
       } else {
-        verifyInstalledFixture(siteDir);
+        verify(siteDir);
       }
     } catch {
       needsInstall = true;
@@ -555,7 +663,7 @@ async function ensureFixtureInstalled(opts) {
       cwd: siteDir,
       stdio: 'inherit',
     });
-    verifyInstalledFixture(siteDir);
+    verify(siteDir);
     await writeFile(
       markerPath,
       `${JSON.stringify({ pkgSha256, lockSha256, installArgs: expectedArgs }, null, 2)}\n`,
@@ -563,13 +671,17 @@ async function ensureFixtureInstalled(opts) {
     );
   }
 
-  await syncFixtureSources(siteDir);
-  await clearHostAppCaches(siteDir);
-  const versions = verifyInstalledFixture(siteDir);
-  return { siteDir, lockSha256, versions, freshlyInstalled: needsInstall };
+  if (isFastify) {
+    await syncFastifyFixtureSources(siteDir);
+  } else {
+    await syncFixtureSources(siteDir);
+    await clearHostAppCaches(siteDir);
+  }
+  const versions = verify(siteDir);
+  return { name, siteDir, lockSha256, versions, freshlyInstalled: needsInstall };
 }
 
-function bundleFixture(siteDir) {
+function bundleFixture(siteDir, { requireAstroTemplateDts = true } = {}) {
   const index = [];
   const parts = [];
   const diskTemplateDts = [];
@@ -604,10 +716,12 @@ function bundleFixture(siteDir) {
   };
 
   walk(siteDir);
-  assertAstroTemplateDtsMounted(
-    index.map(([appPath]) => appPath),
-    diskTemplateDts,
-  );
+  if (requireAstroTemplateDts) {
+    assertAstroTemplateDtsMounted(
+      index.map(([appPath]) => appPath),
+      diskTemplateDts,
+    );
+  }
   if (skippedSymlinks.length > 0) {
     throw new Error(
       `Unexpected symlink(s) outside .bin in fixture: ${skippedSymlinks.slice(0, 5).join(', ')}`,
@@ -727,16 +841,16 @@ function startPssSampler(initialRootPid, intervalMs) {
   let inFlight = null;
   let timer = null;
 
-  const sampleNow = () => {
-    if (rootPid === null) return Promise.resolve();
-    if (inFlight) return inFlight;
+  const sampleNow = (record = true) => {
+    if (rootPid === null) return Promise.resolve(null);
+    if (inFlight && record) return inFlight;
     const targetPid = rootPid;
     const targetPhase = phase;
     const t0 = performance.now();
     const tree = listProcessTreePids(targetPid, linuxProcReader);
     // Read smaps_rollup off the main event loop (libuv threadpool) so walking a
     // large renderer's page tables does not stall Playwright timing callbacks.
-    inFlight = Promise.all(
+    const run = Promise.all(
       tree.map(async (pid) => {
         const smaps = await readProcFileAsync(pid, 'smaps_rollup');
         const cmdline = smaps.ok ? await readProcFileAsync(pid, 'cmdline') : { ok: false };
@@ -745,12 +859,14 @@ function startPssSampler(initialRootPid, intervalMs) {
     )
       .then((entries) => {
         const sample = buildPssSample(targetPid, entries);
-        acc.record(sample, targetPhase, performance.now() - t0);
+        if (record) acc.record(sample, targetPhase, performance.now() - t0);
+        return sample;
       })
       .finally(() => {
-        inFlight = null;
+        if (inFlight === run) inFlight = null;
       });
-    return inFlight;
+    inFlight = run;
+    return run;
   };
 
   const schedule = () => {
@@ -773,6 +889,11 @@ function startPssSampler(initialRootPid, intervalMs) {
       if (nextPid !== null) void sampleNow();
     },
     sampleNow,
+    async snapshot({ record = true } = {}) {
+      while (inFlight) await inFlight;
+      if (rootPid === null) return null;
+      return sampleNow(record);
+    },
     async stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
@@ -816,6 +937,7 @@ function buildHostHtml(previewPort) {
   let depBundlingActive = false;
   const phaseEpochs = Object.create(null);
   let astro = null;
+  let scriptProc = null;
   let threadProc = null;
 
   function pushEpoch(name, epoch) {
@@ -893,8 +1015,9 @@ function buildHostHtml(previewPort) {
   }
 
   window.bench = {
-    async bootAndMount(wasmURL) {
+    async bootAndMount(wasmURL, options = {}) {
       const t0 = performance.now();
+      const supportsContextWasm = 'CONTEXT_ESBUILD_WASM_VERSION' in runtime;
       container = await BrowserContainer.boot({
         assetBaseURL: '/engine/',
         preview: {
@@ -902,9 +1025,7 @@ function buildHostHtml(previewPort) {
           embedderPolicy: 'require-corp',
         },
         asyncContext: 'experimental',
-        ...(runtime.CONTEXT_ESBUILD_WASM_VERSION && wasmURL
-          ? { contextCompilerWasmURL: wasmURL }
-          : {}),
+        ...(supportsContextWasm && wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
       });
       counters = globalThis[COUNTERS_GLOBAL] ?? null;
       if (counters) counters.setIdle();
@@ -924,11 +1045,13 @@ function buildHostHtml(previewPort) {
         await container.mount(batch);
       }
       bytes = null;
-      await container.mount({
-        [BOOT_WRAPPER_PATH]: BOOT_WRAPPER,
-        [THREAD_WORKER_PATH]: THREAD_WORKER_SOURCE,
-        [THREAD_RUNNER_PATH]: THREAD_RUNNER_SOURCE,
-      });
+      if (options.mountAstroHelpers !== false) {
+        await container.mount({
+          [BOOT_WRAPPER_PATH]: BOOT_WRAPPER,
+          [THREAD_WORKER_PATH]: THREAD_WORKER_SOURCE,
+          [THREAD_RUNNER_PATH]: THREAD_RUNNER_SOURCE,
+        });
+      }
       return {
         fileCount: index.length,
         totalBytes,
@@ -1091,6 +1214,82 @@ function buildHostHtml(previewPort) {
       await Promise.race([cur.child.exit, new Promise((r) => setTimeout(r, 10_000))]);
     },
 
+    async startScript({ scriptPath, args, env, readyLine, readyPhase, timeoutMs, verbose }) {
+      const state = {
+        child: null,
+        ready: false,
+        exited: false,
+        exitCode: null,
+        logs: [],
+      };
+      scriptProc = state;
+      let resolveReady;
+      let rejectReady;
+      const readyPromise = new Promise((res, rej) => {
+        resolveReady = res;
+        rejectReady = rej;
+      });
+      const tSpawn = performance.now();
+      const handleLine = (stream, raw) => {
+        const clean = stripAnsi(raw);
+        const offsetMs = performance.now() - tSpawn;
+        if (state.logs.length >= 200) state.logs.shift();
+        state.logs.push('[' + stream + '] ' + clean);
+        if (verbose) console.log('[guest ' + stream + '] ' + clean);
+        if (!state.ready && clean.trim() === readyLine) {
+          state.ready = true;
+          endPhase();
+          resolveReady(offsetMs);
+        }
+      };
+      beginPhase(readyPhase);
+      const child = await container.spawn('node', [scriptPath, ...args], {
+        cwd: '/app',
+        env,
+      });
+      state.child = child;
+      pumpLines(child.stdoutStream, (line) => handleLine('stdout', line));
+      pumpLines(child.stderrStream, (line) => handleLine('stderr', line));
+      child.exit.then((code) => {
+        state.exited = true;
+        state.exitCode = code;
+        if (!state.ready) {
+          rejectReady(new Error('Script exited before ready (code ' + code + '):\\n' + state.logs.slice(-30).join('\\n')));
+        }
+      });
+      const timer = setTimeout(() => {
+        if (!state.ready) {
+          rejectReady(new Error('Script timed out waiting for ready after ' + timeoutMs + ' ms:\\n' + state.logs.slice(-30).join('\\n')));
+        }
+      }, timeoutMs);
+      try {
+        const readyMs = await readyPromise;
+        return { readyMs };
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+
+    getScriptState() {
+      if (!scriptProc) return { logs: [], exited: true, exitCode: null };
+      return {
+        logs: scriptProc.logs.slice(-40),
+        exited: scriptProc.exited,
+        exitCode: scriptProc.exitCode,
+      };
+    },
+
+    async stopScript() {
+      const cur = scriptProc;
+      scriptProc = null;
+      endPhase();
+      if (!cur || !cur.child) return;
+      try {
+        await cur.child.kill();
+      } catch {}
+      await Promise.race([cur.child.exit, new Promise((r) => setTimeout(r, 10_000))]);
+    },
+
     async startThreadRunner(timeoutMs) {
       endPhase();
       const child = await container.spawn('node', [THREAD_RUNNER_PATH], {
@@ -1240,7 +1439,7 @@ async function startBenchServers({ port, bundleBuffer, esbuildWasmPath, initialD
       res.end(bundleBuffer);
       return;
     }
-    if (pathname === '/esbuild.wasm' && esbuildWasm) {
+    if (pathname === '/esbuild.wasm' && esbuildWasm !== null) {
       res.writeHead(200, { 'Content-Type': MIME['.wasm'] });
       res.end(esbuildWasm);
       return;
@@ -1278,6 +1477,7 @@ async function startBenchServers({ port, bundleBuffer, esbuildWasmPath, initialD
   }
 
   return {
+    hasEsbuildWasm: esbuildWasm !== null,
     setDistDir(nextDir) {
       activeDistDir = path.resolve(nextDir);
     },
@@ -1394,7 +1594,7 @@ async function runTabTrial({ label, distDir, servers, port, kind, memoryInterval
   }
 
   const hostUrl = `http://localhost:${port}/`;
-  const wasmUrl = `http://localhost:${port}/esbuild.wasm`;
+  const wasmUrl = servers.hasEsbuildWasm ? `http://localhost:${port}/esbuild.wasm` : null;
   const args = astroDevArgs(ASTRO_GUEST_PORT);
   const env = { ASTRO_TELEMETRY_DISABLED: '1', ...DIAGNOSTIC_ENV };
 
@@ -1961,8 +2161,35 @@ async function runNodeTrial({ label, oracleBin, siteDir, nodePort, memoryInterva
 // Reporting
 // ---------------------------------------------------------------------------
 
-function printHeader(fixture, bundle, opts) {
+function printHeader(fixture, bundle, opts, editPartition) {
   console.log('\n=== @inbrowser/node app benchmark (bench:app) ===');
+  if (opts.scenario !== 'astro') {
+    const extra = editPartition
+      ? ` (edits=${editPartition.totalEdits}: warmup=${editPartition.warmupCount}, early=${editPartition.earlyCount}, late=${editPartition.lateCount})`
+      : '';
+    console.log(`Scenario: ${opts.scenario}${extra}`);
+  }
+  if (opts.scenario === 'fastify') {
+    console.log(`Fixture: ${FASTIFY_FIXTURE_NAME} (fastify ${fixture.versions.fastify})`);
+    console.log(`Lockfile sha256: ${fixture.lockSha256}`);
+    console.log(`Install cache: ${fixture.siteDir} (npm ${FIXTURE_INSTALL_ARGS.join(' ')})`);
+    console.log(
+      `Mounted unmodified: ${bundle.fileCount} files, ${(bundle.payloadBytes / (1024 * 1024)).toFixed(1)} MiB ` +
+        `(skipped ${bundle.skippedDirCount} .bin/.git/cache dir(s))`,
+    );
+    console.log(
+      `Load threshold (1m): ${opts.maxLoad.toFixed(2)} (cpus=${os.availableParallelism()})`,
+    );
+    console.log(`\nWorkarounds applied: ${FASTIFY_WORKAROUNDS.length === 0 ? 'none' : ''}`);
+    for (const w of FASTIFY_WORKAROUNDS) {
+      console.log(`  - [${w.id}] (${w.appliesTo}): ${w.action} Reason: ${w.reason}`);
+    }
+    console.log('\nScenario semantics:');
+    for (const line of FASTIFY_SEMANTICS_SUMMARY) {
+      console.log(`  - ${line}`);
+    }
+    return;
+  }
   console.log(
     `Fixture: ${FIXTURE_NAME} (astro ${fixture.versions.astro}, vite ${fixture.versions.vite}, ` +
       `rolldown ${fixture.versions.rolldown}, @rolldown/binding-wasm32-wasi ${fixture.versions.rolldownWasmBinding})`,
@@ -1986,17 +2213,21 @@ function printHeader(fixture, bundle, opts) {
   for (const w of WORKAROUNDS) {
     console.log(`  - [${w.id}] (${w.appliesTo}): ${w.action} Reason: ${w.reason}`);
   }
-  console.log('\nStart and cache semantics:');
-  for (const line of START_SEMANTICS_SUMMARY) {
+  const semantics =
+    opts.scenario === 'edit-session' ? EDIT_SESSION_SEMANTICS_SUMMARY : START_SEMANTICS_SUMMARY;
+  console.log(
+    opts.scenario === 'edit-session' ? '\nScenario semantics:' : '\nStart and cache semantics:',
+  );
+  for (const line of semantics) {
     console.log(`  - ${line}`);
   }
 }
 
-function printCountsSummary(countsByPhase, trialCount, distDir) {
+function printCountsSummary(countsByPhase, trialCount, distDir, phaseDefs = PHASE_DEFINITIONS) {
   console.log(
     `\n=== Work counts (instrumented build: ${distDir}, ${trialCount} trial(s), median) ===`,
   );
-  for (const def of PHASE_DEFINITIONS) {
+  for (const def of phaseDefs) {
     const c = countsByPhase[def.id];
     if (!c) continue;
     const tag = def.overlapping ? ' [overlapping sub-phase, not additive]' : '';
@@ -2118,7 +2349,16 @@ function formatPValue(p) {
   return p.toFixed(4);
 }
 
-function printAbReport(opts, schedule, runs, analyses, loadReport) {
+function printAbReport(
+  opts,
+  schedule,
+  runs,
+  analyses,
+  loadReport,
+  { metricDefs = null, additionalMetrics = null } = {},
+) {
+  const defById = metricDefs ? new Map(metricDefs.map((d) => [d.id, d])) : null;
+  const hasHigher = analyses.some((a) => a.direction === 'higher');
   const familySize = analyses[0]?.familySize ?? 0;
   console.log(
     '\n=== A/B comparison (ABBA, fresh browser + context per run, production builds) ===',
@@ -2150,37 +2390,62 @@ function printAbReport(opts, schedule, runs, analyses, loadReport) {
     );
   }
   console.log(
-    '\nPaired differences (head - base; lower is better; 95% paired-t CI on mean diff, Holm-adjusted p):',
+    hasHigher
+      ? '\nPaired differences (head - base; lower is better unless marked [higher=better]; 95% paired-t CI on mean diff, Holm-adjusted p):'
+      : '\nPaired differences (head - base; lower is better; 95% paired-t CI on mean diff, Holm-adjusted p):',
   );
+  const nameWidth = defById ? 26 : 20;
   for (const a of analyses) {
-    const isMem = a.metric === 'peak_pss_bytes';
-    const scale = (v) => (v === null ? null : isMem ? v / (1024 * 1024) : v);
-    const unit = isMem ? 'MiB' : 'ms';
+    const def = defById?.get(a.metric);
+    const spec = def
+      ? abUnitSpec(def.unit)
+      : a.metric === 'peak_pss_bytes'
+        ? { divisor: 1024 * 1024, label: 'MiB', digits: 1 }
+        : { divisor: 1, label: 'ms', digits: 1 };
+    const scale = (v) => (v === null ? null : v / spec.divisor);
+    const unit = spec.label;
+    const digits = spec.digits;
     const ciStr = a.ci
-      ? `[${formatSigned(scale(a.ci.low), unit)}, ${formatSigned(scale(a.ci.high), unit)}] (df=${a.ci.df})`
+      ? `[${formatSigned(scale(a.ci.low), unit, digits)}, ${formatSigned(scale(a.ci.high), unit, digits)}] (df=${a.ci.df})`
       : 'n/a';
     const pctStr =
       a.medianPct !== null ? ` (${a.medianPct > 0 ? '+' : ''}${a.medianPct.toFixed(1)}%)` : '';
-    const minStr = a.minEffect
-      ? `${scale(a.minEffect.abs).toFixed(0)} ${unit} & ${a.minEffect.pct.toFixed(1)}%`
-      : 'none';
+    let minStr = 'none';
+    if (a.minEffect) {
+      const scaledAbs = scale(a.minEffect.abs);
+      const absStr = Number.isInteger(scaledAbs) ? scaledAbs.toFixed(0) : scaledAbs.toFixed(1);
+      minStr =
+        a.signed || a.minEffect.pct === 0
+          ? `${absStr} ${unit}`
+          : `${absStr} ${unit} & ${a.minEffect.pct.toFixed(1)}%`;
+    }
+    const dirTag = a.direction === 'higher' ? ' [higher=better]' : '';
     console.log(
-      `  ${a.metric.padEnd(20)} median=${formatSigned(scale(a.medianDiff), unit)}${pctStr}  ` +
-        `mean=${formatSigned(scale(a.meanDiff), unit)}  95% CI=${ciStr}  ` +
+      `  ${a.metric.padEnd(nameWidth)} median=${formatSigned(scale(a.medianDiff), unit, digits)}${pctStr}  ` +
+        `mean=${formatSigned(scale(a.meanDiff), unit, digits)}  95% CI=${ciStr}  ` +
         `p=${formatPValue(a.pValue)}  p_holm=${formatPValue(a.adjustedPValue)}  ` +
-        `min=${minStr}  => ${a.verdictLabel}`,
+        `min=${minStr}${dirTag}  => ${a.verdictLabel}`,
     );
     if (a.pairs.length > 0) {
       const pairStr = a.pairs
         .map(
           (p) =>
-            `p${p.pairIndex + 1}(${p.pairOrder})=${formatSigned(scale(p.diff), unit)}${p.highLoad ? '*' : ''}`,
+            `p${p.pairIndex + 1}(${p.pairOrder})=${formatSigned(scale(p.diff), unit, digits)}${p.highLoad ? '*' : ''}`,
         )
         .join(', ');
       console.log(`    pairs: ${pairStr}`);
     }
     for (const inc of a.incompletePairs) {
       console.log(`    INCOMPLETE pair ${inc.pairIndex + 1}: ${inc.reason}`);
+    }
+  }
+  if (additionalMetrics && additionalMetrics.length > 0) {
+    console.log('\nAdditional non-gated metrics (medians, excluded from Holm family):');
+    for (const item of additionalMetrics) {
+      console.log(
+        `  ${item.metric.padEnd(nameWidth)} base=${formatMetricValue(item.baseMedian, item.unit)}  ` +
+          `head=${formatMetricValue(item.headMedian, item.unit)}`,
+      );
     }
   }
   if (loadReport.warnings.length > 0) {
@@ -2195,6 +2460,15 @@ function printAbReport(opts, schedule, runs, analyses, loadReport) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const isAstro = opts.scenario === 'astro';
+  const isFastify = opts.scenario === 'fastify';
+  const isEditSession = opts.scenario === 'edit-session';
+  const editPartition = isEditSession ? partitionEditSession(opts.edits) : null;
+  const countPhaseDefs = isFastify
+    ? FASTIFY_COUNT_PHASES
+    : isEditSession
+      ? buildEditSessionCountPhases(editPartition)
+      : PHASE_DEFINITIONS;
   const runsCounts = opts.mode === 'counts' || opts.mode === 'all';
   const runsTiming = opts.mode === 'timing' || opts.mode === 'all';
   const runsAb = opts.mode === 'ab';
@@ -2212,25 +2486,55 @@ async function main() {
     else buildInstrumentedDist(opts.instrumentedDistDir);
   }
   const testedDistDirs = [
+    ...(runsCounts ? [opts.instrumentedDistDir] : []),
     ...(runsTiming ? [opts.distDir] : []),
     ...(runsAb ? [opts.baseDistDir, opts.headDistDir] : []),
-    ...(runsCounts ? [opts.instrumentedDistDir] : []),
   ];
-  let esbuildWasmPath = null;
-  if (testedDistDirs.some((dir) => fs.existsSync(path.join(dir, 'context-compiler-worker.js')))) {
-    try {
-      esbuildWasmPath = req.resolve('esbuild-wasm/esbuild.wasm');
-    } catch (err) {
-      const wsPkg = path.join(repoRoot, 'packages/workspace/package.json');
-      if (!fs.existsSync(wsPkg)) throw err;
-      esbuildWasmPath = createRequire(wsPkg).resolve('esbuild-wasm/esbuild.wasm');
-    }
-  }
+  const esbuildWasmPath = testedDistDirs.some((dir) =>
+    fs.existsSync(path.join(dir, 'context-compiler-worker.js')),
+  )
+    ? resolveEsbuildWasmPath()
+    : null;
   const nodeVersion = runsNode ? verifyOracleNode(opts.oracleBin) : null;
 
   const fixture = await ensureFixtureInstalled(opts);
-  const bundle = bundleFixture(fixture.siteDir);
-  printHeader(fixture, bundle, opts);
+  const bundle = bundleFixture(fixture.siteDir, { requireAstroTemplateDts: !isFastify });
+  printHeader(fixture, bundle, opts, editPartition);
+
+  const scenarioHarness = {
+    ASTRO_GUEST_PORT,
+    READY_TIMEOUT_MS,
+    PAGE_TIMEOUT_MS,
+    EDIT_TIMEOUT_MS,
+    SETTLE_TIMEOUT_MS,
+    VITE_CONNECT_TIMEOUT_MS,
+    assertInstrumentedDist,
+    assertProductionDist,
+    readLoadAvg,
+    canSampleProcPss,
+    launchChromiumWithPid,
+    startPssSampler,
+    attachLineReader,
+    summarizeDepEvents,
+    startNodeAstro,
+    syncAstroFixtureSources: syncFixtureSources,
+    clearHostAppCaches,
+  };
+
+  const dispatchTabTrial = (params) => {
+    if (isFastify) return runFastifyTabTrial(scenarioHarness, params);
+    if (isEditSession) {
+      return runEditSessionTabTrial(scenarioHarness, { ...params, partition: editPartition });
+    }
+    return runTabTrial(params);
+  };
+  const dispatchNodeTrial = (params) => {
+    if (isFastify) return runFastifyNodeTrial(scenarioHarness, params);
+    if (isEditSession) {
+      return runEditSessionNodeTrial(scenarioHarness, { ...params, partition: editPartition });
+    }
+    return runNodeTrial(params);
+  };
 
   const initialDist = runsCounts
     ? opts.instrumentedDistDir
@@ -2246,6 +2550,8 @@ async function main() {
 
   const report = {
     schemaVersion: 1,
+    scenario: opts.scenario,
+    ...(editPartition ? { editPartition } : {}),
     timestamp: new Date().toISOString(),
     mode: opts.mode,
     environment: {
@@ -2257,7 +2563,7 @@ async function main() {
       commit: gitShortCommit(),
     },
     fixture: {
-      name: FIXTURE_NAME,
+      name: fixture.name,
       lockSha256: fixture.lockSha256,
       versions: fixture.versions,
       installArgs: [...FIXTURE_INSTALL_ARGS],
@@ -2266,10 +2572,14 @@ async function main() {
       templateDts: bundle.templateDts,
       skippedDirCount: bundle.skippedDirCount,
     },
-    workarounds: WORKAROUNDS,
-    diagnosticEnv: DIAGNOSTIC_ENV,
-    cacheDirs: [...CACHE_DIRS],
-    startSemantics: [...START_SEMANTICS_SUMMARY],
+    workarounds: isFastify ? FASTIFY_WORKAROUNDS : WORKAROUNDS,
+    diagnosticEnv: isFastify ? {} : DIAGNOSTIC_ENV,
+    cacheDirs: isFastify ? [] : [...CACHE_DIRS],
+    startSemantics: isFastify
+      ? [...FASTIFY_SEMANTICS_SUMMARY]
+      : isEditSession
+        ? [...EDIT_SESSION_SEMANTICS_SUMMARY]
+        : [...START_SEMANTICS_SUMMARY],
     memoryAccounting: MEMORY_ACCOUNTING_SUMMARY,
     counts: null,
     check: null,
@@ -2289,7 +2599,7 @@ async function main() {
         const label = `counts-${runs.length + 1}`;
         const tag = isRetry ? 'instrumented, retry' : 'instrumented';
         console.log(`\nRunning ${label}/${denom} (${tag})...`);
-        const res = await runTabTrial({
+        const res = await dispatchTabTrial({
           label,
           distDir: opts.instrumentedDistDir,
           servers,
@@ -2305,10 +2615,12 @@ async function main() {
           hasCountsHarnessFailure = true;
           exitCode = 1;
         } else {
+          const p2 = res.countsMeta.page2
+            ? `, page2=${res.countsMeta.page2.pathTableUsed}/${res.countsMeta.page2.pathTableSlots}`
+            : '';
           console.log(
             `  ${label} OK (load ${res.loadBefore[0]} -> ${res.loadAfter[0]}, ` +
-              `path table page1=${res.countsMeta.page1.pathTableUsed}/${res.countsMeta.page1.pathTableSlots}, ` +
-              `page2=${res.countsMeta.page2.pathTableUsed}/${res.countsMeta.page2.pathTableSlots})`,
+              `path table page1=${res.countsMeta.page1.pathTableUsed}/${res.countsMeta.page1.pathTableSlots}${p2})`,
           );
         }
         return res;
@@ -2325,15 +2637,38 @@ async function main() {
             `Refusing to write baseline because ${runs.length - initialOkRuns.length} of ${runs.length} counts trial(s) failed`,
           );
         }
+        const baselineFixture = isFastify
+          ? {
+              name: FASTIFY_FIXTURE_NAME,
+              lockSha256: fixture.lockSha256,
+              scenario: 'fastify',
+              fastify: fixture.versions.fastify,
+            }
+          : isEditSession
+            ? {
+                name: FIXTURE_NAME,
+                lockSha256: fixture.lockSha256,
+                scenario: 'edit-session',
+                edits: opts.edits,
+                astro: fixture.versions.astro,
+                vite: fixture.versions.vite,
+                rolldown: fixture.versions.rolldown,
+              }
+            : {
+                name: FIXTURE_NAME,
+                lockSha256: fixture.lockSha256,
+                astro: fixture.versions.astro,
+                vite: fixture.versions.vite,
+                rolldown: fixture.versions.rolldown,
+              };
+        const informationalPhases = isFastify
+          ? FASTIFY_INFORMATIONAL_COUNT_PHASES
+          : isEditSession
+            ? []
+            : ['dep_bundling'];
         const baseline = deriveCountsBaseline(
           initialOkRuns.map((r) => r.counts),
-          {
-            name: FIXTURE_NAME,
-            lockSha256: fixture.lockSha256,
-            astro: fixture.versions.astro,
-            vite: fixture.versions.vite,
-            rolldown: fixture.versions.rolldown,
-          },
+          baselineFixture,
           {
             commit: gitShortCommit(),
             date: new Date().toISOString().slice(0, 10),
@@ -2344,7 +2679,7 @@ async function main() {
           },
           {
             toleranceMultiplier: opts.toleranceMultiplier,
-            informationalPhases: ['dep_bundling'],
+            informationalPhases,
           },
         );
         await writeFile(opts.writeBaselinePath, `${JSON.stringify(baseline, null, 2)}\n`, 'utf8');
@@ -2357,11 +2692,21 @@ async function main() {
         const evaluate = () => {
           const completed = runs.filter((r) => r.ok && r.counts);
           if (completed.length === 0) return null;
+          const tightenCommand = isAstro
+            ? undefined
+            : `bun run --cwd packages/node bench:app -- --scenario ${opts.scenario}` +
+              (isEditSession && opts.edits !== DEFAULT_EDIT_SESSION_EDITS
+                ? ` --edits ${opts.edits}`
+                : '') +
+              ' --mode counts --trials 3 --write-baseline';
           return checkCountsTrialsAgainstBaseline(
             completed.map((r) => ({ label: r.label, counts: r.counts })),
             baseline,
             {
               actualLockSha256: fixture.lockSha256,
+              actualScenario: opts.scenario,
+              ...(isEditSession ? { actualEdits: opts.edits } : {}),
+              tightenCommand,
               maxTrials: opts.maxCheckTrials,
               initialTrials: opts.trials,
             },
@@ -2390,13 +2735,24 @@ async function main() {
       const okRuns = runs.filter((r) => r.ok && r.counts);
       const medianCounts =
         okRuns.length > 0 ? aggregateMedianCounts(okRuns.map((r) => r.counts)) : null;
+      const editDelta =
+        isEditSession && medianCounts?.edits_early && medianCounts?.edits_late
+          ? computeEditCountsDelta(
+              medianCounts.edits_early,
+              medianCounts.edits_late,
+              editPartition.earlyCount,
+              editPartition.lateCount,
+            )
+          : null;
       report.counts = {
         distDir: opts.instrumentedDistDir,
         runs,
         median: medianCounts,
+        ...(editDelta ? { editDelta } : {}),
       };
       if (medianCounts) {
-        printCountsSummary(medianCounts, okRuns.length, opts.instrumentedDistDir);
+        printCountsSummary(medianCounts, okRuns.length, opts.instrumentedDistDir, countPhaseDefs);
+        if (editDelta) printEditCountsDelta(editDelta);
       }
 
       if (opts.checkPath) {
@@ -2431,7 +2787,7 @@ async function main() {
         let res;
         if (slot.kind === 'tab') {
           console.log(`\nRunning ${step} ${label}/${opts.trials} (production)...`);
-          res = await runTabTrial({
+          res = await dispatchTabTrial({
             label,
             distDir: opts.distDir,
             servers,
@@ -2445,7 +2801,7 @@ async function main() {
           console.log(
             `\nRunning ${step} ${label}/${opts.nodeTrials} (Node ${nodeVersion} reference)...`,
           );
-          res = await runNodeTrial({
+          res = await dispatchNodeTrial({
             label,
             oracleBin: opts.oracleBin,
             siteDir: fixture.siteDir,
@@ -2460,7 +2816,7 @@ async function main() {
         if (!res.ok) {
           console.error(`  ${label} FAILED: ${res.error}`);
           exitCode = 1;
-        } else {
+        } else if (isAstro) {
           console.log(
             `  ${label} OK: ready=${formatShortMs(res.timingsMs.server_ready)}, ` +
               `page=${formatShortMs(res.timingsMs.first_page)}, ` +
@@ -2469,10 +2825,17 @@ async function main() {
               `peakPSS=${formatMiB(res.memory?.peakPssBytes)}, ` +
               `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}`,
           );
+        } else {
+          console.log(
+            `  ${label} OK: ${formatScenarioRunSummary(opts.scenario, res)}, ` +
+              `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}`,
+          );
         }
       }
 
-      const comparison = buildTimingComparison(tabRuns, nodeRuns);
+      const comparison = isAstro
+        ? buildTimingComparison(tabRuns, nodeRuns)
+        : buildScenarioComparison(scenarioMetricDefs(opts.scenario), tabRuns, nodeRuns);
       report.timing = {
         distDir: opts.distDir,
         order: timingSchedule.map((s) => s.label),
@@ -2480,7 +2843,19 @@ async function main() {
         nodeRuns,
         comparison,
       };
-      printTimingAndMemory(tabRuns, nodeRuns, comparison, opts.distDir, nodeVersion, orderedRuns);
+      if (isAstro) {
+        printTimingAndMemory(tabRuns, nodeRuns, comparison, opts.distDir, nodeVersion, orderedRuns);
+      } else {
+        printScenarioTimingAndMemory({
+          scenario: opts.scenario,
+          tabRuns,
+          nodeRuns,
+          comparison,
+          distDir: opts.distDir,
+          nodeVersion,
+          orderedRuns,
+        });
+      }
     }
 
     if (runsAb) {
@@ -2490,7 +2865,7 @@ async function main() {
         const label = `ab-${slot.runIndex + 1}-p${slot.pairIndex + 1}-${slot.code}`;
         const distDir = slot.arm === 'base' ? opts.baseDistDir : opts.headDistDir;
         console.log(`\nRunning ${label}/${schedule.length} (${slot.arm}: ${distDir})...`);
-        const res = await runTabTrial({
+        const res = await dispatchTabTrial({
           label,
           distDir,
           servers,
@@ -2505,35 +2880,67 @@ async function main() {
         if (!res.ok) {
           console.error(`  ${label} FAILED: ${res.error}`);
           exitCode = 1;
-        } else {
+        } else if (isAstro) {
           console.log(
             `  ${label} OK: ready=${formatShortMs(res.timingsMs.server_ready)}, ` +
               `page=${formatShortMs(res.timingsMs.first_page)}, ` +
               `peakPSS=${formatMiB(res.memory?.peakPssBytes)}, ` +
               `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}${highLoad ? ' [HIGH LOAD]' : ''}`,
           );
+        } else {
+          console.log(
+            `  ${label} OK: ${formatScenarioRunSummary(opts.scenario, res)}, ` +
+              `load ${res.loadBefore[0]} -> ${res.loadAfter[0]}${highLoad ? ' [HIGH LOAD]' : ''}`,
+          );
         }
       }
-      const metrics = [...PHASE_DEFINITIONS.map((d) => d.id), 'peak_pss_bytes'];
-      const analyses = analyzePairedAbSuite(
-        metrics.map((metric) => ({
-          metric,
-          runs: runs.map((r) => ({
-            runIndex: r.runIndex,
-            pairIndex: r.pairIndex,
-            arm: r.arm,
-            pairOrder: r.pairOrder,
-            ok: r.ok,
-            error: r.error,
-            value:
-              metric === 'peak_pss_bytes'
-                ? (r.memory?.peakPssBytes ?? null)
-                : (r.timingsMs?.[metric] ?? null),
-            highLoad: r.highLoad,
-          })),
-        })),
-        { minPairs: MIN_AB_PAIRS_FOR_VERDICT, minEffects: AB_MIN_EFFECTS },
-      );
+      const abMetricDefs = isFastify
+        ? FASTIFY_AB_METRICS
+        : isEditSession
+          ? EDIT_SESSION_AB_METRICS
+          : null;
+      const minEffects = isFastify
+        ? FASTIFY_AB_MIN_EFFECTS
+        : isEditSession
+          ? EDIT_SESSION_AB_MIN_EFFECTS
+          : AB_MIN_EFFECTS;
+      const suiteEntries = abMetricDefs
+        ? abMetricDefs.map((def) => ({
+            metric: def.id,
+            direction: def.direction,
+            signed: def.signed,
+            runs: runs.map((r) => ({
+              runIndex: r.runIndex,
+              pairIndex: r.pairIndex,
+              arm: r.arm,
+              pairOrder: r.pairOrder,
+              ok: r.ok,
+              error: r.error,
+              value: r.metrics?.[def.id] ?? null,
+              highLoad: r.highLoad,
+            })),
+          }))
+        : [...PHASE_DEFINITIONS.map((d) => d.id), 'peak_pss_bytes'].map((metric) => ({
+            metric,
+            runs: runs.map((r) => ({
+              runIndex: r.runIndex,
+              pairIndex: r.pairIndex,
+              arm: r.arm,
+              pairOrder: r.pairOrder,
+              ok: r.ok,
+              error: r.error,
+              value:
+                metric === 'peak_pss_bytes'
+                  ? (r.memory?.peakPssBytes ?? null)
+                  : (r.timingsMs?.[metric] ?? null),
+              highLoad: r.highLoad,
+            })),
+          }));
+      const analyses = analyzePairedAbSuite(suiteEntries, {
+        minPairs: MIN_AB_PAIRS_FOR_VERDICT,
+        minEffects,
+      });
+      const additionalMetrics = isAstro ? null : buildAdditionalAbMetrics(opts.scenario, runs);
       const loadReport = evaluateLoadWarnings(allLoadRecords, opts.maxLoad);
       report.ab = {
         baseDistDir: opts.baseDistDir,
@@ -2543,12 +2950,16 @@ async function main() {
         minPairsForVerdict: MIN_AB_PAIRS_FOR_VERDICT,
         correction: 'holm',
         alpha: 0.05,
-        minEffects: AB_MIN_EFFECTS,
+        minEffects,
         runs,
         analyses,
+        ...(additionalMetrics ? { additionalMetrics } : {}),
       };
       report.loadWarnings = loadReport;
-      printAbReport(opts, schedule, runs, analyses, loadReport);
+      printAbReport(opts, schedule, runs, analyses, loadReport, {
+        metricDefs: abMetricDefs,
+        additionalMetrics,
+      });
     } else {
       const loadReport = evaluateLoadWarnings(allLoadRecords, opts.maxLoad);
       report.loadWarnings = loadReport;
