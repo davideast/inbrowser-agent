@@ -25,6 +25,114 @@ const BAD_COOKIE_PART = /[\x00-\x08\x0a-\x1f\x7f;]/;
 
 export type PreviewHeaders = Record<string, string | string[]>;
 
+export type PreviewFetchSite = 'same-origin' | 'same-site' | 'cross-site' | 'none';
+
+/**
+ * Fetch Metadata derived by a preview service worker from `FetchEvent.request`,
+ * carried outside caller-supplied `headers` so `sec-fetch-*` cannot be smuggled.
+ */
+export interface PreviewFetchMetadata {
+  dest?: string;
+  mode?: string;
+  site?: PreviewFetchSite;
+}
+
+// WHATWG Fetch RequestDestination values (with '' mapped to 'empty'), plus
+// 'fencedframe' from Chromium/Fetch Metadata.
+const FETCH_DESTS = new Set([
+  'empty',
+  'audio',
+  'audioworklet',
+  'document',
+  'embed',
+  'fencedframe',
+  'font',
+  'frame',
+  'iframe',
+  'image',
+  'json',
+  'manifest',
+  'object',
+  'paintworklet',
+  'report',
+  'script',
+  'serviceworker',
+  'sharedworker',
+  'style',
+  'track',
+  'video',
+  'worker',
+  'xslt',
+]);
+
+const FETCH_MODES = new Set(['cors', 'no-cors', 'same-origin', 'navigate', 'websocket']);
+const FETCH_SITES = new Set<PreviewFetchSite>(['same-origin', 'same-site', 'cross-site', 'none']);
+
+export function isPreviewFetchDest(value: string): boolean {
+  return FETCH_DESTS.has(value);
+}
+
+export function isPreviewFetchMode(value: string): boolean {
+  return FETCH_MODES.has(value);
+}
+
+/**
+ * Strictly validates an untrusted `fetchMetadata` envelope field against the
+ * Fetch Metadata token allowlists. Unknown keys, non-strings, empty strings,
+ * wrong case, and `site: 'none'` outside `mode: 'navigate'` are rejected.
+ */
+export function normalizeFetchMetadata(value: unknown): PreviewFetchMetadata | undefined {
+  if (!record(value) || Array.isArray(value)) return;
+  const out: PreviewFetchMetadata = {};
+  for (const key of Object.keys(value)) {
+    const item = value[key];
+    if (typeof item !== 'string') return;
+    if (key === 'dest') {
+      if (!FETCH_DESTS.has(item)) return;
+      out.dest = item;
+    } else if (key === 'mode') {
+      if (!FETCH_MODES.has(item)) return;
+      out.mode = item;
+    } else if (key === 'site') {
+      if (!FETCH_SITES.has(item as PreviewFetchSite)) return;
+      out.site = item as PreviewFetchSite;
+    } else {
+      return;
+    }
+  }
+  if (out.site === 'none' && out.mode !== 'navigate') return;
+  return out;
+}
+
+/**
+ * Compares an initiator URL or origin against `targetOrigin` for
+ * `Sec-Fetch-Site` without a Public Suffix List. Exact origin matches yield
+ * `same-origin`; matching scheme and exact hostname (port-only difference)
+ * yield `same-site`; opaque origins, invalid inputs, and distinct hostnames
+ * (where eTLD+1 cannot be proven without a PSL) conservatively yield
+ * `cross-site`.
+ */
+export function compareOriginSite(initiator: string, targetOrigin: string): PreviewFetchSite {
+  try {
+    const from = new URL(initiator);
+    const to = new URL(targetOrigin);
+    if (
+      (from.protocol !== 'http:' && from.protocol !== 'https:' && from.protocol !== 'blob:') ||
+      (to.protocol !== 'http:' && to.protocol !== 'https:')
+    )
+      return 'cross-site';
+    const fromOrigin = from.origin;
+    if (fromOrigin === 'null' || to.origin === 'null') return 'cross-site';
+    if (fromOrigin === to.origin) return 'same-origin';
+    const parsedFrom = from.protocol === 'blob:' ? new URL(fromOrigin) : from;
+    if (parsedFrom.protocol === to.protocol && parsedFrom.hostname === to.hostname)
+      return 'same-site';
+    return 'cross-site';
+  } catch {
+    return 'cross-site';
+  }
+}
+
 export type PreviewFrame =
   | {
       type: 'head';
