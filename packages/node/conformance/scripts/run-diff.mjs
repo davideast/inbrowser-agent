@@ -2,7 +2,6 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +9,6 @@ import { promisify } from 'node:util';
 import { chromium, firefox } from '@playwright/test';
 
 const execFileAsync = promisify(execFile);
-const require = createRequire(import.meta.url);
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const conformanceRoot = path.resolve(scriptDir, '..');
 const pkgRoot = path.resolve(conformanceRoot, '..');
@@ -21,8 +19,6 @@ const defaultOracleBin =
   process.version === EXPECTED_ORACLE_VERSION && process.release?.name === 'node'
     ? process.execPath
     : path.join(os.homedir(), '.local/node-v24.23.0/bin/node');
-const distContextWasmPath = path.join(pkgRoot, 'dist/context-esbuild.wasm');
-const externalContextWasmPath = '/__conformance__/context-esbuild.wasm';
 
 const VALID_STATUSES = new Set(['conforms', 'diverged', 'enosys-intentional', 'unverified']);
 const VALID_LANES = new Set(['core-loader', 'fs-process-http', 'sqlite-crypto-zlib']);
@@ -271,37 +267,15 @@ function compareOutputs(nativeRes, browserRes, mode = 'stdout-json', expectedExi
   return { match: true, reason: null };
 }
 
-function resolveBootOptions(
-  rawBootOptions,
-  { previewPort, contextCompilerWasmURL, extraBootOptions },
-) {
+function resolveBootOptions(rawBootOptions, { previewPort, extraBootOptions }) {
   const boot = {
     ...(rawBootOptions ? structuredClone(rawBootOptions) : {}),
     ...(extraBootOptions ? structuredClone(extraBootOptions) : {}),
   };
-  if (boot.asyncContext === 'experimental' && contextCompilerWasmURL) {
-    boot.contextCompilerWasmURL = contextCompilerWasmURL;
-  }
   if (isPlainObject(boot.preview) && typeof boot.preview.origin === 'string') {
     boot.preview.origin = boot.preview.origin.replaceAll('{{PREVIEW_PORT}}', String(previewPort));
   }
   return boot;
-}
-
-async function ensureContextCompilerWasmRoute(context) {
-  if (existsSync(distContextWasmPath)) {
-    return undefined;
-  }
-  const wasmBytes = await readFile(require.resolve('esbuild-wasm/esbuild.wasm'));
-  await context.route(`**${externalContextWasmPath}`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/wasm',
-      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
-      body: wasmBytes,
-    });
-  });
-  return externalContextWasmPath;
 }
 
 async function runGuestBrowserProbe(
@@ -684,7 +658,6 @@ async function runHttpPreviewRow({
   baseUrl,
   port,
   previewPort,
-  contextCompilerWasmURL,
   extraBootOptions,
   entry,
   files,
@@ -699,7 +672,6 @@ async function runHttpPreviewRow({
 
   const bootOptions = resolveBootOptions(row.bootOptions, {
     previewPort,
-    contextCompilerWasmURL,
     extraBootOptions,
   });
   const previewCallOptions = isPlainObject(row.previewOptions?.preview)
@@ -930,12 +902,6 @@ async function main() {
       const launcher = opts.browser === 'firefox' ? firefox : chromium;
       browser = await launcher.launch({ headless: true });
       const context = await browser.newContext({ baseURL: baseUrl });
-      const needsContextWasm =
-        opts.bootOptions?.asyncContext === 'experimental' ||
-        probeRows.some((r) => r.bootOptions && r.bootOptions.asyncContext === 'experimental');
-      const contextCompilerWasmURL = needsContextWasm
-        ? await ensureContextCompilerWasmRoute(context)
-        : undefined;
       const page = await context.newPage();
       await page.goto('/');
 
@@ -963,7 +929,6 @@ async function main() {
               baseUrl,
               port: opts.port,
               previewPort,
-              contextCompilerWasmURL,
               extraBootOptions: opts.bootOptions,
               entry,
               files,
@@ -971,7 +936,6 @@ async function main() {
           }
           const bootOptions = resolveBootOptions(row.bootOptions, {
             previewPort,
-            contextCompilerWasmURL,
             extraBootOptions: opts.bootOptions,
           });
           const nRes = await runNativeProbe(opts.oracleBin, entry, files, '/work');

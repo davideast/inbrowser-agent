@@ -108,11 +108,19 @@ jobs:
         run: |
           export NODE_ORACLE_BIN="$(command -v node)"
           bun run --cwd packages/node conformance:diff -- --strict --json-out conformance-report.json
+      - name: Experimental asyncContext differential conformance (no regress)
+        env:
+          PORT: '4684'
+        run: |
+          export NODE_ORACLE_BIN="$(command -v node)"
+          bun run --cwd packages/node conformance:diff:async-context -- --strict-no-regress --json-out conformance-async-context-report.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: node-conformance-report
-          path: packages/node/conformance-report.json
+          path: |
+            packages/node/conformance-report.json
+            packages/node/conformance-async-context-report.json
           if-no-files-found: ignore
           retention-days: 7
 

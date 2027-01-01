@@ -114,7 +114,6 @@ describe('default resource policy', () => {
         interruptGraceMs: 250,
         storeMs: 7000,
         downloadMs: 20000,
-        contextCompilerMs: 20000,
         httpRequestMs: 20000,
         previewLookupMs: 30000,
         previewHostRequestMs: 120000,

@@ -58,20 +58,19 @@ export interface ModulesPolicy {
   /** Published module URLs per process. */
   countPerProcess: number;
   /**
-   * Source-map text retained per process so experimental async context can
-   * report original stack positions. A script past the bound keeps the
-   * positions of its compiled form.
+   * Edit-span budget retained per process (64 bytes per span plus script name)
+   * so experimental async context can report original stack positions. A script
+   * past the bound keeps the positions of its compiled form.
    */
   contextSourceMapBytes: number;
   /**
-   * Source bytes the experimental async-context compiler accepts per
-   * compilation, checked before and after the loader's own rewriting.
+   * UTF-8 source bytes the experimental in-process async-context compiler
+   * accepts per compilation.
    */
   contextSourceBytes: number;
   /**
-   * Compiled bytes (code plus inline source map) the compiler may reply with.
-   * The reply buffer is growable up to this bound plus an 8-byte header and is
-   * committed only as replies need it.
+   * UTF-8 rewritten source bytes the experimental in-process async-context
+   * compiler may emit per compilation.
    */
   contextOutputBytes: number;
 }
@@ -204,8 +203,6 @@ export interface TimersPolicy {
   storeMs: number;
   /** One package download or archive stream. */
   downloadMs: number;
-  /** One experimental browser compilation. */
-  contextCompilerMs: number;
   /** One outbound browser HTTP request. */
   httpRequestMs: number;
   /** Host wait for a guest to listen on the previewed port. */
@@ -338,7 +335,6 @@ export const DEFAULT_RESOURCE_POLICY: ResourcePolicy = Object.freeze({
     interruptGraceMs: 250,
     storeMs: 7000,
     downloadMs: 20000,
-    contextCompilerMs: 20000,
     httpRequestMs: 20000,
     previewLookupMs: 30000,
     previewHostRequestMs: 120000,
@@ -384,8 +380,7 @@ const SPECIFIC_MAXIMA: Readonly<Record<string, Readonly<Record<string, number>>>
     maxTotalBytes: 4096 * MiB,
     maxOpenDescriptors: 1 * MiB,
   },
-  // The reply length travels in a signed 32-bit header word, and the buffer
-  // reserves its maximum as address space up front.
+  // Bounds in-process parse and rewritten-source memory per compilation.
   modules: { contextSourceBytes: 256 * MiB, contextOutputBytes: 1024 * MiB },
   http: { responseBytes: 64 * MiB },
   child: {

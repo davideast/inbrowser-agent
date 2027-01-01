@@ -9,5 +9,5 @@
   "bootOptions": {
     "asyncContext": "experimental"
   },
-  "notes": "Diverged in Chromium against Node v24.23.0: non-string eval and post-await direct eval match, but direct eval(\"await 1\") throws Error instead of SyntaxError, and multi-argument direct eval throws ENOSYS instead of returning 3."
+  "notes": "Diverged in Chromium against Node v24.23.0: non-string eval, post-await direct eval, and direct eval(\"await 1\") throwing SyntaxError match, but multi-argument direct eval throws ENOSYS instead of returning 3."
 }

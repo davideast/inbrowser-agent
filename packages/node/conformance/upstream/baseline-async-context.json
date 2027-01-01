@@ -4,10 +4,11 @@
     "asyncContext": "experimental"
   },
   "total": 83,
-  "ok": 64,
+  "ok": 66,
   "flaky": [],
   "passing": [
     "parallel/test-als-defaultvalue.js",
+    "parallel/test-async-hooks-async-await.js",
     "parallel/test-async-hooks-asyncresource-constructor.js",
     "parallel/test-async-hooks-close-during-destroy.js",
     "parallel/test-async-hooks-constructor.js",
@@ -46,6 +47,7 @@
     "async-hooks/test-async-local-storage-async-functions.js",
     "async-hooks/test-async-local-storage-enable-disable.js",
     "async-hooks/test-async-local-storage-enter-with.js",
+    "async-hooks/test-async-local-storage-errors.js",
     "async-hooks/test-async-local-storage-misc-stores.js",
     "async-hooks/test-async-local-storage-nested.js",
     "async-hooks/test-async-local-storage-no-mix-contexts.js",
@@ -73,7 +75,6 @@
     "async-hooks/test-unhandled-rejection-context.js"
   ],
   "failing": {
-    "parallel/test-async-hooks-async-await.js": "fail",
     "parallel/test-async-hooks-execution-async-resource-await.js": "fail",
     "parallel/test-async-hooks-execution-async-resource.js": "fail",
     "parallel/test-async-hooks-fatal-error.js": "fail",
@@ -84,7 +85,6 @@
     "async-hooks/test-async-exec-resource-http-agent.js": "fail",
     "async-hooks/test-async-exec-resource-http.js": "fail",
     "async-hooks/test-async-exec-resource-match.js": "fail",
-    "async-hooks/test-async-local-storage-errors.js": "fail",
     "async-hooks/test-async-local-storage-http-agent.js": "fail",
     "async-hooks/test-async-local-storage-http.js": "fail",
     "async-hooks/test-callback-error.js": "fail",

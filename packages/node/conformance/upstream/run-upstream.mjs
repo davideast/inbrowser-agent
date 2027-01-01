@@ -9,8 +9,6 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = process.env.INBROWSER_NODE_PKG || path.resolve(scriptDir, '../..');
 const require = createRequire(path.join(pkgRoot, 'package.json'));
 const { chromium, firefox } = require('@playwright/test');
-const distContextWasmPath = path.join(pkgRoot, 'dist/context-esbuild.wasm');
-const externalContextWasmPath = '/__conformance__/context-esbuild.wasm';
 
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -164,16 +162,6 @@ async function main() {
   const configuredBootOptions = { ...suite.bootOptions, ...(opts.bootOptions ?? {}) };
   const hasCustomBoot = Object.keys(configuredBootOptions).length > 0;
   const needsAsyncHooks = suiteNames.some((n) => n.startsWith('async-hooks/'));
-  const needsExternalWasm =
-    configuredBootOptions.asyncContext === 'experimental' &&
-    !configuredBootOptions.contextCompilerWasmURL &&
-    !fs.existsSync(distContextWasmPath);
-  const contextWasmBytes = needsExternalWasm
-    ? fs.readFileSync(require.resolve('esbuild-wasm/esbuild.wasm'))
-    : null;
-  const runtimeBootOptions = needsExternalWasm
-    ? { ...configuredBootOptions, contextCompilerWasmURL: externalContextWasmPath }
-    : configuredBootOptions;
 
   const tree = await ensureUpstream({ includeAsyncHooks: needsAsyncHooks });
   const base = path.join(tree, 'test');
@@ -257,16 +245,6 @@ async function main() {
       const launcher = opts.browser === 'firefox' ? firefox : chromium;
       browser = await launcher.launch({ headless: true });
       const ctx = await browser.newContext();
-      if (contextWasmBytes) {
-        await ctx.route(`**${externalContextWasmPath}`, async (route) => {
-          await route.fulfill({
-            status: 200,
-            contentType: 'application/wasm',
-            headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
-            body: contextWasmBytes,
-          });
-        });
-      }
       page = await ctx.newPage();
       page.on('crash', () => {
         crashed = true;
@@ -279,7 +257,7 @@ async function main() {
           window.__boot = boot;
           window.__mod = await import('/runtime.js');
         },
-        { bf: baseFiles, boot: runtimeBootOptions },
+        { bf: baseFiles, boot: configuredBootOptions },
       );
       uses = 0;
     }

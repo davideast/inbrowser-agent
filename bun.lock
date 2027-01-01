@@ -296,7 +296,7 @@
     },
     "packages/node": {
       "name": "@inbrowser/node",
-      "version": "0.11.0",
+      "version": "0.12.1",
       "devDependencies": {
         "@oneidentity/zstd-js": "1.0.3",
         "@playwright/test": "1.58.2",
@@ -310,7 +310,6 @@
         "cjs-module-lexer": "2.1.0",
         "es-module-lexer": "1.7.0",
         "esbuild": "0.28.2",
-        "esbuild-wasm": "0.28.2",
         "events": "3.3.0",
         "memfs": "4.17.0",
         "node-sqlite3-wasm": "0.8.61",
@@ -329,12 +328,6 @@
         "vitest": "5.0.0",
         "wasm-brotli": "2.0.2",
       },
-      "peerDependencies": {
-        "esbuild-wasm": "0.28.2",
-      },
-      "optionalPeers": [
-        "esbuild-wasm",
-      ],
     },
     "packages/relay": {
       "name": "@inbrowser/relay",
@@ -368,7 +361,7 @@
     },
     "packages/sandbox": {
       "name": "@inbrowser/sandbox",
-      "version": "0.6.0",
+      "version": "0.7.0",
       "devDependencies": {
         "@inbrowser/workspace": "workspace:*",
         "@types/bun": "1.3.14",

@@ -117,7 +117,6 @@ import { type TerminalDimensions, terminalDimensions } from './terminal';
 import { closeAllThreadPortsOnExit, installPortLiveness } from './thread-port';
 import { installUncaughtOffer } from './uncaught-hook';
 import { formatWithOptions } from './util-format';
-import { setLoweredFunctionKind } from './util-inspect';
 import { kCustomPromisifiedSymbol } from './util-promisify';
 import { createWasiClass, isWasmBinary } from './wasi';
 import { createWebCompressionStreams } from './web-compression-stream';
@@ -164,12 +163,6 @@ const hostPostMessage = (message: unknown, transfer?: Transferable[]): void => {
 const hostClose = (): void => {
   Reflect.apply(rawHostClose, globalThis, []);
 };
-// Saved before guest code runs: guests may replace these built-ins.
-const savedFunctionToString = Function.prototype.toString;
-const savedGetPrototypeOf = Reflect.getPrototypeOf;
-// This bundle is not compiled, so these are the engine's own prototypes.
-const asyncFunctionPrototype = Reflect.getPrototypeOf(async () => {});
-const asyncGeneratorFunctionPrototype = Reflect.getPrototypeOf(async function* () {});
 const shimNextTick = browserProcess.nextTick.bind(browserProcess);
 
 function createProcessEnvProxy(initial: unknown): Record<string, string | undefined> {
@@ -365,14 +358,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     return;
   }
   if (boot.asyncContext !== undefined && boot.asyncContext !== 'experimental') {
-    hostPostMessage({ type: 'exit', code: 1 });
-    hostClose();
-    return;
-  }
-  if (
-    boot.contextCompilerWasmURL !== undefined &&
-    typeof boot.contextCompilerWasmURL !== 'string'
-  ) {
     hostPostMessage({ type: 'exit', code: 1 });
     hostClose();
     return;
@@ -1294,8 +1279,12 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     // two-turn window intact so unreferenced timer churn cannot starve drain,
     // while starting a fresh two-turn window on every alive -> idle transition.
     idleTimer = hostSetTimeout(() => {
-      if (exitPosted || isAlive()) {
-        idleTimer = undefined;
+      idleTimer = undefined;
+      if (exitPosted) return;
+      const flushed = asyncContext?.flushDestroys() === true;
+      if (exitPosted || isAlive() || idleTimer !== undefined) return;
+      if (flushed) {
+        idle();
         return;
       }
       idleTimer = hostSetTimeout(() => {
@@ -2493,25 +2482,6 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       ? (base) => asyncContext.createEventEmitterAsyncResource(base)
       : undefined,
   });
-  // Experimental mode lowers async functions to ordinary ones, so the engine no
-  // longer classifies them. A function the compiler lowered is recognizable from
-  // its source, read through the saved built-in: its whole body is one call to
-  // the compiler's helper, after the guard against `new` that the runtime gives
-  // lowered `function` forms. It must also carry the async prototype the
-  // runtime's marking gave it, so a package's own down-levelled function with
-  // the same shape stays an ordinary function, as in Node.
-  if (asyncContext)
-    setLoweredFunctionKind((value) => {
-      const helper =
-        /^(?:[^{=]*\{\s*(?:if \(new\.target\) __contextEval_\w+\.x\(new\.target\);\s*)?return\s+|[^{=]*=>\s*)(__async(?:Generator)?)\d*\((?:this|null),/.exec(
-          Reflect.apply(savedFunctionToString, value, []) as string,
-        )?.[1];
-      if (helper === undefined) return undefined;
-      const generator = helper === '__asyncGenerator';
-      const marked = generator ? asyncGeneratorFunctionPrototype : asyncFunctionPrototype;
-      if (savedGetPrototypeOf(value) !== marked) return undefined;
-      return generator ? 'AsyncGeneratorFunction' : 'AsyncFunction';
-    });
   setGuestProcess(process);
   installNullProtoCtorTracking();
   if (!Object.prototype.hasOwnProperty.call(process, Symbol.toStringTag)) {
@@ -3393,12 +3363,8 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
       idle();
       return;
     }
-    const [compileContext] = await Promise.all([
-      asyncContext
-        ? createContextCompiler(asyncContext.modules, boot.contextCompilerWasmURL)
-        : undefined,
-      syncHelperReady,
-    ]);
+    await syncHelperReady;
+    const compileContext = asyncContext ? createContextCompiler(asyncContext.modules) : undefined;
     asyncContext?.install();
     // Install perf_hooks eagerly so timerify/eventLoopUtilization/nodeTiming and
     // Node's global PerformanceObserver are present before entry/preloads run,

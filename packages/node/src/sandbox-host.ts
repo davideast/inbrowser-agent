@@ -1,4 +1,4 @@
-import { assetLocation, contextCompilerWasmLocation } from './asset-location';
+import { assetLocation } from './asset-location';
 import type { FilesystemChange } from './filesystem-watch';
 import { validateHttpHeaderPolicy } from './http-header-policy';
 import {
@@ -70,7 +70,6 @@ const HOST_BOOT_OPTION_KEYS = new Set([
   'serviceWorker',
   'claimOnUncontrolled',
   'preview',
-  'contextCompilerWasmURL',
 ]);
 
 function validateAndSnapshotHostBoot(raw: unknown): BootOptions | undefined {
@@ -88,7 +87,6 @@ function validateAndSnapshotHostBoot(raw: unknown): BootOptions | undefined {
       raw.httpAgentMode !== 'socket' &&
       raw.httpAgentMode !== 'fetch') ||
     (raw.assetBaseURL !== undefined && typeof raw.assetBaseURL !== 'string') ||
-    (raw.contextCompilerWasmURL !== undefined && typeof raw.contextCompilerWasmURL !== 'string') ||
     (raw.packageCacheBackend !== undefined && !isPackageCacheBackend(raw.packageCacheBackend))
   )
     throw fault('EINVAL', 'Invalid sandbox host bootOptions');
@@ -99,7 +97,6 @@ function validateAndSnapshotHostBoot(raw: unknown): BootOptions | undefined {
   const preview = parsePreviewOptions(raw.preview, locOrigin);
   if (typeof location === 'object' && location !== null && typeof location.href === 'string') {
     if (raw.assetBaseURL !== undefined) assetLocation(raw.assetBaseURL, location.href);
-    contextCompilerWasmLocation(raw.contextCompilerWasmURL, location.href);
   }
   const omitHeaders =
     raw.httpOmitHeaders !== undefined ? validateHttpHeaderPolicy(raw.httpOmitHeaders) : undefined;
@@ -268,9 +265,6 @@ function mergeBootOptions(clientRaw: unknown, hostBoot: BootOptions | undefined)
     ...(asyncContext !== undefined ? { asyncContext } : {}),
     ...(packageCacheBackend !== undefined ? { packageCacheBackend } : {}),
     ...(hostBoot?.assetBaseURL !== undefined ? { assetBaseURL: hostBoot.assetBaseURL } : {}),
-    ...(hostBoot?.contextCompilerWasmURL !== undefined
-      ? { contextCompilerWasmURL: hostBoot.contextCompilerWasmURL }
-      : {}),
     ...(hostBoot?.serviceWorker !== undefined ? { serviceWorker: hostBoot.serviceWorker } : {}),
     ...(hostBoot?.claimOnUncontrolled !== undefined
       ? { claimOnUncontrolled: hostBoot.claimOnUncontrolled }

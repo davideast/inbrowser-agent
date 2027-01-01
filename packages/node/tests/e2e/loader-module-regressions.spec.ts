@@ -1,29 +1,5 @@
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
-import { type BrowserContext, expect, test } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import type * as RuntimeModule from '../../src/index';
-
-const nodeRequire = createRequire(import.meta.url);
-const distContextWasmPath = fileURLToPath(
-  new URL('../../dist/context-esbuild.wasm', import.meta.url),
-);
-const externalContextWasmPath = '/__test__/context-esbuild.wasm';
-
-async function resolveContextCompilerWasmURL(context: BrowserContext): Promise<string | undefined> {
-  if (existsSync(distContextWasmPath)) return undefined;
-  const wasmBytes = await readFile(nodeRequire.resolve('esbuild-wasm/esbuild.wasm'));
-  await context.route(`**${externalContextWasmPath}`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/wasm',
-      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
-      body: wasmBytes,
-    });
-  });
-  return externalContextWasmPath;
-}
 
 test('exports/imports ordering, self-ref, shadows, format autodetect, and BOM/query canonicalization', async ({
   page,
@@ -1013,17 +989,14 @@ test('require() of ES modules shares live instances across load orders, mocks, a
 });
 
 test('require() of ES modules preserves AsyncLocalStorage, live bindings, and stack lines under experimental asyncContext', async ({
-  context,
   page,
 }) => {
-  const contextCompilerWasmURL = await resolveContextCompilerWasmURL(context);
   await page.goto('/');
-  const result = await page.evaluate(async (wasmURL) => {
+  const result = await page.evaluate(async () => {
     const runtimeUrl = '/runtime.js';
     const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
     const container = await BrowserContainer.boot({
       asyncContext: 'experimental',
-      ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
     });
     try {
       await container.mount({
@@ -1088,7 +1061,7 @@ test('require() of ES modules preserves AsyncLocalStorage, live bindings, and st
     } finally {
       await container.teardown().catch(() => {});
     }
-  }, contextCompilerWasmURL);
+  });
   expect(result.stderr).toBe('');
   expect(result.code).toBe(0);
   expect(result.stdout).toBe('REQ_ESM_ALS_OK');

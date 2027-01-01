@@ -1,29 +1,5 @@
-import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
-import { type BrowserContext, expect, test } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 import type * as RuntimeModule from '../../src/index';
-
-const require = createRequire(import.meta.url);
-const distContextWasmPath = fileURLToPath(
-  new URL('../../dist/context-esbuild.wasm', import.meta.url),
-);
-const externalContextWasmPath = '/__test__/context-esbuild.wasm';
-
-async function resolveContextCompilerWasmURL(context: BrowserContext): Promise<string | undefined> {
-  if (existsSync(distContextWasmPath)) return undefined;
-  const wasmBytes = await readFile(require.resolve('esbuild-wasm/esbuild.wasm'));
-  await context.route(`**${externalContextWasmPath}`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/wasm',
-      headers: { 'Cross-Origin-Resource-Policy': 'same-origin' },
-      body: wasmBytes,
-    });
-  });
-  return externalContextWasmPath;
-}
 
 const VM_SCRIPT = `
 const assert = require('node:assert');
@@ -273,18 +249,15 @@ test('vm context semantics, option validation, and runInThisContext parity', asy
 });
 
 test('experimental asyncContext handles non-reference eval, sloppy eval, vm async hoist, __async comments, and anon default export', async ({
-  context,
   page,
 }) => {
-  const wasmURL = await resolveContextCompilerWasmURL(context);
   await page.goto('/');
   const result = await page.evaluate(
-    async ({ wasmURL, vmScript }) => {
+    async ({ vmScript }) => {
       const runtimeUrl = '/runtime.js';
       const { BrowserContainer } = (await import(runtimeUrl)) as typeof RuntimeModule;
       const container = await BrowserContainer.boot({
         asyncContext: 'experimental',
-        ...(wasmURL ? { contextCompilerWasmURL: wasmURL } : {}),
       });
       try {
         await container.mount({
@@ -363,7 +336,7 @@ test('experimental asyncContext handles non-reference eval, sloppy eval, vm asyn
         await container.teardown().catch(() => {});
       }
     },
-    { wasmURL, vmScript: VM_SCRIPT },
+    { vmScript: VM_SCRIPT },
   );
   expect(result.vm.stderr).toBe('');
   expect(result.vm.stdout).toBe('VM_OK');

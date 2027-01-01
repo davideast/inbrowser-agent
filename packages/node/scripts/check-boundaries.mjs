@@ -136,6 +136,7 @@ const guestInternal = (file) =>
   file === 'sync-wait-worker.ts' ||
   file === 'worker-threads.ts' ||
   file === 'context-compiler.ts' ||
+  file === 'context-native-await.ts' ||
   file.startsWith('builtins/') ||
   file.startsWith('node-internal/') ||
   file.startsWith('test-runner/');
@@ -171,7 +172,7 @@ if (graph.has('sync-wait-worker.ts')) {
     file === 'child-process.ts' ||
     file === 'worker-threads.ts' ||
     file === 'context-compiler.ts' ||
-    file === 'context-compiler-worker.ts' ||
+    file === 'context-native-await.ts' ||
     file.startsWith('builtins/') ||
     file.startsWith('test-runner/');
   const seen = new Set();

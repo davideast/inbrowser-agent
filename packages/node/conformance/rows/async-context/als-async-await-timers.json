@@ -9,5 +9,5 @@
   "bootOptions": {
     "asyncContext": "experimental"
   },
-  "notes": "Verified differentially against Node v24.23.0 with asyncContext: experimental (serving esbuild.wasm via contextCompilerWasmURL against default dist/): concurrent interleaved async/await + timers + microtasks + nextTick, nested run/throw restoration, exit, scoped enterWith, AsyncResource/AsyncLocalStorage.bind/snapshot, disable/re-enable, executionAsyncId/triggerAsyncId, and dynamic Function/AsyncFunction constructors."
+  "notes": "Verified differentially against Node v24.23.0 with asyncContext: experimental (in-process native-await compiler against default dist/): concurrent interleaved async/await + timers + microtasks + nextTick, nested run/throw restoration, exit, scoped enterWith, AsyncResource/AsyncLocalStorage.bind/snapshot, disable/re-enable, executionAsyncId/triggerAsyncId, and dynamic Function/AsyncFunction constructors."
 }

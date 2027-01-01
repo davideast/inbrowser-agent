@@ -25,7 +25,7 @@ function listRuntimeAssets(rootDir: string): string[] {
         walk(full);
         continue;
       }
-      if (entry.name.endsWith('.map') || entry.name === 'context-esbuild.wasm') continue;
+      if (entry.name.endsWith('.map')) continue;
       out.push(relative(rootDir, full).split('\\').join('/'));
     }
   }

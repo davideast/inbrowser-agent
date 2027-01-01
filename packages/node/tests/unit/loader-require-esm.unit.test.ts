@@ -3,13 +3,15 @@ import { createRequire, registerHooks as registerHostHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build, transformSync } from 'esbuild';
+import { build } from 'esbuild';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import {
   PROCESS_BUNDLE_ALIAS,
   createNodeInternalPlugin,
 } from '../../scripts/node-internal-plugin.mjs';
-import { createLoweredMarks, markLowered } from '../../src/context-lowered';
+import { createAsyncContext } from '../../src/async-context';
+import { createLoweredMarks } from '../../src/context-lowered';
+import { compileNativeAwait } from '../../src/context-native-await';
 import { createScriptMaps } from '../../src/context-stack';
 import { parseExecArgv } from '../../src/exec-argv';
 import { createFs } from '../../src/fs';
@@ -691,9 +693,32 @@ describe('loader require(esm) integration', () => {
   });
 
   it('keeps strict mode, hoisted async default name, lineOffset: 2, and moduleContext links under compileContext', async () => {
+    const SavedPromise = globalThis.Promise;
+    const savedPromiseDesc = Object.getOwnPropertyDescriptor(globalThis, 'Promise')!;
+    const savedThenDesc = Object.getOwnPropertyDescriptor(SavedPromise.prototype, 'then')!;
+    const savedQueueMicrotask = globalThis.queueMicrotask;
+    const savedMcDesc = Object.getOwnPropertyDescriptor(globalThis, 'MessageChannel');
+    const savedBcDesc = Object.getOwnPropertyDescriptor(globalThis, 'BroadcastChannel');
+    const ac = createAsyncContext();
     const helper = `__testCtx_${nextHarnessId++}`;
-    Reflect.set(globalThis, helper, createLoweredMarks(helper));
-    cleanups.push(() => Reflect.deleteProperty(globalThis, helper));
+    Reflect.set(globalThis, helper, {
+      ...createLoweredMarks(helper),
+      m: ac.modules.enter,
+      l: ac.modules.leave,
+      s: ac.modules.suspend,
+      r: ac.modules.resume,
+      f: ac.modules.forAwait,
+      ...ac.modules.nativeAwait,
+    });
+    ac.install();
+    cleanups.push(() => {
+      Reflect.deleteProperty(globalThis, helper);
+      Object.defineProperty(globalThis, 'Promise', savedPromiseDesc);
+      Object.defineProperty(SavedPromise.prototype, 'then', savedThenDesc);
+      globalThis.queueMicrotask = savedQueueMicrotask;
+      if (savedMcDesc) Object.defineProperty(globalThis, 'MessageChannel', savedMcDesc);
+      if (savedBcDesc) Object.defineProperty(globalThis, 'BroadcastChannel', savedBcDesc);
+    });
     const scripts = createScriptMaps(1024 * 1024);
     const links: Array<[number, number[]]> = [];
     const seenOpts: Array<{ filename: string; lineOffset?: number; startsStrict: boolean }> = [];
@@ -705,34 +730,22 @@ describe('loader require(esm) integration', () => {
         opts?: { module?: number; script?: { name: string; lineOffset: number } },
       ) => {
         if (!/\b(?:async|await)\b/.test(source)) return source;
-        const lowered = transformSync(source, {
-          loader: 'js',
-          target: 'esnext',
-          supported: {
-            'async-await': false,
-            'async-generator': false,
-            'for-await': false,
-            'import-attributes': true,
-            'import-meta': true,
-            'arbitrary-module-namespace-names': true,
-          },
-          sourcefile: filename,
-          sourcemap: 'inline',
-        }).code;
-        const marked = markLowered(lowered, source, helper, opts?.module !== undefined);
+        const compiled = compileNativeAwait(source, helper, {
+          module: opts?.module,
+          trackEdits: opts?.script !== undefined,
+        });
         seenOpts.push({
           filename,
           lineOffset: opts?.script?.lineOffset,
-          startsStrict: marked.source.startsWith('"use strict";'),
+          startsStrict: /^['"]use strict['"];/.test(compiled.source),
         });
         if (opts?.script) {
-          scripts.register(opts.script.name, marked.source, {
+          scripts.register(opts.script.name, {
             lineOffset: opts.script.lineOffset,
-            firstLineShift: 0,
-            insertions: marked.insertions,
+            edits: compiled.edits,
           });
         }
-        return marked.source;
+        return compiled.source;
       },
       { adjust: scripts.adjust },
     );
