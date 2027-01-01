@@ -5,6 +5,8 @@ import { PreviewCookieJar, pageCookieHeader } from '../../src/preview-cookies';
 import { PreviewRelays } from '../../src/preview-relay';
 import {
   type PreviewHeaders,
+  compareOriginSite,
+  normalizeFetchMetadata,
   normalizeRequestHeaders,
   readFrame,
   validPreviewUrl,
@@ -260,7 +262,7 @@ describe('Cookie edge hardening', () => {
 });
 
 import { gzipSync } from 'node:zlib';
-import { previewFetch } from '../../src/preview-fetch';
+import { deriveFetchMetadata, previewFetch } from '../../src/preview-fetch';
 
 describe('previewFetch gzip bomb and invalid reply', () => {
   it('bounds decoded bytes even when compressed fits, and sends error details on 504/invalid', async () => {
@@ -697,5 +699,271 @@ describe('regression guards', () => {
       body: 'self.ok = 1;',
     });
     expect(await attach.text()).toBe('self.ok = 1;');
+  });
+});
+
+describe('preview Fetch Metadata derivation and validation', () => {
+  const withProps = (
+    req: Request,
+    props: { destination?: string; mode?: string; referrer?: string },
+  ) => {
+    for (const [key, value] of Object.entries(props)) {
+      if (value !== undefined) Object.defineProperty(req, key, { value });
+    }
+    return req;
+  };
+
+  it('validates fetchMetadata strictly against Fetch allowlists', () => {
+    expect(normalizeFetchMetadata({ dest: 'script', mode: 'cors', site: 'same-origin' })).toEqual({
+      dest: 'script',
+      mode: 'cors',
+      site: 'same-origin',
+    });
+    expect(normalizeFetchMetadata({ dest: 'empty', mode: 'no-cors', site: 'same-site' })).toEqual({
+      dest: 'empty',
+      mode: 'no-cors',
+      site: 'same-site',
+    });
+    expect(normalizeFetchMetadata({ dest: 'document', mode: 'navigate', site: 'none' })).toEqual({
+      dest: 'document',
+      mode: 'navigate',
+      site: 'none',
+    });
+    expect(
+      normalizeFetchMetadata({ dest: 'iframe', mode: 'navigate', site: 'cross-site' }),
+    ).toEqual({
+      dest: 'iframe',
+      mode: 'navigate',
+      site: 'cross-site',
+    });
+    expect(normalizeFetchMetadata({ dest: 'json', mode: 'cors' })).toEqual({
+      dest: 'json',
+      mode: 'cors',
+    });
+    expect(normalizeFetchMetadata({ dest: 'fencedframe', mode: 'navigate' })).toEqual({
+      dest: 'fencedframe',
+      mode: 'navigate',
+    });
+    expect(normalizeFetchMetadata({ mode: 'websocket' })).toEqual({ mode: 'websocket' });
+    expect(normalizeFetchMetadata({})).toEqual({});
+
+    for (const bad of [
+      null,
+      undefined,
+      'script',
+      42,
+      [],
+      ['script'],
+      { dest: '' },
+      { dest: 'SCRIPT' },
+      { dest: 'bogus' },
+      { dest: 'script\r\nx-injected: 1' },
+      { dest: 1 },
+      { dest: undefined },
+      { mode: 'CORS' },
+      { mode: 'nested-navigate' },
+      { mode: 'cors\n' },
+      { site: 'SAME-ORIGIN' },
+      { site: 'local' },
+      { site: 'same-origin\r\n' },
+      { site: 'none' },
+      { dest: 'empty', mode: 'cors', site: 'none' },
+      { user: '?1' },
+      { dest: 'empty', extra: 'x' },
+      JSON.parse('{"__proto__":{"dest":"script"}}'),
+    ]) {
+      expect(normalizeFetchMetadata(bad)).toBeUndefined();
+    }
+  });
+
+  it('compares origins conservatively without a Public Suffix List', () => {
+    expect(compareOriginSite('http://localhost:4173/a', 'http://localhost:4173')).toBe(
+      'same-origin',
+    );
+    expect(compareOriginSite('blob:http://localhost:4173/uuid', 'http://localhost:4173')).toBe(
+      'same-origin',
+    );
+    expect(compareOriginSite('http://localhost:4173/', 'http://localhost:4174')).toBe('same-site');
+    expect(compareOriginSite('blob:http://localhost:4173/uuid', 'http://localhost:4174')).toBe(
+      'same-site',
+    );
+    expect(compareOriginSite('http://127.0.0.1:4173/', 'http://127.0.0.1:4174')).toBe('same-site');
+    // Schemeful and distinct-hostname comparisons stay cross-site without a PSL.
+    expect(compareOriginSite('https://localhost:4173/', 'http://localhost:4173')).toBe(
+      'cross-site',
+    );
+    expect(compareOriginSite('http://localhost:4173/', 'http://sub.localhost:4174')).toBe(
+      'cross-site',
+    );
+    expect(compareOriginSite('http://127.0.0.1:4173/', 'http://sub.localhost:4174')).toBe(
+      'cross-site',
+    );
+    expect(compareOriginSite('https://app.example.com/', 'https://p.example.com')).toBe(
+      'cross-site',
+    );
+    for (const opaque of ['', 'null', 'about:client', 'about:blank', 'blob:null/x', 'data:,hi']) {
+      expect(compareOriginSite(opaque, 'http://localhost:4173')).toBe('cross-site');
+    }
+  });
+
+  it('derives Fetch Metadata from Request properties and ignores caller sec-fetch-* headers', () => {
+    const origin = 'http://sub.localhost:4174';
+    expect(
+      deriveFetchMetadata(
+        withProps(
+          new Request(`${origin}/mod.js`, {
+            headers: {
+              origin,
+              'sec-fetch-dest': 'document',
+              'sec-fetch-mode': 'navigate',
+              'sec-fetch-site': 'none',
+            },
+          }),
+          { destination: 'script', mode: 'cors', referrer: '' },
+        ),
+      ),
+    ).toEqual({ dest: 'script', mode: 'cors', site: 'same-origin' });
+
+    // Subresource with no-referrer or about:srcdoc referrer remains same-origin.
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/api`), { destination: '', mode: 'cors', referrer: '' }),
+      ),
+    ).toEqual({ dest: 'empty', mode: 'cors', site: 'same-origin' });
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/api`), {
+          destination: '',
+          mode: 'cors',
+          referrer: 'about:srcdoc',
+        }),
+      ),
+    ).toEqual({ dest: 'empty', mode: 'cors', site: 'same-origin' });
+
+    // Subresource with a foreign Origin or referrer is downgraded.
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/api`, { headers: { origin: 'https://evil.example' } }), {
+          destination: '',
+          mode: 'cors',
+          referrer: `${origin}/`,
+        }),
+      ),
+    ).toEqual({ dest: 'empty', mode: 'cors', site: 'cross-site' });
+
+    // Navigations derive site from referrer and unsafe-method Origin, never sec-fetch-site header.
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/`, { headers: { 'sec-fetch-site': 'same-origin' } }), {
+          destination: 'iframe',
+          mode: 'navigate',
+          referrer: '',
+        }),
+      ),
+    ).toEqual({ dest: 'iframe', mode: 'navigate', site: 'cross-site' });
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/`), {
+          destination: 'iframe',
+          mode: 'navigate',
+          referrer: 'http://localhost:4173/',
+        }),
+      ),
+    ).toEqual({ dest: 'iframe', mode: 'navigate', site: 'cross-site' });
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/next`), {
+          destination: 'iframe',
+          mode: 'navigate',
+          referrer: `${origin}/`,
+        }),
+      ),
+    ).toEqual({ dest: 'iframe', mode: 'navigate', site: 'same-origin' });
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request('http://127.0.0.1:4174/'), {
+          destination: 'iframe',
+          mode: 'navigate',
+          referrer: 'http://127.0.0.1:4173/',
+        }),
+      ),
+    ).toEqual({ dest: 'iframe', mode: 'navigate', site: 'same-site' });
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/submit`, { method: 'POST', headers: { origin } }), {
+          destination: 'iframe',
+          mode: 'navigate',
+          referrer: '',
+        }),
+      ),
+    ).toEqual({ dest: 'iframe', mode: 'navigate', site: 'same-origin' });
+    expect(
+      deriveFetchMetadata(
+        withProps(
+          new Request(`${origin}/submit`, {
+            method: 'POST',
+            headers: { origin: 'https://evil.example' },
+          }),
+          { destination: 'iframe', mode: 'navigate', referrer: `${origin}/` },
+        ),
+      ),
+    ).toEqual({ dest: 'iframe', mode: 'navigate', site: 'cross-site' });
+    expect(
+      deriveFetchMetadata(
+        withProps(
+          new Request('http://127.0.0.1:4174/submit', {
+            method: 'POST',
+            headers: { origin: 'http://127.0.0.1:4173' },
+          }),
+          { destination: 'iframe', mode: 'navigate', referrer: 'https://evil.example/' },
+        ),
+      ),
+    ).toEqual({ dest: 'iframe', mode: 'navigate', site: 'cross-site' });
+
+    // Unknown future destination/mode tokens are omitted instead of failing the request.
+    expect(
+      deriveFetchMetadata(
+        withProps(new Request(`${origin}/x`), {
+          destination: 'future-dest',
+          mode: 'future-mode',
+          referrer: '',
+        }),
+      ),
+    ).toEqual({ site: 'same-origin' });
+  });
+
+  it('strips caller sec-fetch-* from previewFetch headers and sends fetchMetadata separately', async () => {
+    let sent: Record<string, unknown> | undefined;
+    const req = withProps(
+      new Request('http://localhost/mod.js', {
+        headers: {
+          accept: '*/*',
+          'sec-fetch-dest': 'document',
+          'sec-fetch-mode': 'navigate',
+          'sec-fetch-site': 'none',
+          'sec-fetch-user': '?1',
+          'sec-fetch-custom': 'spoof',
+        },
+      }),
+      { destination: 'script', mode: 'cors', referrer: 'http://localhost/' },
+    );
+    const resp = await previewFetch(req, {
+      containerId: 'c',
+      port: 3000,
+      url: '/mod.js',
+      assetBaseURL: 'http://localhost/',
+      policy: resolveResourcePolicy(),
+      alive: async () => true,
+      send(msg, transfer) {
+        sent = msg;
+        const p = transfer[0] as MessagePort;
+        p.postMessage({ version: VERSION, type: 'head', status: 200, headers: {} });
+        p.postMessage({ version: VERSION, type: 'end' });
+      },
+    });
+    expect(resp.status).toBe(200);
+    const headers = sent?.headers as Record<string, string>;
+    expect(Object.keys(headers).filter((k) => k.startsWith('sec-fetch-'))).toEqual([]);
+    expect(sent?.fetchMetadata).toEqual({ dest: 'script', mode: 'cors', site: 'same-origin' });
   });
 });

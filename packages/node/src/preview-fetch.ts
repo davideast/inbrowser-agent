@@ -9,8 +9,13 @@ import {
 import { rewritePreviewLocation } from './preview-location';
 import {
   FrameSender,
+  type PreviewFetchMetadata,
+  type PreviewFetchSite,
   type PreviewFrame,
   WindowMeter,
+  compareOriginSite,
+  isPreviewFetchDest,
+  isPreviewFetchMode,
   normalizeRequestHeaders,
   readFrame,
   validPreviewMethod,
@@ -116,6 +121,71 @@ function injectableCharset(contentType: string): boolean {
 const tick = () => new Promise<undefined>((resolve) => setTimeout(resolve, 0));
 const ignore = () => {};
 
+function stricterSite(a: PreviewFetchSite, b: PreviewFetchSite): PreviewFetchSite {
+  if (a === 'cross-site' || b === 'cross-site') return 'cross-site';
+  if (a === 'same-site' || b === 'same-site') return 'same-site';
+  return a;
+}
+
+function deriveFetchSite(request: Request, targetOrigin: string): PreviewFetchSite {
+  const originHeader = request.headers.get('origin');
+  const referrer = request.referrer;
+  if (request.mode === 'navigate') {
+    // A navigation's FetchEvent clientId is the frame's prior document even
+    // when a cross-origin parent retargets iframe.src, so rely on referrer and
+    // unsafe-method Origin (matching preview-origin-sw.ts crossSite()). A
+    // missing referrer cannot distinguish user-initiated 'none' from a
+    // cross-site no-referrer navigation, so stay conservatively 'cross-site'.
+    const originSite =
+      originHeader !== null && originHeader !== targetOrigin
+        ? compareOriginSite(originHeader, targetOrigin)
+        : undefined;
+    if (referrer && !referrer.startsWith('about:')) {
+      const refSite = compareOriginSite(referrer, targetOrigin);
+      return originSite ? stricterSite(refSite, originSite) : refSite;
+    }
+    if (originSite) return originSite;
+    const method = request.method.toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD' && originHeader === targetOrigin)
+      return 'same-origin';
+    return 'cross-site';
+  }
+  // Subresource requests reach a service worker only from its own same-origin
+  // controlled clients (including same-origin blob:/about: contexts). Still
+  // downgrade if an explicit Origin or resolved referrer points elsewhere.
+  let site: PreviewFetchSite = 'same-origin';
+  if (originHeader !== null && originHeader !== targetOrigin)
+    site = stricterSite(site, compareOriginSite(originHeader, targetOrigin));
+  if (referrer && !referrer.startsWith('about:'))
+    site = stricterSite(site, compareOriginSite(referrer, targetOrigin));
+  return site;
+}
+
+/**
+ * Derives Fetch Metadata from a service-worker `FetchEvent.request` for a
+ * same-origin-handled preview route. Caller-supplied `sec-fetch-*` headers are
+ * never read here; `sec-fetch-user` is omitted because `FetchEvent` does not
+ * expose user activation.
+ */
+export function deriveFetchMetadata(request: Request): PreviewFetchMetadata | undefined {
+  const rawDest = typeof request.destination === 'string' ? request.destination : undefined;
+  const dest = rawDest === '' ? 'empty' : rawDest;
+  const mode = typeof request.mode === 'string' ? request.mode : undefined;
+  let targetOrigin = '';
+  try {
+    targetOrigin = new URL(request.url).origin;
+  } catch {
+    targetOrigin = '';
+  }
+  const out: PreviewFetchMetadata = {};
+  if (dest !== undefined && isPreviewFetchDest(dest)) out.dest = dest;
+  if (mode !== undefined && isPreviewFetchMode(mode)) out.mode = mode;
+  if (targetOrigin && targetOrigin !== 'null') out.site = deriveFetchSite(request, targetOrigin);
+  return out.dest !== undefined || out.mode !== undefined || out.site !== undefined
+    ? out
+    : undefined;
+}
+
 /** Builds an error response embeddable under require-corp for this target's mode. */
 function errResponse(
   status: number,
@@ -145,9 +215,10 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
   const builtHeaders: Record<string, string> = Object.create(null);
   for (const [name, value] of request.headers) {
     const lower = name.toLowerCase();
-    if (lower === '__proto__' || lower === 'cookie') continue;
+    if (lower === '__proto__' || lower === 'cookie' || lower.startsWith('sec-fetch-')) continue;
     builtHeaders[lower] = value;
   }
+  const fetchMetadata = deriveFetchMetadata(request);
   // A fetch event does not show the Accept-Encoding of fetch() or navigation
   // requests, so offer the guest what the head handler can decode. A browser
   // sends identity with Range (compressed bytes do not line up with byte
@@ -869,6 +940,7 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
           url: target.url,
           headers: outHeaders,
           bodyLength,
+          ...(fetchMetadata ? { fetchMetadata } : {}),
           ...(target.cookieContext
             ? {
                 crossSite: target.cookieContext.crossSite,

@@ -28,7 +28,13 @@ import { PreviewBridges } from './preview-bridge';
 import { validatePreviewClientScript } from './preview-client';
 import { type PreviewOriginOptions, parsePreviewOptions } from './preview-origin';
 import { type PreviewHeadHook, PreviewRelays, type PreviewStreams } from './preview-relay';
-import { normalizeRequestHeaders, validPreviewMethod, validPreviewUrl } from './preview-stream';
+import {
+  compareOriginSite,
+  normalizeFetchMetadata,
+  normalizeRequestHeaders,
+  validPreviewMethod,
+  validPreviewUrl,
+} from './preview-stream';
 export type { PreviewStreams } from './preview-relay';
 import {
   type CheckpointReceipt,
@@ -1431,6 +1437,10 @@ export class BrowserContainer {
       }
       const bodyLength = message.bodyLength;
       const headers = normalizeRequestHeaders(message.headers, this.policy.http.headerBytes);
+      const fetchMetadata =
+        message.fetchMetadata === undefined
+          ? undefined
+          : normalizeFetchMetadata(message.fetchMetadata);
       if (
         message.version !== VERSION ||
         message.containerId !== this.id ||
@@ -1439,6 +1449,7 @@ export class BrowserContainer {
         !validPreviewUrl(message.url) ||
         !validPreviewMethod(message.method) ||
         !headers ||
+        (message.fetchMetadata !== undefined && !fetchMetadata) ||
         (bodyLength !== null &&
           (typeof bodyLength !== 'number' ||
             !Number.isSafeInteger(bodyLength) ||
@@ -1499,6 +1510,22 @@ export class BrowserContainer {
         return;
       }
       headers.host = expectedHost;
+      // Re-populate Fetch Metadata solely from the separately validated,
+      // allowlisted envelope field derived by the service worker from the
+      // FetchEvent Request, never from caller-supplied `headers`.
+      if (fetchMetadata) {
+        if (fetchMetadata.dest !== undefined) headers['sec-fetch-dest'] = fetchMetadata.dest;
+        if (fetchMetadata.mode !== undefined) headers['sec-fetch-mode'] = fetchMetadata.mode;
+        if (fetchMetadata.site !== undefined) {
+          let site = fetchMetadata.site;
+          if (Object.hasOwn(headers, 'origin') && headers.origin !== origin) {
+            const originSite = compareOriginSite(headers.origin, origin);
+            if (site === 'same-origin' || site === 'none' || originSite === 'cross-site')
+              site = originSite;
+          }
+          headers['sec-fetch-site'] = site;
+        }
+      }
       if (
         bodyLength !== null &&
         (bodyLength > 0 || (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS'))

@@ -10,6 +10,7 @@ import { derivePreviewId, newPreviewSecret, previewOriginFor } from './preview-o
 import type { PreviewHeadHook } from './preview-relay';
 import {
   type PreviewHeaders,
+  normalizeFetchMetadata,
   normalizeRequestHeaders,
   validPreviewMethod,
   validPreviewUrl,
@@ -362,7 +363,14 @@ class Bridge {
     // Pass malformed shapes through with stubbed bad fields so host forwardHttp
     // returns a clean 400 head/end instead of reply.close() dangling until alive.
     const headers = normalizeRequestHeaders(data.headers, this.host.policy.http.headerBytes);
-    if (!validPreviewUrl(data.url) || !validPreviewMethod(data.method) || !headers) {
+    const fetchMetadata =
+      data.fetchMetadata === undefined ? undefined : normalizeFetchMetadata(data.fetchMetadata);
+    if (
+      !validPreviewUrl(data.url) ||
+      !validPreviewMethod(data.method) ||
+      !headers ||
+      (data.fetchMetadata !== undefined && !fetchMetadata)
+    ) {
       this.host.forward({ type: 'http' }, reply, undefined, this.origin);
       return;
     }
@@ -383,6 +391,13 @@ class Bridge {
     // injection under crossSite=false with jar cookies attached.
     let crossSite = data.crossSite === true;
     if (Object.hasOwn(headers, 'origin') && headers.origin !== this.origin) crossSite = true;
+    if (fetchMetadata?.site !== undefined && fetchMetadata.site !== 'same-origin') crossSite = true;
+    const forwardedMetadata =
+      fetchMetadata &&
+      crossSite &&
+      (fetchMetadata.site === 'same-origin' || fetchMetadata.site === 'none')
+        ? { ...fetchMetadata, site: 'cross-site' as const }
+        : fetchMetadata;
     const cookie = omit
       ? undefined
       : this.cookies.cookieHeader(
@@ -406,6 +421,7 @@ class Bridge {
         url: data.url,
         headers,
         bodyLength: data.bodyLength,
+        ...(forwardedMetadata ? { fetchMetadata: forwardedMetadata } : {}),
       },
       reply,
       (head) => {
