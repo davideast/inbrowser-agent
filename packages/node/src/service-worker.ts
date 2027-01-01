@@ -82,6 +82,30 @@ export function installRuntimeServiceWorker(options: RuntimeServiceWorkerOptions
   // One service worker serves several containers, so each container's policy
   // lives in its owner record rather than in a realm-wide accessor.
   const owners = new Map<string, Owner>();
+  const socketSources = new Map<string, Promise<string | undefined>>();
+  const loadSocketSource = (baseURL: string): Promise<string | undefined> => {
+    const existing = socketSources.get(baseURL);
+    if (existing) return existing;
+    const url = new URL('preview-socket.js', baseURL).href;
+    const pending = fetch(url, { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) {
+          socketSources.delete(baseURL);
+          return undefined;
+        }
+        return await res.text();
+      })
+      .catch(() => {
+        socketSources.delete(baseURL);
+        return undefined;
+      });
+    if (socketSources.size >= 16) {
+      const oldest = socketSources.keys().next().value;
+      if (oldest !== undefined) socketSources.delete(oldest);
+    }
+    socketSources.set(baseURL, pending);
+    return pending;
+  };
   const discovering = new Map<string, Promise<void>>();
   const discoverWakers = new Map<string, () => void>();
   const unregSeq = new Map<string, number>();
@@ -525,11 +549,16 @@ export function installRuntimeServiceWorker(options: RuntimeServiceWorkerOptions
           });
         }
         const clientId = owner.clientId;
+        const isWorkerEntry =
+          (request.destination === 'worker' || request.destination === 'sharedworker') &&
+          request.mode === 'same-origin';
+        const socketSource = isWorkerEntry ? await loadSocketSource(assetBaseURL) : undefined;
         return previewFetch(request, {
           containerId,
           port: portNum,
           url: pathname + url.search,
           assetBaseURL,
+          ...(socketSource !== undefined ? { socketSource } : {}),
           policy: owner.policy,
           send: (message, transfer) =>
             client.postMessage({ ...message, __inbrowser: TAG }, transfer),
