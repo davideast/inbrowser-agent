@@ -275,13 +275,47 @@ describe('packageFiles', () => {
       { name: 'PaxHeaders.0/n', type: 120, data: paxRecord('path', 'package/build/addon.node') },
       { name: 'package/safe.js', data: 'bin' },
     ]);
-    expect(await failureCode(packageFiles(nativeNodePax, signal))).toBe('ENOSYS');
+    await expect(packageFiles(nativeNodePax, signal)).rejects.toMatchObject({
+      code: 'ENOSYS',
+      message: 'Native addons are not supported by the browser installer: build/addon.node',
+    });
+    await expect(
+      packageFiles(nativeNodePax, signal, { packageName: 'node_modules/demo' }),
+    ).rejects.toMatchObject({
+      code: 'ENOSYS',
+      message:
+        'Native addons are not supported by the browser installer: node_modules/demo (build/addon.node)',
+    });
 
     const bindingGypGnu = tarGz([
       { name: '././@LongLink', type: 76, data: 'package/binding.gyp\0' },
       { name: 'package/safe.js', data: '{}' },
     ]);
-    expect(await failureCode(packageFiles(bindingGypGnu, signal))).toBe('ENOSYS');
+    await expect(packageFiles(bindingGypGnu, signal)).rejects.toMatchObject({
+      code: 'ENOSYS',
+      message: 'Native addons are not supported by the browser installer: binding.gyp',
+    });
+    await expect(
+      packageFiles(bindingGypGnu, signal, { packageName: 'node_modules/demo' }),
+    ).rejects.toMatchObject({
+      code: 'ENOSYS',
+      message:
+        'Native addons are not supported by the browser installer: node_modules/demo (binding.gyp)',
+    });
+
+    const nestedGypExtended = tarGz([
+      { name: '././@LongLink', type: 76, data: 'package/src/binding.gyp\0' },
+      { name: 'package/placeholder-a', data: '{"targets":[]}' },
+      {
+        name: 'PaxHeaders.0/g',
+        type: 120,
+        data: paxRecord('path', 'package/test/fixtures/binding.gyp'),
+      },
+      { name: 'package/placeholder-b', data: '{}' },
+    ]);
+    const nestedFiles = await packageFiles(nestedGypExtended, signal);
+    expect(dec.decode(nestedFiles['src/binding.gyp'])).toBe('{"targets":[]}');
+    expect(dec.decode(nestedFiles['test/fixtures/binding.gyp'])).toBe('{}');
   });
 
   it('rejects malformed, dangling, duplicate, and oversized extended headers and unsupported types', async () => {

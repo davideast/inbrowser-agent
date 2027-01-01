@@ -121,11 +121,11 @@ const ROOT_LIFECYCLE_SCRIPTS = ['preinstall', 'install', 'postinstall', 'prepare
 // npm only runs `prepare` on the root package (and git deps, which are rejected
 // here), never on published registry tarballs; many registry packages retain
 // author-side `prepare` scripts (e.g. husky or build) in their packed manifest.
-function noLifecycle(manifest: Record<string, unknown>, isRoot: boolean) {
+function noLifecycle(manifest: Record<string, unknown>, isRoot: boolean, location: string) {
   const scripts = own(manifest, 'scripts');
   const blocked = isRoot ? ROOT_LIFECYCLE_SCRIPTS : INSTALL_LIFECYCLE_SCRIPTS;
   if (isObj(scripts) && blocked.some((name) => Object.hasOwn(scripts, name)))
-    throw fault('ENOSYS', 'Installation lifecycle scripts are not supported');
+    throw fault('ENOSYS', `Installation lifecycle scripts are not supported: ${location}`);
 }
 
 function toDigestSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
@@ -526,7 +526,7 @@ export async function installLocked(
   const lockRoot = isObj(lockPackages) ? own(lockPackages, '') : undefined;
   if (own(lock, 'lockfileVersion') !== 3 || !isObj(lockPackages) || !isObj(lockRoot))
     throw fault('ENOSYS', 'Installation requires a version 3 package lock');
-  noLifecycle(manifest, true);
+  noLifecycle(manifest, true, 'package.json');
   for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
     const requested = own(manifest, field) ?? {};
     const locked = own(lockRoot, field) ?? {};
@@ -578,9 +578,13 @@ export async function installLocked(
       omitted.push({ path: location, reason: 'omit-optional' });
       continue;
     }
-    if (own(entry, 'inBundle')) throw fault('ENOSYS', 'Bundled dependencies are not supported');
+    if (own(entry, 'inBundle'))
+      throw fault('ENOSYS', `Bundled dependencies are not supported: ${location}`);
     if (own(entry, 'link'))
-      throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
+      throw fault(
+        'ENOSYS',
+        `Unsupported linked, platform-specific or scripted package: ${location}`,
+      );
     const hasUnsupportedPlatform =
       own(entry, 'os') !== undefined || !isSupportedCpu(own(entry, 'cpu'));
     const hasInstallScript = Boolean(own(entry, 'hasInstallScript'));
@@ -593,7 +597,10 @@ export async function installLocked(
         });
         continue;
       }
-      throw fault('ENOSYS', 'Unsupported linked, platform-specific or scripted package');
+      throw fault(
+        'ENOSYS',
+        `Unsupported linked, platform-specific or scripted package: ${location}`,
+      );
     }
     const version = own(entry, 'version');
     const resolved = own(entry, 'resolved');
@@ -618,9 +625,13 @@ export async function installLocked(
       url.password ||
       url.hash
     )
-      throw fault('ENOSYS', 'Only public npm registry tarballs are currently supported');
+      throw fault(
+        'ENOSYS',
+        `Only public npm registry tarballs are currently supported: ${location}`,
+      );
     const integrity = integrityRaw.length === 95 ? INTEGRITY_RE.exec(integrityRaw) : null;
-    if (!integrity) throw fault('ENOSYS', 'A SHA-512 registry integrity value is required');
+    if (!integrity)
+      throw fault('ENOSYS', `A SHA-512 registry integrity value is required: ${location}`);
     let canonical = false;
     try {
       const raw = atob(integrity[1]!);
@@ -853,6 +864,7 @@ export async function installLocked(
               maxFileBytes: remBytes,
               maxFiles: remFiles,
               limits,
+              packageName: task.firstLocation,
             });
           } catch (error) {
             if (
@@ -879,7 +891,7 @@ export async function installLocked(
         const pkg = parsePackedManifest(files);
         if (typeof own(pkg, 'version') !== 'string')
           throw fault('EINVAL', 'Archive version disagrees with lockfile');
-        noLifecycle(pkg, false);
+        noLifecycle(pkg, false, task.firstLocation);
         let totalBytes = 0;
         let fileCount = 0;
         for (const bytes of Object.values(files)) {
@@ -953,7 +965,7 @@ export async function installLocked(
     const { files, pkg } = extracted[entryTaskIndex[i]!]!;
     if (own(pkg, 'version') !== item.version)
       throw fault('EINVAL', 'Archive version disagrees with lockfile');
-    noLifecycle(pkg, false);
+    noLifecycle(pkg, false, item.location);
     const pkgBin = own(pkg, 'bin');
     const pkgName = own(pkg, 'name');
     const bins =
@@ -990,7 +1002,10 @@ export async function installLocked(
         throw fault('EINVAL', 'Package bin target must be a published file');
       const filename = base + '/' + item.modulesPrefix + '.bin/' + name;
       if (links.has(filename))
-        throw fault('ENOSYS', 'Conflicting package bin names are not yet supported');
+        throw fault(
+          'ENOSYS',
+          `Conflicting package bin names are not yet supported: ${item.location} (${name})`,
+        );
       const absTarget = base + '/' + item.location + '/' + relative;
       claimLeaf(filename);
       links.set(filename, path.relative(path.dirname(filename), absTarget));

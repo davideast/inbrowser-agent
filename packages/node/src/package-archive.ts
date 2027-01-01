@@ -5,6 +5,7 @@ const text = new TextDecoder('utf-8', { fatal: true });
 const MAX_PACKAGE_FILES = 10000;
 const MAX_TAR_HEADERS = 30000;
 const MAX_EXTENDED_HEADER_BYTES = 256 * 1024;
+const MAX_ERROR_PATH_CHARS = 256;
 const DECOMPRESS_CHUNK_BYTES = 8 * 1024;
 
 interface PaxMetadata {
@@ -35,6 +36,24 @@ export interface PackageFilesOptions {
   maxFileBytes?: number;
   /** Caller-bound policy so concurrent operations do not read swapped globals. */
   limits?: ResourcePolicy;
+  /** Optional package identifier (such as a lockfile location) included in refusal errors. */
+  packageName?: string;
+}
+
+function formatEntryPath(value: string): string {
+  const clean = value.replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
+  if (clean.length <= MAX_ERROR_PATH_CHARS) return clean;
+  const last = clean.charCodeAt(MAX_ERROR_PATH_CHARS - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? MAX_ERROR_PATH_CHARS - 1 : MAX_ERROR_PATH_CHARS;
+  return `${clean.slice(0, end)}...`;
+}
+
+function refusalSuffix(packageName?: string, relative?: string): string {
+  const entry = relative === undefined ? undefined : formatEntryPath(relative);
+  if (packageName && entry !== undefined) return `: ${packageName} (${entry})`;
+  if (packageName) return `: ${packageName}`;
+  if (entry !== undefined) return `: ${entry}`;
+  return '';
 }
 
 function abortReason(signal: AbortSignal): unknown {
@@ -156,6 +175,7 @@ function parsePaxRecords(
   size: number,
   target: PaxMetadata,
   isGlobal: boolean,
+  packageName?: string,
 ): void {
   const end = start + size;
   let pos = start;
@@ -198,7 +218,10 @@ function parsePaxRecords(
       lowerKeyword === 'schily.realsize' ||
       lowerKeyword === 'hdrcharset'
     )
-      throw fault('ENOSYS', 'Unsupported PAX extended attribute');
+      throw fault(
+        'ENOSYS',
+        `Unsupported PAX extended attribute${refusalSuffix(packageName, keyword)}`,
+      );
     const valueStart = eq + 1;
     if (keyword === 'path') {
       if (valueStart === contentEnd) {
@@ -246,6 +269,7 @@ function splitTarPath(
   name: string,
   root: string | undefined,
   type: number,
+  packageName?: string,
 ): { root: string; relative: string } {
   if (name.includes('\\') || name.includes('\0'))
     throw fault('EINVAL', 'Package archive path escapes its root');
@@ -281,7 +305,10 @@ function splitTarPath(
         // Reject top-of-package bundled trees that could overlap install-managed
         // nested lockfile locations or .bin dirs; deeper node_modules segments are
         // inert package contents (for example resolver test fixtures).
-        throw fault('ENOSYS', 'Bundled node_modules trees are not supported');
+        throw fault(
+          'ENOSYS',
+          `Bundled node_modules trees are not supported${refusalSuffix(packageName, trimmed.slice(firstEnd + 1))}`,
+        );
       }
       segStart = i + 1;
     }
@@ -661,6 +688,7 @@ export async function packageFiles(
   void releasedCompressed;
   const maxFiles = Math.min(MAX_PACKAGE_FILES, options?.maxFiles ?? MAX_PACKAGE_FILES);
   const maxFileBytes = options?.maxFileBytes;
+  const packageName = options?.packageName;
   let succeeded = false;
   try {
     // Archive filenames are data, including __proto__.
@@ -744,7 +772,7 @@ export async function packageFiles(
         if (size > MAX_EXTENDED_HEADER_BYTES)
           throw fault('E2BIG', 'Tar extended header exceeds limit');
         paxGlobal ??= {};
-        parsePaxRecords(bytes, headerEnd, size, paxGlobal, true);
+        parsePaxRecords(bytes, headerEnd, size, paxGlobal, true, packageName);
         offset = next;
         continue;
       }
@@ -753,7 +781,7 @@ export async function packageFiles(
         if (size > MAX_EXTENDED_HEADER_BYTES)
           throw fault('E2BIG', 'Tar extended header exceeds limit');
         paxNext = {};
-        parsePaxRecords(bytes, headerEnd, size, paxNext, false);
+        parsePaxRecords(bytes, headerEnd, size, paxNext, false, packageName);
         offset = next;
         continue;
       }
@@ -781,18 +809,21 @@ export async function packageFiles(
       paxNext = undefined;
       gnuLongName = undefined;
 
-      const resolved = splitTarPath(name, root, type);
+      const resolved = splitTarPath(name, root, type, packageName);
       root = resolved.root;
       const relative = resolved.relative;
 
       if (type === 0 || type === 48) {
         if (Object.hasOwn(files, relative)) throw fault('EINVAL', 'Duplicate package file');
-        if (
-          relative.endsWith('.node') ||
-          relative === 'binding.gyp' ||
-          relative.endsWith('/binding.gyp')
-        )
-          throw fault('ENOSYS', 'Native addons are not supported by the browser installer');
+        // npm only synthesizes an implicit `node-gyp rebuild` install script for
+        // a package-root binding.gyp; nested binding.gyp files (for example
+        // sharp's src/binding.gyp or test fixtures) are inert unless invoked by
+        // an explicit lifecycle script, which install.ts rejects separately.
+        if (relative.endsWith('.node') || relative === 'binding.gyp')
+          throw fault(
+            'ENOSYS',
+            `Native addons are not supported by the browser installer${refusalSuffix(packageName, relative)}`,
+          );
         if (++fileCount > maxFiles)
           throw fault('E2BIG', 'Too many package files', { limit: maxFiles, actual: fileCount });
         fileBytes += size;
@@ -802,7 +833,11 @@ export async function packageFiles(
             actual: fileBytes,
           });
         files[relative] = bytes.subarray(headerEnd, headerEnd + size);
-      } else if (type !== 53) throw fault('ENOSYS', 'Unsupported package archive entry type');
+      } else if (type !== 53)
+        throw fault(
+          'ENOSYS',
+          `Unsupported package archive entry type${refusalSuffix(packageName, relative)}`,
+        );
       offset = next;
     }
     throw fault('EINVAL', 'Package archive is missing its end marker');

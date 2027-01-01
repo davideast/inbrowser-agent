@@ -1473,3 +1473,154 @@ test('installs wasm32 packages and returns omitted optional entries across Brows
   expect(outcome.sbWasmIndex).toBe('module.exports = "wasm32-binding-ok";\n');
   expect(requestedUrls).not.toContain(skippedUrl);
 });
+
+test('installs packages with nested binding.gyp (cold and warm) and names refused native addons', async ({
+  page,
+}) => {
+  const hostPort = Number(process.env.PORT || '4173');
+  const sandboxPort = Number(process.env.SANDBOX_PORT || String(hostPort + 2));
+  const sbOrigin = `http://sandbox.localhost:${sandboxPort}`;
+
+  const wrapperTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'sharp-like', version: '0.35.6' }),
+      'package/dist/index.js': 'module.exports = "sharp-wrapper-ok";\n',
+      'package/src/binding.gyp': '{"targets":[]}\n',
+    }),
+  );
+  const addonTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'native-bin', version: '1.0.0' }),
+      'package/build/addon.node': 'ELF',
+    }),
+  );
+  const rootGypTgz = gzipSync(
+    buildTar({
+      'package/package.json': JSON.stringify({ name: 'root-gyp', version: '1.0.0' }),
+      'package/binding.gyp': '{}',
+    }),
+  );
+  const wrapperUrl = 'https://registry.npmjs.org/sharp-like/-/sharp-like-0.35.6.tgz';
+  const addonUrl = 'https://registry.npmjs.org/native-bin/-/native-bin-1.0.0.tgz';
+  const rootGypUrl = 'https://registry.npmjs.org/root-gyp/-/root-gyp-1.0.0.tgz';
+  const sha = (buf: Uint8Array) => `sha512-${createHash('sha512').update(buf).digest('base64')}`;
+
+  const bodies = new Map<string, Buffer>([
+    [wrapperUrl, wrapperTgz],
+    [addonUrl, addonTgz],
+    [rootGypUrl, rootGypTgz],
+  ]);
+  let wrapperFetches = 0;
+  await page.route('https://registry.npmjs.org/**', async (route) => {
+    const url = route.request().url();
+    const body = bodies.get(url);
+    if (!body) {
+      await route.fulfill({ status: 404, body: 'unexpected fetch' });
+      return;
+    }
+    if (url === wrapperUrl) wrapperFetches++;
+    await route.fulfill({ status: 200, contentType: 'application/gzip', body });
+  });
+
+  const makePair = (name: string, version: string, url: string, integrity: string, opt = false) => {
+    const section = opt ? 'optionalDependencies' : 'dependencies';
+    return {
+      manifest: JSON.stringify({ name: 'app', version: '1.0.0', [section]: { [name]: version } }),
+      lock: JSON.stringify({
+        name: 'app',
+        version: '1.0.0',
+        lockfileVersion: 3,
+        packages: {
+          '': { [section]: { [name]: version } },
+          [`node_modules/${name}`]: {
+            version,
+            resolved: url,
+            integrity,
+            ...(opt ? { optional: true } : {}),
+          },
+        },
+      }),
+    };
+  };
+
+  const wrapperPair = makePair('sharp-like', '0.35.6', wrapperUrl, sha(wrapperTgz), true);
+  const addonPair = makePair('native-bin', '1.0.0', addonUrl, sha(addonTgz));
+  const rootGypPair = makePair('root-gyp', '1.0.0', rootGypUrl, sha(rootGypTgz));
+
+  await page.goto('/');
+  const outcome = await page.evaluate(
+    async ({ sbOrigin, wrapperPair, addonPair, rootGypPair }) => {
+      const runtimeUrl = '/runtime.js';
+      const { BrowserContainer, SandboxContainer, clearPackageCache } = (await import(
+        runtimeUrl
+      )) as typeof RuntimeModule;
+      await clearPackageCache('indexeddb');
+
+      const capture = async (fn: () => Promise<unknown>) => {
+        try {
+          await fn();
+          return { code: 'none', message: '' };
+        } catch (err) {
+          const e = err as { code?: string; message?: string };
+          return { code: e.code ?? 'unknown', message: e.message ?? '' };
+        }
+      };
+
+      const bc = await BrowserContainer.boot();
+      let cold: unknown;
+      let warm: unknown;
+      let gypContent: string | Uint8Array = '';
+      let addonErr: { code: string; message: string };
+      let rootGypErr: { code: string; message: string };
+      try {
+        await bc.mount({
+          '/ok/package.json': wrapperPair.manifest,
+          '/ok/package-lock.json': wrapperPair.lock,
+          '/addon/package.json': addonPair.manifest,
+          '/addon/package-lock.json': addonPair.lock,
+          '/gyp/package.json': rootGypPair.manifest,
+          '/gyp/package-lock.json': rootGypPair.lock,
+        });
+        cold = await bc.install({ cwd: '/ok' });
+        warm = await bc.install({ cwd: '/ok' });
+        gypContent = await bc.fs.readFile('/ok/node_modules/sharp-like/src/binding.gyp', 'utf8');
+        addonErr = await capture(() => bc.install({ cwd: '/addon', cacheStore: null }));
+        rootGypErr = await capture(() => bc.install({ cwd: '/gyp', cacheStore: null }));
+      } finally {
+        await bc.teardown().catch(() => {});
+        await clearPackageCache('indexeddb').catch(() => {});
+      }
+
+      const sb = await SandboxContainer.boot(`${sbOrigin}/sandbox.html`);
+      let sbAddonErr: { code: string; message: string };
+      try {
+        await sb.mount({
+          '/addon/package.json': addonPair.manifest,
+          '/addon/package-lock.json': addonPair.lock,
+        });
+        sbAddonErr = await capture(() => sb.install({ cwd: '/addon' }));
+      } finally {
+        await sb.dispose().catch(() => {});
+      }
+
+      return { cold, warm, gypContent, addonErr, rootGypErr, sbAddonErr };
+    },
+    { sbOrigin, wrapperPair, addonPair, rootGypPair },
+  );
+
+  expect(outcome.cold).toEqual({ omitted: [] });
+  expect(outcome.warm).toEqual({ omitted: [] });
+  expect(outcome.gypContent).toBe('{"targets":[]}\n');
+  expect(wrapperFetches).toBe(1);
+  expect(outcome.addonErr).toEqual({
+    code: 'ENOSYS',
+    message:
+      'Native addons are not supported by the browser installer: node_modules/native-bin (build/addon.node)',
+  });
+  expect(outcome.rootGypErr).toEqual({
+    code: 'ENOSYS',
+    message:
+      'Native addons are not supported by the browser installer: node_modules/root-gyp (binding.gyp)',
+  });
+  expect(outcome.sbAddonErr).toEqual(outcome.addonErr);
+});
