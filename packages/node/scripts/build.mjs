@@ -370,8 +370,17 @@ async function runBuild() {
     metafile: true,
   };
 
+  // Wrap the preview WebSocket shim in a named function expression so it can
+  // serialize itself via Function.prototype.toString into wrapped blob: workers
+  // (including nested workers) without doubling bundle size or using eval.
+  const previewSocketWrapper = {
+    banner: { js: '(function __inbrowserPreviewSocket(__inbrowserScriptUrl,__inbrowserScope){' },
+    footer: { js: '})();' },
+  };
+
   const preview = await build({
     ...sharedPreviewOptions,
+    ...previewSocketWrapper,
     entryPoints: ['src/preview-socket.ts'],
     outfile: path.join(distDir, 'preview-socket.js'),
   });
@@ -381,6 +390,7 @@ async function runBuild() {
   await mkdir(path.join(distDir, 'preview-origin/__inbrowser__'), { recursive: true });
   const originSocket = await build({
     ...sharedPreviewOptions,
+    ...previewSocketWrapper,
     entryPoints: ['src/preview-origin-socket.ts'],
     write: false,
   });

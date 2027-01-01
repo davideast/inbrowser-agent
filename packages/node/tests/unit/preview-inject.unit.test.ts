@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HeadInjector } from '../../src/preview-inject';
+import { HeadInjector, ScriptInjector, bindPreviewSocketSource } from '../../src/preview-inject';
 
 const SCRIPT = '<script src="/preview-socket.js"></script>';
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -138,5 +138,107 @@ describe('HeadInjector', () => {
     const output = injector.write(new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('<p>x')]));
     expect(Array.from(output[0].subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
     expect(text(output).replace('﻿', '')).toBe(SCRIPT + '<p>x');
+  });
+});
+
+describe('ScriptInjector and bindPreviewSocketSource', () => {
+  const PRELUDE = ';/*shim*/\n';
+  const run = (
+    input: string | Uint8Array,
+    opts?: { skipDirectives?: boolean; holdBytes?: number },
+    chunkSize?: number,
+  ) => {
+    const injector = new ScriptInjector(PRELUDE, opts);
+    const raw = typeof input === 'string' ? bytes(input) : input;
+    const out: Uint8Array[] = [];
+    if (chunkSize) {
+      for (let i = 0; i < raw.length; i += chunkSize) {
+        out.push(...injector.write(raw.subarray(i, i + chunkSize)));
+      }
+    } else {
+      out.push(...injector.write(raw));
+    }
+    out.push(...injector.end());
+    const joined = new Uint8Array(out.reduce((n, p) => n + p.length, 0));
+    let off = 0;
+    for (const p of out) {
+      joined.set(p, off);
+      off += p.length;
+    }
+    return joined;
+  };
+  const decode = (buf: Uint8Array) => new TextDecoder('utf-8', { ignoreBOM: true }).decode(buf);
+
+  it('prepends before ordinary code and empty scripts', () => {
+    expect(decode(run('const x = 1;'))).toBe(PRELUDE + 'const x = 1;');
+    expect(decode(run(''))).toBe(PRELUDE);
+  });
+
+  it('preserves UTF-8 BOM, hashbang, comments, and directive prologues across 1-byte chunks', () => {
+    const cases: Array<[string, string]> = [
+      ['"use strict";\nconst x = 1;', `"use strict";${PRELUDE}\nconst x = 1;`],
+      ["'use strict'\nconst x = 1;", `'use strict'\n${PRELUDE}const x = 1;`],
+      [
+        '/* lic */\n// c\n"use strict";\nfoo();',
+        `/* lic */\n// c\n"use strict";${PRELUDE}\nfoo();`,
+      ],
+      ['"use asm"; "use strict";\nfoo();', `"use asm"; "use strict";${PRELUDE}\nfoo();`],
+      [
+        '#!/usr/bin/env node\n"use strict";\nfoo();',
+        `#!/usr/bin/env node\n"use strict";${PRELUDE}\nfoo();`,
+      ],
+      ['#!/usr/bin/env node\r\nfoo();', `#!/usr/bin/env node\r\n${PRELUDE}foo();`],
+      ['"use strict" // comment\nfoo();', `"use strict" // comment\n${PRELUDE}foo();`],
+      ['"use strict" /* c */;\nfoo();', `"use strict" /* c */;${PRELUDE}\nfoo();`],
+      ['"use strict"', `"use strict"${PRELUDE}`],
+      // Non-directive string expressions must stay after the prelude.
+      ['"hello".toUpperCase();', `${PRELUDE}"hello".toUpperCase();`],
+      ['"use strict"\n.length;', `${PRELUDE}"use strict"\n.length;`],
+      ['"use\\x20strict"\nfoo();', `${PRELUDE}"use\\x20strict"\nfoo();`],
+      ['"other"\nfoo();', `${PRELUDE}"other"\nfoo();`],
+    ];
+    for (const [input, expected] of cases) {
+      expect(decode(run(input))).toBe(expected);
+      expect(decode(run(input, undefined, 1))).toBe(expected);
+    }
+
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('"use strict";x()')]);
+    const bomOut = run(withBom, undefined, 1);
+    expect(Array.from(bomOut.subarray(0, 3))).toEqual([0xef, 0xbb, 0xbf]);
+    expect(decode(bomOut.subarray(3))).toBe(`"use strict";${PRELUDE}x()`);
+  });
+
+  it('passes UTF-16 BOM, unterminated hashbang, and over-bound hashbang through untouched', () => {
+    const u16le = new Uint8Array([0xff, 0xfe, 0x61, 0x00]);
+    expect(run(u16le, undefined, 1)).toEqual(u16le);
+    const u16be = new Uint8Array([0xfe, 0xff, 0x00, 0x61]);
+    expect(run(u16be, undefined, 1)).toEqual(u16be);
+    expect(decode(run('#!/usr/bin/env node'))).toBe('#!/usr/bin/env node');
+    const longHb = '#!' + 'a'.repeat(40) + '\nx();';
+    expect(decode(run(longHb, { holdBytes: 16 }, 4))).toBe(longHb);
+  });
+
+  it('falls back before an oversized leading comment and respects skipDirectives: false', () => {
+    const bigComment = '/*' + 'a'.repeat(40) + '*/"use strict";x();';
+    expect(decode(run(bigComment, { holdBytes: 16 }, 5))).toBe(PRELUDE + bigComment);
+    expect(
+      decode(run('#!/bin/sh\n"use strict";\nimport "./a.js";', { skipDirectives: false })),
+    ).toBe(`#!/bin/sh\n${PRELUDE}"use strict";\nimport "./a.js";`);
+  });
+
+  it('binds scriptUrl and scope into a wrapped preview-socket IIFE', () => {
+    const wrapped = '(function __inbrowserPreviewSocket(u,s){return [u,s];})();\n';
+    expect(bindPreviewSocketSource(wrapped)).toBe(
+      ';(function __inbrowserPreviewSocket(u,s){return [u,s];})();\n',
+    );
+    expect(
+      bindPreviewSocketSource(
+        wrapped,
+        'http://localhost/preview-socket.js',
+        '/__preview__/c1/3000/',
+      ),
+    ).toBe(
+      ';(function __inbrowserPreviewSocket(u,s){return [u,s];})("http://localhost/preview-socket.js","/__preview__/c1/3000/");\n',
+    );
   });
 });

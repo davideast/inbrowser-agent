@@ -1,6 +1,11 @@
 import { PREVIEW_CLIENT_PATH } from './preview-client';
 import type { CookieMirrorOp } from './preview-cookies';
-import { HeadInjector } from './preview-inject';
+import {
+  type ByteInjector,
+  HeadInjector,
+  ScriptInjector,
+  bindPreviewSocketSource,
+} from './preview-inject';
 import { rewritePreviewLocation } from './preview-location';
 import {
   FrameSender,
@@ -64,6 +69,8 @@ export interface PreviewTarget {
   mirrorCookies?(ops: CookieMirrorOp[]): Promise<void>;
   /** Runs after body probing and before `send` dispatches, for serialized store/delete ordering. */
   resolveCookie?(): Promise<string | undefined>;
+  /** Built `preview-socket.js` source injected into top-level preview worker scripts. */
+  socketSource?: string;
 }
 
 type Read = ReadableStreamReadResult<Uint8Array>;
@@ -81,6 +88,13 @@ function isEventStreamAccept(accept: string | null): boolean {
     if (!q || Number.parseFloat(q.split('=')[1]) > 0) return true;
   }
   return false;
+}
+
+const JS_MIME_RE =
+  /^(?:(?:application|text)\/(?:x-)?(?:ecma|java)script|text\/(?:javascript1\.[0-5]|jscript|livescript))$/;
+
+function isJavaScriptMime(contentType: string): boolean {
+  return JS_MIME_RE.test(contentType.split(';')[0].trim().toLowerCase());
 }
 
 /** True when ASCII script bytes splice cleanly (UTF-8 / ASCII-superset or unset). */
@@ -234,7 +248,7 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
     let hostClosed = false;
     let responded = false;
     let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
-    let injector: HeadInjector | undefined;
+    let injector: ByteInjector | undefined;
     let headTimer: ReturnType<typeof setTimeout> | undefined;
 
     const uploads = new FrameSender(limits.requestWindowBytes, (bytes) => {
@@ -452,7 +466,7 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
       );
       deliver();
     };
-    const startDecode = (format: CompressionFormat, inject: HeadInjector | undefined) => {
+    const startDecode = (format: CompressionFormat, inject: ByteInjector | undefined) => {
       decoding = true;
       const ds = new DecompressionStream(format) as unknown as ReadableWritablePair<
         Uint8Array,
@@ -688,7 +702,7 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
         const identity = !encoding || encoding === 'identity' || decode !== undefined;
         const ctype = headers.get('content-type') ?? '';
         const attachment = /^\s*attachment\b/i.test(headers.get('content-disposition') ?? '');
-        let inject: HeadInjector | undefined;
+        let inject: ByteInjector | undefined;
         // Inject whenever preview scripts are active for a rendered top-level
         // or framed html document, including 4xx/5xx error pages so ws HMR and
         // driver rebind survive act-triggered navigation to non-200 views.
@@ -739,6 +753,45 @@ export async function previewFetch(request: Request, target: PreviewTarget): Pro
           headers.delete('content-length');
           // Without decoding, inject as frames arrive; otherwise after decoding.
           if (!decode) injector = inject;
+        } else if (
+          !bodyless &&
+          !isRedirect &&
+          identity &&
+          !attachment &&
+          frame.previewSocket === true &&
+          frame.status === 200 &&
+          request.method === 'GET' &&
+          (request.destination === 'worker' || request.destination === 'sharedworker') &&
+          (request.mode === 'same-origin' || request.mode === 'cors') &&
+          isJavaScriptMime(ctype) &&
+          injectableCharset(ctype)
+        ) {
+          // Top-level worker fetches use mode 'same-origin' for both classic
+          // and module workers, so prepend the self-contained IIFE (valid in
+          // either) to preserve self.location, import.meta.url, relative
+          // imports, and native SharedWorker sharing. Descendant module imports
+          // use mode 'cors' and are always ESM, so prepend a static import so
+          // the shim runs before any imported dependency's top-level body.
+          const socketUrl = new URL('preview-socket.js', target.assetBaseURL).href;
+          if (request.mode === 'same-origin' && target.socketSource) {
+            const prelude =
+              mode === 'origin'
+                ? bindPreviewSocketSource(target.socketSource)
+                : bindPreviewSocketSource(
+                    target.socketSource,
+                    socketUrl,
+                    `/__preview__/${target.containerId}/${target.port}/`,
+                  );
+            inject = new ScriptInjector(prelude);
+          } else if (request.mode === 'cors') {
+            inject = new ScriptInjector(`import ${JSON.stringify(socketUrl)};\n`, {
+              skipDirectives: false,
+            });
+          }
+          if (inject) {
+            headers.delete('content-length');
+            if (!decode) injector = inject;
+          }
         }
         const body = bodyless
           ? null

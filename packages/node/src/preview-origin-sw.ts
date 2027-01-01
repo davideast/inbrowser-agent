@@ -30,6 +30,7 @@ const sw = self as unknown as ServiceWorkerGlobalScope;
 
 /** src/preview-origin-socket.ts, bundled; scripts/build.mjs defines it. */
 declare const __PREVIEW_SOCKET_SOURCE__: string;
+const PREVIEW_SOCKET_SOURCE = __PREVIEW_SOCKET_SOURCE__;
 
 interface Host {
   channel: MessagePort;
@@ -457,7 +458,7 @@ sw.addEventListener('fetch', (event) => {
   if (url.pathname === PREVIEW_BRIDGE_PATH || url.pathname === PREVIEW_WORKER_PATH) return;
   if (url.pathname === PREVIEW_SOCKET_PATH) {
     event.respondWith(
-      new Response(__PREVIEW_SOCKET_SOURCE__, {
+      new Response(PREVIEW_SOCKET_SOURCE, {
         headers: {
           'Content-Type': 'text/javascript; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -570,6 +571,7 @@ sw.addEventListener('fetch', (event) => {
           url: url.pathname + url.search,
           // The injected bridge script resolves against this: PREVIEW_SOCKET_PATH.
           assetBaseURL: sw.location.origin + '/__inbrowser__/',
+          socketSource: PREVIEW_SOCKET_SOURCE,
           policy: target.policy,
           mode: 'origin',
           cookieContext: {

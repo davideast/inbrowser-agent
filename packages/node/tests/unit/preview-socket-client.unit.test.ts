@@ -670,4 +670,420 @@ describe('preview-socket-client (Web API implementation)', () => {
     await flushMicrotasks();
     expect(early.readyState).toBe(3);
   });
+
+  it('matches blob: worker origin when location.host is empty, queues before relay init, and skips early-closed sockets', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const saved = {
+      WebSocket: Object.getOwnPropertyDescriptor(g, 'WebSocket'),
+      CloseEvent: Object.getOwnPropertyDescriptor(g, 'CloseEvent'),
+      location: Object.getOwnPropertyDescriptor(g, 'location'),
+      navigator: Object.getOwnPropertyDescriptor(g, 'navigator'),
+      addEventListener: Object.getOwnPropertyDescriptor(g, 'addEventListener'),
+      removeEventListener: Object.getOwnPropertyDescriptor(g, 'removeEventListener'),
+      WorkerGlobalScope: Object.getOwnPropertyDescriptor(g, 'WorkerGlobalScope'),
+    };
+    const listeners = new EventTarget();
+    const FakeWorkerGlobalScope = Object.defineProperty(() => {}, Symbol.hasInstance, {
+      value: (inst: unknown) => inst === globalThis,
+    });
+    const relay = new MessageChannel();
+    const receivedOnRelay: Array<{ data: Record<string, unknown>; port?: MessagePort }> = [];
+    relay.port1.onmessage = (ev) => {
+      receivedOnRelay.push({
+        data: ev.data as Record<string, unknown>,
+        port: ev.ports[0],
+      });
+    };
+
+    try {
+      Object.defineProperty(g, 'WebSocket', {
+        configurable: true,
+        writable: true,
+        value: StubNativeWebSocket,
+      });
+      if (typeof g.CloseEvent === 'undefined') {
+        Object.defineProperty(g, 'CloseEvent', {
+          configurable: true,
+          writable: true,
+          value: TestCloseEvent,
+        });
+      }
+      Object.defineProperty(g, 'location', {
+        configurable: true,
+        writable: true,
+        value: {
+          href: 'blob:https://preview.example.test/11111111-1111-4111-8111-111111111111',
+          protocol: 'blob:',
+          host: '',
+          origin: 'https://preview.example.test',
+          pathname: 'https://preview.example.test/11111111-1111-4111-8111-111111111111',
+        },
+      });
+      Object.defineProperty(g, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {},
+      });
+      Object.defineProperty(g, 'WorkerGlobalScope', {
+        configurable: true,
+        writable: true,
+        value: FakeWorkerGlobalScope,
+      });
+      Object.defineProperty(g, 'addEventListener', {
+        configurable: true,
+        writable: true,
+        value: listeners.addEventListener.bind(listeners),
+      });
+      Object.defineProperty(g, 'removeEventListener', {
+        configurable: true,
+        writable: true,
+        value: listeners.removeEventListener.bind(listeners),
+      });
+
+      const mod = await import('../../src/preview-socket-client');
+      mod.installPreviewWebSocket((url) => ({ fields: {}, path: url.pathname }));
+      // Second install is idempotent.
+      const installed = globalThis.WebSocket;
+      mod.installPreviewWebSocket((url) => ({ fields: {}, path: url.pathname }));
+      expect(globalThis.WebSocket).toBe(installed);
+
+      // Relative URL in a blob: worker cannot resolve against blob: base -> native WebSocket.
+      const rel = new WebSocket('/ws');
+      expect(rel).toBeInstanceOf(StubNativeWebSocket);
+      // External host stays native.
+      const ext = new WebSocket('wss://other.example.test/ws');
+      expect(ext).toBeInstanceOf(StubNativeWebSocket);
+
+      // User listener registered after shim must not see the relay handshake.
+      const userMsgs: unknown[] = [];
+      listeners.addEventListener('message', (ev) => userMsgs.push((ev as MessageEvent).data));
+
+      // Synthetic local message before handshake must not disarm the handshake listener.
+      listeners.dispatchEvent(new MessageEvent('message', { data: 'local' }));
+
+      // Open two sockets before relay init arrives; close the first one early.
+      const cancelled = new WebSocket('wss://preview.example.test/cancelled');
+      cancelled.close();
+      const ws = new WebSocket('wss://preview.example.test/live?a=1', 'demo');
+      expect(ws).not.toBeInstanceOf(StubNativeWebSocket);
+      expect(ws).toBeInstanceOf(WebSocket);
+
+      // Deliver relay init handshake.
+      listeners.dispatchEvent(
+        new MessageEvent('message', {
+          data: { __inbrowserPreviewSocketRelay: 'init', version: VERSION },
+          ports: [relay.port2],
+        }),
+      );
+      listeners.dispatchEvent(new MessageEvent('message', { data: 'after' }));
+      expect(userMsgs).toEqual(['local', 'after']);
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(receivedOnRelay).toHaveLength(1);
+      expect(receivedOnRelay[0].data.type).toBe('socket');
+      expect(receivedOnRelay[0].data.wsUrl).toBe('wss://preview.example.test/live?a=1');
+      expect(receivedOnRelay[0].data.protocols).toBe('demo');
+      expect(receivedOnRelay[0].port).toBeDefined();
+
+      // Complete handshake on the relayed port.
+      const opened = new Promise<void>((resolve) => {
+        ws.onopen = () => resolve();
+      });
+      receivedOnRelay[0].port!.postMessage({
+        version: VERSION,
+        type: 'bytes',
+        id: 1,
+        bytes: buildHandshake(String(receivedOnRelay[0].data.key), [
+          'Sec-WebSocket-Protocol: demo',
+        ]),
+      });
+      await opened;
+      expect(ws.readyState).toBe(1);
+      ws.close();
+      receivedOnRelay[0].port!.close();
+    } finally {
+      relay.port1.close();
+      relay.port2.close();
+      for (const [key, desc] of Object.entries(saved)) {
+        if (desc) Object.defineProperty(g, key, desc);
+        else delete g[key];
+      }
+    }
+  });
+
+  it('fails queued worker sockets when no relay handshake arrives before timeout', async () => {
+    vi.useFakeTimers();
+    const g = globalThis as Record<string, unknown>;
+    const saved = {
+      WebSocket: Object.getOwnPropertyDescriptor(g, 'WebSocket'),
+      CloseEvent: Object.getOwnPropertyDescriptor(g, 'CloseEvent'),
+      location: Object.getOwnPropertyDescriptor(g, 'location'),
+      navigator: Object.getOwnPropertyDescriptor(g, 'navigator'),
+      addEventListener: Object.getOwnPropertyDescriptor(g, 'addEventListener'),
+      removeEventListener: Object.getOwnPropertyDescriptor(g, 'removeEventListener'),
+      WorkerGlobalScope: Object.getOwnPropertyDescriptor(g, 'WorkerGlobalScope'),
+    };
+    const FakeWorkerGlobalScope = Object.defineProperty(() => {}, Symbol.hasInstance, {
+      value: (inst: unknown) => inst === globalThis,
+    });
+    try {
+      Object.defineProperty(g, 'WebSocket', {
+        configurable: true,
+        writable: true,
+        value: StubNativeWebSocket,
+      });
+      if (typeof g.CloseEvent === 'undefined') {
+        Object.defineProperty(g, 'CloseEvent', {
+          configurable: true,
+          writable: true,
+          value: TestCloseEvent,
+        });
+      }
+      Object.defineProperty(g, 'location', {
+        configurable: true,
+        writable: true,
+        value: {
+          href: 'blob:https://preview.example.test/22222222-2222-4222-8222-222222222222',
+          protocol: 'blob:',
+          host: '',
+          origin: 'https://preview.example.test',
+        },
+      });
+      Object.defineProperty(g, 'navigator', { configurable: true, writable: true, value: {} });
+      Object.defineProperty(g, 'WorkerGlobalScope', {
+        configurable: true,
+        writable: true,
+        value: FakeWorkerGlobalScope,
+      });
+      Object.defineProperty(g, 'addEventListener', {
+        configurable: true,
+        writable: true,
+        value: () => {},
+      });
+      Object.defineProperty(g, 'removeEventListener', {
+        configurable: true,
+        writable: true,
+        value: () => {},
+      });
+
+      const mod = await import('../../src/preview-socket-client');
+      mod.installPreviewWebSocket((url) => ({ fields: {}, path: url.pathname }));
+      const ws = new WebSocket('wss://preview.example.test/ws');
+      const events: string[] = [];
+      ws.onerror = () => events.push('error');
+      ws.onclose = (e) => events.push(`close:${e.code}`);
+      await vi.advanceTimersByTimeAsync(5100);
+      await flushMicrotasks();
+      expect(events).toEqual(['error', 'close:1006']);
+    } finally {
+      for (const [key, desc] of Object.entries(saved)) {
+        if (desc) Object.defineProperty(g, key, desc);
+        else delete g[key];
+      }
+    }
+  });
+
+  it('wraps blob: Worker/SharedWorker, deduplicates SharedWorker, preserves invalid args, and validates parent relay messages', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const saved = {
+      Worker: Object.getOwnPropertyDescriptor(g, 'Worker'),
+      SharedWorker: Object.getOwnPropertyDescriptor(g, 'SharedWorker'),
+      createObjectURL: Object.getOwnPropertyDescriptor(URL, 'createObjectURL'),
+      revokeObjectURL: Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL'),
+    };
+    const createdBlobs = new Map<string, Blob>();
+    const revokedUrls: string[] = [];
+    let nextId = 0;
+    const workerCalls: Array<{
+      url: unknown;
+      opts: unknown;
+      posted: Array<{ data: unknown; transfer?: Transferable[] }>;
+    }> = [];
+    const sharedCalls: Array<{ url: unknown; opts: unknown; peer: MessagePort }> = [];
+
+    class StubWorker {
+      readonly rec: (typeof workerCalls)[number];
+      constructor(...args: unknown[]) {
+        if (args.length < 1) throw new TypeError('1 argument required');
+        this.rec = { url: args[0], opts: args[1], posted: [] };
+        workerCalls.push(this.rec);
+      }
+      postMessage(data: unknown, transfer?: Transferable[]) {
+        this.rec.posted.push({ data, transfer });
+      }
+    }
+    class StubSharedWorker {
+      readonly port: MessagePort;
+      constructor(...args: unknown[]) {
+        if (args.length < 1) throw new TypeError('1 argument required');
+        const ch = new MessageChannel();
+        this.port = ch.port1;
+        sharedCalls.push({ url: args[0], opts: args[1], peer: ch.port2 });
+      }
+    }
+
+    const env = installBrowserEnv();
+    activeEnv = env;
+    try {
+      Object.defineProperty(URL, 'createObjectURL', {
+        configurable: true,
+        writable: true,
+        value: (blob: Blob) => {
+          const u = `blob:https://preview.example.test/id-${++nextId}`;
+          createdBlobs.set(u, blob);
+          return u;
+        },
+      });
+      Object.defineProperty(URL, 'revokeObjectURL', {
+        configurable: true,
+        writable: true,
+        value: (u: string) => {
+          revokedUrls.push(u);
+          createdBlobs.delete(u);
+        },
+      });
+      Object.defineProperty(g, 'Worker', { configurable: true, writable: true, value: StubWorker });
+      Object.defineProperty(g, 'SharedWorker', {
+        configurable: true,
+        writable: true,
+        value: StubSharedWorker,
+      });
+
+      const mod = await import('../../src/preview-socket-client');
+      mod.installPreviewWebSocket(
+        (url) => {
+          const m = url.pathname.match(/^\/__preview__\/([\w-]+)\/(\d+)(\/.*)$/);
+          if (!m || m[1] !== 'c1') return undefined;
+          return { fields: { containerId: m[1], port: Number(m[2]) }, path: m[3] };
+        },
+        { defaultScriptPath: '/preview-socket.js' },
+      );
+
+      // Missing argument and bad options pass through to native constructor.
+      expect(() => new (globalThis.Worker as unknown as new () => Worker)()).toThrow(TypeError);
+      const userUrl = URL.createObjectURL(
+        new Blob(['postMessage(1);'], { type: 'text/javascript' }),
+      );
+      new Worker(userUrl, { type: 'bogus' as WorkerType });
+      expect(workerCalls[0].url).toBe(userUrl);
+      expect(workerCalls[0].posted).toHaveLength(0);
+
+      // Cross-origin, data:, and non-preview same-origin HTTP workers stay untouched.
+      new Worker('https://other.example.test/w.js');
+      new Worker('data:text/javascript,1');
+      new Worker('https://preview.example.test/host-worker.js');
+      expect(workerCalls[1].posted).toHaveLength(0);
+      expect(workerCalls[2].posted).toHaveLength(0);
+      expect(workerCalls[3].posted).toHaveLength(0);
+
+      // Classic and module blob: workers inline the captured Blob so immediate revoke cannot race.
+      const wClassic = new Worker(userUrl);
+      expect(wClassic).toBeInstanceOf(Worker);
+      const classicWrappedUrl = String(workerCalls[4].url);
+      expect(classicWrappedUrl).not.toBe(userUrl);
+      const classicBlob = createdBlobs.get(classicWrappedUrl)!;
+      expect(await classicBlob.text()).toContain('postMessage(1);');
+      expect(workerCalls[4].posted).toHaveLength(1);
+
+      const modUrl = URL.createObjectURL(
+        new Blob(['export const x = 1;'], { type: 'text/javascript' }),
+      );
+      new Worker(modUrl, { type: 'module' });
+      const modWrappedUrl = String(workerCalls[5].url);
+      expect(await createdBlobs.get(modWrappedUrl)!.text()).toBe(
+        'import "https://preview.example.test/preview-socket.js";\nexport const x = 1;',
+      );
+      URL.revokeObjectURL(modUrl);
+
+      // SharedWorker reuses the same wrapper URL for the same blob: URL and mode.
+      const swUrl = URL.createObjectURL(
+        new Blob(['onconnect = () => {};'], { type: 'text/javascript' }),
+      );
+      const sw1 = new SharedWorker(swUrl, 'shared-a');
+      const sw2 = new SharedWorker(swUrl, 'shared-a');
+      expect(sharedCalls[0].url).toBe(sharedCalls[1].url);
+      expect(sharedCalls[0].url).not.toBe(swUrl);
+      URL.revokeObjectURL(swUrl);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(revokedUrls).toContain(String(sharedCalls[0].url));
+      expect(revokedUrls).toContain(classicWrappedUrl);
+
+      // Parent relay validates type, host, and container route before forwarding to SW.
+      const relayPort = workerCalls[4].posted[0].transfer![0] as MessagePort;
+      const sendRelay = (msg: Record<string, unknown>) => {
+        const ch = new MessageChannel();
+        relayPort.postMessage(msg, [ch.port2]);
+        return ch.port1;
+      };
+      const forged = sendRelay({ type: 'register', version: VERSION, containerId: 'c1' });
+      expect(await nextPacket(forged)).toEqual({ version: VERSION, type: 'error' });
+      forged.close();
+
+      const otherHost = sendRelay({
+        type: 'socket',
+        version: VERSION,
+        wsUrl: 'wss://evil.example.test/__preview__/c1/3000/ws',
+        key: 'dGhlIHNhbXBsZSBub25jZQ==',
+        protocols: '',
+      });
+      expect(await nextPacket(otherHost)).toEqual({ version: VERSION, type: 'error' });
+      otherHost.close();
+
+      const otherContainer = sendRelay({
+        type: 'socket',
+        version: VERSION,
+        wsUrl: 'wss://preview.example.test/__preview__/c2/3000/ws',
+        key: 'dGhlIHNhbXBsZSBub25jZQ==',
+        protocols: '',
+      });
+      expect(await nextPacket(otherContainer)).toEqual({ version: VERSION, type: 'error' });
+      otherContainer.close();
+      expect(env.connections).toHaveLength(0);
+
+      const valid = sendRelay({
+        type: 'socket',
+        version: VERSION,
+        wsUrl: 'wss://preview.example.test/__preview__/c1/3000/ws?ok=1',
+        key: 'dGhlIHNhbXBsZSBub25jZQ==',
+        protocols: 'demo',
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(env.connections).toHaveLength(1);
+      expect(env.connections[0].message).toMatchObject({
+        type: 'socket',
+        containerId: 'c1',
+        port: 3000,
+        url: '/ws?ok=1',
+        protocols: 'demo',
+        host: 'preview.example.test',
+        origin: 'https://preview.example.test',
+      });
+      valid.close();
+      relayPort.close();
+
+      // pagehide sends bye to tracked SharedWorker relay ports.
+      const swRelay = await new Promise<MessagePort>((resolve) => {
+        sharedCalls[0].peer.onmessage = (ev) => resolve(ev.ports[0]);
+      });
+      const byePromise = nextPacket(swRelay);
+      for (const fn of env.pagehideListeners) fn();
+      expect(await byePromise).toEqual({ type: 'bye', version: VERSION });
+      swRelay.close();
+      sw1.port.close();
+      sw2.port.close();
+      for (const sc of sharedCalls) sc.peer.close();
+    } finally {
+      for (const [key, desc] of [
+        ['Worker', saved.Worker],
+        ['SharedWorker', saved.SharedWorker],
+      ] as const) {
+        if (desc) Object.defineProperty(g, key, desc);
+        else delete g[key];
+      }
+      if (saved.createObjectURL)
+        Object.defineProperty(URL, 'createObjectURL', saved.createObjectURL);
+      if (saved.revokeObjectURL)
+        Object.defineProperty(URL, 'revokeObjectURL', saved.revokeObjectURL);
+    }
+  });
 });

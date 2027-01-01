@@ -587,4 +587,115 @@ describe('regression guards', () => {
     c.port1.close();
     g.port1.close();
   });
+
+  it('injects preview-socket shim into worker and sharedworker JS responses only', async () => {
+    const shim = '(function __inbrowserPreviewSocket(u,s){})();\n';
+    const serve = async (opts: {
+      destination: string;
+      mode: string;
+      previewMode?: 'prefix' | 'origin';
+      status?: number;
+      contentType?: string;
+      disposition?: string;
+      previewSocket?: boolean;
+      body?: string;
+      gzip?: boolean;
+    }) => {
+      const req = new Request('http://localhost/w.js');
+      Object.defineProperty(req, 'destination', { value: opts.destination });
+      Object.defineProperty(req, 'mode', { value: opts.mode });
+      const raw = new TextEncoder().encode(opts.body ?? '"use strict";\nself.ok = 1;');
+      const payload = opts.gzip ? new Uint8Array(gzipSync(raw)) : raw;
+      return previewFetch(req, {
+        containerId: 'c1',
+        port: 3000,
+        url: '/w.js',
+        assetBaseURL:
+          opts.previewMode === 'origin'
+            ? 'http://localhost/__inbrowser__/'
+            : 'http://localhost/engine/',
+        socketSource: shim,
+        mode: opts.previewMode ?? 'prefix',
+        policy: resolveResourcePolicy(),
+        alive: async () => true,
+        send(_msg, transfer) {
+          const p = transfer[0] as MessagePort;
+          p.postMessage({
+            version: VERSION,
+            type: 'head',
+            status: opts.status ?? 200,
+            headers: {
+              'content-type': opts.contentType ?? 'text/javascript; charset=utf-8',
+              'content-length': String(payload.byteLength),
+              ...(opts.gzip ? { 'content-encoding': 'gzip' } : {}),
+              ...(opts.disposition ? { 'content-disposition': opts.disposition } : {}),
+            },
+            previewSocket: opts.previewSocket ?? true,
+          });
+          p.postMessage({ version: VERSION, type: 'data', bytes: payload });
+          p.postMessage({ version: VERSION, type: 'end' });
+        },
+      });
+    };
+
+    const prefixEntry = await serve({ destination: 'worker', mode: 'same-origin' });
+    expect(prefixEntry.headers.get('content-length')).toBeNull();
+    expect(await prefixEntry.text()).toBe(
+      '"use strict";;(function __inbrowserPreviewSocket(u,s){})("http://localhost/engine/preview-socket.js","/__preview__/c1/3000/");\n\nself.ok = 1;',
+    );
+
+    const originSharedGz = await serve({
+      destination: 'sharedworker',
+      mode: 'same-origin',
+      previewMode: 'origin',
+      gzip: true,
+      body: 'onconnect = () => {};',
+    });
+    expect(originSharedGz.headers.get('content-length')).toBeNull();
+    expect(await originSharedGz.text()).toBe(
+      ';(function __inbrowserPreviewSocket(u,s){})();\nonconnect = () => {};',
+    );
+
+    const subMod = await serve({
+      destination: 'worker',
+      mode: 'cors',
+      previewMode: 'origin',
+      body: 'export const x = 1;',
+    });
+    expect(await subMod.text()).toBe(
+      'import "http://localhost/__inbrowser__/preview-socket.js";\nexport const x = 1;',
+    );
+
+    // Non-worker, non-JS, disabled, error, and attachment responses stay untouched.
+    const plain = await serve({ destination: '', mode: 'cors', body: 'self.ok = 1;' });
+    expect(await plain.text()).toBe('self.ok = 1;');
+    const json = await serve({
+      destination: 'worker',
+      mode: 'cors',
+      contentType: 'application/json',
+      body: '{"a":1}',
+    });
+    expect(await json.text()).toBe('{"a":1}');
+    const disabled = await serve({
+      destination: 'worker',
+      mode: 'same-origin',
+      previewSocket: false,
+      body: 'self.ok = 1;',
+    });
+    expect(await disabled.text()).toBe('self.ok = 1;');
+    const notFound = await serve({
+      destination: 'worker',
+      mode: 'same-origin',
+      status: 404,
+      body: 'missing',
+    });
+    expect(await notFound.text()).toBe('missing');
+    const attach = await serve({
+      destination: 'worker',
+      mode: 'same-origin',
+      disposition: 'attachment; filename="w.js"',
+      body: 'self.ok = 1;',
+    });
+    expect(await attach.text()).toBe('self.ok = 1;');
+  });
 });

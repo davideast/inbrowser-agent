@@ -13,11 +13,52 @@ import { SOCKET_LIMIT, VERSION, record } from './protocol';
 // preview-socket.js nor the script embedded in __inbrowser_preview_sw.js pulls
 // in readable-stream, buffer, sha.js, or events polyfills.
 
+/** Outer wrapper supplied by scripts/build.mjs so blob: workers can inline this shim. */
+declare const __inbrowserPreviewSocket: ((scriptUrl?: string, scope?: string) => void) | undefined;
+declare const __inbrowserScriptUrl: string | undefined;
+declare const __inbrowserScope: string | undefined;
+
 /** Where a claimed socket goes: extra message fields and the guest path (no query). */
 export interface SocketRoute {
   fields: Record<string, unknown>;
   path: string;
 }
+
+/** Routes a same-host ws:/wss: URL to a preview target, or returns undefined to keep it native. */
+export type SocketRouter = (url: URL, scope?: string) => SocketRoute | undefined;
+
+/** Mode-specific hooks for propagating the shim into preview Worker and SharedWorker realms. */
+export interface PreviewWebSocketOptions {
+  /** Fixed same-origin path serving this script (origin mode). */
+  defaultScriptPath?: string;
+  /** Computes the owning preview scope (for example `/__preview__/<id>/<port>/`). */
+  initialScope?: () => string | undefined;
+  /** True when a same-origin HTTP(S) worker URL is served and injected by the preview SW. */
+  isPreviewWorkerUrl?: (url: URL, scope?: string) => boolean;
+  /** Extra guard on same-origin script URLs passed across module-worker boundaries. */
+  isAllowedScriptUrl?: (url: URL) => boolean;
+}
+
+type SocketDispatcher = (
+  parsed: URL,
+  route: SocketRoute,
+  key: string,
+  protocols: string,
+  port: MessagePort,
+  onFail: () => void,
+  isClosed: () => boolean,
+) => void;
+
+const INSTALLED_KEY = 'inbrowser.previewSocket.installed';
+const INSTALLED_SYM = Symbol.for(INSTALLED_KEY);
+const SHARED_REGISTRY_SYM = Symbol.for('inbrowser.previewSocket.shared');
+const RELAY_TAG = '__inbrowserPreviewSocketRelay';
+const RELAY_WAIT_MS = 5000;
+const RELAY_PING_MS = 2000;
+const MAX_PENDING_RELAY = 256;
+const MAX_SHARED_WRAPPERS = 256;
+const fnToString = (() => {}).toString;
+const objToString = Object.prototype.toString;
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const EMPTY_BYTES = new Uint8Array(0);
@@ -384,6 +425,7 @@ class PreviewWebSocket extends EventTarget {
     readonly url: string,
     protocols: string[],
     route: SocketRoute,
+    dispatch: SocketDispatcher,
   ) {
     super();
     const channel = new MessageChannel();
@@ -511,31 +553,18 @@ class PreviewWebSocket extends EventTarget {
       },
     });
     active.add(this);
-    const controller = navigator.serviceWorker?.controller;
-    if (!controller) {
-      channel.port2.close();
-      queueMicrotask(() => this.fail());
-      return;
-    }
-    try {
-      controller.postMessage(
-        {
-          __inbrowser: 'runtime',
-          type: 'socket',
-          version: VERSION,
-          ...route.fields,
-          url: route.path + parsed.search,
-          key,
-          protocols: protocols.join(', '),
-          host: parsed.host,
-          origin: location.origin,
-        },
-        [channel.port2],
-      );
-    } catch {
-      channel.port2.close();
-      queueMicrotask(() => this.fail());
-    }
+    dispatch(
+      parsed,
+      route,
+      key,
+      protocols.join(', '),
+      channel.port2,
+      () => {
+        channel.port2.close();
+        queueMicrotask(() => this.fail());
+      },
+      () => this.closed || this.userClosed,
+    );
   }
   private dispatch(event: Event) {
     this.dispatchEvent(event);
@@ -814,27 +843,982 @@ function validClose(code: number) {
     (code >= 3000 && code <= 4999)
   );
 }
+interface PendingRelay {
+  wsUrl: string;
+  key: string;
+  protocols: string;
+  port: MessagePort;
+  onFail: () => void;
+  isClosed: () => boolean;
+}
+
+interface SharedWrapperEntry {
+  wrapperUrl: string;
+  blobKey: string;
+  revoked: boolean;
+}
+
+interface SharedRegistry {
+  scope: string;
+  blobs: Map<string, Blob>;
+  wrappers: Map<string, SharedWrapperEntry>;
+  createObjectURL: (blob: Blob) => string;
+  revokeObjectURL: (url: string) => void;
+}
+
+function currentBaseUrl(): string {
+  if (typeof document !== 'undefined' && typeof document.baseURI === 'string' && document.baseURI) {
+    return document.baseURI;
+  }
+  return location.href;
+}
+
+/**
+ * Returns the host of this realm's origin. In `blob:` workers `location.host`
+ * is empty while `location.origin` still carries the creating HTTP(S) origin.
+ */
+function currentOriginHost(): string {
+  if (location.host) return location.host;
+  if (!location.origin || location.origin === 'null') return '';
+  try {
+    return new URL(location.origin).host;
+  } catch {
+    return '';
+  }
+}
+
+function isBlobLike(value: unknown): value is Blob {
+  if (typeof Blob === 'function' && value instanceof Blob) return true;
+  if (typeof value !== 'object' || value === null) return false;
+  const tag = objToString.call(value);
+  return tag === '[object Blob]' || tag === '[object File]';
+}
+
+function stripHash(href: string): string {
+  const at = href.indexOf('#');
+  return at < 0 ? href : href.slice(0, at);
+}
+
+function isRelayInit(data: unknown): boolean {
+  return (
+    record(data) &&
+    data[RELAY_TAG] === 'init' &&
+    data.version === VERSION &&
+    Object.keys(data).length === 2
+  );
+}
+
+function readWorkerType(
+  opt: unknown,
+  allowString: boolean,
+): { ok: true; isModule: boolean } | { ok: false } {
+  if (opt === undefined || opt === null) return { ok: true, isModule: false };
+  if (typeof opt !== 'object' && typeof opt !== 'function') {
+    return allowString ? { ok: true, isModule: false } : { ok: false };
+  }
+  const type = (opt as { type?: unknown }).type;
+  if (type === undefined || type === 'classic') return { ok: true, isModule: false };
+  if (type === 'module') return { ok: true, isModule: true };
+  return { ok: false };
+}
+
 /**
  * Replaces `WebSocket` so sockets that `route` claims go to the page's service
- * worker as `socket` messages; every other socket stays native.
+ * worker as `socket` messages; every other socket stays native. Also wraps
+ * `Worker` and `SharedWorker` so workers started by a preview document install
+ * the same shim and relay their socket `MessagePort`s back through the owning
+ * preview document when `navigator.serviceWorker` is unavailable in workers.
  */
-export function installPreviewWebSocket(route: (url: URL) => SocketRoute | undefined): void {
+export function installPreviewWebSocket(
+  route: SocketRouter,
+  options: PreviewWebSocketOptions = {},
+): void {
   const native = globalThis.WebSocket;
+  if (typeof native !== 'function') return;
+
+  const injectedScriptUrl =
+    typeof __inbrowserScriptUrl === 'string' && __inbrowserScriptUrl
+      ? __inbrowserScriptUrl
+      : undefined;
+  const injectedScope =
+    typeof __inbrowserScope === 'string' && __inbrowserScope ? __inbrowserScope : undefined;
+
+  // Idempotent across a module worker's static-import dependency and its
+  // inline entry prelude; allow the entry prelude to fill in url/scope once.
+  const existing = Reflect.get(native, INSTALLED_SYM);
+  if (typeof existing === 'function') {
+    existing(injectedScriptUrl, injectedScope);
+    return;
+  }
+
+  const selfSource =
+    typeof __inbrowserPreviewSocket === 'function'
+      ? fnToString.call(__inbrowserPreviewSocket)
+      : undefined;
+
+  const isSharedWorkerScope =
+    typeof SharedWorkerGlobalScope === 'function' && globalThis instanceof SharedWorkerGlobalScope;
+  const isWorkerScope =
+    isSharedWorkerScope ||
+    (typeof WorkerGlobalScope === 'function' && globalThis instanceof WorkerGlobalScope);
+
+  const hostAddEventListener = globalThis.addEventListener.bind(globalThis);
+  const hostRemoveEventListener =
+    typeof globalThis.removeEventListener === 'function'
+      ? globalThis.removeEventListener.bind(globalThis)
+      : undefined;
+
+  const portProto = typeof MessagePort === 'function' ? MessagePort.prototype : undefined;
+  const nativePortStart = portProto?.start;
+  const nativePortPostMessage = portProto?.postMessage as
+    | ((this: MessagePort, message: unknown, transfer?: Transferable[]) => void)
+    | undefined;
+  const nativePortOnMessageDesc = portProto
+    ? Object.getOwnPropertyDescriptor(portProto, 'onmessage')
+    : undefined;
+
+  const postPort = (port: MessagePort, message: unknown, transfer?: Transferable[]) => {
+    if (nativePortPostMessage) {
+      if (transfer) nativePortPostMessage.call(port, message, transfer);
+      else nativePortPostMessage.call(port, message);
+    } else if (transfer) {
+      port.postMessage(message, transfer);
+    } else {
+      port.postMessage(message);
+    }
+  };
+
+  const validateScriptUrl = (raw: string): string | undefined => {
+    if (!location.origin || location.origin === 'null') return undefined;
+    try {
+      const parsed = new URL(raw, location.origin);
+      if (
+        (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+        parsed.origin !== location.origin
+      ) {
+        return undefined;
+      }
+      if (options.isAllowedScriptUrl && !options.isAllowedScriptUrl(parsed)) return undefined;
+      return parsed.href;
+    } catch {
+      return undefined;
+    }
+  };
+
+  let scriptUrl: string | undefined;
+  if (options.defaultScriptPath) {
+    scriptUrl = validateScriptUrl(options.defaultScriptPath);
+  }
+  if (!scriptUrl && injectedScriptUrl) {
+    scriptUrl = validateScriptUrl(injectedScriptUrl);
+  }
+  if (!scriptUrl && typeof document !== 'undefined') {
+    const current = document.currentScript as { src?: unknown } | null;
+    if (current && typeof current.src === 'string' && current.src) {
+      scriptUrl = validateScriptUrl(current.src);
+    }
+  }
+
+  let scope: string | undefined = injectedScope ?? options.initialScope?.();
+
+  const updateConfig = (nextUrl?: unknown, nextScope?: unknown) => {
+    if (!scriptUrl && typeof nextUrl === 'string' && nextUrl) {
+      const valid = validateScriptUrl(nextUrl);
+      if (valid) scriptUrl = valid;
+    }
+    if (!scope && typeof nextScope === 'string' && nextScope) {
+      scope = nextScope;
+    }
+  };
+
+  // Worker -> parent relay state (used when navigator.serviceWorker is absent,
+  // as in Chromium dedicated and shared workers).
+  const relayPorts: MessagePort[] = [];
+  const pendingRelay: PendingRelay[] = [];
+  const pendingPings = new Map<number, (from: MessagePort) => void>();
+  let nextPingId = 0;
+  let hadRelay = false;
+  let awaitingRelay = 0;
+  let relayTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const failPendingRelay = () => {
+    if (relayTimer !== undefined) {
+      hostClearTimeout(relayTimer);
+      relayTimer = undefined;
+    }
+    const items = pendingRelay.splice(0);
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].isClosed()) items[i].port.close();
+      else items[i].onFail();
+    }
+  };
+
+  const armRelayTimer = () => {
+    if (relayTimer !== undefined) return;
+    relayTimer = hostSetTimeout(failPendingRelay, RELAY_WAIT_MS);
+  };
+
+  const removeRelayPort = (port: MessagePort) => {
+    const idx = relayPorts.indexOf(port);
+    if (idx >= 0) relayPorts.splice(idx, 1);
+    port.onmessage = null;
+    try {
+      port.close();
+    } catch {
+      // Already closed.
+    }
+    if (relayPorts.length === 0 && hadRelay && awaitingRelay === 0 && pendingRelay.length > 0) {
+      failPendingRelay();
+    }
+  };
+
+  const postToRelay = (relay: MessagePort, item: PendingRelay) => {
+    if (item.isClosed()) {
+      item.port.close();
+      return;
+    }
+    try {
+      postPort(
+        relay,
+        {
+          type: 'socket',
+          version: VERSION,
+          wsUrl: item.wsUrl,
+          key: item.key,
+          protocols: item.protocols,
+        },
+        [item.port],
+      );
+    } catch {
+      removeRelayPort(relay);
+      item.onFail();
+    }
+  };
+
+  const sendViaRelay = (item: PendingRelay) => {
+    if (item.isClosed()) {
+      item.port.close();
+      return;
+    }
+    if (relayPorts.length === 0) {
+      if ((hadRelay && awaitingRelay === 0) || pendingRelay.length >= MAX_PENDING_RELAY) {
+        item.onFail();
+        return;
+      }
+      pendingRelay.push(item);
+      armRelayTimer();
+      return;
+    }
+    if (relayPorts.length === 1) {
+      postToRelay(relayPorts[0], item);
+      return;
+    }
+    // A SharedWorker may stay connected to several preview documents; probe
+    // them before transferring the socket port so a discarded frame that never
+    // fired pagehide cannot swallow it.
+    const id = ++nextPingId;
+    const candidates = relayPorts.slice().reverse();
+    let settled = false;
+    const finish = (winner: MessagePort | undefined) => {
+      if (settled) return;
+      settled = true;
+      hostClearTimeout(timer);
+      if (!winner) {
+        if (item.isClosed()) item.port.close();
+        else item.onFail();
+        return;
+      }
+      postToRelay(winner, item);
+    };
+    const timer = hostSetTimeout(() => {
+      pendingPings.delete(id);
+      for (let i = 0; i < candidates.length; i++) removeRelayPort(candidates[i]);
+      finish(relayPorts[relayPorts.length - 1]);
+    }, RELAY_PING_MS);
+    pendingPings.set(id, (from) => {
+      pendingPings.delete(id);
+      finish(from);
+    });
+    let sent = 0;
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        postPort(candidates[i], { type: 'ping', version: VERSION, id });
+        sent++;
+      } catch {
+        removeRelayPort(candidates[i]);
+      }
+    }
+    if (sent === 0) {
+      pendingPings.delete(id);
+      finish(undefined);
+    }
+  };
+
+  const addRelayPort = (port: MessagePort) => {
+    hadRelay = true;
+    relayPorts.push(port);
+    port.onmessage = (event: MessageEvent<unknown>) => {
+      const data = event.data;
+      if (!record(data) || data.version !== VERSION) return;
+      if (data.type === 'bye') {
+        removeRelayPort(port);
+      } else if (data.type === 'pong' && typeof data.id === 'number') {
+        pendingPings.get(data.id)?.(port);
+      }
+    };
+    if (relayTimer !== undefined) {
+      hostClearTimeout(relayTimer);
+      relayTimer = undefined;
+    }
+    if (pendingRelay.length > 0) {
+      const queued = pendingRelay.splice(0);
+      for (let i = 0; i < queued.length; i++) sendViaRelay(queued[i]);
+    }
+  };
+
+  const dispatchSocket: SocketDispatcher = (
+    parsed,
+    routed,
+    key,
+    protocols,
+    port,
+    onFail,
+    isClosed,
+  ) => {
+    const controller =
+      typeof navigator !== 'undefined' ? navigator.serviceWorker?.controller : undefined;
+    if (controller) {
+      try {
+        controller.postMessage(
+          {
+            __inbrowser: 'runtime',
+            type: 'socket',
+            version: VERSION,
+            ...routed.fields,
+            url: routed.path + parsed.search,
+            key,
+            protocols,
+            host: parsed.host,
+            origin: location.origin,
+          },
+          [port],
+        );
+      } catch {
+        onFail();
+      }
+      return;
+    }
+    if (isWorkerScope) {
+      sendViaRelay({ wsUrl: parsed.href, key, protocols, port, onFail, isClosed });
+      return;
+    }
+    onFail();
+  };
+
+  // Capture the parent-supplied relay MessagePort before any user listener runs.
+  if (isSharedWorkerScope) {
+    hostAddEventListener(
+      'connect',
+      (event: Event) => {
+        const port = (event as MessageEvent<unknown>).ports?.[0];
+        if (!port || typeof port.addEventListener !== 'function') return;
+        awaitingRelay++;
+        let handshakeDone = false;
+        let userStarted = false;
+        let flushing = false;
+        let hookedStart = false;
+        let hookedOnMessage = false;
+        let flushTimer: ReturnType<typeof setTimeout> | undefined;
+        const buffered: MessageEvent<unknown>[] = [];
+
+        const finishHandshake = () => {
+          if (handshakeDone) return;
+          handshakeDone = true;
+          if (awaitingRelay > 0) awaitingRelay--;
+        };
+        const maybeDetach = () => {
+          if (handshakeDone && userStarted && buffered.length === 0 && flushTimer === undefined) {
+            port.removeEventListener('message', onPortMsg, true);
+          }
+        };
+        const flushBuffered = () => {
+          flushTimer = undefined;
+          if (buffered.length === 0) {
+            maybeDetach();
+            return;
+          }
+          const items = buffered.splice(0);
+          flushing = true;
+          try {
+            for (let i = 0; i < items.length; i++) {
+              const ev = items[i];
+              port.dispatchEvent(
+                new MessageEvent('message', {
+                  data: ev.data,
+                  origin: ev.origin,
+                  lastEventId: ev.lastEventId,
+                  source: ev.source,
+                  ports: ev.ports ? Array.from(ev.ports) : [],
+                }),
+              );
+            }
+          } finally {
+            flushing = false;
+            maybeDetach();
+          }
+        };
+        const markUserStarted = () => {
+          if (userStarted) return;
+          userStarted = true;
+          const target = port as unknown as Record<string, unknown>;
+          if (hookedStart) {
+            try {
+              delete target.start;
+            } catch {
+              // Ignore if non-configurable.
+            }
+          }
+          if (hookedOnMessage) {
+            try {
+              delete target.onmessage;
+            } catch {
+              // Ignore if non-configurable.
+            }
+          }
+          if (buffered.length > 0 && flushTimer === undefined) {
+            flushTimer = hostSetTimeout(flushBuffered, 0);
+          } else {
+            maybeDetach();
+          }
+        };
+        const onPortMsg = (ev: Event) => {
+          if (flushing) return;
+          const msg = ev as MessageEvent<unknown>;
+          if (!handshakeDone) {
+            const relay = msg.ports?.[0];
+            if (isRelayInit(msg.data) && relay && msg.ports.length === 1) {
+              ev.stopImmediatePropagation();
+              finishHandshake();
+              addRelayPort(relay);
+              maybeDetach();
+              return;
+            }
+            if (ev.isTrusted === false) return;
+            finishHandshake();
+          }
+          if (userStarted && buffered.length === 0 && flushTimer === undefined) {
+            maybeDetach();
+            return;
+          }
+          ev.stopImmediatePropagation();
+          buffered.push(msg);
+          if (userStarted && flushTimer === undefined) {
+            flushTimer = hostSetTimeout(flushBuffered, 0);
+          }
+        };
+
+        port.addEventListener('message', onPortMsg, true);
+        if (nativePortStart && !Object.hasOwn(port, 'start')) {
+          try {
+            Object.defineProperty(port, 'start', {
+              configurable: true,
+              writable: true,
+              enumerable: false,
+              value: function start(this: MessagePort) {
+                markUserStarted();
+                return nativePortStart.call(this);
+              },
+            });
+            hookedStart = true;
+          } catch {
+            userStarted = true;
+          }
+        }
+        if (
+          nativePortOnMessageDesc?.set &&
+          nativePortOnMessageDesc.get &&
+          !Object.hasOwn(port, 'onmessage')
+        ) {
+          const getOnMessage = nativePortOnMessageDesc.get;
+          const setOnMessage = nativePortOnMessageDesc.set;
+          try {
+            Object.defineProperty(port, 'onmessage', {
+              configurable: true,
+              enumerable: false,
+              get(this: MessagePort) {
+                return getOnMessage.call(this);
+              },
+              set(
+                this: MessagePort,
+                value: ((this: MessagePort, ev: MessageEvent) => unknown) | null,
+              ) {
+                setOnMessage.call(this, value);
+                markUserStarted();
+              },
+            });
+            hookedOnMessage = true;
+          } catch {
+            userStarted = true;
+          }
+        }
+        // Start the port so the relay handshake arrives even when the worker
+        // only writes to e.ports[0] without calling start() or setting onmessage;
+        // any user messages arriving beforehand are held until the user starts it.
+        try {
+          if (nativePortStart) nativePortStart.call(port);
+          else port.start?.();
+        } catch {
+          finishHandshake();
+        }
+      },
+      true,
+    );
+  } else if (isWorkerScope) {
+    const onRelayMsg = (event: Event) => {
+      const msg = event as MessageEvent<unknown>;
+      const relay = msg.ports?.[0];
+      if (isRelayInit(msg.data) && relay && msg.ports.length === 1) {
+        event.stopImmediatePropagation();
+        hostRemoveEventListener?.('message', onRelayMsg, true);
+        addRelayPort(relay);
+        return;
+      }
+      if (event.isTrusted === false) return;
+      hostRemoveEventListener?.('message', onRelayMsg, true);
+    };
+    hostAddEventListener('message', onRelayMsg, true);
+  }
+
+  // Parent-side relay endpoint: only forwards validated `socket` requests
+  // reconstructed through this realm's own `route` and origin.
+  const sharedRelayPorts = new Set<MessagePort>();
+  const wireParentRelayPort = (port: MessagePort, trackForPagehide: boolean) => {
+    if (trackForPagehide) sharedRelayPorts.add(port);
+    port.onmessage = (event: MessageEvent<unknown>) => {
+      const data = event.data;
+      if (!record(data) || data.version !== VERSION) {
+        event.ports?.[0]?.close();
+        return;
+      }
+      if (data.type === 'ping' && typeof data.id === 'number') {
+        try {
+          postPort(port, { type: 'pong', version: VERSION, id: data.id });
+        } catch {
+          // Ignore on closed port.
+        }
+        return;
+      }
+      const socketPort = event.ports?.[0];
+      if (!socketPort) return;
+      const failPort = () => {
+        try {
+          postPort(socketPort, { version: VERSION, type: 'error' });
+        } catch {
+          // Ignore on closed port.
+        }
+        socketPort.close();
+      };
+      if (
+        data.type !== 'socket' ||
+        typeof data.wsUrl !== 'string' ||
+        typeof data.key !== 'string' ||
+        typeof data.protocols !== 'string' ||
+        data.protocols.length > 1024
+      ) {
+        failPort();
+        return;
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(data.wsUrl);
+      } catch {
+        failPort();
+        return;
+      }
+      const expectedHost = currentOriginHost();
+      if (
+        !expectedHost ||
+        parsed.host !== expectedHost ||
+        (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:')
+      ) {
+        failPort();
+        return;
+      }
+      const routed = route(parsed, scope);
+      if (!routed || routed.path.length + parsed.search.length > 8192) {
+        failPort();
+        return;
+      }
+      dispatchSocket(parsed, routed, data.key, data.protocols, socketPort, failPort, () => false);
+    };
+  };
+
+  // Wrap URL.createObjectURL/revokeObjectURL and Worker/SharedWorker when this
+  // realm can spawn workers.
+  const nativeWorker = globalThis.Worker;
+  const nativeSharedWorker = globalThis.SharedWorker;
+  const canSpawnWorkers =
+    typeof nativeWorker === 'function' || typeof nativeSharedWorker === 'function';
+  const origCreateObjectURL =
+    canSpawnWorkers && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+      ? URL.createObjectURL
+      : undefined;
+  const origRevokeObjectURL =
+    canSpawnWorkers && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function'
+      ? URL.revokeObjectURL
+      : undefined;
+  const nativeCreateObjectURL = origCreateObjectURL?.bind(URL);
+  const nativeRevokeObjectURL = origRevokeObjectURL?.bind(URL);
+
+  if (canSpawnWorkers) {
+    const localBlobs = new Map<string, Blob>();
+    const localSharedWrappers = new Map<string, SharedWrapperEntry>();
+    let registry: SharedRegistry | undefined;
+
+    if (!isWorkerScope && nativeCreateObjectURL && nativeRevokeObjectURL) {
+      const ownScope = scope ?? '';
+      let ancestor: SharedRegistry | undefined;
+      try {
+        let w: Window | null = typeof window === 'object' ? window : null;
+        for (let depth = 0; depth < 32 && w && w.parent && w.parent !== w; depth++) {
+          w = w.parent;
+          try {
+            if (w.location.origin !== location.origin) continue;
+            const candidate = Reflect.get(w, SHARED_REGISTRY_SYM) as SharedRegistry | undefined;
+            if (candidate && candidate.scope === ownScope) ancestor = candidate;
+          } catch {
+            // Cross-origin ancestor frame.
+          }
+        }
+      } catch {
+        // Ignore if window hierarchy is inaccessible.
+      }
+      registry = {
+        scope: ownScope,
+        blobs: localBlobs,
+        wrappers: ancestor ? ancestor.wrappers : localSharedWrappers,
+        createObjectURL: ancestor ? ancestor.createObjectURL : nativeCreateObjectURL,
+        revokeObjectURL: ancestor ? ancestor.revokeObjectURL : nativeRevokeObjectURL,
+      };
+      if (typeof window === 'object' && window !== null) {
+        try {
+          Object.defineProperty(window, SHARED_REGISTRY_SYM, {
+            value: registry,
+            configurable: true,
+            enumerable: false,
+            writable: false,
+          });
+        } catch {
+          // Ignore if window is non-extensible.
+        }
+      }
+    }
+
+    const sharedWrappers = registry ? registry.wrappers : localSharedWrappers;
+    const createSharedUrl = registry ? registry.createObjectURL : nativeCreateObjectURL;
+    const revokeSharedUrl = registry ? registry.revokeObjectURL : nativeRevokeObjectURL;
+
+    const lookupBlob = (blobKey: string): Blob | undefined => {
+      const local = localBlobs.get(blobKey);
+      if (local) return local;
+      if (isWorkerScope || typeof window !== 'object' || window === null) return undefined;
+      const ownScope = scope ?? '';
+      try {
+        let w: Window | null = window;
+        for (let depth = 0; depth < 32 && w && w.parent && w.parent !== w; depth++) {
+          w = w.parent;
+          try {
+            if (w.location.origin !== location.origin) continue;
+            const candidate = Reflect.get(w, SHARED_REGISTRY_SYM) as SharedRegistry | undefined;
+            if (candidate && candidate.scope === ownScope) {
+              const found = candidate.blobs.get(blobKey);
+              if (found) return found;
+            }
+          } catch {
+            // Cross-origin ancestor frame.
+          }
+        }
+      } catch {
+        // Ignore.
+      }
+      return undefined;
+    };
+
+    const revokeSharedWrappersFor = (blobKey: string) => {
+      for (const entry of sharedWrappers.values()) {
+        if (entry.blobKey === blobKey && !entry.revoked) {
+          entry.revoked = true;
+          const targetUrl = entry.wrapperUrl;
+          if (revokeSharedUrl) hostSetTimeout(() => revokeSharedUrl(targetUrl), 0);
+        }
+      }
+      if (sharedWrappers.size > MAX_SHARED_WRAPPERS) {
+        for (const [key, entry] of sharedWrappers) {
+          if (sharedWrappers.size <= MAX_SHARED_WRAPPERS) break;
+          if (entry.revoked) sharedWrappers.delete(key);
+        }
+      }
+    };
+
+    if (origCreateObjectURL && origRevokeObjectURL) {
+      URL.createObjectURL = new Proxy(origCreateObjectURL, {
+        apply(target, thisArg, args) {
+          const created = Reflect.apply(target, thisArg, args) as string;
+          if (typeof created === 'string' && isBlobLike(args[0])) {
+            localBlobs.set(created, args[0]);
+          }
+          return created;
+        },
+      });
+      URL.revokeObjectURL = new Proxy(origRevokeObjectURL, {
+        apply(target, thisArg, args) {
+          const raw = args.length > 0 && typeof args[0] !== 'symbol' ? String(args[0]) : undefined;
+          const result = Reflect.apply(target, thisArg, args);
+          if (raw !== undefined) {
+            localBlobs.delete(raw);
+            revokeSharedWrappersFor(raw);
+          }
+          return result;
+        },
+      });
+    }
+
+    const makeInlineShim = (): string | undefined => {
+      if (selfSource) {
+        const callArgs: string[] = [];
+        if (scriptUrl || scope) {
+          callArgs.push(JSON.stringify(scriptUrl ?? ''));
+          if (scope) callArgs.push(JSON.stringify(scope));
+        }
+        return `;(${selfSource})(${callArgs.join(',')});`;
+      }
+      if (scriptUrl) return `importScripts(${JSON.stringify(scriptUrl)});`;
+      return undefined;
+    };
+
+    let fallbackShimBlobUrl: string | undefined;
+    const getModuleShimUrl = (): string | undefined => {
+      if (scriptUrl) return scriptUrl;
+      if (selfSource && nativeCreateObjectURL) {
+        if (!fallbackShimBlobUrl) {
+          const inline = makeInlineShim();
+          if (inline) {
+            fallbackShimBlobUrl = nativeCreateObjectURL(
+              new Blob([inline], { type: 'text/javascript' }),
+            );
+          }
+        }
+        return fallbackShimBlobUrl;
+      }
+      return undefined;
+    };
+
+    const buildBlobWrapper = (
+      resolved: URL,
+      blobKey: string,
+      isModule: boolean,
+    ): Blob | undefined => {
+      const userBlob = lookupBlob(blobKey);
+      if (isModule) {
+        const shimUrl = getModuleShimUrl();
+        if (!shimUrl) return undefined;
+        const syncLine =
+          scriptUrl && !options.defaultScriptPath
+            ? `globalThis.WebSocket?.[Symbol.for(${JSON.stringify(INSTALLED_KEY)})]?.(${JSON.stringify(scriptUrl)},${JSON.stringify(scope ?? '')});\n`
+            : '';
+        const header = `import ${JSON.stringify(shimUrl)};\n${syncLine}`;
+        return userBlob
+          ? new Blob([header, userBlob], { type: userBlob.type })
+          : new Blob([`${header}import ${JSON.stringify(resolved.href)};\n`], {
+              type: 'text/javascript',
+            });
+      }
+      const inline = makeInlineShim();
+      if (!inline) return undefined;
+      return userBlob
+        ? new Blob([inline, '\n', userBlob], { type: userBlob.type })
+        : new Blob([`${inline}\nimportScripts(${JSON.stringify(resolved.href)});\n`], {
+            type: 'text/javascript',
+          });
+    };
+
+    const isPreviewHttpWorker = (parsed: URL): boolean => {
+      if (options.isPreviewWorkerUrl) return options.isPreviewWorkerUrl(parsed, scope);
+      return route(parsed, scope) !== undefined;
+    };
+
+    const parseWorkerTarget = (
+      args: unknown[],
+      shared: boolean,
+    ): { parsed: URL; isModule: boolean } | undefined => {
+      if (args.length < 1 || typeof args[0] === 'symbol') return undefined;
+      if (!location.origin || location.origin === 'null') return undefined;
+      const typeInfo = readWorkerType(args[1], shared);
+      if (!typeInfo.ok) return undefined;
+      const raw = String(args[0]);
+      let parsed: URL;
+      try {
+        parsed = new URL(raw, currentBaseUrl());
+      } catch {
+        return undefined;
+      }
+      if (parsed.origin !== location.origin) return undefined;
+      return { parsed, isModule: typeInfo.isModule };
+    };
+
+    if (typeof nativeWorker === 'function') {
+      const nativeWorkerPostMessage = nativeWorker.prototype?.postMessage as
+        | ((this: Worker, message: unknown, transfer?: Transferable[]) => void)
+        | undefined;
+      globalThis.Worker = new Proxy(nativeWorker, {
+        construct(target, args, newTarget) {
+          const info = parseWorkerTarget(args, false);
+          if (!info) return Reflect.construct(target, args, newTarget);
+          const { parsed, isModule } = info;
+          let worker: Worker;
+          let attachRelay = false;
+          if (parsed.protocol === 'blob:' && nativeCreateObjectURL && nativeRevokeObjectURL) {
+            const wrapperBlob = buildBlobWrapper(parsed, stripHash(parsed.href), isModule);
+            if (!wrapperBlob) return Reflect.construct(target, args, newTarget);
+            const wrapperUrl = nativeCreateObjectURL(wrapperBlob);
+            try {
+              worker = Reflect.construct(
+                target,
+                [wrapperUrl, ...args.slice(1)],
+                newTarget,
+              ) as Worker;
+            } catch (err) {
+              nativeRevokeObjectURL(wrapperUrl);
+              throw err;
+            }
+            // Defer revocation by one task so the browser finishes pinning the
+            // wrapper blob URL even for module workers.
+            hostSetTimeout(() => nativeRevokeObjectURL(wrapperUrl), 0);
+            attachRelay = true;
+          } else if (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            isPreviewHttpWorker(parsed)
+          ) {
+            worker = Reflect.construct(target, args, newTarget) as Worker;
+            attachRelay = true;
+          } else {
+            return Reflect.construct(target, args, newTarget);
+          }
+          if (attachRelay && typeof nativeWorkerPostMessage === 'function') {
+            const channel = new MessageChannel();
+            wireParentRelayPort(channel.port1, false);
+            try {
+              nativeWorkerPostMessage.call(worker, { [RELAY_TAG]: 'init', version: VERSION }, [
+                channel.port2,
+              ]);
+            } catch {
+              channel.port1.close();
+              channel.port2.close();
+            }
+          }
+          return worker;
+        },
+      });
+    }
+
+    if (typeof nativeSharedWorker === 'function') {
+      const nativeSharedPortGet = nativeSharedWorker.prototype
+        ? Object.getOwnPropertyDescriptor(nativeSharedWorker.prototype, 'port')?.get
+        : undefined;
+      globalThis.SharedWorker = new Proxy(nativeSharedWorker, {
+        construct(target, args, newTarget) {
+          const info = parseWorkerTarget(args, true);
+          if (!info) return Reflect.construct(target, args, newTarget);
+          const { parsed, isModule } = info;
+          let shared: SharedWorker;
+          let attachRelay = false;
+          if (parsed.protocol === 'blob:' && createSharedUrl && revokeSharedUrl) {
+            const key = `${isModule ? 'm' : 'c'}:${parsed.href}`;
+            const blobKey = stripHash(parsed.href);
+            const cached = sharedWrappers.get(key);
+            let wrapperUrl = cached?.wrapperUrl;
+            let createdFresh = false;
+            if (!wrapperUrl) {
+              const wrapperBlob = buildBlobWrapper(parsed, blobKey, isModule);
+              if (!wrapperBlob) return Reflect.construct(target, args, newTarget);
+              wrapperUrl = createSharedUrl(wrapperBlob);
+              createdFresh = true;
+            }
+            try {
+              shared = Reflect.construct(
+                target,
+                [wrapperUrl, ...args.slice(1)],
+                newTarget,
+              ) as SharedWorker;
+            } catch (err) {
+              if (createdFresh) revokeSharedUrl(wrapperUrl);
+              throw err;
+            }
+            if (createdFresh) {
+              sharedWrappers.set(key, { wrapperUrl, blobKey, revoked: false });
+              if (sharedWrappers.size > MAX_SHARED_WRAPPERS) {
+                for (const [oldKey, entry] of sharedWrappers) {
+                  if (sharedWrappers.size <= MAX_SHARED_WRAPPERS) break;
+                  if (entry.revoked) sharedWrappers.delete(oldKey);
+                }
+              }
+            }
+            attachRelay = true;
+          } else if (
+            (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+            isPreviewHttpWorker(parsed)
+          ) {
+            shared = Reflect.construct(target, args, newTarget) as SharedWorker;
+            attachRelay = true;
+          } else {
+            return Reflect.construct(target, args, newTarget);
+          }
+          if (attachRelay) {
+            const sharedPort = nativeSharedPortGet
+              ? (nativeSharedPortGet.call(shared) as MessagePort | undefined)
+              : shared.port;
+            if (sharedPort) {
+              const channel = new MessageChannel();
+              wireParentRelayPort(channel.port1, true);
+              try {
+                postPort(sharedPort, { [RELAY_TAG]: 'init', version: VERSION }, [channel.port2]);
+              } catch {
+                sharedRelayPorts.delete(channel.port1);
+                channel.port1.close();
+                channel.port2.close();
+              }
+            }
+          }
+          return shared;
+        },
+      });
+    }
+  }
+
   const hasInstance = (inst: unknown) => inst instanceof PreviewWebSocket || inst instanceof native;
   globalThis.WebSocket = new Proxy(native, {
     get(target, prop, receiver) {
       if (prop === Symbol.hasInstance) return hasInstance;
+      if (prop === INSTALLED_SYM) return updateConfig;
       return Reflect.get(target, prop, receiver);
     },
     construct(target, args) {
-      if (args.length < 1) return Reflect.construct(target, args);
+      if (args.length < 1 || typeof args[0] === 'symbol') return Reflect.construct(target, args);
       const raw = String(args[0]);
-      const url = new URL(raw, location.href);
+      let url: URL;
+      try {
+        url = new URL(raw, currentBaseUrl());
+      } catch {
+        return Reflect.construct(target, args);
+      }
       if (url.protocol === 'http:') url.protocol = 'ws:';
       if (url.protocol === 'https:') url.protocol = 'wss:';
+      const expectedHost = currentOriginHost();
       const routed =
-        url.host === location.host && ['ws:', 'wss:'].includes(url.protocol)
-          ? route(url)
+        expectedHost !== '' &&
+        url.host === expectedHost &&
+        (url.protocol === 'ws:' || url.protocol === 'wss:')
+          ? route(url, scope)
           : undefined;
       if (!routed) return Reflect.construct(target, args);
       // `.hash` is empty for a bare trailing `#`, but RFC 6455 and standard
@@ -860,11 +1844,21 @@ export function installPreviewWebSocket(route: (url: URL) => SocketRoute | undef
         routed.path.length + url.search.length > 8192
       )
         throw new DOMException('Invalid subprotocol or oversize handshake', 'SyntaxError');
-      return new PreviewWebSocket(url.href, strings, routed);
+      return new PreviewWebSocket(url.href, strings, routed, dispatchSocket);
     },
   });
-  addEventListener('pagehide', () => {
+  hostAddEventListener('pagehide', () => {
     for (const socket of active) socket.dispose();
+    for (const port of sharedRelayPorts) {
+      try {
+        postPort(port, { type: 'bye', version: VERSION });
+      } catch {
+        // Ignore on closed port.
+      }
+      port.onmessage = null;
+      port.close();
+    }
+    sharedRelayPorts.clear();
   });
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', () => {
