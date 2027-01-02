@@ -472,6 +472,15 @@ unchanged):
     the preview client tab and Service Worker); Node PSS covers only the Node
     server tree. `pss_after_load_bytes` is sampled right after `get_payload_c6`
     without an idle or GC settle, so it includes uncollected transient buffers.
+    It also includes Playwright's unconditional CDP `Network.enable` inspector
+    cache: in a single-run check on `b4f0950` (Chromium `145.0.7632.6`, 5,054
+    requests including `918 x 64 KiB` `application/octet-stream` `/payload`
+    responses), total PSS right after `get_payload_c6` was `671.9 MiB` under
+    Playwright (load `2.04`; preview client tab `172.5 MiB`, `144.2 MiB` after
+    preview GC with `0.6 MiB` V8 used; `4/4` sampled `/payload` bodies
+    retained) vs `562.8 MiB` without CDP (load `3.11`; preview client tab
+    `81.3 MiB`, `-109.1 MiB` total / `-91.2 MiB` preview tab), dropping to
+    `290.9 MiB` at `+35 s` idle without CDP.
   - **Work counts:** `server_ready` is 100% deterministic (0 tolerance across 3
     trials). `warmup` and the four load phases currently record all zeros
     because `src/bench-counters.ts` does not track preview HTTP/IPC messages.
@@ -551,7 +560,15 @@ sets `server_ready` `minEffect.abs` to `101 ms` (vs `median(|diff|) = 8.2 ms`).
     absolute PSS (whole Chromium tree) is not like-for-like with Node (server
     tree only); compare growth and slope for retention signals. Natural V8 GC
     cycles can drop PSS by ~100+ MiB between checkpoints, so `pss_growth_bytes`
-    can be negative.
+    can be negative. Unlike `container-churn` and `fastify`, `edit-session` is
+    not inflated by Playwright's `Network.enable` response-body cache: in a
+    single-run check on `b4f0950` (load `2.10`), the `95.7 MiB` `/files.bin`
+    was not retained and edit 1's preview HTML was evicted by subsequent
+    reloads, while most of the `+169.0 MiB` `after_edit_5 -> settled` growth
+    (`1210.8 -> 1379.8 MiB`) was uncollected preview-tab reload garbage
+    (`78.2 -> 197.0 MiB`, dropping to `60.1 MiB` / `-136.9 MiB` after
+    preview-page GC alone; total `1224.5 MiB` after host-page GC as well,
+    host renderer `940.8 -> 956.1 MiB`, preview SW `32.1 -> 48.2 MiB`).
   - **Optional `post_gc` snapshot:** on the tab, after `settled` is recorded
     and the periodic PSS sampler is stopped (so neither `pss_settled_bytes` nor
     `peak_pss_bytes` is mutated), `bench:app` runs CDP
@@ -690,21 +707,45 @@ reported `no conclusion (95% CI includes zero)` (raw `p >= 0.3576`,
   `runningStatus !== 'stopped'`. Any preview SW that is still registered,
   missing its registration, non-redundant, or controlling a client is left
   running and counted in `retained_active_preview_sws`.
-- **Observed residual host-renderer growth (`fastify-http`):** in the 4-pair
-  A/A below on `b4f0950`, all 8 runs drained `page.workers()` `3 -> 0`, host
-  `<iframe>`s `2 -> 0`, `container.resources()` to `EPIPE`
-  (`Container closed`), stopped `12/12` deleted redundant preview SWs
-  (`retained_preview_sws = 0`, `retained_active_preview_sws = 0`,
-  `retained_redundant_preview_sws = 0`, `cdpTargets.serviceWorkers = 1`), and
-  stayed at `1` renderer process across every checkpoint. Total PSS slope
-  dropped from ~`+20.2 MiB/round` (prior A/A on `827ff54` with 12 pinned
-  preview SWs) to `11.84 MiB/round` (base median, rounds `2..12`), with
-  almost all remaining growth inside the single host renderer (`128.3 ->
-  264.5 MiB`, `+135.8 MiB` settled vs round 1, `+126.4 MiB` after
-  page-target-only `post_gc`, `+11.76 MiB/round` slope). Because `post_gc`
-  only collects the host page main thread (not the root Service Worker or
-  allocator caches) and only waits 2 s before settling, the cause of this
-  residual `fastify-http` host-renderer growth is not yet isolated.
+- **Playwright CDP `Network.enable` inspector cache (`cacheBundle: true`):**
+  after stopping the 12 pinned preview SWs, a prior 4-pair A/A on `b4f0950`
+  still showed `+11.84 MiB/round` total PSS slope (`+11.76 MiB/round` inside
+  the single host renderer, `+126.4 MiB` post-GC vs round 1). A 12-round
+  ablation on `b4f0950` (Chromium `145.0.7632.6`, `8.57 MiB` `/files.bin` =
+  `11.43 MiB` base64) proved this was Playwright's unconditional CDP
+  `Network.enable` buffering each repeated `fetch('/files.bin')` response body
+  in Blink's renderer-side inspector cache (despite `Cache-Control: no-store`),
+  not a runtime leak. A 24-fetch check of `8,986,000`-byte `no-store`
+  responses retained exactly `16/24` bodies (`191.7 MB` base64, under Blink's
+  `200 MB` default cap) and evicted earlier ones with
+  `Request content was evicted from inspector cache`. Because `Network.enable`
+  runs on Playwright's own internal CDP session, `Network.disable` on a
+  separate `newCDPSession` does not disable it.
+
+  | Mode (12 rounds, 1 renderer) | Load | Round 1 PSS (anon) | Round 12 PSS (anon) | Post-GC or `+35 s` | Delta vs r1 |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | `fetch-only` (Playwright, no container) | 0.73 | 73.3 (36.0) MiB | 246.3 (205.7) MiB | 201.0 (160.4) MiB | +127.7 MiB |
+  | `fetch-only` (no CDP) | 0.83 | 54.5 (20.9) MiB | 95.5 (57.9) MiB | 50.6 (13.0) MiB (`+35 s`) | -3.9 MiB |
+  | `boot-only` (Playwright) | 1.02 | 60.8 (18.6) MiB | 65.2 (21.4) MiB | 66.0 (19.6) MiB | +5.2 MiB |
+  | `boot-mount-cached` (Playwright) | 1.18 | 111.1 (65.0) MiB | 107.4 (58.6) MiB | 101.7 (52.9) MiB | -9.4 MiB |
+  | `full-cached` (Playwright) | 1.17 | 135.5 (82.8) MiB | 143.0 (88.9) MiB | 134.5 (80.5) MiB | -1.0 MiB |
+  | `full` (Playwright, re-fetch) | 2.54 | 134.1 (81.4) MiB | 272.8 (218.4) MiB | 255.5 (201.1) MiB | +121.4 MiB |
+  | `full` (no CDP, re-fetch) | 2.67 | 130.2 (77.9) MiB | 137.8 (84.0) MiB | 83.6 (30.5) MiB (`+35 s`) | -46.6 MiB |
+
+  In every Playwright mode, post-GC DOM counters returned to `documents=1`,
+  `nodes=9`, `jsEventListeners=13`. Accordingly, `container-churn` passes
+  `cacheBundle: true` to `window.bench.bootAndMount` (other scenarios are
+  unchanged), fetching `/files.bin` once per host page while still slicing
+  fresh `Uint8Array`s and calling `container.mount()` for all 2,134 files on
+  every round. In the 4-pair A/A below, all 8 runs stayed at `1` renderer,
+  stopped `12/12` redundant preview SWs (`retained_preview_sws = 0`,
+  `retained_active_preview_sws = 0`), and dropped total PSS slope (base
+  median, rounds `2..12`) from `11.84` to `1.22 MiB/round` (`peak_pss_bytes`
+  `468.7 -> 349.2 MiB`, `pss_settled_bytes` `422.6 -> 307.0 MiB`,
+  `pss_growth_bytes` `+137.3 -> +20.6 MiB`, `pss_post_gc_growth_bytes`
+  `+10.5 MiB`, host renderer `128.6 -> 148.4 MiB` settled / `+9.1 MiB`
+  post-GC vs round 1, `+1.12 MiB/round` slope before Chromium's ~30 s idle
+  purge).
 
 #### Measured `container-churn` A/A noise floor
 
@@ -712,24 +753,26 @@ reported `no conclusion (95% CI includes zero)` (raw `p >= 0.3576`,
 `deriveAbNoiseFloor` (default 12 rounds; `CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS`
 rounds `teardown_p50_ms` up to `0.1 ms`, `*_bytes` rounded up to whole MiB,
 `*_bytes_per_round` rounded up to whole KiB, signed metrics given `pct: 0`)
-from a 4-pair (8-run, `ABBAABBA`) same-`dist` A/A run on 2027-01-02 (commit
-`b4f0950`, Chromium `145.0.7632.6`, runner Node `v24.23.0`, `linux-x64`, 24
-CPUs, 1m load `1.67` to `2.24`, 0 load warnings, CPU calibration `1416.47` ->
-`1414.65 ms` / `-0.13%`, 8/8 runs OK). All 12 metrics reported
-`no conclusion (CI includes zero)` (raw `p >= 0.3091`, `p_holm = 1.0000`)
-before applying the minimum-effect gate.
+from a 4-pair (8-run, `ABBAABBA`) same-`dist` A/A run on 2027-01-02 (runtime
+dist `b4f0950` / `cecd1bf`, Chromium `145.0.7632.6`, runner Node `v24.23.0`,
+`linux-x64`, 24 CPUs, 1m load `1.90` to `3.42`, 0 load warnings, CPU
+calibration `1418.15` -> `1419.15 ms` / `+0.07%`, 8/8 runs OK, with
+`cacheBundle: true` and deleted/redundant/0-client preview SWs stopped). All
+12 metrics reported `no conclusion` (11 with 95% CI including zero, raw
+`p >= 0.1375`, `p_holm = 1.0000`; `round_p50_ms` raw `p = 0.0488`,
+`p_holm = 0.5853`) before applying the minimum-effect gate.
 
 | Metric | Base median | `\|medianDiff\|` | `\|meanDiff\|` | `median(\|diff\|)` | `max(\|diff\|)` | `stdDev` | `minEffect` (`abs` & `pct`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `round_p50_ms` | 1065.1 ms | 12.3 ms | 10.0 ms | 12.4 ms | 27.6 ms | 16.4 ms | 13 ms & 1.2% |
-| `round_p95_ms` | 1107.7 ms | 36.6 ms | 119.0 ms | 51.7 ms | 437.2 ms | 216.4 ms | 120 ms & 4.7% |
-| `round_drift_ms` | 2.9 ms | 3.0 ms | 5.6 ms | 13.5 ms | 51.0 ms | 31.6 ms | 14 ms (abs only) |
-| `round_total_ms` | 11734.8 ms | 156.4 ms | 311.9 ms | 168.9 ms | 1081.4 ms | 533.2 ms | 312 ms & 1.5% |
-| `teardown_p50_ms` | 3.16 ms | 0.08 ms | 0.02 ms | 0.11 ms | 0.19 ms | 0.14 ms | 0.2 ms & 3.5% |
-| `peak_pss_bytes` | 468.7 MiB | 0.6 MiB | 1.6 MiB | 7.2 MiB | 16.4 MiB | 11.3 MiB | 8 MiB & 1.6% |
-| `pss_after_round_1_bytes` | 286.0 MiB | 1.0 MiB | 0.3 MiB | 1.3 MiB | 2.2 MiB | 1.6 MiB | 2 MiB & 0.5% |
-| `pss_after_round_n_bytes` | 422.6 MiB | 1.5 MiB | 1.9 MiB | 2.9 MiB | 6.9 MiB | 4.1 MiB | 3 MiB & 0.7% |
-| `pss_settled_bytes` | 422.6 MiB | 1.6 MiB | 1.8 MiB | 3.0 MiB | 6.9 MiB | 4.2 MiB | 3 MiB & 0.8% |
-| `pss_round_growth_bytes` | 137.2 MiB | 2.6 MiB | 2.1 MiB | 4.6 MiB | 8.1 MiB | 5.5 MiB | 5 MiB (abs only) |
-| `pss_growth_bytes` | 137.3 MiB | 2.7 MiB | 2.1 MiB | 4.7 MiB | 8.1 MiB | 5.6 MiB | 5 MiB (abs only) |
-| `pss_slope_bytes_per_round` | 11.84 MiB/round | 0.07 MiB/round | 0.12 MiB/round | 0.13 MiB/round | 0.44 MiB/round | 0.24 MiB/round | 133 KiB/round (0.13 MiB/round, abs only) |
+| `round_p50_ms` | 1041.6 ms | 18.9 ms | 15.7 ms | 18.9 ms | 23.4 ms | 9.8 ms | 19 ms & 1.8% |
+| `round_p95_ms` | 1138.9 ms | 31.5 ms | 98.2 ms | 31.5 ms | 302.5 ms | 136.2 ms | 99 ms & 3.0% |
+| `round_drift_ms` | -11.0 ms | 8.6 ms | 5.0 ms | 14.0 ms | 16.6 ms | 13.8 ms | 15 ms (abs only) |
+| `round_total_ms` | 11742.6 ms | 209.7 ms | 318.8 ms | 209.7 ms | 797.8 ms | 327.4 ms | 319 ms & 1.8% |
+| `teardown_p50_ms` | 3.46 ms | 0.39 ms | 0.32 ms | 0.39 ms | 0.61 ms | 0.32 ms | 0.4 ms & 11.3% |
+| `peak_pss_bytes` | 349.2 MiB | 1.3 MiB | 1.5 MiB | 3.2 MiB | 6.5 MiB | 4.3 MiB | 4 MiB & 1.0% |
+| `pss_after_round_1_bytes` | 285.1 MiB | 1.0 MiB | 0.4 MiB | 2.4 MiB | 4.0 MiB | 3.2 MiB | 3 MiB & 0.9% |
+| `pss_after_round_n_bytes` | 307.0 MiB | 1.0 MiB | 0.6 MiB | 2.0 MiB | 3.3 MiB | 2.5 MiB | 2 MiB & 0.7% |
+| `pss_settled_bytes` | 307.0 MiB | 1.0 MiB | 0.7 MiB | 2.0 MiB | 3.2 MiB | 2.4 MiB | 3 MiB & 0.7% |
+| `pss_round_growth_bytes` | 20.5 MiB | 0.8 MiB | 1.1 MiB | 2.0 MiB | 4.4 MiB | 2.8 MiB | 3 MiB (abs only) |
+| `pss_growth_bytes` | 20.6 MiB | 0.9 MiB | 1.1 MiB | 2.1 MiB | 4.4 MiB | 2.8 MiB | 3 MiB (abs only) |
+| `pss_slope_bytes_per_round` | 1.22 MiB/round | 0.09 MiB/round | 0.02 MiB/round | 0.23 MiB/round | 0.37 MiB/round | 0.28 MiB/round | 236 KiB/round (0.23 MiB/round, abs only) |
