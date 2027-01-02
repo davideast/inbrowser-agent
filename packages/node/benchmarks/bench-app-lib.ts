@@ -363,12 +363,18 @@ export interface RolePss {
   processes: number;
 }
 
+export interface RendererPssEntry {
+  pid: number;
+  pssBytes: number;
+}
+
 export interface PssSample {
   totalPssBytes: number;
   totalSwapPssBytes: number;
   totalRssBytes: number;
   processCount: number;
   byRole: Record<ProcessRole, RolePss>;
+  rendererEntries: RendererPssEntry[];
   otherTypes: string[];
   transientExits: number;
   permissionErrors: number;
@@ -538,6 +544,7 @@ export interface ProcessProcEntry {
 
 export function buildPssSample(rootPid: number, entries: readonly ProcessProcEntry[]): PssSample {
   const byRole = emptyByRole();
+  const rendererEntries: RendererPssEntry[] = [];
   const otherTypes = new Set<string>();
   let totalPssBytes = 0;
   let totalSwapPssBytes = 0;
@@ -563,6 +570,7 @@ export function buildPssSample(rootPid: number, entries: readonly ProcessProcEnt
       pid === rootPid,
     );
     if (role === 'other' && rawType) otherTypes.add(rawType);
+    if (role === 'renderer') rendererEntries.push({ pid, pssBytes: parsed.pssBytes });
     byRole[role].pssBytes += parsed.pssBytes;
     byRole[role].processes += 1;
     totalPssBytes += parsed.pssBytes;
@@ -571,16 +579,35 @@ export function buildPssSample(rootPid: number, entries: readonly ProcessProcEnt
     processCount += 1;
   }
 
+  rendererEntries.sort((a, b) => a.pid - b.pid);
   return {
     totalPssBytes,
     totalSwapPssBytes,
     totalRssBytes,
     processCount,
     byRole,
+    rendererEntries,
     otherTypes: [...otherTypes].sort(),
     transientExits,
     permissionErrors,
   };
+}
+
+/**
+ * Picks the baseline host-page renderer PID before any preview origin is opened.
+ * When Chromium also keeps an idle spare renderer alive, selects the largest PSS
+ * (breaking ties by lowest PID).
+ */
+export function selectHostRendererPid(entries: readonly RendererPssEntry[]): number | null {
+  if (entries.length === 0) return null;
+  let best = entries[0]!;
+  for (let i = 1; i < entries.length; i++) {
+    const cur = entries[i]!;
+    if (cur.pssBytes > best.pssBytes || (cur.pssBytes === best.pssBytes && cur.pid < best.pid)) {
+      best = cur;
+    }
+  }
+  return best.pid;
 }
 
 export function sampleProcessTreePss(rootPid: number, reader: ProcReader): PssSample {

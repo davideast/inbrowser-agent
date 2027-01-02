@@ -59,6 +59,7 @@ import {
   runCpuCalibration,
   sampleProcessTreePss,
   sampleStdDev,
+  selectHostRendererPid,
   shouldRetryCountsCheck,
   shouldSkipFixtureDir,
   shouldSkipFixtureFile,
@@ -95,6 +96,7 @@ import {
   buildEditSessionCountPhases,
   buildFastifyEchoBody,
   churnPhaseForRound,
+  classifyPreviewServiceWorkers,
   computeChurnCountsDelta,
   computeEditCountsDelta,
   editPhaseForIndex,
@@ -1302,6 +1304,16 @@ describe('bench-app /proc PSS sampler, fixture filter, and log parsers', () => {
     expect(sample.totalPssBytes).toBe(940 * 1024);
     expect(sample.processCount).toBe(5);
     expect(sample.byRole.renderer).toEqual({ pssBytes: 700 * 1024, processes: 1 });
+    expect(sample.rendererEntries).toEqual([{ pid: 102, pssBytes: 700 * 1024 }]);
+    expect(selectHostRendererPid([])).toBeNull();
+    expect(selectHostRendererPid(sample.rendererEntries)).toBe(102);
+    expect(
+      selectHostRendererPid([
+        { pid: 200, pssBytes: 20 * 1024 },
+        { pid: 205, pssBytes: 50 * 1024 },
+        { pid: 201, pssBytes: 50 * 1024 },
+      ]),
+    ).toBe(201);
     expect(sample.byRole.gpu).toEqual({ pssBytes: 80 * 1024, processes: 1 });
     expect(sample.byRole.utility).toEqual({ pssBytes: 40 * 1024, processes: 1 });
     expect(sample.permissionErrors).toBe(1);
@@ -2314,6 +2326,7 @@ describe('bench-scenarios-lib pure helpers', () => {
       isRoundCheckpoint: boolean,
       totalMiB: number,
       renMiB: number,
+      hostMiB: number | null = null,
     ): ChurnPssCheckpoint => ({
       label,
       roundIndex,
@@ -2321,21 +2334,22 @@ describe('bench-scenarios-lib pure helpers', () => {
       totalPssBytes: totalMiB * mib,
       rendererPssBytes: renMiB * mib,
       rendererProcesses: 2,
+      hostRendererPssBytes: hostMiB === null ? null : hostMiB * mib,
       swapPssBytes: 0,
       rssBytes: totalMiB * mib,
       processCount: 5,
       elapsedMs: roundIndex * 1000,
     });
     // Round 1 starts at 200 MiB; rounds 2..4 are 220, 222, 224 (+2 MiB/round post-warmup).
-    const postGc = mkCp('post_gc', 4, false, 205, 115);
+    const postGc = mkCp('post_gc', 4, false, 205, 115, 82);
     const curve = summarizeContainerChurnMemoryCurve(
       [
-        mkCp('baseline', 0, false, 150, 70),
-        mkCp('after_round_1', 1, true, 200, 110),
-        mkCp('after_round_2', 2, true, 220, 130),
-        mkCp('after_round_3', 3, true, 222, 131),
-        mkCp('after_round_4', 4, true, 224, 132),
-        mkCp('settled', 4, false, 218, 126),
+        mkCp('baseline', 0, false, 150, 70, 50),
+        mkCp('after_round_1', 1, true, 200, 110, 80),
+        mkCp('after_round_2', 2, true, 220, 130, 84),
+        mkCp('after_round_3', 3, true, 222, 131, 84.5),
+        mkCp('after_round_4', 4, true, 224, 132, 85),
+        mkCp('settled', 4, false, 218, 126, 84),
       ],
       4,
       postGc,
@@ -2354,9 +2368,21 @@ describe('bench-scenarios-lib pure helpers', () => {
     expect(curve.rendererSlopeBytesPerRound).toBe(1 * mib);
     expect(curve.rendererGrowthBytes).toBe(16 * mib);
     expect(curve.rendererPostGcGrowthBytes).toBe(5 * mib);
+    expect(curve.hostRendererBaselineBytes).toBe(50 * mib);
+    expect(curve.hostRendererAfterRound1Bytes).toBe(80 * mib);
+    expect(curve.hostRendererAfterRoundNBytes).toBe(85 * mib);
+    expect(curve.hostRendererSettledBytes).toBe(84 * mib);
+    expect(curve.hostRendererPostGcBytes).toBe(82 * mib);
+    expect(curve.hostRendererRoundGrowthBytes).toBe(5 * mib);
+    expect(curve.hostRendererGrowthBytes).toBe(4 * mib);
+    expect(curve.hostRendererPostGcGrowthBytes).toBe(2 * mib);
+    expect(curve.hostRendererSlopeBytesPerRound).toBe(0.5 * mib);
     expect(curve.fullSlopePoints).toBe(4);
     expect(curve.postWarmupSlopePoints).toBe(3);
-    expect(summarizeContainerChurnMemoryCurve([], 4).pssSlopeBytesPerRound).toBeNull();
+    const emptyCurve = summarizeContainerChurnMemoryCurve([], 4);
+    expect(emptyCurve.pssSlopeBytesPerRound).toBeNull();
+    expect(emptyCurve.hostRendererSlopeBytesPerRound).toBeNull();
+    expect(emptyCurve.hostRendererGrowthBytes).toBeNull();
 
     const delta = computeChurnCountsDelta(
       makePhaseCounts({
@@ -2407,15 +2433,115 @@ describe('bench-scenarios-lib pure helpers', () => {
     ).toThrow(RangeError);
 
     expect(CONTAINER_CHURN_AB_METRICS).toHaveLength(12);
-    expect(
-      CONTAINER_CHURN_METRICS.some((m) => m.id === 'pss_slope_full_bytes_per_round' && !m.abGated),
-    ).toBe(true);
+    for (const id of [
+      'pss_slope_full_bytes_per_round',
+      'host_renderer_pss_after_round_1_bytes',
+      'host_renderer_pss_settled_bytes',
+      'host_renderer_pss_growth_bytes',
+      'host_renderer_pss_post_gc_growth_bytes',
+      'host_renderer_pss_slope_bytes_per_round',
+      'retained_active_preview_sws',
+      'retained_redundant_preview_sws',
+      'stopped_redundant_preview_sws',
+    ]) {
+      expect(CONTAINER_CHURN_METRICS.some((m) => m.id === id && !m.abGated)).toBe(true);
+    }
     expect(CONTAINER_CHURN_AB_METRICS.filter((m) => m.signed).map((m) => m.id)).toEqual([
       'round_drift_ms',
       'pss_round_growth_bytes',
       'pss_growth_bytes',
       'pss_slope_bytes_per_round',
     ]);
+  });
+
+  it('classifies preview Service Workers so only deleted redundant 0-client versions are stoppable', () => {
+    const previewUrl = 'http://c1-3000.localhost:4791/__inbrowser_preview_sw.js';
+    const rootUrl = 'http://localhost:4790/engine/sw.js';
+    const res = classifyPreviewServiceWorkers(
+      [
+        { registrationId: 'r-root', isDeleted: false },
+        { registrationId: 'r-del-run', isDeleted: true },
+        { registrationId: 'r-del-stop', isDeleted: true },
+        { registrationId: 'r-del-client', isDeleted: true },
+        { registrationId: 'r-del-act', isDeleted: true },
+        { registrationId: 'r-live', isDeleted: false },
+        { registrationId: 'r-live-stopped', isDeleted: false },
+      ],
+      [
+        {
+          versionId: 'v-root',
+          registrationId: 'r-root',
+          scriptURL: rootUrl,
+          status: 'activated',
+          runningStatus: 'running',
+          controlledClients: ['host'],
+        },
+        {
+          versionId: 'v-del-run',
+          registrationId: 'r-del-run',
+          scriptURL: previewUrl,
+          status: 'redundant',
+          runningStatus: 'running',
+          controlledClients: [],
+        },
+        {
+          versionId: 'v-del-stop',
+          registrationId: 'r-del-stop',
+          scriptURL: previewUrl,
+          status: 'redundant',
+          runningStatus: 'stopped',
+          controlledClients: [],
+        },
+        {
+          versionId: 'v-del-client',
+          registrationId: 'r-del-client',
+          scriptURL: previewUrl,
+          status: 'redundant',
+          runningStatus: 'running',
+          controlledClients: ['frame-1'],
+        },
+        {
+          versionId: 'v-del-act',
+          registrationId: 'r-del-act',
+          scriptURL: previewUrl,
+          status: 'activated',
+          runningStatus: 'running',
+          controlledClients: [],
+        },
+        {
+          versionId: 'v-live',
+          registrationId: 'r-live',
+          scriptURL: previewUrl,
+          status: 'redundant',
+          runningStatus: 'running',
+          controlledClients: [],
+        },
+        {
+          versionId: 'v-live-stopped',
+          registrationId: 'r-live-stopped',
+          scriptURL: previewUrl,
+          status: 'activated',
+          runningStatus: 'stopped',
+          controlledClients: [],
+        },
+        {
+          versionId: 'v-missing-reg',
+          registrationId: 'r-missing',
+          scriptURL: previewUrl,
+          status: 'redundant',
+          runningStatus: 'running',
+          controlledClients: [],
+        },
+      ],
+    );
+    expect(res).toEqual({
+      activeVersionIds: ['v-del-act', 'v-del-client', 'v-live', 'v-live-stopped', 'v-missing-reg'],
+      activeRegistrationIds: ['r-live', 'r-live-stopped', 'r-missing'],
+      activeCount: 5,
+      redundantRunningVersionIds: ['v-del-run'],
+      redundantStoppedCount: 1,
+      rootRunningCount: 1,
+    });
   });
 
   it('defines measured minimum effects for every gated fastify, edit-session, and container-churn A/B metric', () => {

@@ -11,11 +11,13 @@ import {
   astroDevArgs,
   median,
   round,
+  selectHostRendererPid,
   stripAnsi,
 } from './bench-app-lib.ts';
 import {
   CONTAINER_CHURN_METRICS,
   CONTAINER_CHURN_SETTLE_MS,
+  CONTAINER_CHURN_SW_DRAIN_TIMEOUT_MS,
   CONTAINER_CHURN_WORKER_DRAIN_POLL_MS,
   CONTAINER_CHURN_WORKER_DRAIN_TIMEOUT_MS,
   EDIT_SESSION_METRICS,
@@ -29,11 +31,13 @@ import {
   FASTIFY_PAYLOAD_LAST_BYTE,
   FASTIFY_READY_HEADING,
   FASTIFY_WARMUP_SPECS,
+  PREVIEW_SW_SCRIPT_NAME,
   buildContainerChurnCountPhases,
   buildEditIndexAstro,
   buildEditSessionCountPhases,
   buildFastifyEchoBody,
   churnPhaseForRound,
+  classifyPreviewServiceWorkers,
   editPhaseForIndex,
   isFastifyReadyLine,
   summarizeContainerChurnLatencies,
@@ -827,7 +831,14 @@ async function runEditLoop({
   return edits;
 }
 
-async function collectPostGcSnapshot(context, pages, sampler, editIndex, tTrial) {
+async function collectPostGcSnapshot(
+  context,
+  pages,
+  sampler,
+  editIndex,
+  tTrial,
+  { hostRendererPid = null } = {},
+) {
   let targetsCollected = 0;
   try {
     await withTimeout(
@@ -860,6 +871,9 @@ async function collectPostGcSnapshot(context, pages, sampler, editIndex, tTrial)
             elapsedMs: performance.now() - tTrial,
           })
         : null,
+      ...(hostRendererPid !== null
+        ? { hostRendererPssBytes: sample ? lookupRendererPss(sample, hostRendererPid) : null }
+        : {}),
       error: sample === null ? 'PSS snapshot returned null' : null,
     };
   } catch (err) {
@@ -1264,7 +1278,16 @@ export async function runEditSessionNodeTrial(
 // Scenario 3: Sequential BrowserContainer churn (`container-churn`)
 // ---------------------------------------------------------------------------
 
-function toChurnPssCheckpoint(sample, { label, roundIndex, isRoundCheckpoint, elapsedMs }) {
+function lookupRendererPss(sample, pid) {
+  if (pid === null || !sample?.rendererEntries) return null;
+  const match = sample.rendererEntries.find((entry) => entry.pid === pid);
+  return match ? match.pssBytes : null;
+}
+
+function toChurnPssCheckpoint(
+  sample,
+  { label, roundIndex, isRoundCheckpoint, elapsedMs, hostRendererPid = null },
+) {
   return {
     label,
     roundIndex,
@@ -1272,11 +1295,97 @@ function toChurnPssCheckpoint(sample, { label, roundIndex, isRoundCheckpoint, el
     totalPssBytes: sample.totalPssBytes,
     rendererPssBytes: sample.byRole.renderer.pssBytes,
     rendererProcesses: sample.byRole.renderer.processes,
+    hostRendererPssBytes: lookupRendererPss(sample, hostRendererPid),
     swapPssBytes: sample.totalSwapPssBytes,
     rssBytes: sample.totalRssBytes,
     processCount: sample.processCount,
     elapsedMs: round(elapsedMs, 1),
   };
+}
+
+function countPlaywrightPreviewSws(context) {
+  let count = 0;
+  for (const sw of context.serviceWorkers()) {
+    if (sw.url().includes(PREVIEW_SW_SCRIPT_NAME)) count += 1;
+  }
+  return count;
+}
+
+async function createPreviewSwTracker(context, page) {
+  let cdp = null;
+  try {
+    cdp = await context.newCDPSession(page);
+    const regMap = new Map();
+    const verMap = new Map();
+    cdp.on('ServiceWorker.workerRegistrationUpdated', (ev) => {
+      for (const reg of ev.registrations ?? []) regMap.set(reg.registrationId, reg);
+    });
+    cdp.on('ServiceWorker.workerVersionUpdated', (ev) => {
+      for (const ver of ev.versions ?? []) verMap.set(ver.versionId, ver);
+    });
+    await cdp.send('ServiceWorker.enable');
+    const classify = () => classifyPreviewServiceWorkers(regMap.values(), verMap.values());
+    return {
+      classify,
+      async stopRedundant({ sampler, baselineRendererCount }) {
+        // Wait briefly for a just-unregistered preview SW to transition to
+        // isDeleted + redundant + 0 controlled clients before classifying.
+        const tWait = performance.now();
+        let before = classify();
+        while (
+          before.activeCount > 0 &&
+          performance.now() - tWait < CONTAINER_CHURN_SW_DRAIN_TIMEOUT_MS
+        ) {
+          await sleep(CONTAINER_CHURN_WORKER_DRAIN_POLL_MS);
+          before = classify();
+        }
+        const waitMs = round(performance.now() - tWait, 1);
+        const targets = before.redundantRunningVersionIds;
+        if (targets.length === 0) {
+          return { before, after: before, stoppedCount: 0, waitMs, stopMs: 0 };
+        }
+        const tStop = performance.now();
+        let stoppedCount = 0;
+        for (const versionId of targets) {
+          try {
+            await cdp.send('ServiceWorker.stopWorker', { versionId });
+            stoppedCount += 1;
+          } catch {
+            if (verMap.get(versionId)?.runningStatus === 'stopped') stoppedCount += 1;
+          }
+        }
+        const targetSet = new Set(targets);
+        let after = classify();
+        while (performance.now() - tStop < CONTAINER_CHURN_SW_DRAIN_TIMEOUT_MS) {
+          const stillRunning = after.redundantRunningVersionIds.some((id) => targetSet.has(id));
+          const pwPreview = countPlaywrightPreviewSws(context);
+          if (!stillRunning && pwPreview <= after.activeCount) {
+            if (sampler && baselineRendererCount !== null && after.activeCount === 0) {
+              const snap = await sampler.snapshot({ record: false });
+              if (!snap || snap.byRole.renderer.processes <= baselineRendererCount) break;
+            } else {
+              break;
+            }
+          }
+          await sleep(CONTAINER_CHURN_WORKER_DRAIN_POLL_MS);
+          after = classify();
+        }
+        return {
+          before,
+          after,
+          stoppedCount,
+          waitMs,
+          stopMs: round(performance.now() - tStop, 1),
+        };
+      },
+      async detach() {
+        await cdp.detach().catch(() => {});
+      },
+    };
+  } catch {
+    if (cdp) await cdp.detach().catch(() => {});
+    return null;
+  }
 }
 
 async function readCdpTargetCounts(browserCdp) {
@@ -1306,7 +1415,7 @@ async function snapshotChurnWorkers(page, context, browserCdp, extra = {}) {
   let previewServiceWorkers = 0;
   let rootServiceWorkers = 0;
   for (const sw of sws) {
-    if (sw.url().includes('__inbrowser_preview_sw.js')) previewServiceWorkers += 1;
+    if (sw.url().includes(PREVIEW_SW_SCRIPT_NAME)) previewServiceWorkers += 1;
     else rootServiceWorkers += 1;
   }
   const dom = await page.evaluate(() => window.bench.readHostDomState());
@@ -1373,7 +1482,14 @@ async function serveFastifyPreviewIframe(page, previewUrl, roundIndex, pageTimeo
   );
 }
 
-function buildContainerChurnMetrics(latencySummary, memorySummary, memory, settledWorkers) {
+function buildContainerChurnMetrics(
+  latencySummary,
+  memorySummary,
+  memory,
+  settledWorkers,
+  stoppedRedundantPreviewSws,
+) {
+  const swState = settledWorkers?.previewSwState ?? null;
   const metrics = {
     round_1_ms: latencySummary.round1Ms,
     round_p50_ms: latencySummary.roundP50Ms,
@@ -1392,8 +1508,16 @@ function buildContainerChurnMetrics(latencySummary, memorySummary, memory, settl
     pss_slope_full_bytes_per_round: memorySummary.pssSlopeFullBytesPerRound,
     pss_post_gc_bytes: memorySummary.pssPostGcBytes,
     pss_post_gc_growth_bytes: memorySummary.pssPostGcGrowthBytes,
+    host_renderer_pss_after_round_1_bytes: memorySummary.hostRendererAfterRound1Bytes,
+    host_renderer_pss_settled_bytes: memorySummary.hostRendererSettledBytes,
+    host_renderer_pss_growth_bytes: memorySummary.hostRendererGrowthBytes,
+    host_renderer_pss_post_gc_growth_bytes: memorySummary.hostRendererPostGcGrowthBytes,
+    host_renderer_pss_slope_bytes_per_round: memorySummary.hostRendererSlopeBytesPerRound,
     retained_page_workers: settledWorkers ? settledWorkers.pageWorkers : null,
     retained_preview_sws: settledWorkers ? settledWorkers.previewServiceWorkers : null,
+    retained_active_preview_sws: swState ? swState.activeCount : null,
+    retained_redundant_preview_sws: swState ? swState.redundantRunningVersionIds.length : null,
+    stopped_redundant_preview_sws: stoppedRedundantPreviewSws,
     retained_host_iframes: settledWorkers ? settledWorkers.hostIframes : null,
   };
   const timingsMs = {
@@ -1430,6 +1554,7 @@ export async function runContainerChurnTabTrial(
   } catch {
     browserCdp = null;
   }
+  const swTracker = collectTiming ? await createPreviewSwTracker(context, page) : null;
   if (verbose) {
     page.on('console', (msg) => console.log(`[host ${msg.type()}] ${msg.text()}`));
     page.on('pageerror', (err) => console.log(`[host pageerror] ${err.stack ?? err.message}`));
@@ -1444,16 +1569,29 @@ export async function runContainerChurnTabTrial(
   const roundLifecycle = [];
   let memory = null;
   let activeRound = 0;
+  let hostRendererPid = null;
+  let baselineRendererCount = null;
+  let totalStoppedRedundantPreviewSws = 0;
 
-  const recordCheckpoint = async (cpLabel, roundIndex, isRoundCheckpoint) => {
+  const recordCheckpoint = async (
+    cpLabel,
+    roundIndex,
+    isRoundCheckpoint,
+    { captureHost = false } = {},
+  ) => {
     if (!sampler) return null;
     const sample = await sampler.snapshot();
     if (!sample) return null;
+    if (captureHost) {
+      hostRendererPid = selectHostRendererPid(sample.rendererEntries);
+      baselineRendererCount = sample.byRole.renderer.processes;
+    }
     const cp = toChurnPssCheckpoint(sample, {
       label: cpLabel,
       roundIndex,
       isRoundCheckpoint,
       elapsedMs: performance.now() - tTrial,
+      hostRendererPid,
     });
     checkpoints.push(cp);
     return cp;
@@ -1468,8 +1606,10 @@ export async function runContainerChurnTabTrial(
       window.__benchPageToken = token;
       return token;
     });
-    const baselineWorkers = await snapshotChurnWorkers(page, context, browserCdp);
-    await recordCheckpoint('baseline', 0, false);
+    const baselineWorkers = await snapshotChurnWorkers(page, context, browserCdp, {
+      ...(swTracker ? { previewSwState: swTracker.classify() } : {}),
+    });
+    await recordCheckpoint('baseline', 0, false, { captureHost: true });
 
     let currentPhase = null;
     for (let k = 1; k <= partition.totalRounds; k++) {
@@ -1528,9 +1668,23 @@ export async function runContainerChurnTabTrial(
         await sleep(CONTAINER_CHURN_WORKER_DRAIN_POLL_MS);
       }
       const workerDrainMs = round(performance.now() - tDrain, 1);
+      let swCleanup = null;
+      if (swTracker) {
+        swCleanup = await swTracker.stopRedundant({ sampler, baselineRendererCount });
+        totalStoppedRedundantPreviewSws += swCleanup.stoppedCount;
+      }
       const workersAfter = await snapshotChurnWorkers(page, context, browserCdp, {
         pageWorkersImmediate,
         workerDrainMs,
+        ...(swCleanup
+          ? {
+              previewSwStateBeforeStop: swCleanup.before,
+              previewSwState: swCleanup.after,
+              stoppedRedundantPreviewSws: swCleanup.stoppedCount,
+              previewSwWaitMs: swCleanup.waitMs,
+              previewSwStopMs: swCleanup.stopMs,
+            }
+          : {}),
       });
 
       const observedToken = await page.evaluate(() => window.__benchPageToken);
@@ -1569,6 +1723,7 @@ export async function runContainerChurnTabTrial(
               roundMs,
               pssAfterBytes: cp ? cp.totalPssBytes : null,
               rendererPssAfterBytes: cp ? cp.rendererPssBytes : null,
+              hostRendererPssAfterBytes: cp ? cp.hostRendererPssBytes : null,
             }
           : {}),
       });
@@ -1586,7 +1741,9 @@ export async function runContainerChurnTabTrial(
       sampler?.setPhase('settle');
       await sleep(CONTAINER_CHURN_SETTLE_MS);
       await recordCheckpoint('settled', partition.totalRounds, false);
-      settledWorkers = await snapshotChurnWorkers(page, context, browserCdp);
+      settledWorkers = await snapshotChurnWorkers(page, context, browserCdp, {
+        ...(swTracker ? { previewSwState: swTracker.classify() } : {}),
+      });
       // Stop periodic sampling before CDP GC so post-GC never affects peak_pss_bytes or settled PSS.
       memory = sampler ? await sampler.stop() : null;
       if (sampler) {
@@ -1596,7 +1753,9 @@ export async function runContainerChurnTabTrial(
           sampler,
           partition.totalRounds,
           tTrial,
+          { hostRendererPid },
         );
+        const { hostRendererPssBytes: postGcHostPss = null, ...postGcRest } = rawPostGc;
         if (rawPostGc.checkpoint) {
           const c = rawPostGc.checkpoint;
           postGcCheckpoint = {
@@ -1606,14 +1765,17 @@ export async function runContainerChurnTabTrial(
             totalPssBytes: c.totalPssBytes,
             rendererPssBytes: c.rendererPssBytes,
             rendererProcesses: c.rendererProcesses,
+            hostRendererPssBytes: postGcHostPss,
             swapPssBytes: c.swapPssBytes,
             rssBytes: c.rssBytes,
             processCount: c.processCount,
             elapsedMs: c.elapsedMs,
           };
         }
-        postGc = { ...rawPostGc, checkpoint: postGcCheckpoint };
-        postGcWorkers = await snapshotChurnWorkers(page, context, browserCdp);
+        postGc = { ...postGcRest, checkpoint: postGcCheckpoint };
+        postGcWorkers = await snapshotChurnWorkers(page, context, browserCdp, {
+          ...(swTracker ? { previewSwState: swTracker.classify() } : {}),
+        });
       }
     }
 
@@ -1629,8 +1791,15 @@ export async function runContainerChurnTabTrial(
     const memorySummary = collectTiming
       ? summarizeContainerChurnMemoryCurve(checkpoints, partition.totalRounds, postGcCheckpoint)
       : null;
+    const stoppedRedundantPreviewSws = swTracker ? totalStoppedRedundantPreviewSws : null;
     const built = collectTiming
-      ? buildContainerChurnMetrics(latencySummary, memorySummary, memory, settledWorkers)
+      ? buildContainerChurnMetrics(
+          latencySummary,
+          memorySummary,
+          memory,
+          settledWorkers,
+          stoppedRedundantPreviewSws,
+        )
       : null;
 
     return {
@@ -1647,6 +1816,9 @@ export async function runContainerChurnTabTrial(
             trialWallMs: round(performance.now() - tTrial, 2),
             settleMs: CONTAINER_CHURN_SETTLE_MS,
             singleHostPageVerified: true,
+            hostRendererPid,
+            baselineRendererCount,
+            stoppedRedundantPreviewSws,
             partition,
             baselineWorkers,
             settledWorkers,
@@ -1709,6 +1881,7 @@ export async function runContainerChurnTabTrial(
       countsMeta: null,
     };
   } finally {
+    if (swTracker) await swTracker.detach();
     if (browserCdp) await browserCdp.detach().catch(() => {});
     await context.close().catch(() => {});
     await browser.close().catch(() => {});
@@ -1812,8 +1985,12 @@ export function formatScenarioRunSummary(scenario, res) {
       `peakPSS=${fmtMiB(res.memory?.peakPssBytes)}, ` +
       `growth=${fmtMiB(m.pss_growth_bytes, true)}, ` +
       `slope=${formatMetricValue(m.pss_slope_bytes_per_round, 'bytes_per_round', true)}, ` +
+      `hostGrowth=${fmtMiB(m.host_renderer_pss_growth_bytes, true)}, ` +
       `workers=${m.retained_page_workers ?? 'n/a'}, ` +
-      `previewSW=${m.retained_preview_sws ?? 'n/a'}, ` +
+      `previewSW=${m.retained_preview_sws ?? 'n/a'} ` +
+      `(active=${m.retained_active_preview_sws ?? 'n/a'}, ` +
+      `redundant=${m.retained_redundant_preview_sws ?? 'n/a'}, ` +
+      `stopped=${m.stopped_redundant_preview_sws ?? 'n/a'}), ` +
       `iframes=${m.retained_host_iframes ?? 'n/a'}`
     );
   }
@@ -1927,7 +2104,8 @@ export function printScenarioTimingAndMemory({
       if (r.timingMeta.memoryCurve?.length) {
         const curve = r.timingMeta.memoryCurve
           .map(
-            (cp) => `${cp.label}=${fmtMiB(cp.totalPssBytes)} (ren=${fmtMiB(cp.rendererPssBytes)})`,
+            (cp) =>
+              `${cp.label}=${fmtMiB(cp.totalPssBytes)} (ren=${fmtMiB(cp.rendererPssBytes)}/${cp.rendererProcesses ?? '?'}, host=${fmtMiB(cp.hostRendererPssBytes)})`,
           )
           .join(', ');
         console.log(`    curve: ${curve}`);
@@ -1935,7 +2113,7 @@ export function printScenarioTimingAndMemory({
       const pg = r.timingMeta.postGc;
       if (pg) {
         const pgStr = pg.ok
-          ? `${fmtMiB(pg.checkpoint.totalPssBytes)} (ren=${fmtMiB(pg.checkpoint.rendererPssBytes)}, targets=${pg.targetsCollected})`
+          ? `${fmtMiB(pg.checkpoint.totalPssBytes)} (ren=${fmtMiB(pg.checkpoint.rendererPssBytes)}/${pg.checkpoint.rendererProcesses ?? '?'}, host=${fmtMiB(pg.checkpoint.hostRendererPssBytes)}, targets=${pg.targetsCollected})`
           : `failed (${pg.error})`;
         console.log(`    post_gc [host page target only, not in settled/peak]: ${pgStr}`);
       }
@@ -1955,15 +2133,27 @@ export function printScenarioTimingAndMemory({
             `slope(1..N)=${formatMetricValue(ms.rendererSlopeFullBytesPerRound, 'bytes_per_round', true)}, ` +
             `slope(2..N)=${formatMetricValue(ms.rendererSlopeBytesPerRound, 'bytes_per_round', true)}`,
         );
+        console.log(
+          `    host renderer (pid=${r.timingMeta.hostRendererPid ?? 'n/a'}): ` +
+            `r1=${fmtMiB(ms.hostRendererAfterRound1Bytes)}, ` +
+            `settled=${fmtMiB(ms.hostRendererSettledBytes)}, ` +
+            `settled-r1=${fmtMiB(ms.hostRendererGrowthBytes, true)}, ` +
+            `post_gc-r1=${fmtMiB(ms.hostRendererPostGcGrowthBytes, true)}, ` +
+            `slope(2..N)=${formatMetricValue(ms.hostRendererSlopeBytesPerRound, 'bytes_per_round', true)}`,
+        );
       }
       const sw = r.timingMeta.settledWorkers;
       if (sw) {
         const cdpStr = sw.cdpTargets
           ? `, cdp(w=${sw.cdpTargets.workers}, sw=${sw.cdpTargets.serviceWorkers}, ifr=${sw.cdpTargets.iframes})`
           : '';
+        const st = sw.previewSwState;
+        const swDetail = st
+          ? ` (active=${st.activeCount}, redundant=${st.redundantRunningVersionIds.length}, stopped=${r.timingMeta.stoppedRedundantPreviewSws ?? 0})`
+          : '';
         console.log(
           `    settled handles: pageWorkers=${sw.pageWorkers}, rootSW=${sw.rootServiceWorkers}, ` +
-            `previewSW=${sw.previewServiceWorkers}, hostIframes=${sw.hostIframes}, ` +
+            `previewSW=${sw.previewServiceWorkers}${swDetail}, hostIframes=${sw.hostIframes}, ` +
             `hostSwRegs=${sw.hostSwRegistrations}${cdpStr}`,
         );
       }
@@ -1977,13 +2167,17 @@ export function printScenarioTimingAndMemory({
           const ra = rd.resourcesAfter?.ok
             ? `OPEN(p=${rd.resourcesAfter.value.processes})`
             : `closed(${rd.resourcesAfter?.code ?? 'err'})`;
+          const swStopNote =
+            rd.workersAfter.stoppedRedundantPreviewSws !== undefined
+              ? ` (active=${rd.workersAfter.previewSwState?.activeCount ?? '?'}, stopped=${rd.workersAfter.stoppedRedundantPreviewSws})`
+              : '';
           console.log(
             `      r${String(rd.roundIndex).padStart(2)}: ` +
               `workers ${rd.workersBefore.pageWorkers}->${rd.workersAfter.pageWorkers} (imm=${rd.workersAfter.pageWorkersImmediate}), ` +
-              `previewSW ${rd.workersBefore.previewServiceWorkers}->${rd.workersAfter.previewServiceWorkers}, ` +
+              `previewSW ${rd.workersBefore.previewServiceWorkers}->${rd.workersAfter.previewServiceWorkers}${swStopNote}, ` +
               `iframes ${rd.workersBefore.hostIframes}->${rd.workersAfter.hostIframes}, ` +
               `res ${rb}->${ra}, ` +
-              `pss=${fmtMiB(rd.pssAfterBytes)}, ` +
+              `pss=${fmtMiB(rd.pssAfterBytes)} (host=${fmtMiB(rd.hostRendererPssAfterBytes)}), ` +
               `round=${rd.roundMs.toFixed(0)}ms (td=${rd.teardownMs.toFixed(0)}ms)`,
           );
         }
@@ -2113,8 +2307,43 @@ export function buildAdditionalAbMetrics(scenario, runs) {
     );
     push('pss_post_gc_bytes', 'bytes', (r) => r.metrics?.pss_post_gc_bytes);
     push('pss_post_gc_growth_bytes', 'bytes', (r) => r.metrics?.pss_post_gc_growth_bytes, true);
+    push(
+      'host_renderer_pss_after_round_1_bytes',
+      'bytes',
+      (r) => r.metrics?.host_renderer_pss_after_round_1_bytes,
+    );
+    push(
+      'host_renderer_pss_settled_bytes',
+      'bytes',
+      (r) => r.metrics?.host_renderer_pss_settled_bytes,
+    );
+    push(
+      'host_renderer_pss_growth_bytes',
+      'bytes',
+      (r) => r.metrics?.host_renderer_pss_growth_bytes,
+      true,
+    );
+    push(
+      'host_renderer_pss_post_gc_growth_bytes',
+      'bytes',
+      (r) => r.metrics?.host_renderer_pss_post_gc_growth_bytes,
+      true,
+    );
+    push(
+      'host_renderer_pss_slope_bytes_per_round',
+      'bytes_per_round',
+      (r) => r.metrics?.host_renderer_pss_slope_bytes_per_round,
+      true,
+    );
     push('retained_page_workers', 'count', (r) => r.metrics?.retained_page_workers);
     push('retained_preview_sws', 'count', (r) => r.metrics?.retained_preview_sws);
+    push('retained_active_preview_sws', 'count', (r) => r.metrics?.retained_active_preview_sws);
+    push(
+      'retained_redundant_preview_sws',
+      'count',
+      (r) => r.metrics?.retained_redundant_preview_sws,
+    );
+    push('stopped_redundant_preview_sws', 'count', (r) => r.metrics?.stopped_redundant_preview_sws);
     push('retained_host_iframes', 'count', (r) => r.metrics?.retained_host_iframes);
   }
   return items;
