@@ -1623,7 +1623,7 @@ export async function runContainerChurnTabTrial(
       sampler?.setPhase(`round_${k}`);
 
       const boot = await page.evaluate(
-        (u) => window.bench.bootAndMount(u, { mountAstroHelpers: false }),
+        (u) => window.bench.bootAndMount(u, { mountAstroHelpers: false, cacheBundle: true }),
         wasmUrl,
       );
       if (boot.hasCounters !== collectCounts) {

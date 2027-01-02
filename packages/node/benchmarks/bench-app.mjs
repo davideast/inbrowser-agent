@@ -1027,6 +1027,7 @@ function buildHostHtml(previewPort) {
   let astro = null;
   let scriptProc = null;
   let threadProc = null;
+  let cachedBundle = null;
 
   function pushEpoch(name, epoch) {
     if (!phaseEpochs[name]) phaseEpochs[name] = [];
@@ -1127,12 +1128,24 @@ function buildHostHtml(previewPort) {
           counters.setIdle();
         }
       }
-      const resp = await fetch('/files.bin');
-      if (!resp.ok) throw new Error('Failed to fetch /files.bin: HTTP ' + resp.status);
-      let bytes = new Uint8Array(await resp.arrayBuffer());
+      let bytes;
+      let start;
+      let index;
+      if (options.cacheBundle === true && cachedBundle !== null) {
+        bytes = cachedBundle.bytes;
+        start = cachedBundle.start;
+        index = cachedBundle.index;
+      } else {
+        const resp = await fetch('/files.bin');
+        if (!resp.ok) throw new Error('Failed to fetch /files.bin: HTTP ' + resp.status);
+        bytes = new Uint8Array(await resp.arrayBuffer());
+        start = 4 + new DataView(bytes.buffer).getUint32(0, true);
+        index = JSON.parse(new TextDecoder().decode(bytes.subarray(4, start)));
+        if (options.cacheBundle === true) {
+          cachedBundle = { bytes, start, index };
+        }
+      }
       const totalBytes = bytes.byteLength;
-      const start = 4 + new DataView(bytes.buffer).getUint32(0, true);
-      const index = JSON.parse(new TextDecoder().decode(bytes.subarray(4, start)));
       for (let i = 0; i < index.length; i += 400) {
         const batch = Object.create(null);
         const end = Math.min(i + 400, index.length);

@@ -1191,7 +1191,7 @@ export function buildContainerChurnCountPhases(
 export const CONTAINER_CHURN_SEMANTICS_SUMMARY = [
   'Reuses fixtures/fastify-http/ (Fastify 5.12.9, zero workarounds, asyncContext: experimental) to exercise kernel Worker, VFS mount, guest process, native-await rewrite, per-origin preview bridge iframe, preview Service Worker, and teardown quickly and deterministically.',
   'Runs N sequential BrowserContainer instances (default 12, --rounds N, min 4) inside ONE single host page without reloading it (verified via a per-page token). Tab-only scenario; no ordinary Node reference applies.',
-  'Each round boots, mounts, starts /app/server.mjs, opens container.preview(3000), loads GET / in an in-page preview <iframe>, runs same-origin fetch(/json) verifying AsyncLocalStorage reqId across await, removes the preview <iframe>, and calls container.teardown() while the guest server is live.',
+  'Each round boots, mounts (fetching /files.bin once per host page with cacheBundle: true to avoid Playwright CDP Network.enable buffering repeated 8.57 MiB response bodies, while still slicing fresh Uint8Arrays and mounting all files every round), starts /app/server.mjs, opens container.preview(3000), loads GET / in an in-page preview <iframe>, runs same-origin fetch(/json) verifying AsyncLocalStorage reqId across await, removes the preview <iframe>, and calls container.teardown() while the guest server is live.',
   'Records per-round active workers (page.workers, context.serviceWorkers split into root vs preview, host iframes, and CDP Target.getTargets counts) and container.resources() before and after teardown (post-teardown expects EPIPE Container closed). In timing mode, tracks CDP ServiceWorker registration/version state to separate active preview SWs from deleted, redundant, 0-client preview SWs pinned by Playwright CDP auto-attach, stopping only the latter via ServiceWorker.stopWorker (counted in stopped_redundant_preview_sws) outside round timers.',
   'Work counts use 3 epochs (round_1, rounds_mid, round_last) sharing the host page counter buffer, staying well below the 63-epoch cap for any --rounds N. PSS checkpoints run outside round timers: baseline (before round 1, capturing the host renderer PID), after each round 1..N, after a 2,000 ms idle settle, and an unrecorded page-target-only CDP post_gc snapshot, reporting both full-tree and host-renderer PSS.',
 ] as const;
@@ -1488,25 +1488,26 @@ export const CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS: Readonly<Record<string, numb
  * Per-metric minimum effect thresholds for `--scenario container-churn`
  * (default 12 rounds), derived via `deriveAbNoiseFloor` (with
  * `CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS`) from a 4-pair (8-run, ABBAABBA)
- * same-dist A/A run on 2027-01-02 (commit b4f0950, Chromium 145.0.7632.6,
- * runner Node v24.23.0, linux-x64, 24 CPUs, 1m load 1.67-2.24, 0 load
- * warnings, CPU calibration 1416.47 -> 1414.65 ms (-0.13%), 12/12
- * "no conclusion", with deleted/redundant/0-client preview SWs stopped via
- * CDP `ServiceWorker.stopWorker`). Signed metrics use `pct: 0` (absolute-only gate).
+ * same-dist A/A run on 2027-01-02 (runtime dist b4f0950 / cecd1bf, Chromium
+ * 145.0.7632.6, runner Node v24.23.0, linux-x64, 24 CPUs, 1m load 1.90-3.42,
+ * 0 load warnings, CPU calibration 1418.15 -> 1419.15 ms (+0.07%), 12/12
+ * "no conclusion", with `cacheBundle: true` and deleted/redundant/0-client
+ * preview SWs stopped via CDP `ServiceWorker.stopWorker`). Signed metrics use
+ * `pct: 0` (absolute-only gate).
  */
 export const CONTAINER_CHURN_AB_MIN_EFFECTS: Readonly<Record<string, ScenarioMinEffect>> = {
-  round_p50_ms: { abs: 13, pct: 1.2 },
-  round_p95_ms: { abs: 120, pct: 4.7 },
-  round_drift_ms: { abs: 14, pct: 0 },
-  round_total_ms: { abs: 312, pct: 1.5 },
-  teardown_p50_ms: { abs: 0.2, pct: 3.5 },
-  peak_pss_bytes: { abs: 8 * 1024 * 1024, pct: 1.6 },
-  pss_after_round_1_bytes: { abs: 2 * 1024 * 1024, pct: 0.5 },
-  pss_after_round_n_bytes: { abs: 3 * 1024 * 1024, pct: 0.7 },
-  pss_settled_bytes: { abs: 3 * 1024 * 1024, pct: 0.8 },
-  pss_round_growth_bytes: { abs: 5 * 1024 * 1024, pct: 0 },
-  pss_growth_bytes: { abs: 5 * 1024 * 1024, pct: 0 },
-  pss_slope_bytes_per_round: { abs: 133 * 1024, pct: 0 },
+  round_p50_ms: { abs: 19, pct: 1.8 },
+  round_p95_ms: { abs: 99, pct: 3 },
+  round_drift_ms: { abs: 15, pct: 0 },
+  round_total_ms: { abs: 319, pct: 1.8 },
+  teardown_p50_ms: { abs: 0.4, pct: 11.3 },
+  peak_pss_bytes: { abs: 4 * 1024 * 1024, pct: 1 },
+  pss_after_round_1_bytes: { abs: 3 * 1024 * 1024, pct: 0.9 },
+  pss_after_round_n_bytes: { abs: 2 * 1024 * 1024, pct: 0.7 },
+  pss_settled_bytes: { abs: 3 * 1024 * 1024, pct: 0.7 },
+  pss_round_growth_bytes: { abs: 3 * 1024 * 1024, pct: 0 },
+  pss_growth_bytes: { abs: 3 * 1024 * 1024, pct: 0 },
+  pss_slope_bytes_per_round: { abs: 236 * 1024, pct: 0 },
 };
 
 export interface ChurnRoundTimingRecord {
