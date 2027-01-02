@@ -1021,6 +1021,88 @@ export const MIN_CONTAINER_CHURN_ROUNDS = 4;
 export const CONTAINER_CHURN_SETTLE_MS = 2000;
 export const CONTAINER_CHURN_WORKER_DRAIN_TIMEOUT_MS = 1000;
 export const CONTAINER_CHURN_WORKER_DRAIN_POLL_MS = 20;
+export const CONTAINER_CHURN_SW_DRAIN_TIMEOUT_MS = 1000;
+export const PREVIEW_SW_SCRIPT_NAME = '__inbrowser_preview_sw.js';
+
+export interface CdpServiceWorkerRegistration {
+  registrationId: string;
+  scopeURL?: string;
+  isDeleted?: boolean;
+}
+
+export interface CdpServiceWorkerVersion {
+  versionId: string;
+  registrationId: string;
+  scriptURL: string;
+  runningStatus: string;
+  status: string;
+  controlledClients?: readonly string[];
+}
+
+export interface PreviewServiceWorkerClassification {
+  /** Preview SW versions not proven deleted, redundant, and 0-client (never stopped). */
+  activeVersionIds: string[];
+  /** Preview SW registration IDs that are missing or do not have isDeleted === true. */
+  activeRegistrationIds: string[];
+  /** Number of active preview SW versions (includes stopped-but-still-registered versions). */
+  activeCount: number;
+  /** Deleted, redundant, 0-client preview SW versions still running (safe to stop via CDP). */
+  redundantRunningVersionIds: string[];
+  /** Deleted, redundant, 0-client preview SW versions already stopped. */
+  redundantStoppedCount: number;
+  /** Non-preview (root) SW versions with runningStatus !== 'stopped'. */
+  rootRunningCount: number;
+}
+
+/**
+ * Splits CDP `ServiceWorker` versions into active preview SWs (anything still
+ * registered, non-redundant, missing its registration record, or controlling a
+ * client) and deleted/redundant/0-client preview SWs. Only the latter are safe
+ * to stop via `ServiceWorker.stopWorker` to clear Playwright CDP auto-attach
+ * pinning without masking a real Service Worker leak.
+ */
+export function classifyPreviewServiceWorkers(
+  registrations: Iterable<CdpServiceWorkerRegistration>,
+  versions: Iterable<CdpServiceWorkerVersion>,
+): PreviewServiceWorkerClassification {
+  const regById = new Map<string, CdpServiceWorkerRegistration>();
+  for (const reg of registrations) regById.set(reg.registrationId, reg);
+
+  const activeVersionIds: string[] = [];
+  const activeRegSet = new Set<string>();
+  const redundantRunningVersionIds: string[] = [];
+  let redundantStoppedCount = 0;
+  let rootRunningCount = 0;
+
+  for (const ver of versions) {
+    const isRunning = ver.runningStatus !== 'stopped';
+    if (!ver.scriptURL.includes(PREVIEW_SW_SCRIPT_NAME)) {
+      if (isRunning) rootRunningCount += 1;
+      continue;
+    }
+    const reg = regById.get(ver.registrationId);
+    const isDeleted = reg?.isDeleted === true;
+    if (!isDeleted) activeRegSet.add(ver.registrationId);
+    const clientCount = ver.controlledClients?.length ?? 0;
+    if (isDeleted && ver.status === 'redundant' && clientCount === 0) {
+      if (isRunning) redundantRunningVersionIds.push(ver.versionId);
+      else redundantStoppedCount += 1;
+    } else {
+      activeVersionIds.push(ver.versionId);
+    }
+  }
+
+  activeVersionIds.sort();
+  redundantRunningVersionIds.sort();
+  return {
+    activeVersionIds,
+    activeRegistrationIds: [...activeRegSet].sort(),
+    activeCount: activeVersionIds.length,
+    redundantRunningVersionIds,
+    redundantStoppedCount,
+    rootRunningCount,
+  };
+}
 
 export type ChurnWindowPhase = 'round_1' | 'rounds_mid' | 'round_last';
 
@@ -1110,8 +1192,8 @@ export const CONTAINER_CHURN_SEMANTICS_SUMMARY = [
   'Reuses fixtures/fastify-http/ (Fastify 5.12.9, zero workarounds, asyncContext: experimental) to exercise kernel Worker, VFS mount, guest process, native-await rewrite, per-origin preview bridge iframe, preview Service Worker, and teardown quickly and deterministically.',
   'Runs N sequential BrowserContainer instances (default 12, --rounds N, min 4) inside ONE single host page without reloading it (verified via a per-page token). Tab-only scenario; no ordinary Node reference applies.',
   'Each round boots, mounts, starts /app/server.mjs, opens container.preview(3000), loads GET / in an in-page preview <iframe>, runs same-origin fetch(/json) verifying AsyncLocalStorage reqId across await, removes the preview <iframe>, and calls container.teardown() while the guest server is live.',
-  'Records per-round active workers (page.workers, context.serviceWorkers split into root vs preview, host iframes, and CDP Target.getTargets counts) and container.resources() before and after teardown (post-teardown expects EPIPE Container closed).',
-  'Work counts use 3 epochs (round_1, rounds_mid, round_last) sharing the host page counter buffer, staying well below the 63-epoch cap for any --rounds N. PSS checkpoints run outside round timers: baseline (before round 1), after each round 1..N, after a 2,000 ms idle settle, and an unrecorded page-target-only CDP post_gc snapshot.',
+  'Records per-round active workers (page.workers, context.serviceWorkers split into root vs preview, host iframes, and CDP Target.getTargets counts) and container.resources() before and after teardown (post-teardown expects EPIPE Container closed). In timing mode, tracks CDP ServiceWorker registration/version state to separate active preview SWs from deleted, redundant, 0-client preview SWs pinned by Playwright CDP auto-attach, stopping only the latter via ServiceWorker.stopWorker (counted in stopped_redundant_preview_sws) outside round timers.',
+  'Work counts use 3 epochs (round_1, rounds_mid, round_last) sharing the host page counter buffer, staying well below the 63-epoch cap for any --rounds N. PSS checkpoints run outside round timers: baseline (before round 1, capturing the host renderer PID), after each round 1..N, after a 2,000 ms idle settle, and an unrecorded page-target-only CDP post_gc snapshot, reporting both full-tree and host-renderer PSS.',
 ] as const;
 
 export const CONTAINER_CHURN_METRICS: readonly ScenarioMetricDefinition[] = [
@@ -1283,6 +1365,56 @@ export const CONTAINER_CHURN_METRICS: readonly ScenarioMetricDefinition[] = [
     note: 'signed (post_gc - round_1, not gated)',
   },
   {
+    id: 'host_renderer_pss_after_round_1_bytes',
+    label: 'Host renderer PSS (round 1)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'baseline host PID only (not gated)',
+  },
+  {
+    id: 'host_renderer_pss_settled_bytes',
+    label: 'Host renderer PSS (settled)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'baseline host PID only (not gated)',
+  },
+  {
+    id: 'host_renderer_pss_growth_bytes',
+    label: 'Host renderer growth (settled - 1)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: true,
+    abGated: false,
+    compareRatio: false,
+    note: 'signed, host PID (not gated)',
+  },
+  {
+    id: 'host_renderer_pss_post_gc_growth_bytes',
+    label: 'Host renderer growth (post_gc - 1)',
+    unit: 'bytes',
+    direction: 'lower',
+    signed: true,
+    abGated: false,
+    compareRatio: false,
+    note: 'signed, host PID (not gated)',
+  },
+  {
+    id: 'host_renderer_pss_slope_bytes_per_round',
+    label: 'Host renderer OLS slope (2..N)',
+    unit: 'bytes_per_round',
+    direction: 'lower',
+    signed: true,
+    abGated: false,
+    compareRatio: false,
+    note: 'signed, host PID, rounds 2..N (not gated)',
+  },
+  {
     id: 'retained_page_workers',
     label: 'Retained page workers',
     unit: 'count',
@@ -1301,6 +1433,36 @@ export const CONTAINER_CHURN_METRICS: readonly ScenarioMetricDefinition[] = [
     abGated: false,
     compareRatio: false,
     note: 'after final settle (not gated)',
+  },
+  {
+    id: 'retained_active_preview_sws',
+    label: 'Retained active preview SWs',
+    unit: 'count',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'non-deleted/non-redundant/clients>0 (not gated)',
+  },
+  {
+    id: 'retained_redundant_preview_sws',
+    label: 'Retained redundant preview SWs',
+    unit: 'count',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'deleted, redundant, 0-client, running (not gated)',
+  },
+  {
+    id: 'stopped_redundant_preview_sws',
+    label: 'Stopped redundant preview SWs',
+    unit: 'count',
+    direction: 'lower',
+    signed: false,
+    abGated: false,
+    compareRatio: false,
+    note: 'stopped via CDP stopWorker (not gated)',
   },
   {
     id: 'retained_host_iframes',
@@ -1326,24 +1488,25 @@ export const CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS: Readonly<Record<string, numb
  * Per-metric minimum effect thresholds for `--scenario container-churn`
  * (default 12 rounds), derived via `deriveAbNoiseFloor` (with
  * `CONTAINER_CHURN_NOISE_FLOOR_ABS_STEPS`) from a 4-pair (8-run, ABBAABBA)
- * same-dist A/A run on 2027-01-01 (commit 827ff54, Chromium 145.0.7632.6,
- * runner Node v24.23.0, linux-x64, 24 CPUs, 1m load 1.56-2.32, 0 load
- * warnings, CPU calibration 1414.25 -> 1415.13 ms (+0.06%), 12/12
- * "no conclusion"). Signed metrics use `pct: 0` (absolute-only gate).
+ * same-dist A/A run on 2027-01-02 (commit b4f0950, Chromium 145.0.7632.6,
+ * runner Node v24.23.0, linux-x64, 24 CPUs, 1m load 1.67-2.24, 0 load
+ * warnings, CPU calibration 1416.47 -> 1414.65 ms (-0.13%), 12/12
+ * "no conclusion", with deleted/redundant/0-client preview SWs stopped via
+ * CDP `ServiceWorker.stopWorker`). Signed metrics use `pct: 0` (absolute-only gate).
  */
 export const CONTAINER_CHURN_AB_MIN_EFFECTS: Readonly<Record<string, ScenarioMinEffect>> = {
-  round_p50_ms: { abs: 5, pct: 0.4 },
-  round_p95_ms: { abs: 21, pct: 2 },
+  round_p50_ms: { abs: 13, pct: 1.2 },
+  round_p95_ms: { abs: 120, pct: 4.7 },
   round_drift_ms: { abs: 14, pct: 0 },
-  round_total_ms: { abs: 69, pct: 0.6 },
-  teardown_p50_ms: { abs: 0.3, pct: 6.9 },
-  peak_pss_bytes: { abs: 6 * 1024 * 1024, pct: 1.1 },
-  pss_after_round_1_bytes: { abs: 2 * 1024 * 1024, pct: 0.3 },
-  pss_after_round_n_bytes: { abs: 7 * 1024 * 1024, pct: 1.3 },
-  pss_settled_bytes: { abs: 7 * 1024 * 1024, pct: 1.3 },
-  pss_round_growth_bytes: { abs: 6 * 1024 * 1024, pct: 0 },
-  pss_growth_bytes: { abs: 6 * 1024 * 1024, pct: 0 },
-  pss_slope_bytes_per_round: { abs: 429 * 1024, pct: 0 },
+  round_total_ms: { abs: 312, pct: 1.5 },
+  teardown_p50_ms: { abs: 0.2, pct: 3.5 },
+  peak_pss_bytes: { abs: 8 * 1024 * 1024, pct: 1.6 },
+  pss_after_round_1_bytes: { abs: 2 * 1024 * 1024, pct: 0.5 },
+  pss_after_round_n_bytes: { abs: 3 * 1024 * 1024, pct: 0.7 },
+  pss_settled_bytes: { abs: 3 * 1024 * 1024, pct: 0.8 },
+  pss_round_growth_bytes: { abs: 5 * 1024 * 1024, pct: 0 },
+  pss_growth_bytes: { abs: 5 * 1024 * 1024, pct: 0 },
+  pss_slope_bytes_per_round: { abs: 133 * 1024, pct: 0 },
 };
 
 export interface ChurnRoundTimingRecord {
@@ -1445,6 +1608,7 @@ export interface ChurnPssCheckpoint {
   totalPssBytes: number;
   rendererPssBytes: number | null;
   rendererProcesses: number | null;
+  hostRendererPssBytes: number | null;
   swapPssBytes: number;
   rssBytes: number;
   processCount: number;
@@ -1482,6 +1646,16 @@ export interface ChurnMemoryCurveSummary {
   rendererPostGcGrowthBytes: number | null;
   rendererSlopeFullBytesPerRound: number | null;
   rendererSlopeBytesPerRound: number | null;
+  hostRendererBaselineBytes: number | null;
+  hostRendererAfterRound1Bytes: number | null;
+  hostRendererAfterRoundNBytes: number | null;
+  hostRendererSettledBytes: number | null;
+  hostRendererPostGcBytes: number | null;
+  hostRendererRoundGrowthBytes: number | null;
+  hostRendererGrowthBytes: number | null;
+  hostRendererPostGcGrowthBytes: number | null;
+  hostRendererSlopeFullBytesPerRound: number | null;
+  hostRendererSlopeBytesPerRound: number | null;
   fullSlopePoints: number;
   postWarmupSlopePoints: number;
 }
@@ -1503,30 +1677,36 @@ export function summarizeContainerChurnMemoryCurve(
   const fullCps = checkpoints.filter((cp) => cp.isRoundCheckpoint && cp.roundIndex >= 1);
   const postWarmupCps = fullCps.filter((cp) => cp.roundIndex >= 2);
 
-  const calcSlope = (cps: readonly ChurnPssCheckpoint[], useRenderer: boolean): number | null => {
-    const pts = useRenderer
-      ? cps
-          .filter((cp): cp is ChurnPssCheckpoint & { rendererPssBytes: number } => {
-            return cp.rendererPssBytes !== null;
-          })
-          .map((cp) => ({ x: cp.roundIndex, y: cp.rendererPssBytes }))
-      : cps.map((cp) => ({ x: cp.roundIndex, y: cp.totalPssBytes }));
+  const calcSlope = (
+    cps: readonly ChurnPssCheckpoint[],
+    getter: (cp: ChurnPssCheckpoint) => number | null,
+  ): number | null => {
+    const pts: Array<{ x: number; y: number }> = [];
+    for (const cp of cps) {
+      const y = getter(cp);
+      if (y !== null) pts.push({ x: cp.roundIndex, y });
+    }
     if (pts.length < 2) return null;
     return roundTo(olsSlope(pts), 2);
   };
 
-  const diffTotal = (a: ChurnPssCheckpoint | null, b: ChurnPssCheckpoint | null): number | null =>
-    a && b ? a.totalPssBytes - b.totalPssBytes : null;
-  const diffRenderer = (
+  const diffField = (
     a: ChurnPssCheckpoint | null,
     b: ChurnPssCheckpoint | null,
-  ): number | null =>
-    a && b && a.rendererPssBytes !== null && b.rendererPssBytes !== null
-      ? a.rendererPssBytes - b.rendererPssBytes
-      : null;
+    getter: (cp: ChurnPssCheckpoint) => number | null,
+  ): number | null => {
+    if (!a || !b) return null;
+    const va = getter(a);
+    const vb = getter(b);
+    return va !== null && vb !== null ? va - vb : null;
+  };
 
-  const pssSlopeFullBytesPerRound = calcSlope(fullCps, false);
-  const pssSlopeBytesPerRound = calcSlope(postWarmupCps, false);
+  const getTotal = (cp: ChurnPssCheckpoint) => cp.totalPssBytes;
+  const getRenderer = (cp: ChurnPssCheckpoint) => cp.rendererPssBytes;
+  const getHostRenderer = (cp: ChurnPssCheckpoint) => cp.hostRendererPssBytes;
+
+  const pssSlopeFullBytesPerRound = calcSlope(fullCps, getTotal);
+  const pssSlopeBytesPerRound = calcSlope(postWarmupCps, getTotal);
 
   return {
     pssBaselineBytes: baseline ? baseline.totalPssBytes : null,
@@ -1534,23 +1714,33 @@ export function summarizeContainerChurnMemoryCurve(
     pssAfterRoundNBytes: roundN ? roundN.totalPssBytes : null,
     pssSettledBytes: settled ? settled.totalPssBytes : null,
     pssPostGcBytes: postGc ? postGc.totalPssBytes : null,
-    pssRoundGrowthBytes: diffTotal(roundN, round1),
-    pssGrowthBytes: diffTotal(settled, round1),
-    pssSettledVsBaselineBytes: diffTotal(settled, baseline),
-    pssPostGcGrowthBytes: diffTotal(postGc, round1),
-    pssPostGcVsBaselineBytes: diffTotal(postGc, baseline),
-    pssPostGcDeltaBytes: diffTotal(postGc, settled),
+    pssRoundGrowthBytes: diffField(roundN, round1, getTotal),
+    pssGrowthBytes: diffField(settled, round1, getTotal),
+    pssSettledVsBaselineBytes: diffField(settled, baseline, getTotal),
+    pssPostGcGrowthBytes: diffField(postGc, round1, getTotal),
+    pssPostGcVsBaselineBytes: diffField(postGc, baseline, getTotal),
+    pssPostGcDeltaBytes: diffField(postGc, settled, getTotal),
     pssSlopeFullBytesPerRound,
     pssSlopeBytesPerRound,
     pssSlopeFullMibPerRound:
       pssSlopeFullBytesPerRound !== null ? roundTo(pssSlopeFullBytesPerRound / mib, 3) : null,
     pssSlopeMibPerRound:
       pssSlopeBytesPerRound !== null ? roundTo(pssSlopeBytesPerRound / mib, 3) : null,
-    rendererRoundGrowthBytes: diffRenderer(roundN, round1),
-    rendererGrowthBytes: diffRenderer(settled, round1),
-    rendererPostGcGrowthBytes: diffRenderer(postGc, round1),
-    rendererSlopeFullBytesPerRound: calcSlope(fullCps, true),
-    rendererSlopeBytesPerRound: calcSlope(postWarmupCps, true),
+    rendererRoundGrowthBytes: diffField(roundN, round1, getRenderer),
+    rendererGrowthBytes: diffField(settled, round1, getRenderer),
+    rendererPostGcGrowthBytes: diffField(postGc, round1, getRenderer),
+    rendererSlopeFullBytesPerRound: calcSlope(fullCps, getRenderer),
+    rendererSlopeBytesPerRound: calcSlope(postWarmupCps, getRenderer),
+    hostRendererBaselineBytes: baseline ? baseline.hostRendererPssBytes : null,
+    hostRendererAfterRound1Bytes: round1 ? round1.hostRendererPssBytes : null,
+    hostRendererAfterRoundNBytes: roundN ? roundN.hostRendererPssBytes : null,
+    hostRendererSettledBytes: settled ? settled.hostRendererPssBytes : null,
+    hostRendererPostGcBytes: postGc ? postGc.hostRendererPssBytes : null,
+    hostRendererRoundGrowthBytes: diffField(roundN, round1, getHostRenderer),
+    hostRendererGrowthBytes: diffField(settled, round1, getHostRenderer),
+    hostRendererPostGcGrowthBytes: diffField(postGc, round1, getHostRenderer),
+    hostRendererSlopeFullBytesPerRound: calcSlope(fullCps, getHostRenderer),
+    hostRendererSlopeBytesPerRound: calcSlope(postWarmupCps, getHostRenderer),
     fullSlopePoints: fullCps.length,
     postWarmupSlopePoints: postWarmupCps.length,
   };
